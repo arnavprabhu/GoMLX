@@ -414,6 +414,18 @@
                                        x-text="globalSettings.huggingface.hf_cache_path"></p>
                                 {% endset %}
                                 {{ ui.setting_switch('settings.model.hf_cache', 'globalSettings.huggingface.hf_cache_enabled', 'settings.model.hf_cache_desc', input_id='settings-model-hf-cache', hint_html=hf_cache_path_hint) }}
+                                {% set ollama_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.ollama_models_path"
+                                       x-text="globalSettings.model.ollama_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.ollama_models', 'globalSettings.model.ollama_models_enabled', 'settings.model.ollama_models_desc', input_id='settings-model-ollama', hint_html=ollama_models_path_hint) }}
+                                {% set lmstudio_models_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.model.lmstudio_models_path"
+                                       x-text="globalSettings.model.lmstudio_models_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.lmstudio_models', 'globalSettings.model.lmstudio_models_enabled', 'settings.model.lmstudio_models_desc', input_id='settings-model-lmstudio', hint_html=lmstudio_models_path_hint) }}
                                 {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"

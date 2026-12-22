@@ -704,6 +704,7 @@ def test_vlm_one_bit_modules_match_stock_mlx():
     assert mx.array_equal(model.embedding(ids), expected_rows).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("output_rows", [17, 4097])
 def test_t5_batch4_native_matches_dense(output_rows):
     if not bonsai_t5_load.has_native():
@@ -727,6 +728,7 @@ def test_t5_batch4_native_matches_dense(output_rows):
     np.testing.assert_array_equal(np.asarray(result), expected)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize(
     "batch,output_rows", [(2, 1024), (2, 4096), (3, 17), (3, 1024), (3, 151669)]
 )

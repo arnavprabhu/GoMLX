@@ -288,3 +288,39 @@ class TestQueuePersistence:
         rows = {r["task_id"]: r for r in _read_rows(tasks_file)}
         assert rows[replaced.task_id]["token"] == "NEU"
         assert rows[replaced.task_id]["retry_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_paused_task_persists_token_and_reloads_paused_without_autostart(
+        self, queue
+    ):
+        downloader, tasks_file = queue.downloader, queue.tasks_file
+        task = DownloadTask(
+            task_id="paused-1",
+            repo_id="owner/paused-model",
+            status=DownloadStatus.PAUSED,
+            progress=42.5,
+            total_size=2000,
+            downloaded_size=850,
+            token="PAUSED_SECRET",
+            created_at=500.0,
+        )
+        downloader._tasks[task.task_id] = task
+        downloader._paused.add(task.task_id)
+        downloader._persist()
+
+        persisted = _read_rows(tasks_file)
+        assert persisted[0]["status"] == "paused"
+        assert persisted[0]["token"] == "PAUSED_SECRET"
+
+        fresh = queue.cls(model_dir=str(downloader._model_dir), tasks_file=tasks_file)
+        await fresh.restore_tasks()
+        await asyncio.sleep(0)
+
+        reloaded = fresh._tasks["paused-1"]
+        assert reloaded.status == DownloadStatus.PAUSED
+        assert reloaded.progress == 42.5
+        assert reloaded.downloaded_size == 850
+        assert reloaded.total_size == 2000
+        assert reloaded.token == "PAUSED_SECRET"
+        assert "paused-1" not in fresh._active_tasks
+        assert _read_rows(tasks_file)[0]["token"] == "PAUSED_SECRET"

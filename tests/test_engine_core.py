@@ -1630,6 +1630,7 @@ class TestGlobalMLXExecutor:
                 engine1.close()
                 engine2.close()
 
+    @pytest.mark.native_kernel
     @pytest.mark.skipif(
         not quant_fast.has_symbol("share_command_queue"),
         reason="native quant_matmul extension not built",

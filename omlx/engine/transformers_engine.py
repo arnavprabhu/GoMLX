@@ -10,6 +10,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from .._lazy import make_lazy_exports
+
 logger = logging.getLogger(__name__)
 
 TRANSFORMERS_ENGINE = "transformers"
@@ -39,16 +41,15 @@ def _get_torch() -> Any:
     return mod
 
 
+_lazy_import, _lazy_getattr, __dir__ = make_lazy_exports(
+    globals(), _LAZY_EXPORTS, package=__package__, extra_dir=("torch",)
+)
+
+
 def __getattr__(name: str) -> Any:
     if name == "torch":
         return _get_torch()
-    target = _LAZY_EXPORTS.get(name)
-    if target is not None:
-        mod_name, attr_name = target
-        val = getattr(importlib.import_module(mod_name, __package__), attr_name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _lazy_getattr(name)
 
 
 def pytorch_version() -> str | None:

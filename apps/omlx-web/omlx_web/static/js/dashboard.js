@@ -134,6 +134,8 @@
         ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
         ['settings-model', 'model', 'model_dirs', 'model_dirs'],
         ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-model', 'model', 'ollama_models_enabled', 'ollama_models_enabled'],
+        ['settings-model', 'model', 'lmstudio_models_enabled', 'lmstudio_models_enabled'],
         ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
         ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
         ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
@@ -257,6 +259,8 @@
         { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
         { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
         { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-ollama', labelKeys: ['settings.model.ollama_models'], hintKeys: ['settings.model.ollama_models_desc'], en: 'Ollama model store discovery', aliases: 'ollama gguf blobs manifests external store' },
+        { section: 'settings-model', id: 'settings-model-lmstudio', labelKeys: ['settings.model.lmstudio_models'], hintKeys: ['settings.model.lmstudio_models_desc'], en: 'LM Studio model store discovery', aliases: 'lm studio lmstudio gguf external store' },
         { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
         // Resource Management
         { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
@@ -490,7 +494,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, ollama_models_enabled: false, ollama_models_path: '', ollama_models_exists: false, lmstudio_models_enabled: false, lmstudio_models_path: '', lmstudio_models_exists: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -581,6 +585,8 @@
             reloading: false,
             managerModelsLoadState: 'loading',
             managerModelsRefreshing: false,
+            _managerModelsInFlight: false,
+            _managerStatusRefreshing: false,
             managerModelsError: '',
             _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
@@ -824,6 +830,8 @@
             _logRequestSeq: 0,
             _logEtag: null,
             _logEtagKey: '',
+            _logAnnounceTimer: null,
+            _logDetailFocus: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -2471,6 +2479,8 @@
                         'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
+                                'ollama_models_path', 'ollama_models_exists',
+                                'lmstudio_models_path', 'lmstudio_models_exists',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
                                 'api_key', 'api_key_set', 'sub_keys', 'endpoint',
                                 'distributed_inference_active'].includes(key)) continue;
@@ -2887,10 +2897,30 @@
                 return res;
             },
 
+            async refreshManagerStatus() {
+                if (this._managerStatusRefreshing) return;
+                this._managerStatusRefreshing = true;
+                try {
+                    const modelsRes = await this.loadModels();
+                    if (modelsRes?.redirected) return;
+                    if (modelsRes && modelsRes.ok === false) {
+                        this.managerModelsError = modelsRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else if (!this._managerModelsInFlight) {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    this._managerStatusRefreshing = false;
+                }
+            },
+
             async refreshManagerModels({ silent = false } = {}) {
-                if (this.managerModelsRefreshing) return;
+                if (this.managerModelsRefreshing || (silent && this._managerModelsInFlight)) return;
                 const seq = (this._managerRefreshSeq || 0) + 1;
                 this._managerRefreshSeq = seq;
+                this._managerModelsInFlight = true;
                 if (!silent) {
                     this.managerModelsRefreshing = true;
                     if (this.unifiedManagerModels.length === 0) {
@@ -2916,6 +2946,9 @@
                         this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
                     }
                 } finally {
+                    if (seq === this._managerRefreshSeq) {
+                        this._managerModelsInFlight = false;
+                    }
                     if (!silent) this.managerModelsRefreshing = false;
                 }
             },
@@ -8492,12 +8525,75 @@
                 this.restoreLogAnchor(anchor);
             },
 
+            _getLogDetailFocus() {
+                if (!this._logDetailFocus && typeof window.createDisclosureFocusManager === 'function') {
+                    this._logDetailFocus = window.createDisclosureFocusManager({
+                        resolveTrigger: (key) => {
+                            const viewport = this.$refs?.logViewport;
+                            if (!viewport || typeof viewport.querySelector !== 'function') return null;
+                            const escaped = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                                ? CSS.escape(String(key))
+                                : String(key).replace(/["\\]/g, '\\$&');
+                            return viewport.querySelector(`.log-row__trigger[data-log-key="${escaped}"]`);
+                        },
+                        resolveFallback: () => [
+                            this.$refs?.logViewport,
+                            this.$refs?.logSearchInput || document.getElementById('logs-search-input'),
+                        ],
+                    });
+                }
+                return this._logDetailFocus;
+            },
+
+            logFilterAnnouncementText() {
+                if (this.logShownLineCount === 0) {
+                    return this.logTotalLines > 0
+                        ? window.t('logs.empty_filtered')
+                        : window.t('logs.empty_file');
+                }
+                return (this.logIsFiltered ? window.t('logs.showing_lines_filtered') : window.t('logs.showing_lines'))
+                    .replace('{lines}', this.logShownLineCount)
+                    .replace('{total}', this.logTotalLines);
+            },
+
+            announceLogFilterStatus({ debounceMs = 0 } = {}) {
+                if (this._logAnnounceTimer !== null) {
+                    clearTimeout(this._logAnnounceTimer);
+                    this._logAnnounceTimer = null;
+                }
+                const announce = () => {
+                    if (typeof window.omlxAnnounce !== 'function') return;
+                    const message = this.logFilterAnnouncementText();
+                    if (message) {
+                        window.omlxAnnounce(message, 'polite');
+                    }
+                };
+                if (debounceMs > 0) {
+                    this._logAnnounceTimer = setTimeout(() => {
+                        this._logAnnounceTimer = null;
+                        announce();
+                    }, debounceMs);
+                } else {
+                    announce();
+                }
+            },
+
             rebuildLogRows() {
                 this.logRows = window.OmlxLogs.aggregateLogRows(
                     this._logRecords, this.logMinLevel, this.logRows, this.logSearch
                 );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
+                    const panel = this.$refs?.logDetailPanel;
+                    const focusInsidePanel = Boolean(
+                        panel
+                        && typeof panel.contains === 'function'
+                        && document.activeElement
+                        && panel.contains(document.activeElement)
+                    );
                     this.logSelectedKey = '';
+                    if (focusInsidePanel) {
+                        this.$nextTick(() => this._getLogDetailFocus()?.restoreFocus());
+                    }
                 }
             },
 
@@ -8505,11 +8601,21 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus({ debounceMs: 300 });
             },
 
             clearLogSearch() {
                 this.logSearch = '';
-                this.onLogSearchInput();
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
+                const searchInput = this.$refs?.logSearchInput || document.getElementById('logs-search-input');
+                if (typeof window.restoreFocusToTarget === 'function') {
+                    window.restoreFocusToTarget(searchInput);
+                } else if (searchInput && typeof searchInput.focus === 'function') {
+                    searchInput.focus();
+                }
             },
 
             _filenameFromDisposition(header, fallback) {
@@ -8588,6 +8694,7 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
             },
 
             setLogView(view) {
@@ -8607,8 +8714,46 @@
                 this.loadLogs();
             },
 
-            selectLogRow(row) {
-                this.logSelectedKey = row && this.logSelectedKey !== row.key ? row.key : '';
+            selectLogRow(row, triggerEl = null) {
+                const focusMgr = this._getLogDetailFocus();
+                const nextKey = row && this.logSelectedKey !== row.key ? row.key : '';
+                if (nextKey) {
+                    focusMgr?.recordOpener(triggerEl || document.activeElement, nextKey);
+                    this.logSelectedKey = nextKey;
+                    this.$nextTick(() => {
+                        const focused = focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                        if (!focused && typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                if (this.logSelectedKey === nextKey) {
+                                    focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                                }
+                            });
+                        }
+                    });
+                    return;
+                }
+                const wasOpen = Boolean(this.logSelectedKey);
+                this.logSelectedKey = '';
+                if (wasOpen) {
+                    this.$nextTick(() => {
+                        focusMgr?.restoreFocus();
+                    });
+                }
+            },
+
+            closeLogDetail() {
+                this.selectLogRow(null);
+            },
+
+            handleLogDetailEscape(event) {
+                const focusMgr = this._getLogDetailFocus();
+                if (focusMgr) {
+                    focusMgr.handleEscape(event, () => this.closeLogDetail());
+                } else if (event && event.key === 'Escape' && !event.defaultPrevented) {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                    this.closeLogDetail();
+                }
             },
 
             measureLogViewport() {
@@ -9058,7 +9203,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.refreshManagerModels({ silent: true });
+                        this.refreshManagerStatus();
                     }
                 }, 5000);
             },
@@ -9825,6 +9970,18 @@
                 } finally {
                     this.hfUpdatesChecking = false;
                 }
+            },
+
+            async pauseHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { hf_token: this.hfToken || '' },
+                });
             },
 
             async cancelHFDownload(taskId) {
@@ -11196,6 +11353,18 @@
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
+
+            async pauseMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || '' },
+                });
+            },
 
             async cancelMSDownload(taskId) {
                 return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);

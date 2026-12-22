@@ -2,6 +2,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.native_kernel
+
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
 def test_native_shared_cluster_cpu_matmul():

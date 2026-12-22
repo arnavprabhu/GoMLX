@@ -523,6 +523,7 @@ def test_exact_block_kernels_match_one_row_calls():
     assert mx.array_equal(rows_h, mx.concatenate(one_h, axis=1)).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")
 def test_exact_block_index_selection_matches_one_row_decode():
     # Release geometry past the top-k, where a verify block scores its rows
@@ -753,6 +754,7 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         )
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
 def test_native_index_selection_matches_mlx(monkeypatch, kind):
