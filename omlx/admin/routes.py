@@ -11,7 +11,6 @@ This module provides HTTP routes for the admin panel including:
 import asyncio
 import copy
 import hashlib
-import importlib
 import inspect
 import json
 import logging
@@ -48,6 +47,7 @@ from pydantic import (
 )
 
 from .. import gguf
+from .._lazy import make_lazy_exports
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import (
     MARKITDOWN_MODEL_ID,
@@ -239,31 +239,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 _ORIG_LAZY_EXPORTS: dict[str, Any] = {}
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_EXPORTS[name]
-    mod = importlib.import_module(mod_name, __package__)
-    val = getattr(mod, attr_name)
-    _ORIG_LAZY_EXPORTS.setdefault(name, val)
-    globals()[name] = val
-    return val
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(),
+    _LAZY_EXPORTS,
+    package=__package__,
+    on_load=lambda name, val: _ORIG_LAZY_EXPORTS.setdefault(name, val),
+)
 
 
 def _is_lazy_unpatched(name: str) -> bool:
     if name not in globals():
         return True
     return name in _ORIG_LAZY_EXPORTS and globals()[name] is _ORIG_LAZY_EXPORTS[name]
-
-
-def __getattr__(name: str):
-    if name in _LAZY_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 PRESET_REMOTE_URL = "https://omlx.ai/assets/omlx_preset.json"
 
@@ -3605,6 +3592,7 @@ async def load_model(
         loaded_entry = engine_pool.get_entry(resolved_id) or entry
         if request.ttl_seconds is not None:
             loaded_entry.runtime_ttl_seconds = request.ttl_seconds
+            loaded_entry.runtime_ttl_never_expire = False
         if request.is_pinned is not None:
             loaded_entry.runtime_pin_override = request.is_pinned
         if request.max_context_window is not None:
@@ -4296,7 +4284,7 @@ async def update_model_settings(
             logger.warning(f"Auto-unload failed for {model_id}: {e}")
         if auto_unloaded and was_pinned:
             try:
-                await engine_pool._load_engine(model_id)
+                await engine_pool.get_engine(model_id)
                 auto_reloaded = True
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:
@@ -8117,21 +8105,32 @@ def _build_active_models_data() -> dict:
 
         # Determine effective TTL: transient override, then per-model ttl_seconds, then global idle_timeout.
         effective_ttl: int | None = None
+        never_expire = bool(
+            is_loaded
+            and entry is not None
+            and getattr(entry, "runtime_ttl_never_expire", False)
+        )
         if (
             is_loaded
             and entry is not None
+            and not never_expire
             and getattr(entry, "runtime_ttl_seconds", None) is not None
         ):
             effective_ttl = entry.runtime_ttl_seconds
         settings_manager = _get_settings_manager()
-        if effective_ttl is None and is_loaded and settings_manager is not None:
+        if (
+            not never_expire
+            and effective_ttl is None
+            and is_loaded
+            and settings_manager is not None
+        ):
             model_settings = settings_manager.get_settings(model_id)
             if (
                 model_settings is not None
                 and getattr(model_settings, "ttl_seconds", None) is not None
             ):
                 effective_ttl = model_settings.ttl_seconds
-        if effective_ttl is None:
+        if not never_expire and effective_ttl is None:
             global_settings = _get_global_settings()
             if global_settings is not None:
                 gt = getattr(global_settings, "idle_timeout", None)

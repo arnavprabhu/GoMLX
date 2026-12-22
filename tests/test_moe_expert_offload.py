@@ -1605,6 +1605,7 @@ staging_native = pytest.mark.skipif(
 )
 
 
+@pytest.mark.native_kernel
 @staging_native
 @pytest.mark.parametrize("buffers", [9, 90])
 def test_staging_matches_bytes_transport(tmp_path, monkeypatch, buffers):
@@ -1662,6 +1663,7 @@ def test_staging_matches_bytes_transport(tmp_path, monkeypatch, buffers):
     assert (stats["fallbacks"] > 0) == (buffers == 9)
 
 
+@pytest.mark.native_kernel
 @staging_native
 def test_staging_lease_outlives_lazy_graph(tmp_path):
     raw = bytes(range(64))

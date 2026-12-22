@@ -2292,9 +2292,7 @@ def test_control_border_and_switch_tokens_meet_non_text_contrast():
     assert "var(--border-control)" in reasoning_auto_fill.group(1)
 
     assert "switch-off" in UI_MACROS
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
     assert models.count("switch-off") >= 5
 
     forced_colors_idx = THEME.find("@media (forced-colors: active)")
@@ -2376,9 +2374,7 @@ class _NestedInteractiveParser(HTMLParser):
 
 
 def test_log_rows_separate_disclosure_button_from_action_controls():
-    logs_html = (ROOT / "omlx_web/templates/dashboard/_logs.html").read_text(
-        encoding="utf-8"
-    )
+    logs_html = _render_template("dashboard/_logs.html")
     parser = _NestedInteractiveParser()
     parser.feed(logs_html)
 
@@ -2392,7 +2388,8 @@ def test_log_rows_separate_disclosure_button_from_action_controls():
     trigger = parser.log_triggers[0]
     assert trigger.get("type") == "button"
     assert ":aria-expanded" in trigger
-    assert trigger.get("@click") == "selectLogRow(row)"
+    assert trigger.get("@click") == "selectLogRow(row, $event.currentTarget)"
+    assert trigger.get("aria-controls") == "logs-detail-panel"
     assert len(parser.log_actions) == 1
     assert parser.log_actions[0].get("type") == "button"
 
@@ -2464,9 +2461,7 @@ def test_custom_theme_controls_and_default_model_radios_expose_unique_names_and_
     assert "settings.theme.light" in color_input.group(0)
     assert "settings.theme.dark" in color_input.group(0)
 
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
     default_btns = re.findall(
         r"<button[^>]*updateModelSetting\(model\.name, 'is_default', true\)[^>]*>",
         models,
@@ -2857,12 +2852,13 @@ def test_disclosure_toggle_and_step_aria_states_in_remediated_templates():
 
 
 def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
-    models = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text(
-        encoding="utf-8"
-    )
+    models = _render_template("dashboard/_models.html")
+    visible_label = json.loads(
+        (ROOT / "omlx_web/i18n/en.json").read_text(encoding="utf-8")
+    )["settings.models.table.visible"]
 
     mobile_api_switch = re.search(
-        r"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*\{\{\s*t\('settings\.models\.table\.visible'\)\s*\}\}\s*</button>",
+        rf"<button[^>]*updateModelSetting\(model\.name, 'is_hidden', !model\.is_hidden\)[^>]*>\s*{re.escape(visible_label)}\s*</button>",
         models,
         re.DOTALL,
     )
@@ -2909,3 +2905,143 @@ def test_model_manager_accessible_names_focus_states_and_badge_tooltips():
         assert f'@focus="showTip($event.currentTarget, {expr})"' in tag
         assert '@blur="hideTip(true)"' in tag
         assert f':title="{expr}"' in tag
+
+
+def test_dashboard_read_only_scrollable_regions_adopt_macro_and_inset_focus():
+    # _cache_observability.html must render cleanly standalone via its own ui import.
+    cache_block = _render_template("dashboard/blocks/_cache_observability.html")
+    assert (
+        '<div tabindex="0" role="region" aria-label="Runtime Cache Observability" '
+        'class="overflow-x-auto border border-neutral-100 rounded-lg" '
+        'x-show="stats.runtime_cache?.models && stats.runtime_cache.models.length > 0" x-cloak>'
+        in cache_block
+    )
+
+    rendered_dashboard = _render_template("dashboard.html")
+    expected_snippets = (
+        '<div tabindex="0" role="region" aria-label="Runtime Cache Observability" '
+        'class="overflow-x-auto border border-neutral-100 rounded-lg" '
+        'x-show="stats.runtime_cache?.models && stats.runtime_cache.models.length > 0" x-cloak>',
+        '<h4 id="oq-about-oqe-heading"',
+        '<div tabindex="0" role="region" aria-labelledby="oq-about-oqe-heading" class="mt-3 overflow-x-auto">',
+        '<h4 id="oq-about-sym-heading"',
+        '<div tabindex="0" role="region" aria-labelledby="oq-about-sym-heading" class="mt-3 overflow-x-auto">',
+        '<div tabindex="0" role="region" aria-label="Category" class="max-h-60 overflow-y-auto">',
+        '<div tabindex="0" role="region" aria-label="Model Card" class="flex-1 min-h-0 overflow-y-auto" x-show="hfDetailTab === \'card\'">',
+        '<div tabindex="0" role="region" aria-label="Tags" class="flex-1 min-h-0 overflow-y-auto" x-show="hfDetailTab === \'tags\'">',
+        '<div tabindex="0" role="region" aria-label="Model Card" class="flex-1 min-h-0 overflow-y-auto" x-show="detailTab === \'card\'">',
+        '<div tabindex="0" role="region" aria-label="Tags" class="flex-1 min-h-0 overflow-y-auto" x-show="detailTab === \'tags\'">',
+    )
+    for snippet in expected_snippets:
+        assert snippet in rendered_dashboard, f"Missing expected markup: {snippet}"
+
+    inset_rule = re.search(
+        r'\[tabindex="0"\]\[role="region"\]:focus-visible[^{]*\{([^}]*)\}',
+        THEME,
+        re.DOTALL,
+    )
+    assert inset_rule is not None
+    assert "outline-offset: -2px;" in inset_rule.group(1)
+
+
+def test_dashboard_overflow_auto_containers_require_scrollable_region_or_allowlist():
+    """Guardrail: every overflow-*-auto container in dashboard templates must use
+    ui.scrollable_region unless explicitly allowlisted as having guaranteed
+    focusable interactive descendants.
+    """
+    html_open_tag_re = re.compile(
+        r"<[a-zA-Z][\w-]*(?:\s*(?:\{%.*?%\}|\{\{.*?\}\}|\"[^\"]*\"|'[^']*'|[^<>\"']))*>",
+        re.DOTALL,
+    )
+    class_attr_re = re.compile(r'\bclass="([^"]*)"', re.DOTALL)
+    overflow_auto_re = re.compile(r"(?:^|[\s:])overflow-(?:x-|y-)?auto(?=$|\s)")
+
+    # Explicit allowlist: (relative_path, identifying_substring, expected_count, rationale)
+    allowlist: tuple[tuple[str, str, int, str], ...] = (
+        (
+            "dashboard/_cluster.html",
+            "max-h-56 overflow-y-auto",
+            1,
+            "Cluster model picker rows are focusable <button> controls",
+        ),
+        (
+            "dashboard/_bench.html",
+            'class="overflow-x-auto"',
+            2,
+            "Benchmark tables include focusable ui.tooltip_button controls in <thead>",
+        ),
+        (
+            "dashboard/_modal_model_settings.html",
+            'role="tablist"',
+            1,
+            "Model settings tab bar contains focusable role=tab buttons",
+        ),
+        (
+            "dashboard/_modal_model_settings.html",
+            'x-ref="modelSettingsBody"',
+            1,
+            "Model settings modal body contains interactive form controls",
+        ),
+        (
+            "dashboard/_models.html",
+            'x-show="unifiedManagerModels.length > 0"',
+            1,
+            "Model manager table contains sort buttons and per-row interactive controls",
+        ),
+        (
+            "dashboard/_models.html",
+            'x-show="hfSearchResults.length > 0"',
+            1,
+            "HF browse/search table contains sort buttons and model detail buttons",
+        ),
+        (
+            "dashboard/_models.html",
+            "x-show=\"hfDetailTab === 'files'\"",
+            1,
+            "HF files tab contains file checkboxes and gated token form controls",
+        ),
+    )
+
+    templates_dir = ROOT / "omlx_web/templates"
+    dashboard_templates = sorted((templates_dir / "dashboard").rglob("*.html"))
+    assert dashboard_templates
+
+    matched_counts: Counter[tuple[str, str]] = Counter()
+    unallowlisted: list[str] = []
+
+    for template_path in dashboard_templates:
+        rel_path = template_path.relative_to(templates_dir).as_posix()
+        content = template_path.read_text(encoding="utf-8")
+        for match in html_open_tag_re.finditer(content):
+            tag = match.group(0)
+            class_match = class_attr_re.search(tag)
+            if class_match is None or not overflow_auto_re.search(class_match.group(1)):
+                continue
+            line_no = content.count("\n", 0, match.start()) + 1
+            allow_hit = next(
+                (
+                    (entry_path, marker)
+                    for entry_path, marker, _count, _reason in allowlist
+                    if entry_path == rel_path and marker in tag
+                ),
+                None,
+            )
+            if allow_hit is None:
+                unallowlisted.append(
+                    f"{rel_path}:{line_no}: { ' '.join(tag.split())[:140] }"
+                )
+            else:
+                matched_counts[allow_hit] += 1
+
+    assert not unallowlisted, (
+        "Dashboard overflow-*-auto containers must use ui.scrollable_region "
+        "(or be explicitly allowlisted if they contain guaranteed focusable "
+        "interactive descendants):\n" + "\n".join(unallowlisted)
+    )
+
+    for entry_path, marker, expected_count, _reason in allowlist:
+        actual = matched_counts[(entry_path, marker)]
+        assert actual == expected_count, (
+            f"Allowlist count mismatch for {entry_path} ({marker!r}): "
+            f"expected {expected_count}, found {actual}"
+        )
