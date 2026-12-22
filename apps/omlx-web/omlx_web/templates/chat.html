@@ -3254,12 +3254,14 @@
                                     <i data-lucide="check-circle-2" class="w-3.5 h-3.5 flex-shrink-0"></i>
                                     <span>{{ t('chat.structured_output.valid_schema') }}</span>
                                 </div>
-                                <div x-show="isStructuredOutputInvalid()" x-cloak role="alert"
-                                    data-structured-output-error
-                                    class="flex items-start gap-1.5"
-                                    style="color: var(--text-danger);">
-                                    <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0 mt-0.5"></i>
-                                    <span class="break-words min-w-0" x-text="structuredOutputSchemaError()"></span>
+                                <div role="alert" aria-live="assertive" aria-atomic="true">
+                                    <div x-show="isStructuredOutputInvalid()" x-cloak
+                                        data-structured-output-error
+                                        class="flex items-start gap-1.5"
+                                        style="color: var(--text-danger);">
+                                        <i data-lucide="alert-circle" class="w-3.5 h-3.5 flex-shrink-0 mt-0.5"></i>
+                                        <span class="break-words min-w-0" x-text="structuredOutputSchemaError()"></span>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -4898,7 +4900,9 @@
                 if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
                     gen.reasoning_effort = s.reasoning_effort;
                 }
-                const responseFormat = this.buildResponseFormat();
+                const responseFormat = typeof this.buildResponseFormat === 'function'
+                    ? this.buildResponseFormat()
+                    : null;
                 if (responseFormat) {
                     gen.response_format = responseFormat;
                 }

@@ -319,7 +319,7 @@ def test_transformers_engine_torch_import_error_caches_none() -> None:
         (
             "omlx.admin.routes",
             "_LAZY_EXPORTS",
-            ("omlx.utils.model_loading", "omlx.patches.deepseek_v4.chat_template_v4"),
+            ("omlx.patches.deepseek_v4.chat_template_v4",),
         ),
         ("omlx.engine_pool", "_LAZY_EXPORTS", ("omlx.engine.vlm", "omlx.engine.stt")),
         (
@@ -360,16 +360,25 @@ def test_admin_routes_is_lazy_unpatched_non_importing() -> None:
     code = (
         "import json, sys\n"
         "import omlx.admin.routes as routes\n"
-        "before_unpatched = routes._is_lazy_unpatched('checkpoint_has_bf16_leaves')\n"
-        "imported_before = 'omlx.utils.model_loading' in sys.modules\n"
+        "before_unpatched = routes._is_lazy_unpatched('REASONING_EFFORT_PROMPTS')\n"
+        "imported_before = 'omlx.patches.deepseek_v4.chat_template_v4' in sys.modules\n"
+        "routes.REASONING_EFFORT_PROMPTS = {}\n"
+        "after_patch = routes._is_lazy_unpatched('REASONING_EFFORT_PROMPTS')\n"
+        "imported_after_patch = 'omlx.patches.deepseek_v4.chat_template_v4' in sys.modules\n"
+        "bf16_in_dict_before = 'checkpoint_has_bf16_leaves' in routes.__dict__\n"
+        "bf16_unpatched = routes._is_lazy_unpatched('checkpoint_has_bf16_leaves')\n"
+        "bf16_in_dict_after_check = 'checkpoint_has_bf16_leaves' in routes.__dict__\n"
         "routes.checkpoint_has_bf16_leaves = lambda *a, **kw: False\n"
-        "after_patch = routes._is_lazy_unpatched('checkpoint_has_bf16_leaves')\n"
-        "imported_after_patch = 'omlx.utils.model_loading' in sys.modules\n"
+        "bf16_after_patch = routes._is_lazy_unpatched('checkpoint_has_bf16_leaves')\n"
         "print(json.dumps({\n"
         "    'before_unpatched': before_unpatched,\n"
         "    'imported_before': imported_before,\n"
         "    'after_patch': after_patch,\n"
         "    'imported_after_patch': imported_after_patch,\n"
+        "    'bf16_in_dict_before': bf16_in_dict_before,\n"
+        "    'bf16_unpatched': bf16_unpatched,\n"
+        "    'bf16_in_dict_after_check': bf16_in_dict_after_check,\n"
+        "    'bf16_after_patch': bf16_after_patch,\n"
         "}))\n"
     )
     proc = subprocess.run(
@@ -383,3 +392,7 @@ def test_admin_routes_is_lazy_unpatched_non_importing() -> None:
     assert result["imported_before"] is False
     assert result["after_patch"] is False
     assert result["imported_after_patch"] is False
+    assert result["bf16_in_dict_before"] is False
+    assert result["bf16_unpatched"] is True
+    assert result["bf16_in_dict_after_check"] is False
+    assert result["bf16_after_patch"] is False
