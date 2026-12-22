@@ -2640,6 +2640,20 @@ def get_rerank_max_length(
     return None
 
 
+def _attach_prepared_prompt_kwargs(
+    chat_kwargs: dict[str, Any],
+    prepared_prompt: tuple[str, list[int]] | None,
+) -> None:
+    if prepared_prompt is None:
+        return
+    prepared_media = getattr(prepared_prompt, "media", None)
+    if prepared_media is not None:
+        chat_kwargs["_prepared_prompt"] = (prepared_prompt[0], prepared_prompt[1])
+        chat_kwargs["_prepared_media"] = prepared_media
+    else:
+        chat_kwargs["_prepared_prompt"] = prepared_prompt
+
+
 def _prepare_chat_prompt_for_request(
     engine: BaseEngine,
     messages: list,
@@ -5011,7 +5025,9 @@ async def _chat_model_decisions(
         validate_context_window(num_prompt_tokens, request.model)
         if prepared is None:
             return chat_kwargs
-        return {**chat_kwargs, "_prepared_prompt": prepared}
+        readout_kwargs = dict(chat_kwargs)
+        _attach_prepared_prompt_kwargs(readout_kwargs, prepared)
+        return readout_kwargs
 
     async def _decide():
         await _raise_if_llm_lease_abort_requested(lease)
@@ -6372,8 +6388,7 @@ async def create_chat_completion(
             chat_kwargs["logprobs"] = True
             chat_kwargs["top_logprobs"] = request.top_logprobs or 0
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens
@@ -8870,8 +8885,7 @@ async def create_anthropic_message(
         )
         validate_context_window(num_prompt_tokens, request.model)
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
@@ -9461,8 +9475,7 @@ async def create_response(
             include_seed=True,
         )
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
+        _attach_prepared_prompt_kwargs(chat_kwargs, prepared_prompt)
 
         _apply_compiled_grammar_kwargs(
             chat_kwargs, compiled_grammar, reasoning_parser, max_tokens
