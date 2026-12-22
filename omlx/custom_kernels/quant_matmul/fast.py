@@ -13,7 +13,14 @@ from typing import Any
 
 import mlx.core as mx
 
-from .._loader import load_extension
+from .._loader import (
+    call_bool_probe,
+    ext_dir,
+    ext_getattr,
+    ext_has_symbol,
+    load_extension,
+    require_symbol,
+)
 from .._loader import native_stream_kwargs as _native_stream_kwargs
 
 logger = logging.getLogger(__name__)
@@ -52,7 +59,7 @@ def bypass_native_dispatch() -> Iterator[None]:
 def has_symbol(name: str) -> bool:
     if getattr(_native_dispatch_bypass, "depth", 0) > 0:
         return False
-    return hasattr(_ext, name)
+    return ext_has_symbol(_ext, name)
 
 
 def share_command_queue(stream) -> int | None:
@@ -69,7 +76,7 @@ def share_command_queue(stream) -> int | None:
 
 # Extensions built before the NAX split reject the use_nax/nax_variant kwargs,
 # so only pass them when the rebuilt binding is present.
-_EXT_HAS_NAX = _ext is not None and hasattr(_ext, "is_nax_available")
+_EXT_HAS_NAX = ext_has_symbol(_ext, "is_nax_available")
 
 
 # Extensions built before the Bonsai group_size=128 support reject the
@@ -77,7 +84,7 @@ _EXT_HAS_NAX = _ext is not None and hasattr(_ext, "is_nax_available")
 # binding is present.  The q2 binding ships in the same rebuild, so its
 # presence marks the new ABI.  Older builds only carry gs=64 kernels; callers
 # must keep gs!=64 layers on stock mlx (see qmm_supports_group_size).
-_EXT_HAS_QMM_GROUP_SIZE = _ext is not None and hasattr(_ext, "affine_q2_qmm_t")
+_EXT_HAS_QMM_GROUP_SIZE = ext_has_symbol(_ext, "affine_q2_qmm_t")
 
 
 def _qmm_group_size_kwargs(group_size: int) -> dict:
@@ -241,18 +248,16 @@ def affine_q2_qmm_t(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_q2_qmm_t"):
-        return _ext.affine_q2_qmm_t(
-            x,
-            weight,
-            scales,
-            biases,
-            variant,
-            **_qmm_nax_kwargs(2),
-            **_qmm_group_size_kwargs(group_size),
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_q2_qmm_t native kernel is unavailable")
+    return require_symbol(_ext, "affine_q2_qmm_t")(
+        x,
+        weight,
+        scales,
+        biases,
+        variant,
+        **_qmm_nax_kwargs(2),
+        **_qmm_group_size_kwargs(group_size),
+        **_native_stream_kwargs(stream),
+    )
 
 
 # mlx: with more 64x64 output tiles than this, the NAX qmm does not split K.
@@ -278,9 +283,7 @@ def _affine_qmm_t(
     group_size: int,
     stream,
 ) -> mx.array:
-    name = f"affine_q{bits}_qmm_t"
-    if not has_symbol(name):
-        raise RuntimeError(f"{name} native kernel is unavailable")
+    fn = require_symbol(_ext, f"affine_q{bits}_qmm_t")
     if _stock_nax_qmm_matches(x, weight):
         return mx.quantized_matmul(
             x,
@@ -291,7 +294,7 @@ def _affine_qmm_t(
             bits=bits,
             **_native_stream_kwargs(stream),
         )
-    return getattr(_ext, name)(
+    return fn(
         x,
         weight,
         scales,
@@ -362,14 +365,12 @@ def moe_weighted_sum(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "moe_weighted_sum"):
-        return _ext.moe_weighted_sum(
-            x_sorted,
-            inv_order,
-            scores,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("moe_weighted_sum native kernel is unavailable")
+    return require_symbol(_ext, "moe_weighted_sum")(
+        x_sorted,
+        inv_order,
+        scores,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def moe_weighted_sum_top_ks() -> tuple[int, ...]:
@@ -387,10 +388,8 @@ def oq_a8_available() -> bool:
     Distinct from ``has_symbol``: the binding can exist in a build whose NAX
     metallib was skipped (SDK < 26.2) or on hardware without tensor units.
     """
-    if _ext is None or not hasattr(_ext, "oq_a8_kernels_available"):
-        return False
     try:
-        return bool(_ext.oq_a8_kernels_available())
+        return call_bool_probe(_ext, "oq_a8_kernels_available")
     except Exception:
         return False
 
@@ -406,9 +405,7 @@ def oq_a8_quantize(
     Run this once per shared activation and feed the result to every
     projection that consumes it, whatever their bit widths.
     """
-    if _ext is None or not hasattr(_ext, "oq_a8_quantize"):
-        raise RuntimeError("oq_a8_quantize native kernel is unavailable")
-    qa, sa, ra = _ext.oq_a8_quantize(
+    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
         x,
         act_mode,
         **_native_stream_kwargs(stream),
@@ -430,9 +427,7 @@ def oq_a8_qmm_t(
     packed: bool = False,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "oq_a8_qmm_t"):
-        raise RuntimeError("oq_a8_qmm_t native kernel is unavailable")
-    return _ext.oq_a8_qmm_t(
+    return require_symbol(_ext, "oq_a8_qmm_t")(
         qa,
         sa,
         ra,
@@ -485,9 +480,7 @@ def oq_a8_stage_a_v8(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Quantize activations directly into v8-permuted K order with [G, M] metadata."""
-    if _ext is None or not hasattr(_ext, "oq_a8_quantize"):
-        raise RuntimeError("oq_a8_quantize native kernel is unavailable")
-    qa, sa, ra = _ext.oq_a8_quantize(
+    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
         x,
         act_mode,
         2,
@@ -503,9 +496,7 @@ def oq_a8_stage_a_natural(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Quantize activations in checkpoint K order with [G, M] metadata."""
-    if _ext is None or not hasattr(_ext, "oq_a8_quantize"):
-        raise RuntimeError("oq_a8_quantize native kernel is unavailable")
-    qa, sa, ra = _ext.oq_a8_quantize(
+    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
         x,
         act_mode,
         1,
@@ -516,7 +507,7 @@ def oq_a8_stage_a_natural(
 
 def sym_int_available() -> bool:
     """True when the GoMLX symmetric block-integer native kernels are built."""
-    return _ext is not None and hasattr(_ext, "sym_qmv")
+    return ext_has_symbol(_ext, "sym_qmv")
 
 
 def sym_int_nax_available() -> bool:
@@ -537,9 +528,9 @@ def _sym_kernel_unavailable_error(kernel_name: str) -> RuntimeError:
 
 def sym_fwht_128(x: mx.array, *, stream=None) -> mx.array:
     """Orthonormal 128-point Fast Walsh-Hadamard Transform along the last axis."""
-    if _ext is None or not hasattr(_ext, "sym_fwht_128"):
-        raise _sym_kernel_unavailable_error("sym_fwht_128")
-    return _ext.sym_fwht_128(x, **_native_stream_kwargs(stream))
+    return require_symbol(
+        _ext, "sym_fwht_128", error_factory=_sym_kernel_unavailable_error
+    )(x, **_native_stream_kwargs(stream))
 
 
 def sym_a8_stage_a(
@@ -549,9 +540,9 @@ def sym_a8_stage_a(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Fused GS=128 Stage A returning (Qa int8 [..., K], Sa float32 [K/128, M])."""
-    if _ext is None or not hasattr(_ext, "sym_a8_stage_a"):
-        raise _sym_kernel_unavailable_error("sym_a8_stage_a")
-    qa, sa = _ext.sym_a8_stage_a(x, hadamard, **_native_stream_kwargs(stream))
+    qa, sa = require_symbol(
+        _ext, "sym_a8_stage_a", error_factory=_sym_kernel_unavailable_error
+    )(x, hadamard, **_native_stream_kwargs(stream))
     return qa, sa
 
 
@@ -566,9 +557,9 @@ def sym_qmm_t_nax(
     stream=None,
 ) -> mx.array:
     """M5 NAX symmetric block-integer GEMM (W2N/W3N/W4S/W4N/W6S/W8S, GS=128)."""
-    if _ext is None or not hasattr(_ext, "sym_qmm_t_nax"):
-        raise _sym_kernel_unavailable_error("sym_qmm_t_nax")
-    return _ext.sym_qmm_t_nax(
+    return require_symbol(
+        _ext, "sym_qmm_t_nax", error_factory=_sym_kernel_unavailable_error
+    )(
         qa,
         sa,
         weight,
@@ -589,9 +580,7 @@ def sym_qmv(
     stream=None,
 ) -> mx.array:
     """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
-    if _ext is None or not hasattr(_ext, "sym_qmv"):
-        raise _sym_kernel_unavailable_error("sym_qmv")
-    return _ext.sym_qmv(
+    return require_symbol(_ext, "sym_qmv", error_factory=_sym_kernel_unavailable_error)(
         x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream)
     )
 
@@ -604,9 +593,9 @@ def sym_dequant(
     stream=None,
 ) -> mx.array:
     """Reference dequantization for packed symmetric W8S/W6S/W4S weights."""
-    if _ext is None or not hasattr(_ext, "sym_dequant"):
-        raise _sym_kernel_unavailable_error("sym_dequant")
-    return _ext.sym_dequant(weight, scales, bits, **_native_stream_kwargs(stream))
+    return require_symbol(
+        _ext, "sym_dequant", error_factory=_sym_kernel_unavailable_error
+    )(weight, scales, bits, **_native_stream_kwargs(stream))
 
 
 def sym_rmsnorm_fwht_128(
@@ -617,11 +606,9 @@ def sym_rmsnorm_fwht_128(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Fused RMSNorm + orthonormal FWHT-128 returning ``(rot, plain)``."""
-    if _ext is None or not hasattr(_ext, "sym_rmsnorm_fwht_128"):
-        raise _sym_kernel_unavailable_error("sym_rmsnorm_fwht_128")
-    rot, plain = _ext.sym_rmsnorm_fwht_128(
-        x, weight, eps, **_native_stream_kwargs(stream)
-    )
+    rot, plain = require_symbol(
+        _ext, "sym_rmsnorm_fwht_128", error_factory=_sym_kernel_unavailable_error
+    )(x, weight, eps, **_native_stream_kwargs(stream))
     return rot, plain
 
 
@@ -634,11 +621,9 @@ def sym_rmsnorm_a8_stage_a(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Fused RMSNorm + optional FWHT-128 + INT8 Stage A returning ``(plain, qa, sa)``."""
-    if _ext is None or not hasattr(_ext, "sym_rmsnorm_a8_stage_a"):
-        raise _sym_kernel_unavailable_error("sym_rmsnorm_a8_stage_a")
-    plain, qa, sa = _ext.sym_rmsnorm_a8_stage_a(
-        x, weight, eps, hadamard, **_native_stream_kwargs(stream)
-    )
+    plain, qa, sa = require_symbol(
+        _ext, "sym_rmsnorm_a8_stage_a", error_factory=_sym_kernel_unavailable_error
+    )(x, weight, eps, hadamard, **_native_stream_kwargs(stream))
     return plain, qa, sa
 
 
@@ -653,9 +638,9 @@ def sym_gather_qmv(
     stream=None,
 ) -> mx.array:
     """Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear)."""
-    if _ext is None or not hasattr(_ext, "sym_gather_qmv"):
-        raise _sym_kernel_unavailable_error("sym_gather_qmv")
-    return _ext.sym_gather_qmv(
+    return require_symbol(
+        _ext, "sym_gather_qmv", error_factory=_sym_kernel_unavailable_error
+    )(
         x,
         weight,
         scales,
@@ -673,11 +658,9 @@ def sym_moe_tile_scan(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Build 32-route NAX tile schedule ``(tile_meta, tile_count)`` on GPU."""
-    if _ext is None or not hasattr(_ext, "sym_moe_tile_scan"):
-        raise _sym_kernel_unavailable_error("sym_moe_tile_scan")
-    tile_meta, tile_count = _ext.sym_moe_tile_scan(
-        sorted_experts, num_experts, **_native_stream_kwargs(stream)
-    )
+    tile_meta, tile_count = require_symbol(
+        _ext, "sym_moe_tile_scan", error_factory=_sym_kernel_unavailable_error
+    )(sorted_experts, num_experts, **_native_stream_kwargs(stream))
     return tile_meta, tile_count
 
 
@@ -698,10 +681,11 @@ def sym_gather_qmm_nax(
     stream=None,
 ) -> mx.array:
     """Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts."""
-    if _ext is None or not hasattr(_ext, "sym_gather_qmm_nax"):
-        raise _sym_kernel_unavailable_error("sym_gather_qmm_nax")
+    fn = require_symbol(
+        _ext, "sym_gather_qmm_nax", error_factory=_sym_kernel_unavailable_error
+    )
     resolved_mode = (1 if use_order else 0) if order_mode is None else int(order_mode)
-    return _ext.sym_gather_qmm_nax(
+    return fn(
         qa,
         sa,
         weight,
@@ -729,9 +713,7 @@ def oq_a8_decode_weights(
     Test helper only: the production path never materializes unpacked weights
     in device memory.
     """
-    if _ext is None or not hasattr(_ext, "oq_a8_decode_weights"):
-        raise RuntimeError("oq_a8_decode_weights native kernel is unavailable")
-    return _ext.oq_a8_decode_weights(
+    return require_symbol(_ext, "oq_a8_decode_weights")(
         weight,
         bits,
         group_count,
@@ -747,15 +729,13 @@ def q8_head_flat_qmm(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "q8_head_flat_qmm"):
-        return _ext.q8_head_flat_qmm(
-            x,
-            weight,
-            scales,
-            biases,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("q8_head_flat_qmm native kernel is unavailable")
+    return require_symbol(_ext, "q8_head_flat_qmm")(
+        x,
+        weight,
+        scales,
+        biases,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def mxfp4_gather_qmm_blocks(
@@ -768,17 +748,15 @@ def mxfp4_gather_qmm_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "mxfp4_gather_qmm_blocks"):
-        return _ext.mxfp4_gather_qmm_blocks(
-            x,
-            weight,
-            scales,
-            block_meta,
-            block_count,
-            variant,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("mxfp4_gather_qmm_blocks native kernel is unavailable")
+    return require_symbol(_ext, "mxfp4_gather_qmm_blocks")(
+        x,
+        weight,
+        scales,
+        block_meta,
+        block_count,
+        variant,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def mxfp4_gather_qmm_pair_blocks(
@@ -793,19 +771,17 @@ def mxfp4_gather_qmm_pair_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "mxfp4_gather_qmm_pair_blocks"):
-        return _ext.mxfp4_gather_qmm_pair_blocks(
-            x,
-            weight0,
-            scales0,
-            weight1,
-            scales1,
-            block_meta,
-            block_count,
-            variant,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("mxfp4_gather_qmm_pair_blocks native kernel is unavailable")
+    return require_symbol(_ext, "mxfp4_gather_qmm_pair_blocks")(
+        x,
+        weight0,
+        scales0,
+        weight1,
+        scales1,
+        block_meta,
+        block_count,
+        variant,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def mxfp4_gather_qmm_pair_concat_blocks(
@@ -820,20 +796,16 @@ def mxfp4_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "mxfp4_gather_qmm_pair_concat_blocks"):
-        return _ext.mxfp4_gather_qmm_pair_concat_blocks(
-            x,
-            weight0,
-            scales0,
-            weight1,
-            scales1,
-            block_meta,
-            block_count,
-            variant,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError(
-        "mxfp4_gather_qmm_pair_concat_blocks native kernel is unavailable"
+    return require_symbol(_ext, "mxfp4_gather_qmm_pair_concat_blocks")(
+        x,
+        weight0,
+        scales0,
+        weight1,
+        scales1,
+        block_meta,
+        block_count,
+        variant,
+        **_native_stream_kwargs(stream),
     )
 
 
@@ -850,20 +822,18 @@ def affine_gather_qmm_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_gather_qmm_blocks"):
-        return _ext.affine_gather_qmm_blocks(
-            x,
-            weight,
-            scales,
-            biases,
-            block_meta,
-            block_count,
-            group_size,
-            bits,
-            variant,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("affine_gather_qmm_blocks native kernel is unavailable")
+    return require_symbol(_ext, "affine_gather_qmm_blocks")(
+        x,
+        weight,
+        scales,
+        biases,
+        block_meta,
+        block_count,
+        group_size,
+        bits,
+        variant,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def nvfp4_gather_qmm_rhs(
@@ -874,15 +844,13 @@ def nvfp4_gather_qmm_rhs(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "nvfp4_gather_qmm_rhs"):
-        return _ext.nvfp4_gather_qmm_rhs(
-            x,
-            weight,
-            scales,
-            indices,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("nvfp4_gather_qmm_rhs native kernel is unavailable")
+    return require_symbol(_ext, "nvfp4_gather_qmm_rhs")(
+        x,
+        weight,
+        scales,
+        indices,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def affine_gather_qmm_pair_concat_blocks(
@@ -901,24 +869,20 @@ def affine_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None and hasattr(_ext, "affine_gather_qmm_pair_concat_blocks"):
-        return _ext.affine_gather_qmm_pair_concat_blocks(
-            x,
-            weight0,
-            scales0,
-            biases0,
-            weight1,
-            scales1,
-            biases1,
-            block_meta,
-            block_count,
-            group_size,
-            bits,
-            variant,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError(
-        "affine_gather_qmm_pair_concat_blocks native kernel is unavailable"
+    return require_symbol(_ext, "affine_gather_qmm_pair_concat_blocks")(
+        x,
+        weight0,
+        scales0,
+        biases0,
+        weight1,
+        scales1,
+        biases1,
+        block_meta,
+        block_count,
+        group_size,
+        bits,
+        variant,
+        **_native_stream_kwargs(stream),
     )
 
 
@@ -931,9 +895,7 @@ def mxfp8_qmv_pair(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "mxfp8_qmv_pair"):
-        raise RuntimeError("mxfp8_qmv_pair native kernel is unavailable")
-    return _ext.mxfp8_qmv_pair(
+    return require_symbol(_ext, "mxfp8_qmv_pair")(
         input,
         weight_a,
         scales_a,
@@ -945,19 +907,12 @@ def mxfp8_qmv_pair(
 
 def grouped_expert(gate, up, activation, down):
     """Submit one routed expert pipeline using its existing MLX primitives."""
-    if _ext is not None and hasattr(_ext, "grouped_expert"):
-        return _ext.grouped_expert(gate, up, activation, down)
-    raise RuntimeError("grouped_expert native kernel is unavailable")
+    return require_symbol(_ext, "grouped_expert")(gate, up, activation, down)
 
 
 def __getattr__(name: str) -> Any:
-    if _ext is not None and hasattr(_ext, name):
-        return getattr(_ext, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return ext_getattr(_ext, __name__, name)
 
 
 def __dir__() -> list[str]:
-    names = set(globals())
-    if _ext is not None:
-        names.update(dir(_ext))
-    return sorted(names)
+    return ext_dir(globals(), _ext)

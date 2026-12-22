@@ -17,9 +17,6 @@ from .stats import (
     PagedSSDCacheStats,
 )
 
-# Interfaces
-from .interface import CacheManager
-
 # Paged cache implementations
 from .paged_cache import (
     PagedCacheManager,
@@ -55,7 +52,6 @@ from .vision_feature_cache import (
 from .type_handlers import (
     CacheType,
     CacheTypeHandler,
-    CacheStateInfo,
     KVCacheHandler,
     RotatingKVCacheHandler,
     ArraysCacheHandler,
@@ -80,8 +76,6 @@ __all__ = [
     "PagedCacheStats",
     "VLMCacheStats",
     "PagedSSDCacheStats",
-    # Interfaces
-    "CacheManager",
     # Paged cache
     "PagedCacheManager",
     "CacheBlock",
@@ -104,7 +98,6 @@ __all__ = [
     # Type handlers
     "CacheType",
     "CacheTypeHandler",
-    "CacheStateInfo",
     "KVCacheHandler",
     "RotatingKVCacheHandler",
     "ArraysCacheHandler",

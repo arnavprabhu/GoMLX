@@ -422,6 +422,49 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(active.etaText, "2m 5s")
     }
 
+    func testHFTaskAuthErrorDetectionAndTerminalPartitioning() {
+        func makeTask(status: String, error: String) -> HFTaskDTO {
+            HFTaskDTO(
+                taskId: "t-\(status)", repoId: "meta-llama/Llama-3.3-70B-Instruct",
+                status: status, progress: 0, totalSize: 0, downloadedSize: 0,
+                speedBps: nil, etaSeconds: nil, error: error,
+                createdAt: 1.0, startedAt: 1.0, completedAt: 2.0,
+                retryCount: 0, files: nil, ggufFiles: nil
+            )
+        }
+
+        let gated = makeTask(
+            status: "failed",
+            error: "Repository 'meta-llama/Llama-3.3-70B-Instruct' is gated. Please provide a valid HF token with access."
+        )
+        XCTAssertFalse(gated.isActive)
+        XCTAssertTrue(gated.isHuggingFaceAuthError)
+
+        let notFoundGated = makeTask(
+            status: "failed",
+            error: "Repository not found: meta-llama/Llama-3.3-70B-Instruct. This may be a gated model that requires HuggingFace authentication."
+        )
+        XCTAssertFalse(notFoundGated.isActive)
+        XCTAssertTrue(notFoundGated.isHuggingFaceAuthError)
+
+        let diskFull = makeTask(
+            status: "failed",
+            error: "Insufficient disk space: 18.9 GB required, 9.2 GB available."
+        )
+        XCTAssertFalse(diskFull.isActive)
+        XCTAssertFalse(diskFull.isHuggingFaceAuthError)
+
+        let msAuth = makeTask(
+            status: "failed",
+            error: "Access denied for 'org/model'. Please provide a valid ModelScope token."
+        )
+        XCTAssertFalse(msAuth.isHuggingFaceAuthError)
+
+        let completed = makeTask(status: "completed", error: "")
+        XCTAssertFalse(completed.isActive)
+        XCTAssertFalse(completed.isHuggingFaceAuthError)
+    }
+
     // MARK: - SymBlock metadata
 
     func testModelDTODecodesSymBlockMetadataAndFormatsBadges() throws {

@@ -1221,3 +1221,171 @@ def test_staged_mode_new_file_checks_all_lines(tmp_path: Path) -> None:
     assert result.failed
     assert len(result.suppression_violations) == 1
     assert len(result.flag_violations) == 1
+
+
+def test_sha_pinning_passes_valid_pins_and_exemptions(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            ".pre-commit-config.yaml": (
+                "repos:\n"
+                "  - repo: https://github.com/pre-commit/pre-commit-hooks\n"
+                "    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0\n"
+                "    hooks:\n"
+                "      - id: check-yaml\n"
+                "  - repo: local\n"
+                "    hooks:\n"
+                "      - id: local-check\n"
+                "  - repo: meta\n"
+                "    hooks:\n"
+                "      - id: check-hooks-apply\n"
+            ),
+            ".github/workflows/ci.yml": (
+                "name: CI\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                "      - uses: ./.github/actions/local-helper\n"
+                "      - uses: docker://alpine:3.19\n"
+                "      - name: Script containing uses text\n"
+                "        run: |\n"
+                "          echo 'uses: actions/checkout@v4'\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert not result.failed
+    assert result.sha_pinning_violations == []
+    summary = _GUARDRAILS.format_markdown_summary(result)
+    assert "| SHA pinning (workflows & pre-commit) | PASS | 0 |" in summary
+
+
+def test_sha_pinning_rejects_mutable_tags_in_pre_commit_config(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            ".pre-commit-config.yaml": (
+                "repos:\n"
+                "  - repo: https://github.com/pre-commit/pre-commit-hooks\n"
+                "    rev: v5.0.0\n"
+                "    hooks:\n"
+                "      - id: check-yaml\n"
+                "  - repo: https://github.com/python-jsonschema/check-jsonschema\n"
+                "    rev: B6230F5861248507C2F7D7FC002CE66BD8DFA742\n"
+                "    hooks:\n"
+                "      - id: check-github-workflows\n"
+                "  - repo: https://github.com/example/missing-rev\n"
+                "    hooks:\n"
+                "      - id: noop\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert result.failed
+    assert len(result.sha_pinning_violations) == 3
+    assert any(
+        ".pre-commit-config.yaml:3:" in v and "v5.0.0" in v
+        for v in result.sha_pinning_violations
+    )
+    assert any(
+        ".pre-commit-config.yaml:7:" in v
+        and "B6230F5861248507C2F7D7FC002CE66BD8DFA742" in v
+        for v in result.sha_pinning_violations
+    )
+    assert any(
+        ".pre-commit-config.yaml:10:" in v and "missing-rev" in v
+        for v in result.sha_pinning_violations
+    )
+
+
+def test_sha_pinning_rejects_mutable_tags_in_workflows(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            ".github/workflows/ci.yml": (
+                "name: CI\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - name: Setup\n"
+                "        uses: 'actions/setup-python@main' # mutable branch\n"
+            ),
+            ".github/workflows/extra.yaml": (
+                "name: Extra\n"
+                "jobs:\n"
+                "  reusable:\n"
+                "    uses: org/repo/.github/workflows/shared.yml@v2\n"
+            ),
+        },
+    )
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+    result = _GUARDRAILS.run_checks(
+        repo, policy, base=base_sha, head="HEAD", skip_tools=True
+    )
+
+    assert result.failed
+    assert len(result.sha_pinning_violations) == 3
+    assert any(
+        ".github/workflows/ci.yml:6:" in v and "actions/checkout@v4" in v
+        for v in result.sha_pinning_violations
+    )
+    assert any(
+        ".github/workflows/ci.yml:8:" in v and "actions/setup-python@main" in v
+        for v in result.sha_pinning_violations
+    )
+    assert any(
+        ".github/workflows/extra.yaml:4:" in v
+        and "org/repo/.github/workflows/shared.yml@v2" in v
+        for v in result.sha_pinning_violations
+    )
+    summary = _GUARDRAILS.format_markdown_summary(result)
+    assert "| SHA pinning (workflows & pre-commit) | FAIL | 3 |" in summary
+
+
+def test_sha_pinning_staged_mode_reads_git_index(tmp_path: Path) -> None:
+    pinned_pre_commit = (
+        "repos:\n"
+        "  - repo: https://github.com/pre-commit/pre-commit-hooks\n"
+        "    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0\n"
+        "    hooks:\n"
+        "      - id: check-yaml\n"
+    )
+    repo = _init_repo(tmp_path, {".pre-commit-config.yaml": pinned_pre_commit})
+    policy = _GUARDRAILS.load_policy(_POLICY_PATH)
+
+    # Unstaged mutable tag on disk must not fail --staged.
+    (repo / ".pre-commit-config.yaml").write_text(
+        "repos:\n"
+        "  - repo: https://github.com/pre-commit/pre-commit-hooks\n"
+        "    rev: v5.0.0\n",
+        encoding="utf-8",
+    )
+    result_unstaged = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert not result_unstaged.failed
+    assert result_unstaged.sha_pinning_violations == []
+
+    # Staging the mutable tag must fail --staged even if disk is fixed afterwards.
+    _git(repo, "add", ".pre-commit-config.yaml")
+    (repo / ".pre-commit-config.yaml").write_text(pinned_pre_commit, encoding="utf-8")
+    result_staged = _GUARDRAILS.run_checks(repo, policy, staged=True, skip_tools=True)
+    assert result_staged.failed
+    assert len(result_staged.sha_pinning_violations) == 1
+    assert ".pre-commit-config.yaml:3:" in result_staged.sha_pinning_violations[0]

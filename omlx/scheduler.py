@@ -6830,8 +6830,6 @@ class Scheduler:
     def _clear_vlm_transient_model_state(self) -> None:
         if hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
-        if hasattr(self.model, "clear_pending_embeddings"):
-            self.model.clear_pending_embeddings()
 
     def _finalize_request_teardown(
         self,
@@ -9595,6 +9593,8 @@ class Scheduler:
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
                     )
+                    if sampling_params.compiled_grammar is not None:
+                        trailing_ids = None
                     parser_trailing_ids = (
                         self._resolve_output_parser_thinking_trailing_ids()
                     )
