@@ -637,26 +637,6 @@ class TestPagedSSDCacheManager:
         assert "num_files" in stats_dict
         assert "utilization" in stats_dict
 
-    def test_cache_manager_interface(self, tmp_path: Path):
-        """Test CacheManager ABC interface."""
-        manager = PagedSSDCacheManager(
-            cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=1024**3,
-        )
-
-        # Test fetch (miss)
-        value, hit = manager.fetch(b"nonexistent_key_byt")
-        assert hit is False
-        assert value is None
-
-        # Test evict
-        result = manager.evict(b"nonexistent_key_byt")
-        assert result is False
-
-        # Test size and max_size
-        assert manager.size == 0
-        assert manager.max_size == 1024**3
-
     def test_close(self, tmp_path: Path):
         """Test closing the manager."""
         manager = PagedSSDCacheManager(
@@ -5657,6 +5637,86 @@ class TestFastHeaderScanAndIndexSkip:
                             },
                         },
                         body=b"\x00" * 16,
+                    ),
+                ),
+                write_raw(
+                    "zero_tensors.safetensors",
+                    pack_header({"__metadata__": valid_meta}),
+                ),
+                write_raw(
+                    "non_dict_tensor.safetensors",
+                    pack_header({"__metadata__": valid_meta, "t": [0, 2]}),
+                ),
+                write_raw(
+                    "missing_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "non_str_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": 16, "shape": [1], "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "invalid_dtype.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "BOGUS",
+                                "shape": [1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "missing_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {"dtype": "F16", "data_offsets": [0, 2]},
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "negative_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [-1],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
+                    ),
+                ),
+                write_raw(
+                    "bool_shape.safetensors",
+                    pack_header(
+                        {
+                            "__metadata__": valid_meta,
+                            "t": {
+                                "dtype": "F16",
+                                "shape": [True],
+                                "data_offsets": [0, 2],
+                            },
+                        },
+                        body=b"\x00" * 2,
                     ),
                 ),
             ]

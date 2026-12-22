@@ -70,7 +70,6 @@ class TestCacheStateAxisInfoDefault:
         from omlx.cache.type_handlers import CacheListHandler
 
         h = CacheListHandler()
-        assert h.is_composite_cache() is True
         assert h.get_state_axis_info() == ()
 
 

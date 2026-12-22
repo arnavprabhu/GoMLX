@@ -13,10 +13,9 @@ Architecture:
     embeddings. After prefill, the adapter becomes transparent, passing
     token IDs directly to language_model for autoregressive decode.
 
-    The vision encoder runs ONCE before BatchGenerator.insert(), and the
-    resulting embeddings are registered via set_pending_embeddings().
-    During chunked prefill, the adapter slices embeddings to match the
-    chunk size requested by BatchGenerator.
+    The vision encoder runs before prefill, and the scheduler passes the
+    resulting ``inputs_embeds`` (and any ``vlm_extra_kwargs``) explicitly
+    per prefill chunk to ``__call__``.
 """
 
 import logging
@@ -95,20 +94,13 @@ class VLMModelAdapter(nn.Module):
     Adapter wrapping a VLM's language_model for BatchGenerator compatibility.
 
     The BatchGenerator calls self.model(input_ids, cache=...) during prefill
-    and decode. For VLM requests with images, this adapter substitutes
-    pre-computed input_embeds during prefill. After prefill completes,
-    decode uses standard token IDs (vision context is in KV cache).
-
-    Thread safety:
-        The pending embeddings are set by Scheduler._schedule_waiting()
-        and consumed by BatchGenerator._process_prompts(), both running
-        in the same thread (single ThreadPoolExecutor worker).
+    and decode. For VLM requests with images, callers pass pre-computed
+    ``inputs_embeds`` (and any ``vlm_extra_kwargs``) as keyword arguments
+    during prefill. After prefill completes, decode uses standard token IDs
+    (vision context is in KV cache).
 
     Attributes:
         _vlm_model: The full VLM model (vision_tower + language_model + projector)
-        _pending_embeds: Pre-computed embeddings for the next prefill
-        _pending_kwargs: Extra model-specific kwargs (e.g., position_ids)
-        _embed_offset: Current chunk offset during chunked prefill
     """
 
     def __init__(self, vlm_model: nn.Module):
@@ -118,11 +110,6 @@ class VLMModelAdapter(nn.Module):
         self._uses_minimax_m3_positions = self._detect_minimax_m3(vlm_model)
         self._uses_mrope = self._detect_mrope(vlm_model)
         self._offsets_in_cache_lists = self.model_type in _HY_V4_MODEL_TYPES
-
-        # Pending vision embeddings state (set before prefill, cleared after)
-        self._pending_embeds: Optional[mx.array] = None
-        self._pending_kwargs: Dict[str, Any] = {}
-        self._embed_offset: int = 0
 
         # Per-request mRoPE state: UID → rope_delta mapping.
         # Populated by scheduler after VLM prefill, consumed during decode.
@@ -167,8 +154,6 @@ class VLMModelAdapter(nn.Module):
         close = getattr(self._vlm_model, "close", None)
         if callable(close):
             close()
-        self._pending_embeds = None
-        self._pending_kwargs = {}
         self._uid_rope_deltas.clear()
         self._uid_text_positions.clear()
         self._batch_rope_deltas = None
@@ -349,35 +334,6 @@ class VLMModelAdapter(nn.Module):
             restore(old, new)
             for old, new in zip(caches, self.make_cache(), strict=True)
         ]
-
-    def set_pending_embeddings(
-        self,
-        inputs_embeds: mx.array,
-        extra_kwargs: Optional[Dict[str, Any]] = None,
-        start_offset: int = 0,
-    ) -> None:
-        """
-        Register pre-computed vision+text embeddings for the next prefill.
-
-        Must be called before BatchGenerator.insert() for VLM requests.
-        The embeddings will be consumed during the subsequent prefill
-        and automatically cleared when prefill completes.
-
-        Args:
-            inputs_embeds: Merged vision+text embeddings, shape (1, seq_len, hidden_dim)
-            extra_kwargs: Model-specific kwargs (e.g., for Gemma3: attention_mask_4d)
-            start_offset: Initial offset into embeddings (for cache-hit requests
-                          where the first ``start_offset`` tokens are already cached)
-        """
-        self._pending_embeds = inputs_embeds
-        self._pending_kwargs = extra_kwargs or {}
-        self._embed_offset = start_offset
-
-    def clear_pending_embeddings(self) -> None:
-        """Explicitly clear pending embeddings (called after prefill or on abort)."""
-        self._pending_embeds = None
-        self._pending_kwargs = {}
-        self._embed_offset = 0
 
     @staticmethod
     def _detect_minimax_m3(vlm_model) -> bool:
@@ -568,11 +524,6 @@ class VLMModelAdapter(nn.Module):
             return float(rd.item())
         return float(rd)
 
-    @property
-    def has_pending_embeddings(self) -> bool:
-        """Check if there are pending embeddings for prefill."""
-        return self._pending_embeds is not None
-
     def minimum_prefill_prefix(self, tokens: list[int]) -> int:
         """Return the prefix that must run together before reusable boundaries."""
         if self.model_type != "deepseek_v4":
@@ -651,10 +602,9 @@ class VLMModelAdapter(nn.Module):
         """
         Forward pass, dispatching between VLM prefill and standard decode.
 
-        Supports three paths:
-        1. Batched VLM: ``inputs_embeds`` kwarg from _process_prompts()
-        2. Legacy single VLM: ``_pending_embeds`` set via set_pending_embeddings()
-        3. Standard decode: token IDs only
+        Supports two paths:
+        1. VLM prefill: ``inputs_embeds`` kwarg (with optional ``vlm_extra_kwargs``)
+        2. Standard decode: token IDs only
 
         Args:
             input_ids: Token IDs, shape (batch, seq_len)
@@ -697,8 +647,6 @@ class VLMModelAdapter(nn.Module):
                 **vlm_extra,
                 **kwargs,
             )
-        elif self._pending_embeds is not None:
-            result = self._forward_with_embeddings(input_ids, cache, **kwargs)
         else:
             if self._uses_mrope and self._batch_rope_deltas is not None and cache is not None:
                 offsets = None
@@ -781,34 +729,6 @@ class VLMModelAdapter(nn.Module):
             return result
         if hasattr(result, "logits"):
             return result.logits
-        return result
-
-    def _forward_with_embeddings(
-        self,
-        input_ids: mx.array,
-        cache: Optional[List[Any]] = None,
-        **kwargs,
-    ) -> Any:
-        """Forward pass with pre-computed vision embeddings (prefill phase)."""
-        chunk_len = input_ids.shape[1]
-        total_len = self._pending_embeds.shape[1]
-
-        end_offset = min(self._embed_offset + chunk_len, total_len)
-        chunk_embeds = self._pending_embeds[:, self._embed_offset:end_offset, :]
-
-        result = self._language_model(
-            input_ids,
-            inputs_embeds=chunk_embeds,
-            cache=cache,
-            **self._pending_kwargs,
-            **kwargs,
-        )
-
-        self._embed_offset = end_offset
-
-        if self._embed_offset >= total_len - 1:
-            self.clear_pending_embeddings()
-
         return result
 
     def get_input_embeddings(self, input_ids: mx.array, pixel_values: Optional[mx.array] = None, **kwargs) -> Any:

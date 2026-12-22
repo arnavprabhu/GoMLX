@@ -131,6 +131,8 @@ from .api.markitdown import (
     request_has_file_parts,
     stream_messages_to_markdown_async,
 )
+from .api.mcp_routes import router as mcp_router
+from .api.mcp_routes import set_mcp_manager_getter, set_mcp_tools_exposed_getter
 
 # Import from new modular API
 from .api.openai_models import (
@@ -194,7 +196,6 @@ from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
     format_json_error_body,
-    format_openai_sse_error_body,
     format_sse_error_frames,
     resolve_stream_protocol,
 )
@@ -435,6 +436,15 @@ def mcp_tools_exposed() -> bool:
     if gs is None:
         return True
     return bool(getattr(gs.mcp, "expose_tools", True))
+
+
+async def require_mcp_tools_exposed() -> bool:
+    """Block /v1/mcp/* endpoints when backend MCP tools are not exposed."""
+    if not mcp_tools_exposed():
+        raise HTTPException(
+            status_code=403, detail="MCP tools are not exposed to clients"
+        )
+    return True
 
 
 def _accepts_requests_without_key() -> bool:
@@ -912,11 +922,15 @@ app = FastAPI(
 )
 
 # Include MCP routes
-from .api.mcp_routes import router as mcp_router
-from .api.mcp_routes import set_mcp_manager_getter
-
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+set_mcp_tools_exposed_getter(mcp_tools_exposed)
+app.include_router(
+    mcp_router,
+    dependencies=[
+        Depends(verify_inference_api_key),
+        Depends(require_mcp_tools_exposed),
+    ],
+)
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -1543,6 +1557,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1634,7 +1649,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1648,14 +1667,77 @@ class ClientDisconnectTrackingMiddleware:
             route_group=classify_route_group(scope.get("path", ""))
         )
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        loop = asyncio.get_running_loop()
+        loop_time = loop.time
+        stall_s = _CLIENT_WRITE_STALL_S
+        stalled = False
+        in_send = False
+        send_deadline = 0.0
+        send_task: asyncio.Task[object] | None = None
+        timed_out_send = False
+        watchdog: asyncio.TimerHandle | None = None
+
+        def check_stall() -> None:
+            nonlocal watchdog, stalled, timed_out_send
+            watchdog = None
+            if stalled:
+                return
+            if in_send:
+                remaining = send_deadline - loop_time()
+                if remaining <= 0.0:
+                    stalled = True
+                    logger.warning(
+                        "Client stopped reading for %.0fs, treating it as disconnected",
+                        stall_s,
+                    )
+                    signal.disconnect()
+                    if send_task is not None and not send_task.done():
+                        timed_out_send = True
+                        send_task.cancel()
+                    return
+                watchdog = loop.call_later(remaining, check_stall)
+            else:
+                watchdog = loop.call_later(stall_s, check_stall)
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal in_send, send_deadline, send_task, timed_out_send, watchdog
+            if stalled:
+                return
+            if watchdog is None:
+                watchdog = loop.call_later(stall_s, check_stall)
+            task = asyncio.current_task()
+            send_task = task
+            send_deadline = loop_time() + stall_s
+            in_send = True
+            try:
+                await send(message)
+            except asyncio.CancelledError:
+                if not timed_out_send:
+                    raise
+                timed_out_send = False
+                if task is not None and task.uncancel() > 0:
+                    raise
+            finally:
+                in_send = False
+                send_task = None
+                if timed_out_send:
+                    timed_out_send = False
+                    if task is not None:
+                        task.uncancel()
+
+        try:
+            await self.app(scope, tracked_receive, tracked_send)
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -2653,6 +2735,20 @@ def get_rerank_max_length(
     return None
 
 
+def _attach_prepared_prompt_kwargs(
+    chat_kwargs: dict[str, Any],
+    prepared_prompt: tuple[str, list[int]] | None,
+) -> None:
+    if prepared_prompt is None:
+        return
+    prepared_media = getattr(prepared_prompt, "media", None)
+    if prepared_media is not None:
+        chat_kwargs["_prepared_prompt"] = (prepared_prompt[0], prepared_prompt[1])
+        chat_kwargs["_prepared_media"] = prepared_media
+    else:
+        chat_kwargs["_prepared_prompt"] = prepared_prompt
+
+
 def _prepare_chat_prompt_for_request(
     engine: BaseEngine,
     messages: list,
@@ -2675,6 +2771,10 @@ def _prepare_chat_prompt_for_request(
         ),
         None,
     )
+
+
+def _encode_completion_prompt(engine: BaseEngine, prompt: str) -> list[int]:
+    return list(engine.tokenizer.encode(prompt))
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
@@ -5030,7 +5130,9 @@ async def _chat_model_decisions(
         validate_context_window(num_prompt_tokens, request.model)
         if prepared is None:
             return chat_kwargs
-        return {**chat_kwargs, "_prepared_prompt": prepared}
+        readout_kwargs = dict(chat_kwargs)
+        _attach_prepared_prompt_kwargs(readout_kwargs, prepared)
+        return readout_kwargs
 
     async def _decide():
         await _raise_if_llm_lease_abort_requested(lease)
@@ -6083,7 +6185,9 @@ async def create_completion(
         # Validate context window for each prompt
         prompt_token_ids_by_prompt = []
         for prompt in prompts:
-            prompt_token_ids = list(engine.tokenizer.encode(prompt))
+            prompt_token_ids = await _prepare_prompt_off_loop(
+                engine, _encode_completion_prompt, prompt
+            )
             prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
 
@@ -6094,8 +6198,12 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt in prompts:
-            await engine.preflight_completion(prompt, request_id=upstream_request_id)
+        for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt):
+            await engine.preflight_completion(
+                prompt,
+                request_id=upstream_request_id,
+                prompt_token_ids=prompt_token_ids,
+            )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
@@ -6166,9 +6274,20 @@ async def create_completion(
             # after earlier generations, so their first_token_at would count
             # prior generation time as prefill.
             first_token_at = None
-            for i, prompt in enumerate(prompts):
+            use_prompt_token_ids = type(engine) in (
+                _lazy_import("BatchedEngine"),
+                _lazy_import("VLMBatchedEngine"),
+            )
+            for i, (prompt, prompt_token_ids) in enumerate(
+                zip(prompts, prompt_token_ids_by_prompt)
+            ):
+                engine_prompt: str | list[int] = (
+                    prompt_token_ids
+                    if use_prompt_token_ids and prompt_token_ids is not None
+                    else prompt
+                )
                 output = await engine.generate(
-                    prompt=prompt,
+                    prompt=engine_prompt,
                     stop=request.stop,
                     seed=request.seed,
                     **gen_kwargs,
@@ -7406,9 +7525,18 @@ async def stream_completion(
 
         outputs = None
         prompt_last_output = None
+        use_prompt_token_ids = type(engine) in (
+            _lazy_import("BatchedEngine"),
+            _lazy_import("VLMBatchedEngine"),
+        )
+        engine_prompt: str | list[int] = (
+            item_prompt_token_ids
+            if use_prompt_token_ids and item_prompt_token_ids is not None
+            else item_prompt
+        )
         try:
             outputs = engine.stream_generate(
-                prompt=item_prompt,
+                prompt=engine_prompt,
                 stop=request.stop,
                 seed=request.seed,
                 **gen_kwargs,
@@ -9392,14 +9520,6 @@ def _prepare_response_store_record(
         input_messages=input_messages,
         output_messages=output_messages,
     )
-
-
-def _store_response_state(
-    public_response: dict[str, Any],
-    input_messages: list[dict[str, Any]],
-) -> None:
-    record = _prepare_response_store_record(public_response, input_messages)
-    _server_state.responses_store.put(public_response["id"], record, copy_record=False)
 
 
 async def _store_response_state_async(
