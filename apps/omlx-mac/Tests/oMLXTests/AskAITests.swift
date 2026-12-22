@@ -984,14 +984,16 @@ final class AskAITests: XCTestCase {
             """#
             return (200, Data(body.utf8))
         }
-        let fetched = try XCTUnwrap(await AskAITool.fetchMCPTools(from: endpoint, session: session))
+        let fetchedResult = await AskAITool.fetchMCPTools(from: endpoint, session: session)
+        let fetched = try XCTUnwrap(fetchedResult)
         XCTAssertEqual(fetched.count, 1)
         XCTAssertEqual(fetched[0].name, "fs__read")
         XCTAssertEqual(fetched[0].description, "Read a file")
 
         // 2. Empty MCP tool list is tolerated cleanly.
         MCPStubURLProtocol.setHandler { _ in (200, Data(#"{"tools":[],"count":0}"#.utf8)) }
-        let empty = try XCTUnwrap(await AskAITool.fetchMCPTools(from: endpoint, session: session))
+        let emptyResult = await AskAITool.fetchMCPTools(from: endpoint, session: session)
+        let empty = try XCTUnwrap(emptyResult)
         XCTAssertTrue(empty.isEmpty)
 
         // 3. Execute MCP tool: posts tool_name + parsed arguments and returns text content.
