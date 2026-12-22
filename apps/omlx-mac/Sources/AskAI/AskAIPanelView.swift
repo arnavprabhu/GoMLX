@@ -837,6 +837,7 @@ private struct ToolActivityRow: View {
         case .search: "magnifyingglass"
         case .read: "link"
         case .screen: "camera.viewfinder"
+        case .mcp: "wrench.and.screwdriver"
         }
     }
 

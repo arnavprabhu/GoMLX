@@ -12,6 +12,8 @@ from omlx.custom_kernels.sparse_index import fast
 
 TOPK = 512
 
+pytestmark = pytest.mark.native_kernel
+
 
 def _native_available() -> bool:
     return fast.is_native_available() and fast.has_symbol("qsa_topk_indices")

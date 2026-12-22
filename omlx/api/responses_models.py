@@ -13,7 +13,12 @@ from pydantic import (
 )
 
 from ..model_settings import validate_chat_template_kwargs
-from .shared_models import IDPrefix, generate_id, get_unix_timestamp
+from .shared_models import (
+    IDPrefix,
+    ResidencyMixin,
+    generate_id,
+    get_unix_timestamp,
+)
 
 # =============================================================================
 # Request Models
@@ -131,7 +136,7 @@ class TextConfig(BaseModel):
     model_config = {"extra": "allow"}
 
 
-class ResponsesRequest(BaseModel):
+class ResponsesRequest(ResidencyMixin):
     """Request body for POST /v1/responses."""
 
     model: str

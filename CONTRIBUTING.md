@@ -134,8 +134,8 @@ python -m pytest tests/property/       # Hypothesis property tests
 python -m pytest                       # Default suite (excludes slow/integration)
 ```
 
-- **Native kernels (`omlx/custom_kernels/`):** run `make kernels && make test-kernels`.
-- **Web UI (`apps/omlx-web/`):** run `make web`, `make lint-js`, `make format-check-js`, and `make test-web`, and attach before/after screenshots.
+- **Native kernels (`omlx/custom_kernels/`):** run `make kernels && make test-kernels` (tag new non-NAX native extension tests with `@pytest.mark.native_kernel`, enforced by `tests/test_custom_kernel_ci.py`).
+- **Web UI (`apps/omlx-web/`):** run `make web`, `make lint-js`, `make format-check-js`, `make test-web`, and `make test-web-py`, and attach before/after screenshots.
 - **macOS app (`apps/omlx-mac/`):** run `make app` and attach before/after screenshots.
 - **Performance PRs:** include before/after numbers from `main` and your branch on the same Mac, model, and settings, plus the exact reproduction command.
 

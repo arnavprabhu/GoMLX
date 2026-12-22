@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLI model management commands backed by the running oMLX server API."""
 
+import base64
 import contextlib
 import json
 import math
@@ -10,6 +11,7 @@ import sys
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType
 from typing import TypeGuard
 from urllib.parse import quote
@@ -28,6 +30,7 @@ from rich.progress import (
 from tabulate import tabulate
 
 from .integrations.base import bracket_host
+from .residency import parse_keep_alive
 from .settings import GlobalSettings
 from .utils.formatting import format_bytes
 
@@ -363,12 +366,14 @@ class CLIModelClient:
     def stream_chat(
         self,
         model_id: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, object]],
         *,
         thinking: str = "auto",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        keep_alive: str | int | float | None = None,
         verbose: bool = False,
+        response_format: dict[str, object] | None = None,
         show_loading: bool = False,
     ) -> str:
         """Stream a chat completion from /v1/chat/completions and write tokens to stdout."""
@@ -384,8 +389,12 @@ class CLIModelClient:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         if verbose:
             payload["stream_options"] = {"include_usage": True}
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         stderr_is_tty = sys.stderr.isatty()
         stream_reasoning = thinking == "show" or (thinking == "auto" and stderr_is_tty)
@@ -1613,10 +1622,15 @@ def rm_command(args) -> int:
 
 _REPL_HELP_TEXT = """Available commands:
   /show                     Show current model and session settings
+  /attach <path>            Attach an image or document to the next message
+  /attach list              List pending attachments
+  /attach clear             Clear pending attachments
   /set system <prompt>      Set or clear the system prompt
   /set temperature <float>  Set sampling temperature (or 'default')
   /set max_tokens <int>     Set max tokens to generate (or 'default')
   /set thinking <mode>      Set thinking mode (auto, show, hide, off)
+  /set format <mode>        Set output format (text, json, or schema path)
+  /set keep_alive <dur>     Set model keep-alive duration (e.g. 5m, 0, -1, default)
   /set verbose [on|off]     Toggle token usage and speed stats
   /clear                    Reset conversation history
   /help                     Show this help message
@@ -1624,6 +1638,426 @@ _REPL_HELP_TEXT = """Available commands:
   //<text>                  Send a message starting with a literal '/'"""
 
 _THINKING_MODES = ("auto", "show", "hide", "off")
+_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+_MAX_FILE_BYTES = 25 * 1024 * 1024
+_IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_DOCX_MIME_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+_PPTX_MIME_TYPE = (
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+)
+_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".docx", ".pptx"})
+_SPREADSHEET_EXTENSIONS: frozenset[str] = frozenset({".xls", ".xlsx"})
+_DOCUMENT_MIME_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": _DOCX_MIME_TYPE,
+    ".pptx": _PPTX_MIME_TYPE,
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+}
+_SUPPORTED_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".txt",
+        ".md",
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".rs",
+        ".go",
+        ".rb",
+        ".java",
+        ".kt",
+        ".kts",
+        ".swift",
+        ".c",
+        ".h",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".cs",
+        ".php",
+        ".sql",
+        ".html",
+        ".htm",
+        ".xml",
+        ".svg",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".env",
+        ".diff",
+        ".patch",
+        ".proto",
+        ".graphql",
+        ".gql",
+        ".tf",
+        ".hcl",
+        ".lua",
+        ".zig",
+        ".pl",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".hs",
+        ".ml",
+        ".scala",
+        ".dart",
+        ".vue",
+        ".svelte",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".r",
+        ".m",
+        ".mm",
+        ".cmake",
+        ".nix",
+        ".prisma",
+        ".dockerfile",
+    }
+)
+_SUPPORTED_TEXT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "dockerfile",
+        "containerfile",
+        "makefile",
+        "gnumakefile",
+        "justfile",
+        "gemfile",
+        "rakefile",
+        "podfile",
+        "fastfile",
+        "vagrantfile",
+        "jenkinsfile",
+        "brewfile",
+        ".bashrc",
+        ".zshrc",
+        ".bash_profile",
+        ".profile",
+        ".env",
+    }
+)
+_UTF8_MAX_CONTROL_BYTE_RATIO = 0.05
+_DISALLOWED_CONTROL_BYTES = bytes(
+    b for b in range(0x20) if b not in (0x09, 0x0A, 0x0B, 0x0C, 0x0D)
+) + bytes([0x7F])
+_INLINE_TOKEN_RE = re.compile(
+    r"(?<!\S)(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|((?:\\ |[^\s])+))(?!\S)"
+)
+
+
+@dataclass(frozen=True)
+class _Attachment:
+    kind: str
+    display_name: str
+    part: dict[str, object]
+
+
+def _unquote_cli_path(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    if "\\ " in value and not os.path.exists(os.path.expanduser(value)):
+        return value.replace("\\ ", " ")
+    return value
+
+
+def _validate_local_file(raw_path: str, *, max_bytes: int, label: str) -> Path:
+    path = Path(os.path.expanduser(raw_path))
+    if not path.exists():
+        raise CLIError(f"{label} not found: {raw_path}")
+    if path.is_dir():
+        raise CLIError(f"{label} path is a directory, not a file: {raw_path}")
+    if not os.access(path, os.R_OK):
+        raise CLIError(f"{label} is not readable: {raw_path}")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise CLIError(f"Cannot read {label.lower()} '{raw_path}': {exc}") from exc
+    if size > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise CLIError(
+            f"{label} '{raw_path}' exceeds the {limit_mb} MB limit "
+            f"({format_bytes(size)})."
+        )
+    return path
+
+
+def _load_image_attachment(raw_path: str) -> _Attachment:
+    suffix = Path(os.path.expanduser(raw_path)).suffix.lower()
+    mime_type = _IMAGE_MIME_TYPES.get(suffix)
+    if mime_type is None:
+        supported = ", ".join(sorted(_IMAGE_MIME_TYPES))
+        raise CLIError(
+            f"Unsupported image format '{suffix or '(none)'}' for '{raw_path}'. "
+            f"Supported image formats: {supported}."
+        )
+    path = _validate_local_file(raw_path, max_bytes=_MAX_IMAGE_BYTES, label="Image")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CLIError(f"Cannot read image '{raw_path}': {exc}") from exc
+    encoded = base64.b64encode(data).decode("ascii")
+    return _Attachment(
+        kind="image",
+        display_name=path.name,
+        part={
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime_type};base64,{encoded}"},
+        },
+    )
+
+
+def _load_file_attachment(raw_path: str) -> _Attachment:
+    expanded = Path(os.path.expanduser(raw_path))
+    suffix = expanded.suffix.lower()
+    basename = expanded.name.lower()
+    if suffix in _IMAGE_MIME_TYPES:
+        raise CLIError(
+            f"Image file '{raw_path}' should be attached with --image instead of --file."
+        )
+    if suffix in _SPREADSHEET_EXTENSIONS:
+        raise CLIError(
+            f"Spreadsheet attachments ('{suffix}') are not supported for '{raw_path}'. "
+            "Supported formats: .pdf, .docx, .pptx, .txt, .md, and UTF-8 source files."
+        )
+    if (
+        suffix not in _SUPPORTED_FILE_EXTENSIONS
+        and basename not in _SUPPORTED_TEXT_FILENAMES
+    ):
+        raise CLIError(
+            f"Unsupported file format '{suffix or '(none)'}' for '{raw_path}'. "
+            "Supported formats: .pdf, .docx, .pptx, .txt, .md, and UTF-8 source files."
+        )
+
+    path = _validate_local_file(raw_path, max_bytes=_MAX_FILE_BYTES, label="File")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CLIError(f"Cannot read file '{raw_path}': {exc}") from exc
+
+    if suffix not in _DOCUMENT_EXTENSIONS:
+        if b"\x00" in data:
+            raise CLIError(
+                f"Binary attachment is not supported (contains NUL bytes): {path.name}"
+            )
+        try:
+            data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise CLIError(f"Attachment is not valid UTF-8 text: {path.name}") from exc
+        if data:
+            control_bytes = len(data) - len(
+                data.translate(None, _DISALLOWED_CONTROL_BYTES)
+            )
+            if control_bytes / len(data) > _UTF8_MAX_CONTROL_BYTE_RATIO:
+                raise CLIError(
+                    "Binary attachment is not supported "
+                    f"(excessive non-printable control bytes): {path.name}"
+                )
+
+    mime_type = _DOCUMENT_MIME_TYPES.get(suffix, "text/plain")
+    encoded = base64.b64encode(data).decode("ascii")
+    return _Attachment(
+        kind="file",
+        display_name=path.name,
+        part={
+            "type": "file",
+            "file": {
+                "filename": path.name,
+                "mime_type": mime_type,
+                "file_data": f"data:{mime_type};base64,{encoded}",
+            },
+        },
+    )
+
+
+def _load_any_attachment(raw_path: str) -> _Attachment:
+    cleaned = _unquote_cli_path(raw_path)
+    suffix = Path(os.path.expanduser(cleaned)).suffix.lower()
+    if suffix in _IMAGE_MIME_TYPES:
+        return _load_image_attachment(cleaned)
+    return _load_file_attachment(cleaned)
+
+
+def _parse_schema_spec(spec: str) -> tuple[dict[str, object], str]:
+    raw = spec.strip()
+    if not raw:
+        raise CLIError("JSON schema cannot be empty.")
+
+    schema_name = "response"
+    label = "inline"
+    parsed: object
+    if raw.startswith(("{", "[")):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CLIError(f"Invalid JSON schema: {exc}") from exc
+    else:
+        path_str = _unquote_cli_path(raw)
+        path = Path(os.path.expanduser(path_str))
+        if path.is_dir():
+            raise CLIError(f"Schema path is a directory, not a file: {spec}")
+        if path.exists():
+            if not os.access(path, os.R_OK):
+                raise CLIError(f"Schema file is not readable: {spec}")
+            try:
+                content = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise CLIError(f"Cannot read schema file '{spec}': {exc}") from exc
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise CLIError(f"Invalid JSON in schema file '{spec}': {exc}") from exc
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", path.stem).strip("_")
+            if stem:
+                schema_name = stem
+            label = path.name
+        else:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise CLIError(
+                    f"Schema file not found and input is not valid JSON: {spec}"
+                ) from exc
+
+    if not isinstance(parsed, dict):
+        raise CLIError("JSON schema must be a JSON object.")
+
+    wrapper_keys = {"name", "description", "schema", "strict"}
+    if isinstance(parsed.get("schema"), dict) and set(parsed.keys()) <= wrapper_keys:
+        json_schema_obj = dict(parsed)
+        json_schema_obj.setdefault("name", schema_name)
+    else:
+        json_schema_obj = {
+            "name": schema_name,
+            "schema": parsed,
+        }
+
+    return (
+        {
+            "type": "json_schema",
+            "json_schema": json_schema_obj,
+        },
+        f"json_schema ({label})",
+    )
+
+
+def _resolve_response_format(
+    fmt: str | None, schema: str | None
+) -> tuple[dict[str, object] | None, str]:
+    if fmt == "text" and schema is not None:
+        raise CLIError("--format text cannot be combined with --schema.")
+    if schema is not None:
+        return _parse_schema_spec(schema)
+    if fmt == "json":
+        return {"type": "json_object"}, "json"
+    return None, "text"
+
+
+def _extract_inline_image_paths(text: str) -> tuple[str, list[str]]:
+    if not text:
+        return text, []
+
+    matched_spans: list[tuple[int, int]] = []
+    matched_paths: list[str] = []
+
+    for match in _INLINE_TOKEN_RE.finditer(text):
+        single_q, double_q, unquoted = match.groups()
+        if single_q is not None:
+            candidates = [single_q]
+        elif double_q is not None:
+            candidates = [double_q]
+        else:
+            candidates = [unquoted]
+            if "\\ " in unquoted:
+                candidates.append(unquoted.replace("\\ ", " "))
+
+        found_path: str | None = None
+        for candidate in candidates:
+            if not candidate or "://" in candidate or candidate.startswith("data:"):
+                continue
+            if Path(candidate).suffix.lower() not in _IMAGE_MIME_TYPES:
+                continue
+            expanded = os.path.expanduser(candidate)
+            if os.path.isfile(expanded):
+                found_path = expanded
+                break
+
+        if found_path is not None:
+            matched_spans.append(match.span())
+            matched_paths.append(found_path)
+
+    if not matched_spans:
+        return text, []
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end in matched_spans:
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    remaining = "".join(parts)
+
+    cleaned_lines: list[str] = []
+    for line in remaining.splitlines():
+        normalized = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if normalized:
+            cleaned_lines.append(normalized)
+    return "\n".join(cleaned_lines), matched_paths
+
+
+def _build_user_message(text: str, attachments: list[_Attachment]) -> dict[str, object]:
+    if not attachments:
+        return {"role": "user", "content": text}
+    parts: list[dict[str, object]] = []
+    if text:
+        parts.append({"type": "text", "text": text})
+    for attachment in attachments:
+        parts.append(attachment.part)
+    return {"role": "user", "content": parts}
+
+
+def _confirm_attachment(attachment: _Attachment) -> None:
+    print(f"Attached {attachment.kind}: {attachment.display_name}", file=sys.stderr)
 
 
 def _match_local_model(
@@ -1823,6 +2257,37 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     if max_tokens is not None and max_tokens <= 0:
         raise CLIError("--max-tokens must be a positive integer.")
 
+    format_arg = getattr(args, "format", None)
+    schema_arg = getattr(args, "schema", None)
+    response_format, format_label = _resolve_response_format(format_arg, schema_arg)
+
+    cli_attachments: list[_Attachment] = []
+    for image_path in getattr(args, "image", None) or []:
+        cli_attachments.append(_load_image_attachment(image_path))
+    for file_path in getattr(args, "file", None) or []:
+        cli_attachments.append(_load_file_attachment(file_path))
+
+    prompt_arg = getattr(args, "prompt", None)
+    inline_one_shot_attachments: list[_Attachment] = []
+    cleaned_prompt_arg = prompt_arg
+    if prompt_arg is not None:
+        cleaned_prompt_arg, detected_paths = _extract_inline_image_paths(prompt_arg)
+        for detected_path in detected_paths:
+            inline_one_shot_attachments.append(_load_image_attachment(detected_path))
+
+    raw_keep_alive = getattr(args, "keep_alive", None)
+    keep_alive: str | None = None
+    if raw_keep_alive is not None:
+        try:
+            parse_keep_alive(raw_keep_alive, field_name="--keep-alive")
+        except ValueError as exc:
+            raise CLIError(str(exc)) from exc
+        keep_alive = (
+            raw_keep_alive.strip()
+            if isinstance(raw_keep_alive, str)
+            else str(raw_keep_alive)
+        )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
@@ -1851,7 +2316,6 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         matched_model.get("loaded", False)
     )
     system_prompt = getattr(args, "system", None)
-    prompt_arg = getattr(args, "prompt", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
     temperature = getattr(args, "temperature", None)
     verbose = bool(getattr(args, "verbose", False))
@@ -1861,31 +2325,41 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         stdin_text = sys.stdin.read().strip()
 
     if prompt_arg is not None or stdin_text:
-        if prompt_arg and stdin_text:
-            user_content = f"{prompt_arg}\n\n{stdin_text}"
+        for attachment in inline_one_shot_attachments:
+            _confirm_attachment(attachment)
+        if cleaned_prompt_arg and stdin_text:
+            user_content = f"{cleaned_prompt_arg}\n\n{stdin_text}"
+        elif cleaned_prompt_arg is not None and cleaned_prompt_arg != "":
+            user_content = cleaned_prompt_arg
         else:
-            user_content = prompt_arg if prompt_arg is not None else stdin_text
-        messages: list[dict[str, str]] = []
+            user_content = stdin_text
+        one_shot_attachments = [*cli_attachments, *inline_one_shot_attachments]
+        messages: list[dict[str, object]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": user_content})
+        messages.append(_build_user_message(user_content, one_shot_attachments))
         client.stream_chat(
             model_id,
             messages,
             thinking=thinking,
             temperature=temperature,
             max_tokens=max_tokens,
+            keep_alive=keep_alive,
             verbose=verbose,
+            response_format=response_format,
             show_loading=show_loading,
         )
         return 0
 
-    def _base_messages() -> list[dict[str, str]]:
+    def _base_messages() -> list[dict[str, object]]:
         return (
             [{"role": "system", "content": system_prompt}] if system_prompt else []
         )
 
     messages = _base_messages()
+    pending_attachments: list[_Attachment] = list(cli_attachments)
+    for attachment in pending_attachments:
+        _confirm_attachment(attachment)
     print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
     with _repl_history():
@@ -1918,9 +2392,43 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     )
                     print(f"thinking:    {thinking}")
                     print(
+                        f"keep_alive:  {keep_alive if keep_alive is not None else '(default)'}"
+                    )
+                    print(
                         f"max_tokens:  {max_tokens if max_tokens is not None else '(default)'}"
                     )
+                    print(f"format:      {format_label}")
+                    attachments_label = (
+                        ", ".join(a.display_name for a in pending_attachments)
+                        if pending_attachments
+                        else "(none)"
+                    )
+                    print(f"attachments: {attachments_label}")
                     print(f"verbose:     {'on' if verbose else 'off'}")
+                    continue
+                if user_input == "/attach" or user_input.startswith("/attach "):
+                    attach_arg = user_input[7:].strip()
+                    if not attach_arg:
+                        print("Usage: /attach <path> | /attach list | /attach clear")
+                        continue
+                    if attach_arg.lower() == "list":
+                        if not pending_attachments:
+                            print("No pending attachments.")
+                        else:
+                            for idx, item in enumerate(pending_attachments, start=1):
+                                print(f"{idx}. {item.display_name} ({item.kind})")
+                        continue
+                    if attach_arg.lower() == "clear":
+                        pending_attachments.clear()
+                        print("Pending attachments cleared.")
+                        continue
+                    try:
+                        attached = _load_any_attachment(attach_arg)
+                    except CLIError as exc:
+                        print(f"Error: {exc.message}", file=sys.stderr)
+                        continue
+                    pending_attachments.append(attached)
+                    _confirm_attachment(attached)
                     continue
                 if user_input == "/set" or user_input.startswith("/set "):
                     rest = user_input[4:].strip()
@@ -2020,6 +2528,38 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                                 f"Invalid thinking mode: {value or '(missing)'}. "
                                 f"Choose from: {', '.join(_THINKING_MODES)}."
                             )
+                    elif option in ("keep_alive", "keep-alive", "keepalive"):
+                        if not value:
+                            print("Usage: /set keep_alive <duration|default>")
+                        elif value.lower() in ("default", "none"):
+                            keep_alive = None
+                            print("Keep-alive reset to default.")
+                        else:
+                            try:
+                                parse_keep_alive(value, field_name="keep_alive")
+                            except ValueError as exc:
+                                print(f"Invalid keep_alive: {exc}")
+                                continue
+                            keep_alive = value
+                            print(f"Keep-alive set to {keep_alive}.")
+                    elif option == "format":
+                        if not value:
+                            print("Usage: /set format <text|json|schema-path>")
+                        elif value.lower() == "text":
+                            response_format = None
+                            format_label = "text"
+                            print("Output format set to text.")
+                        elif value.lower() == "json":
+                            response_format = {"type": "json_object"}
+                            format_label = "json"
+                            print("Output format set to json.")
+                        else:
+                            try:
+                                response_format, format_label = _parse_schema_spec(value)
+                            except CLIError as exc:
+                                print(f"Error: {exc.message}", file=sys.stderr)
+                                continue
+                            print(f"Output format set to {format_label}.")
                     else:
                         print(
                             f"Unknown /set option: {user_input}. Type /help for available commands."
@@ -2033,7 +2573,21 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     )
                     continue
 
-            messages.append({"role": "user", "content": user_input})
+            cleaned_input, detected_paths = _extract_inline_image_paths(user_input)
+            inline_attachments: list[_Attachment] = []
+            try:
+                for detected_path in detected_paths:
+                    inline_attachments.append(_load_image_attachment(detected_path))
+            except CLIError as exc:
+                print(f"Error: {exc.message}", file=sys.stderr)
+                continue
+            for attachment in inline_attachments:
+                _confirm_attachment(attachment)
+
+            turn_attachments = [*pending_attachments, *inline_attachments]
+            saved_pending = list(pending_attachments)
+            pending_attachments.clear()
+            messages.append(_build_user_message(cleaned_input, turn_attachments))
             try:
                 assistant_reply = client.stream_chat(
                     model_id,
@@ -2041,16 +2595,20 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     thinking=thinking,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    keep_alive=keep_alive,
                     verbose=verbose,
+                    response_format=response_format,
                     show_loading=show_loading,
                 )
             except KeyboardInterrupt:
                 print()
                 messages.pop()
+                pending_attachments = saved_pending
                 continue
             except CLIError as exc:
                 print(f"Error: {exc.message}", file=sys.stderr)
                 messages.pop()
+                pending_attachments = saved_pending
                 continue
 
             show_loading = False

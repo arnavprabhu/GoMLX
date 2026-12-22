@@ -256,3 +256,202 @@ test('_models.html wires Refresh disabled/spinner, status_banner alert, loading 
         assert.ok(EN_STRINGS[key], `Missing i18n key in en.json: ${key}`);
     }
 });
+
+test('Models Manager tab entry fetches /admin/api/hf/models once and 5s ticks poll only /admin/api/models', async () => {
+    const { app, context, timers } = loadDashboard();
+    const calls = [];
+    let modelState = { id: 'qwen-4b', loaded: false, is_loading: false };
+
+    context.fetch = async url => {
+        calls.push(url);
+        if (url === '/admin/api/models') {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ models: [{ ...modelState }] }),
+            };
+        }
+        if (url === '/admin/api/hf/models') {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ models: [{ name: 'qwen-4b', model_format: 'mlx', size: 4096, size_formatted: '4 KB' }] }),
+            };
+        }
+        return { ok: true, status: 200, json: async () => ({ tasks: [] }) };
+    };
+
+    app.mainTab = 'models';
+    app.modelsTab = 'manager';
+    await app.handleMainTabChange('models');
+
+    assert.equal(calls.filter(u => u === '/admin/api/hf/models').length, 1);
+    assert.equal(calls.filter(u => u === '/admin/api/models').length, 1);
+    assert.equal(app.managerModelStatus('qwen-4b'), 'unloaded');
+    assert.equal(app.unifiedManagerModels[0].has_disk_entry, true);
+
+    const statusTimer = timers.find(t => t.ms === 5000);
+    assert.ok(statusTimer, 'Expected 5000ms status refresh interval');
+
+    // Simulate 12 idle 5-second ticks (60 seconds): zero /admin/api/hf/models calls,
+    // while live status transitions unloaded -> loading -> loaded via /admin/api/models.
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    modelState = { id: 'qwen-4b', loaded: false, is_loading: true };
+    statusTimer.fn();
+    await flush();
+    assert.equal(app.managerModelStatus('qwen-4b'), 'loading');
+    assert.equal(app.managerModelsRefreshing, false);
+    assert.equal(app.hfModels.length, 1);
+
+    modelState = { id: 'qwen-4b', loaded: true, is_loading: false };
+    for (let i = 0; i < 11; i += 1) {
+        statusTimer.fn();
+        await flush();
+    }
+    assert.equal(app.managerModelStatus('qwen-4b'), 'loaded');
+    assert.equal(calls.filter(u => u === '/admin/api/hf/models').length, 1);
+    assert.equal(calls.filter(u => u === '/admin/api/models').length, 13);
+
+    // Hidden tab skips polling altogether.
+    context.document.hidden = true;
+    statusTimer.fn();
+    await flush();
+    assert.equal(calls.filter(u => u === '/admin/api/models').length, 13);
+});
+
+test('slow status polling skips overlapping /admin/api/models requests until in-flight settles', async () => {
+    const { app, context, timers } = loadDashboard();
+    app.mainTab = 'models';
+    app.modelsTab = 'manager';
+    app.hfModels = [{ name: 'qwen-4b', model_format: 'mlx', size: 4096 }];
+    app.models = [{ id: 'qwen-4b', loaded: false }];
+    app.managerModelsLoadState = 'ready';
+
+    const pending = [];
+    const urls = [];
+    context.fetch = url => {
+        urls.push(url);
+        return new Promise(resolve => {
+            pending.push(resolve);
+        });
+    };
+
+    app.startManagerStatusRefresh();
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 5000);
+
+    // First tick starts one in-flight /admin/api/models request.
+    timers[0].fn();
+    assert.equal(urls.length, 1);
+    assert.equal(urls[0], '/admin/api/models');
+    assert.equal(app._managerStatusRefreshing, true);
+    assert.equal(app.managerModelsRefreshing, false);
+
+    // Overlapping ticks while slow request is pending are skipped.
+    timers[0].fn();
+    timers[0].fn();
+    assert.equal(urls.length, 1);
+
+    // Resolve first request -> guard clears and subsequent tick can run.
+    pending.shift()({
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ id: 'qwen-4b', loaded: true }] }),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app._managerStatusRefreshing, false);
+    assert.equal(app.managerModelStatus('qwen-4b'), 'loaded');
+
+    timers[0].fn();
+    assert.equal(urls.length, 2);
+    assert.deepEqual(urls, ['/admin/api/models', '/admin/api/models']);
+
+    pending.shift()({
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ id: 'qwen-4b', loaded: false }] }),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app._managerStatusRefreshing, false);
+    assert.equal(app.managerModelStatus('qwen-4b'), 'unloaded');
+});
+
+test('silent refreshManagerModels guards overlapping silent calls while manual refresh supersedes via seq', async () => {
+    const { app, context } = loadDashboard();
+    app.models = [{ id: 'qwen-4b', loaded: false }];
+    app.hfModels = [{ name: 'qwen-4b', model_format: 'mlx', size: 1024 }];
+    app.managerModelsLoadState = 'ready';
+
+    const pending = [];
+    context.fetch = url => new Promise(resolve => {
+        pending.push({ url, resolve });
+    });
+
+    // Start first silent full refresh -> sets _managerModelsInFlight without spinning UI.
+    const silent1 = app.refreshManagerModels({ silent: true });
+    assert.equal(app._managerModelsInFlight, true);
+    assert.equal(app.managerModelsRefreshing, false);
+    assert.equal(pending.length, 2);
+
+    // Overlapping silent call is skipped.
+    await app.refreshManagerModels({ silent: true });
+    assert.equal(pending.length, 2);
+
+    // Explicit manual Refresh supersedes the in-flight silent refresh.
+    const manual = app.refreshManagerModels();
+    assert.equal(app._managerModelsInFlight, true);
+    assert.equal(app.managerModelsRefreshing, true);
+    assert.equal(pending.length, 4);
+
+    // Overlapping silent or manual calls during manual refresh are skipped.
+    await app.refreshManagerModels({ silent: true });
+    await app.refreshManagerModels();
+    assert.equal(pending.length, 4);
+
+    // Resolve older silent refresh first (with success) -> must not clear _managerModelsInFlight.
+    pending[0].resolve({ ok: true, status: 200, json: async () => ({ models: [{ id: 'qwen-4b', loaded: false }] }) });
+    pending[1].resolve({ ok: true, status: 200, json: async () => ({ models: [{ name: 'qwen-4b', model_format: 'mlx', size: 1024 }] }) });
+    await silent1;
+    assert.equal(app._managerModelsInFlight, true);
+    assert.equal(app.managerModelsRefreshing, true);
+
+    // Resolve newer manual refresh with an error -> error is preserved and flags clear.
+    pending[2].resolve({ ok: true, status: 200, json: async () => ({ models: [{ id: 'qwen-4b', loaded: true }] }) });
+    pending[3].resolve({ ok: false, status: 503, json: async () => ({ detail: 'Disk offline' }) });
+    await manual;
+    assert.equal(app._managerModelsInFlight, false);
+    assert.equal(app.managerModelsRefreshing, false);
+    assert.equal(app.managerModelsLoadState, 'error');
+    assert.equal(app.managerModelsError, 'Disk offline');
+});
+
+test('on-demand reload, delete, download completion, and quantization completion trigger full refresh', async () => {
+    const { app, context } = loadDashboard();
+    const calls = [];
+    context.setTimeout = () => 0;
+
+    context.fetch = async url => {
+        calls.push(url);
+        if (url === '/admin/api/hf/tasks') {
+            return { ok: true, status: 200, json: async () => ({ tasks: [{ id: 'dl-1', status: 'completed' }] }) };
+        }
+        if (url === '/admin/api/oq/tasks') {
+            return { ok: true, status: 200, json: async () => ({ tasks: [{ id: 'oq-1', status: 'completed' }] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ models: [] }) };
+    };
+
+    const assertFullRefresh = async action => {
+        const beforeModels = calls.filter(u => u === '/admin/api/models').length;
+        const beforeHf = calls.filter(u => u === '/admin/api/hf/models').length;
+        await action();
+        assert.equal(calls.filter(u => u === '/admin/api/models').length, beforeModels + 1);
+        assert.equal(calls.filter(u => u === '/admin/api/hf/models').length, beforeHf + 1);
+    };
+
+    await assertFullRefresh(() => app.reloadModels());
+    await assertFullRefresh(() => app.deleteHFModel('qwen-4b'));
+    await assertFullRefresh(() => app._loadHubTasks('hf'));
+    await assertFullRefresh(() => app.loadOQTasks());
+    await assertFullRefresh(() => app.refreshManagerModels());
+});

@@ -48,13 +48,13 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from ._net_helpers import parse_ip_address, request_json_no_redirect
 from .registry import SSH_USER_PATTERN
 
 logger = logging.getLogger(__name__)
@@ -680,32 +680,24 @@ def default_revocation_driver(revocation: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-class _NoPairingRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Keep pairing HTTP requests pinned to the target coordinator address;
-        # a redirected failure also cannot prove a POST was undelivered.
-        return None
-
-
 def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any:
-    request = urllib.request.Request(
+    return request_json_no_redirect(
         url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        timeout=timeout,
         method="POST",
+        payload=payload,
     )
-    opener = urllib.request.build_opener(_NoPairingRedirects())
-    with opener.open(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
 
 
 def _default_http_get(
     url: str, timeout: float, headers: dict[str, str] | None = None
 ) -> Any:
-    request = urllib.request.Request(url, headers=headers or {}, method="GET")
-    opener = urllib.request.build_opener(_NoPairingRedirects())
-    with opener.open(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return request_json_no_redirect(
+        url,
+        timeout=timeout,
+        method="GET",
+        headers=headers,
+    )
 
 
 def _is_hex64(value: object) -> TypeGuard[str]:
@@ -719,13 +711,7 @@ def _is_hex64(value: object) -> TypeGuard[str]:
 def _normalize_ip(
     raw: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        parsed = ipaddress.ip_address(raw.strip().split("%", 1)[0])
-    except ValueError:
-        return None
-    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
-        return parsed.ipv4_mapped
-    return parsed
+    return parse_ip_address(raw, strip_whitespace=True, unwrap_ipv4_mapped=True)
 
 
 def _host_matches_addrs(client_host: str | None, addrs: Iterable[str]) -> bool:
@@ -822,12 +808,9 @@ def _normalize_source_ip(raw: str | None) -> str:
     stripped = raw.strip()
     if not stripped:
         return ""
-    try:
-        parsed = ipaddress.ip_address(stripped.split("%", 1)[0])
-    except ValueError:
+    parsed = parse_ip_address(stripped, unwrap_ipv4_mapped=True)
+    if parsed is None:
         return stripped
-    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
-        return str(parsed.ipv4_mapped)
     return str(parsed)
 
 
@@ -950,9 +933,8 @@ class PairingManager:
         addresses: list[str] = []
         for candidate in candidates or []:
             raw = str(candidate).strip()
-            try:
-                parsed = ipaddress.ip_address(raw.split("%", 1)[0])
-            except ValueError:
+            parsed = parse_ip_address(raw)
+            if parsed is None:
                 continue
             # The sender's link-local scope is not usable on another Mac.
             if parsed.version == 6 and parsed.is_link_local:
@@ -1326,12 +1308,10 @@ class PairingManager:
         normalized_addrs: list[str] = []
         for address in addrs:
             raw = address.strip()
-            try:
-                ipaddress.ip_address(raw.split("%", 1)[0])
-            except ValueError as exc:
+            if parse_ip_address(raw) is None:
                 raise PairingRequestError(
                     "join request carries an invalid peer address"
-                ) from exc
+                )
             if raw not in normalized_addrs:
                 normalized_addrs.append(raw)
         if http_port is not None and not (1 <= int(http_port) <= 65535):

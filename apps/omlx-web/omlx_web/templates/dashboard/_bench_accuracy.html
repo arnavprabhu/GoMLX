@@ -497,7 +497,7 @@
 
                                 <!-- Category breakdown table -->
                                 <div x-show="r._showCategories && r.category_scores && Object.keys(r.category_scores).length > 0" x-transition class="mt-2">
-                                    <div class="max-h-60 overflow-y-auto">
+                                    {% call ui.scrollable_region(aria_label=t('acc_bench.results.category'), cls='max-h-60 overflow-y-auto') %}
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-100">
@@ -516,7 +516,7 @@
                                                 </template>
                                             </tbody>
                                         </table>
-                                    </div>
+                                    {% endcall %}
                                 </div>
                             </div>
                         </div>
