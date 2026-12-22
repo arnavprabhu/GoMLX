@@ -1688,3 +1688,33 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+def test_summarize_offload_admission_matches_estimator_in_memory(tmp_path):
+    from omlx.patches.moe_expert_offload import summarize_offload_admission
+
+    backbone, head = _make_glu(0), _make_glu(1)
+    _save_checkpoint(
+        tmp_path,
+        {
+            **_glu_tensors(backbone, "layers.0.experts.switch_glu"),
+            **_glu_tensors(head, "mtp.layers.0.experts.switch_glu"),
+        },
+    )
+    full = (tmp_path / "model.safetensors").stat().st_size
+
+    for mtp_resident in (False, True):
+        summary = summarize_offload_admission(tmp_path, mtp_resident=mtp_resident)
+        assert summary.minimum_experts == 8
+        assert len(summary.containers) == (1 if mtp_resident else 2)
+        for fraction in (0.05, 0.25, 0.5, 0.75, 1.0):
+            assert summary.admission_bytes(
+                full, fraction
+            ) == estimate_offload_admission_bytes(
+                tmp_path, full, fraction, mtp_resident=mtp_resident
+            )
+        assert summary.admission_bytes(full, None) == full
+
+    missing = summarize_offload_admission(tmp_path / "missing")
+    assert missing.containers == ()
+    assert missing.admission_bytes(full, 0.25) == full

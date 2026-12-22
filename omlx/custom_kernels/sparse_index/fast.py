@@ -7,10 +7,11 @@ from typing import Any
 
 import mlx.core as mx
 
-from .._loader import load_extension
+from .. import _loader
 from .._loader import native_stream_kwargs as _native_stream_kwargs
+from .._loader import require_symbol
 
-_ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
+_ext, _IMPORT_ERROR = _loader.load_extension(__package__, Path(__file__).parent)
 
 
 def is_native_available() -> bool:
@@ -22,7 +23,7 @@ def import_error() -> Exception | None:
 
 
 def has_symbol(name: str) -> bool:
-    return hasattr(_ext, name)
+    return _loader.ext_has_symbol(_ext, name)
 
 
 def _probe_mask_fold(ext) -> bool:
@@ -72,12 +73,17 @@ def dsa_indexer_scores_mma(
     kernel. No slow-path fallback: requires a local extension build that
     exposes the symbol (probe with ``_EXT_MMA_SCORE``).
     """
-    if not (_ext is not None and _EXT_MMA_SCORE):
+    if not _EXT_MMA_SCORE:
         raise RuntimeError(
             "dsa_indexer_scores_mma requires a local extension build that "
             "exposes the v25 MMA score kernel"
         )
-    return _ext.dsa_indexer_scores_mma(
+    return require_symbol(
+        _ext,
+        "dsa_indexer_scores_mma",
+        "dsa_indexer_scores_mma requires a local extension build that "
+        "exposes the v25 MMA score kernel",
+    )(
         queries,
         keys,
         weights,
@@ -111,8 +117,9 @@ def dsa_indexer_scores(
     predating the fold kwargs, the historical call signature is kept and
     the same mask is applied in a second pass with identical semantics.
     """
-    if _ext is not None and _EXT_MASK_FOLD:
-        return _ext.dsa_indexer_scores(
+    fn = require_symbol(_ext, "dsa_indexer_scores")
+    if _EXT_MASK_FOLD:
+        return fn(
             queries,
             keys,
             weights,
@@ -124,11 +131,9 @@ def dsa_indexer_scores(
             mask_q_offset=mask_q_offset,
             **_native_stream_kwargs(stream),
         )
-    if _ext is None:
-        raise RuntimeError("dsa_indexer_scores native kernel is unavailable")
     # Older build without the mask-fold kwargs: keep the historical
     # call signature; the mask is applied in a second pass below.
-    scores = _ext.dsa_indexer_scores(
+    scores = fn(
         queries,
         keys,
         weights,
@@ -160,11 +165,11 @@ def dsa_decode_scores(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None:
-        raise RuntimeError(
-            "dsa_decode_scores requires the native sparse_index extension"
-        )
-    return _ext.dsa_decode_scores(
+    return require_symbol(
+        _ext,
+        "dsa_decode_scores",
+        "dsa_decode_scores requires the native sparse_index extension",
+    )(
         queries,
         keys,
         weights,
@@ -181,15 +186,13 @@ def dsa_topk_indices(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is not None:
-        return _ext.dsa_topk_indices(
-            scores,
-            topk,
-            bucketed=bucketed,
-            causal_valid_prefix=causal_valid_prefix,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("dsa_topk_indices native kernel is unavailable")
+    return require_symbol(_ext, "dsa_topk_indices")(
+        scores,
+        topk,
+        bucketed=bucketed,
+        causal_valid_prefix=causal_valid_prefix,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def fp32_topk_indices(
@@ -198,9 +201,7 @@ def fp32_topk_indices(
     *,
     stream=None,
 ) -> mx.array:
-    if _ext is None or not hasattr(_ext, "fp32_topk_indices"):
-        raise RuntimeError("fp32_topk_indices native kernel is unavailable")
-    return _ext.fp32_topk_indices(
+    return require_symbol(_ext, "fp32_topk_indices")(
         scores,
         topk,
         **_native_stream_kwargs(stream),
@@ -223,12 +224,12 @@ def qsa_indexer_scores(
     pooled-causal mask. The dedicated ABI intentionally has no implicit
     fallback; ``qsa_fast`` owns the portable float32 fallback.
     """
-    if _ext is None or not hasattr(_ext, "qsa_indexer_scores"):
-        raise RuntimeError(
-            "qsa_indexer_scores requires a local extension build that "
-            "exposes the Qwen4 QSA score kernel"
-        )
-    return _ext.qsa_indexer_scores(
+    return require_symbol(
+        _ext,
+        "qsa_indexer_scores",
+        "qsa_indexer_scores requires a local extension build that "
+        "exposes the Qwen4 QSA score kernel",
+    )(
         queries,
         pooled_keys,
         mask_ratio=mask_ratio,
@@ -251,9 +252,7 @@ def qsa_topk_indices(
     portable QSA expression. The ABI is deliberately fixed to ``topk=512`` and
     fails closed when the rebuilt extension or production geometry is absent.
     """
-    if _ext is None or not hasattr(_ext, "qsa_topk_indices"):
-        raise RuntimeError("qsa_topk_indices native kernel is unavailable")
-    return _ext.qsa_topk_indices(
+    return require_symbol(_ext, "qsa_topk_indices")(
         scores,
         topk,
         **_native_stream_kwargs(stream),
@@ -272,29 +271,22 @@ def msa_block_topk(
     local_blocks: int,
     stream=None,
 ) -> mx.array:
-    if _ext is not None:
-        return _ext.msa_block_topk(
-            idx_queries,
-            idx_keys,
-            q_start,
-            scale,
-            block_size,
-            topk,
-            init_blocks,
-            local_blocks,
-            **_native_stream_kwargs(stream),
-        )
-    raise RuntimeError("msa_block_topk native kernel is unavailable")
+    return require_symbol(_ext, "msa_block_topk")(
+        idx_queries,
+        idx_keys,
+        q_start,
+        scale,
+        block_size,
+        topk,
+        init_blocks,
+        local_blocks,
+        **_native_stream_kwargs(stream),
+    )
 
 
 def __getattr__(name: str) -> Any:
-    if _ext is not None and hasattr(_ext, name):
-        return getattr(_ext, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _loader.ext_getattr(_ext, __name__, name)
 
 
 def __dir__() -> list[str]:
-    names = set(globals())
-    if _ext is not None:
-        names.update(dir(_ext))
-    return sorted(names)
+    return _loader.ext_dir(globals(), _ext)

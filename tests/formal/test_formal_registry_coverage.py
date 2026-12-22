@@ -43,12 +43,41 @@ _REQUIRED_SPEC_KEYS = frozenset(
 )
 _ALLOWED_SPEC_KEYS = _REQUIRED_SPEC_KEYS | {"extra_live_test_nodes"}
 _LIVE_NODE_PREFIX = "tests/formal/test_formal_live_conformance.py::test_live_"
-_AVAILABILITY_GUARD_NAMES = frozenset(
+_CUSTOM_KERNELS_DIR = _REPO_ROOT / "omlx" / "custom_kernels"
+_BASE_AVAILABILITY_GUARD_NAMES = frozenset(
     {
         "has_symbol",
         "sym_int_available",
         "sym_int_nax_available",
     }
+)
+
+
+def _is_availability_guard_name(name: str) -> bool:
+    if name.startswith("_"):
+        return False
+    return (
+        name.endswith("_available")
+        or name.startswith("has_")
+        or name.endswith("_supported")
+        or name.endswith("_kernels_built")
+    )
+
+
+def _discover_availability_guard_names() -> frozenset[str]:
+    discovered: set[str] = set()
+    for py_file in sorted(_CUSTOM_KERNELS_DIR.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and _is_availability_guard_name(node.name):
+                discovered.add(node.name)
+    return frozenset(discovered)
+
+
+_AVAILABILITY_GUARD_NAMES = (
+    _BASE_AVAILABILITY_GUARD_NAMES | _discover_availability_guard_names()
 )
 
 
@@ -205,9 +234,19 @@ def _collect_referenced_symbols(node: ast.AST) -> set[str]:
     return referenced
 
 
+def _is_metal_is_available_attr(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Attribute) or node.attr != "is_available":
+        return False
+    owner = node.value
+    return (isinstance(owner, ast.Attribute) and owner.attr == "metal") or (
+        isinstance(owner, ast.Name) and owner.id == "metal"
+    )
+
+
 def _expr_references_availability_guard(expr: ast.expr) -> bool:
     return any(
-        (isinstance(sub, ast.Attribute) and sub.attr in _AVAILABILITY_GUARD_NAMES)
+        _is_metal_is_available_attr(sub)
+        or (isinstance(sub, ast.Attribute) and sub.attr in _AVAILABILITY_GUARD_NAMES)
         or (isinstance(sub, ast.Name) and sub.id in _AVAILABILITY_GUARD_NAMES)
         for sub in ast.walk(expr)
     )
@@ -332,6 +371,72 @@ def _validate_live_test_production_symbols(
         )
 
 
+def _validate_live_test_node(
+    inv_id: str,
+    node_id: str,
+    field_name: str,
+    prod_target: Path,
+    production_symbols: object,
+    live_functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    symbol_cache: dict[Path, set[str]],
+    defined_symbols_cache: dict[Path, set[str]],
+    registered_live_nodes: set[str],
+) -> None:
+    assert node_id.startswith(
+        _LIVE_NODE_PREFIX
+    ), f"Unexpected {field_name} location for {inv_id}: {node_id}"
+    _resolve_node_target(node_id, symbol_cache)
+    registered_live_nodes.add(node_id)
+    live_fn_name = node_id.split("::")[1]
+    assert (
+        live_fn_name in live_functions
+    ), f"Missing AST definition for {field_name} {node_id}"
+    _validate_live_test_production_symbols(
+        inv_id,
+        prod_target,
+        live_functions[live_fn_name],
+        production_symbols,
+        defined_cache=defined_symbols_cache,
+    )
+
+
+def _validate_extra_live_test_nodes(
+    inv_id: str,
+    live_node: str | None,
+    extra_nodes: object,
+    prod_target: Path,
+    production_symbols: object,
+    live_functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    symbol_cache: dict[Path, set[str]],
+    defined_symbols_cache: dict[Path, set[str]],
+    registered_live_nodes: set[str],
+) -> None:
+    assert (
+        isinstance(extra_nodes, list) and extra_nodes
+    ), f"extra_live_test_nodes for {inv_id} must be a non-empty list"
+    assert len(set(extra_nodes)) == len(
+        extra_nodes
+    ), f"Duplicate entries in extra_live_test_nodes for {inv_id}"
+    for extra_node in extra_nodes:
+        assert isinstance(
+            extra_node, str
+        ), f"Non-string entry in extra_live_test_nodes for {inv_id}: {extra_node!r}"
+        assert (
+            extra_node != live_node
+        ), f"extra_live_test_nodes duplicates live_test_node for {inv_id}: {extra_node}"
+        _validate_live_test_node(
+            inv_id,
+            extra_node,
+            "extra_live_test_nodes",
+            prod_target,
+            production_symbols,
+            live_functions,
+            symbol_cache,
+            defined_symbols_cache,
+            registered_live_nodes,
+        )
+
+
 def _call_name(call_node: ast.Call) -> str | None:
     func = call_node.func
     if isinstance(func, ast.Name):
@@ -348,19 +453,19 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["schema_version"] == 2
-    assert metadata["total_runtime_invariants"] == 56
+    assert metadata["total_runtime_invariants"] == 59
     assert metadata["total_math_api_invariants"] == 74
     assert metadata["total_quantization_invariants"] == 47
     assert metadata["total_api_invariants"] == 27
     assert metadata["total_speculative_invariants"] == 16
-    assert metadata["total_invariants"] == 146
-    assert len(invariants) == 146
+    assert metadata["total_invariants"] == 149
+    assert len(invariants) == 149
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
-    assert len(runtime_ids) == 56
+    assert len(runtime_ids) == 59
     assert len(quant_ids) == 47
     assert len(api_ids) == 27
     assert len(spec_ids) == 16
@@ -377,7 +482,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 146
+    assert len(discovered_proof_nodes) == 149
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
     symbol_cache: dict[Path, set[str]] = {}
@@ -408,21 +513,16 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
                 live_node is not None
             ), f"{spec['category']} invariant {inv_id} is missing a live_test_node"
         if live_node is not None:
-            assert live_node.startswith(
-                _LIVE_NODE_PREFIX
-            ), f"Unexpected live_test_node location for {inv_id}: {live_node}"
-            _resolve_node_target(live_node, symbol_cache)
-            registered_live_nodes.add(live_node)
-            live_fn_name = live_node.split("::")[1]
-            assert (
-                live_fn_name in live_functions
-            ), f"Missing AST definition for live_test_node {live_node}"
-            _validate_live_test_production_symbols(
+            _validate_live_test_node(
                 inv_id,
+                live_node,
+                "live_test_node",
                 prod_target,
-                live_functions[live_fn_name],
                 spec["production_symbols"],
-                defined_cache=defined_symbols_cache,
+                live_functions,
+                symbol_cache,
+                defined_symbols_cache,
+                registered_live_nodes,
             )
         else:
             assert (
@@ -430,25 +530,17 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
             ), f"Unpaired invariant {inv_id} should have empty production_symbols"
 
         if "extra_live_test_nodes" in spec:
-            extra_nodes = spec["extra_live_test_nodes"]
-            assert (
-                isinstance(extra_nodes, list) and extra_nodes
-            ), f"extra_live_test_nodes for {inv_id} must be a non-empty list"
-            assert len(set(extra_nodes)) == len(
-                extra_nodes
-            ), f"Duplicate entries in extra_live_test_nodes for {inv_id}"
-            for extra_node in extra_nodes:
-                assert isinstance(
-                    extra_node, str
-                ), f"Non-string entry in extra_live_test_nodes for {inv_id}: {extra_node!r}"
-                assert (
-                    extra_node != live_node
-                ), f"extra_live_test_nodes duplicates live_test_node for {inv_id}: {extra_node}"
-                assert extra_node.startswith(
-                    _LIVE_NODE_PREFIX
-                ), f"Unexpected extra_live_test_nodes location for {inv_id}: {extra_node}"
-                _resolve_node_target(extra_node, symbol_cache)
-                registered_live_nodes.add(extra_node)
+            _validate_extra_live_test_nodes(
+                inv_id,
+                live_node,
+                spec["extra_live_test_nodes"],
+                prod_target,
+                spec["production_symbols"],
+                live_functions,
+                symbol_cache,
+                defined_symbols_cache,
+                registered_live_nodes,
+            )
 
     unmapped_proofs = discovered_proof_nodes - registered_proof_nodes
     assert not unmapped_proofs, f"Unmapped proof tests: {sorted(unmapped_proofs)}"
@@ -456,7 +548,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 146
+    assert len(discovered_proof_nodes) == 149
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes
@@ -552,6 +644,167 @@ def test_registry_gate_rejects_dead_negative_and_missing_else_guards() -> None:
         clean_if_else_fn,
         ["affine_q5_qmm_t"],
     )
+
+    assert {
+        "oq_a8_available",
+        "has_native",
+        "is_native_available",
+        "is_nax_available",
+        "ane_available",
+        "ane_fw_events_available",
+        "ane_bank_compiler_available",
+        "ane_swiglu_down_available",
+        "cpu_shared_resource_available",
+    } <= _AVAILABILITY_GUARD_NAMES
+
+    lowbit_path = _REPO_ROOT / "omlx" / "custom_kernels" / "lowbit" / "fast.py"
+    ane_path = _REPO_ROOT / "omlx" / "custom_kernels" / "quant_matmul" / "ane.py"
+    sym_path = _REPO_ROOT / "omlx" / "sym_block_int.py"
+
+    guard_cases = [
+        (
+            "INV-Q11",
+            fast_path,
+            "qmm_fast.oq_a8_available()",
+            "qmm_fast.oq_a8_quantize(x)",
+            ["oq_a8_available", "oq_a8_quantize"],
+        ),
+        (
+            "INV-Q13",
+            lowbit_path,
+            "lowbit_fast.has_native()",
+            "lowbit_fast.t5_qmv(x, w, s)",
+            ["has_native", "t5_qmv"],
+        ),
+        (
+            "INV-Q24",
+            sym_path,
+            "mx.metal.is_available()",
+            "pack_sym_weights(w, 4)",
+            ["pack_sym_weights"],
+        ),
+        (
+            "INV-ANE",
+            ane_path,
+            "ane.ane_available()",
+            "ane.ane_affine_qmm_t(x, w, sc, bi)",
+            ["ane_available", "ane_affine_qmm_t"],
+        ),
+        (
+            "INV-ANE-SWIGLU",
+            ane_path,
+            "ane.ane_swiglu_down_available()",
+            "ane.ane_q4_swiglu_down_t(x, w)",
+            ["ane_swiglu_down_available", "ane_q4_swiglu_down_t"],
+        ),
+    ]
+    for inv_id, target_path, guard_expr, call_expr, prod_syms in guard_cases:
+        missing_else_fn = ast.parse(
+            f"def test_live_missing_else():\n"
+            f"    if {guard_expr}:\n"
+            f"        {call_expr}\n"
+        ).body[0]
+        assert isinstance(missing_else_fn, ast.FunctionDef)
+        with pytest.raises(AssertionError, match="without an else branch"):
+            _validate_live_test_production_symbols(
+                inv_id, target_path, missing_else_fn, prod_syms
+            )
+
+        dead_negated_fn = ast.parse(
+            f"def test_live_dead_negated():\n"
+            f"    if not {guard_expr}:\n"
+            f"        {call_expr}\n"
+            f"    else:\n"
+            f"        pass\n"
+        ).body[0]
+        assert isinstance(dead_negated_fn, ast.FunctionDef)
+        with pytest.raises(
+            AssertionError, match="only inside a negated availability guard"
+        ):
+            _validate_live_test_production_symbols(
+                inv_id, target_path, dead_negated_fn, prod_syms
+            )
+
+    unrelated_is_available_fn = ast.parse(
+        "def test_live_unrelated_is_available(cache):\n"
+        "    if cache.is_available():\n"
+        "        pack_sym_weights(w, 4)\n"
+    ).body[0]
+    assert isinstance(unrelated_is_available_fn, ast.FunctionDef)
+    _validate_live_test_production_symbols(
+        "INV-Q24",
+        sym_path,
+        unrelated_is_available_fn,
+        ["pack_sym_weights"],
+    )
+
+
+def test_registry_gate_validates_extra_live_nodes_and_cpu_stub_setup() -> None:
+    """Extra live nodes undergo full AST validation, and CPU-stub metal guards pass."""
+    import pytest
+
+    fast_path = _REPO_ROOT / "omlx" / "custom_kernels" / "quant_matmul" / "fast.py"
+    selection_path = _REPO_ROOT / "omlx" / "speculative" / "dflash" / "selection.py"
+
+    hollow_extra_fn = ast.parse(
+        "def test_live_extra_hollow():\n" "    assert 1 + 1 == 2\n"
+    ).body[0]
+    assert isinstance(hollow_extra_fn, ast.FunctionDef)
+    hollow_node = f"{_LIVE_NODE_PREFIX}extra_hollow"
+    with pytest.raises(AssertionError, match="does not call or reference"):
+        _validate_extra_live_test_nodes(
+            "INV-Q11",
+            f"{_LIVE_NODE_PREFIX}primary",
+            [hollow_node],
+            fast_path,
+            ["oq_a8_quantize"],
+            {"test_live_extra_hollow": hollow_extra_fn},
+            {_LIVE_FILE: {"test_live_extra_hollow"}},
+            {},
+            set(),
+        )
+
+    unguarded_extra_fn = ast.parse(
+        "def test_live_extra_unguarded():\n"
+        "    if qmm_fast.oq_a8_available():\n"
+        "        qmm_fast.oq_a8_quantize(x)\n"
+    ).body[0]
+    assert isinstance(unguarded_extra_fn, ast.FunctionDef)
+    unguarded_node = f"{_LIVE_NODE_PREFIX}extra_unguarded"
+    with pytest.raises(AssertionError, match="without an else branch"):
+        _validate_extra_live_test_nodes(
+            "INV-Q11",
+            f"{_LIVE_NODE_PREFIX}primary",
+            [unguarded_node],
+            fast_path,
+            ["oq_a8_available", "oq_a8_quantize"],
+            {"test_live_extra_unguarded": unguarded_extra_fn},
+            {_LIVE_FILE: {"test_live_extra_unguarded"}},
+            {},
+            set(),
+        )
+
+    cpu_stub_fn = ast.parse(
+        "def test_live_cpu_stub_setup(monkeypatch):\n"
+        "    if not mx.metal.is_available():\n"
+        "        monkeypatch.setattr(selection, 'select_kernel', lambda: stub)\n"
+        "    selection.select_fused(selector, hidden, prev_tokens)\n"
+    ).body[0]
+    assert isinstance(cpu_stub_fn, ast.FunctionDef)
+    cpu_stub_node = f"{_LIVE_NODE_PREFIX}cpu_stub_setup"
+    registered: set[str] = set()
+    _validate_extra_live_test_nodes(
+        "INV-SPEC-12",
+        f"{_LIVE_NODE_PREFIX}primary",
+        [cpu_stub_node],
+        selection_path,
+        ["select_fused"],
+        {"test_live_cpu_stub_setup": cpu_stub_fn},
+        {_LIVE_FILE: {"test_live_cpu_stub_setup"}},
+        {},
+        registered,
+    )
+    assert cpu_stub_node in registered
 
 
 def test_formal_proofs_use_nonvacuity_and_mutation_gate() -> None:

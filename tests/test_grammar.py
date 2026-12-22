@@ -1358,7 +1358,11 @@ _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 
 
 def _budget_processors(
-    compiled, think_end=_THINK_END, think_start=_THINK_START, trailing=None
+    compiled,
+    think_end=_THINK_END,
+    think_start=_THINK_START,
+    trailing=None,
+    template_close_pattern=(None, None),
 ):
     scheduler = MagicMock(spec=Scheduler)
     scheduler._xtc_special_tokens = set()
@@ -1366,7 +1370,7 @@ def _budget_processors(
     scheduler._get_model_vocab_size.return_value = len(_BUDGET_VOCAB)
     scheduler._get_think_token_id.return_value = _THINK_START
     scheduler._resolve_think_end_token_ids.return_value = [think_end]
-    scheduler._resolve_think_close_pattern.return_value = (None, None)
+    scheduler._resolve_think_close_pattern.return_value = template_close_pattern
     scheduler._resolve_output_parser_thinking_trailing_ids.return_value = trailing
     scheduler._get_output_parser_thinking_end_text.return_value = (
         _BUDGET_VOCAB[think_end].decode()
@@ -1633,6 +1637,150 @@ class TestGrammarThinkingBudget:
 
     def test_unconstrained_output_keeps_budget(self):
         assert _has_budget(_budget_processors(None))
+
+    def test_unconstrained_output_keeps_template_trailing_tokens(self):
+        processors = _budget_processors(
+            None,
+            template_close_pattern=([ord("\n")], [ord("\n"), ord("\n")]),
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [ord("\n"), _THINK_END, ord("\n"), ord("\n")]
+
+    @pytest.mark.parametrize(
+        "structured_outputs",
+        [
+            {"regex": "abc"},
+            {"choice": ["abc", "def"]},
+            {"grammar": 'root ::= "abc"'},
+        ],
+    )
+    def test_qwen4_template_trailing_newlines_omitted_under_grammar(
+        self, compiler, structured_outputs
+    ):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            structured_outputs=structured_outputs,
+            chat_template_kwargs={"enable_thinking": True},
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        processors = _budget_processors(
+            compiled,
+            template_close_pattern=([ord("\n")], [ord("\n"), ord("\n")]),
+        )
+        _sample_through(
+            processors,
+            [ord("\n"), _THINK_END, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token in (ord("\n"), _THINK_END) else token
+            ),
+        )
+
+    def test_minimax_m3_template_trailing_newlines_omitted_under_grammar(
+        self, compiler
+    ):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "minimax_m3",
+            {"enable_thinking": True},
+        )
+        processors = _budget_processors(
+            compiled,
+            think_end=_MM_THINK_END,
+            template_close_pattern=([ord("\n")], [ord("\n"), ord("\n")]),
+        )
+        _sample_through(
+            processors,
+            [ord("\n"), _MM_THINK_END, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token in (ord("\n"), _MM_THINK_END) else token
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "template_close_pattern, prefix",
+        [
+            ((None, [ord("\n")]), [_THINK_END]),
+            (([ord("\n")], [ord("\n")]), [ord("\n"), _THINK_END]),
+        ],
+    )
+    def test_single_newline_template_trailing_omitted_under_grammar(
+        self, compiler, template_close_pattern, prefix
+    ):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "glm_4_7",
+            {"enable_thinking": True},
+        )
+        processors = _budget_processors(
+            compiled,
+            template_close_pattern=template_close_pattern,
+        )
+        _sample_through(
+            processors,
+            [*prefix, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token in (ord("\n"), _THINK_END) else token
+            ),
+        )
+
+    @pytest.mark.parametrize("parser", ["qwen_3", "qwen_3_5"])
+    def test_qwen3_and_35_builtin_newlines_emitted_with_template_pattern(
+        self, compiler, parser
+    ):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            parser,
+            {"enable_thinking": True},
+        )
+        processors = _budget_processors(
+            compiled,
+            template_close_pattern=([ord("\n")], [ord("\n"), ord("\n")]),
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [ord("\n"), _THINK_END]
+        # Leading \n is forced before </think>; \n\n after </think> comes from the
+        # builtin structural tag rather than ThinkingBudgetProcessor.
+        steps = iter(range(100))
+        _sample_through(
+            processors,
+            [ord("\n"), _THINK_END, ord("\n"), ord("\n"), *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if next(steps) < 2 else token,
+        )
+
+    def test_inkling2_parser_trailing_preserved_over_template_pattern(self, compiler):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "inkling2", {}
+        )
+        expected = [
+            _INK_MODEL,
+            _INK_THINKING,
+            ord("\n"),
+            _INK_END,
+            _INK_MODEL,
+            _INK_TEXT,
+            *b"abc",
+            _INK_END,
+        ]
+        processors = _budget_processors(
+            compiled,
+            think_end=_INK_END,
+            think_start=_INK_THINKING,
+            trailing=[_INK_MODEL, _INK_TEXT],
+            template_close_pattern=([ord("\n")], [ord("\n"), ord("\n")]),
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._force_sequence == [ord("\n"), _INK_END, _INK_MODEL, _INK_TEXT]
+        forced_steps = {2, 3, 4, 5}
+        steps = iter(range(len(expected) + 1))
+        _sample_through(
+            processors,
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if next(steps) in forced_steps else token,
+        )
 
     def test_k2_tool_grammar_keeps_budget(self, compiler):
         compiled = compile_tool_grammar(compiler, [{"function": {"name": "read_file"}}])

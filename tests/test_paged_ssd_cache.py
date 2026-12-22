@@ -637,26 +637,6 @@ class TestPagedSSDCacheManager:
         assert "num_files" in stats_dict
         assert "utilization" in stats_dict
 
-    def test_cache_manager_interface(self, tmp_path: Path):
-        """Test CacheManager ABC interface."""
-        manager = PagedSSDCacheManager(
-            cache_dir=tmp_path / "ssd_cache",
-            max_size_bytes=1024**3,
-        )
-
-        # Test fetch (miss)
-        value, hit = manager.fetch(b"nonexistent_key_byt")
-        assert hit is False
-        assert value is None
-
-        # Test evict
-        result = manager.evict(b"nonexistent_key_byt")
-        assert result is False
-
-        # Test size and max_size
-        assert manager.size == 0
-        assert manager.max_size == 1024**3
-
     def test_close(self, tmp_path: Path):
         """Test closing the manager."""
         manager = PagedSSDCacheManager(

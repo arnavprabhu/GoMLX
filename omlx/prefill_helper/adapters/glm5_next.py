@@ -10,29 +10,24 @@ cache of each kind in the stage, so both Macs build them from their own layers.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
-import mlx_vlm.utils as vlm_utils
 from mlx_vlm.models.base import create_attention_mask, create_ssm_mask
 
 from ...patches.mlx_lm_mtp import prompt_priming
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 from ...utils.layer_pipeline import LayerPipeline
-from ...utils.model_loading import maybe_apply_pre_load_patches
 from ..adapter import (
     Arrays,
     Capture,
     HostArrays,
     StageAdapter,
-    expanded_vlm_load_config,
-    language_tensor,
+    capture_mtp_prompt_priming,
+    collect_prefix_state,
+    load_vlm_first,
+    resident_language_tensor,
 )
-
-
-def _layers(lm: Any) -> list:
-    return lm.model.layers
 
 
 def _run_layers(
@@ -113,30 +108,25 @@ class Glm5NextAdapter(StageAdapter):
     contract = 1
     captures_layers = True
 
-    def layer_count(self, lm: Any) -> int:
-        return len(_layers(lm))
-
     def resident(self, tensor: str) -> bool:
         # Vision and the Lightning MTP head never load on the helper.
-        return language_tensor(tensor) and ".mtp." not in tensor
+        return resident_language_tensor(tensor)
 
     def keep_first(self, lm: Any, k: int) -> None:
-        lm.model.layers = _layers(lm)[:k]
+        super().keep_first(lm, k)
         # The MTP head never runs here and is attached even without its files.
         if "mtp" in lm:
             del lm["mtp"]
 
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
-        maybe_apply_pre_load_patches(path, None, for_vlm=True)
-        with expanded_vlm_load_config():
-            # Layers past the cut have no weights here; they are dropped
-            # before anything is evaluated.
-            model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        lm = model.language_model
-        self.keep_first(lm, k)
-        apply_moe_gate_up_fusion(lm)
-        mx.eval(lm.parameters())
-        return lm
+        # Layers past the cut have no weights here; they are dropped before
+        # anything is evaluated.
+        return load_vlm_first(
+            self,
+            path,
+            k,
+            before_eval=lambda _model, lm: apply_moe_gate_up_fusion(lm),
+        )
 
     def run_first(
         self,
@@ -147,7 +137,7 @@ class Glm5NextAdapter(StageAdapter):
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
     ) -> tuple[Arrays, Arrays]:
-        layers = _layers(lm)
+        layers = lm.model.layers
         before = {
             i: _sparse_rows(c)
             for i, (layer, c) in enumerate(zip(layers, cache))
@@ -178,7 +168,7 @@ class Glm5NextAdapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        h = _run_layers(boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        h = _run_layers(boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
         if not prompt_priming.capture_eligible(lm, cache):
             return None
         # Lightning MTP primes its head from the normed hidden of every chunk.
@@ -193,16 +183,15 @@ class Glm5NextAdapter(StageAdapter):
                 item[0], item[1] = state[f"{i}.conv"], state[f"{i}.rec"]
 
     def finish_chunk(self, lm: Any, tokens: mx.array, output: Any, cache: list) -> None:
-        if output is not None:
-            prompt_priming.maybe_capture(lm, tokens, output, cache)
+        capture_mtp_prompt_priming(lm, tokens, output, cache, ignore_errors=False)
 
     def prefix_state(self, cache: list, k: int) -> Arrays:
-        state: Arrays = {}
-        for i in range(k):
-            item = cache[i]
-            if hasattr(item, "caches"):
-                state.update(_sparse_state(i, item, (0, 0)))
-            else:
-                state[f"{i}.conv"], state[f"{i}.rec"] = item[0], item[1]
-        mx.eval(list(state.values()))
-        return state
+        return collect_prefix_state(
+            cache,
+            k,
+            lambda i, item: (
+                _sparse_state(i, item, (0, 0))
+                if hasattr(item, "caches")
+                else {f"{i}.conv": item[0], f"{i}.rec": item[1]}
+            ),
+        )
