@@ -33,7 +33,6 @@ from .deepseek_v41_delta import is_delta as is_v41_delta
 from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
-from .interface import CacheManager
 from .paged_cache import (
     BlockHash,
     BlockTable,
@@ -49,6 +48,7 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _QSA_QUANTIZED_CACHE_TYPES,
     PagedSSDCacheManager,
     _validate_affine_meta,
 )
@@ -247,7 +247,8 @@ def _infer_layer_cache_types(cache_data: list[dict[str, Any]]) -> list[str]:
     return [
         (
             layer_state.get("class_name", layer_state.get("cache_type", "KVCache"))
-            if layer_state.get("class_name", "") in _PACKED_CACHE_TYPES
+            if layer_state.get("class_name", "")
+            in (*_PACKED_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
             else layer_state.get("cache_type", "KVCache")
         )
         for layer_state in cache_data
@@ -353,7 +354,7 @@ class BlockCacheEntry:
     last_access: float
 
 
-class BlockAwarePrefixCache(CacheManager):
+class BlockAwarePrefixCache:
     """
     Prefix cache that uses PagedCacheManager for block-based storage.
 
@@ -362,9 +363,6 @@ class BlockAwarePrefixCache(CacheManager):
     - paged SSD-only storage via PagedSSDCacheManager
     - Hash-based deduplication across requests
     - Reference counting for memory efficiency
-
-    Implements the CacheManager ABC interface for consistency with other
-    cache implementations in oMLX.
 
     In paged SSD-only mode:
     - All KV cache data is stored on paged SSD via PagedSSDCacheManager
@@ -1163,7 +1161,15 @@ class BlockAwarePrefixCache(CacheManager):
         layer_cache_types = None
         layer_meta_states = None
         if model_cache_config:
-            layer_cache_types = model_cache_config.get_type_names()
+            layer_cache_types = list(model_cache_config.get_type_names())
+            if is_tensor_data:
+                for i, layer_state in enumerate(cache_data):
+                    if (
+                        i < len(layer_cache_types)
+                        and layer_state.get("class_name", "")
+                        in _QSA_QUANTIZED_CACHE_TYPES
+                    ):
+                        layer_cache_types[i] = layer_state["class_name"]
             # Extract meta_states if available in cache_data
             layer_meta_states = [
                 cache_data[i].get("meta_state", ()) if i < len(cache_data) else ()
@@ -1183,7 +1189,8 @@ class BlockAwarePrefixCache(CacheManager):
             block_table = self.paged_cache.create_block_table(request_id)
 
         stores_affine = any(
-            name in _AFFINE_CACHE_TYPES for name in layer_cache_types or []
+            name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+            for name in layer_cache_types or []
         )
         if stores_affine and any(
             not self._block_layer_types_match(
@@ -1698,15 +1705,9 @@ class BlockAwarePrefixCache(CacheManager):
                 first_new_block_idx = len(block_table.block_ids)
             block = self.paged_cache.allocate_block()
             if not block:
-                # Retry once: a concurrent free() could have returned a
-                # block to the pool between the first attempt and here.
-                # There is no other source of capacity to fall back to --
-                # the free_block_queue only ever holds blocks already
-                # eligible for allocation, so a bare retry sees everything
-                # the old handle_memory_pressure/evict_lru_blocks pair
-                # could (they only recycled blocks already in that same
-                # free queue, never anything held by a live request).
-                # See docs/qwen35-hardening-and-optimization.md F3.
+                # Retry once in case a concurrent release or free made a block
+                # available; allocate_block already grows the pool and reclaims
+                # idle (ref_count == 0) blocks when at capacity.
                 block = self.paged_cache.allocate_block()
                 if not block:
                     logger.warning(f"Cannot allocate block for {request_id}")
@@ -1865,7 +1866,13 @@ class BlockAwarePrefixCache(CacheManager):
                         for lidx in range(len(layer_meta_states)):
                             if (
                                 lidx < len(snapshot_cache_data)
-                                and layer_cache_types[lidx] not in _AFFINE_CACHE_TYPES
+                                and layer_cache_types is not None
+                                and lidx < len(layer_cache_types)
+                                and layer_cache_types[lidx]
+                                not in (
+                                    *_AFFINE_CACHE_TYPES,
+                                    *_QSA_QUANTIZED_CACHE_TYPES,
+                                )
                                 and isinstance(snapshot_cache_data[lidx], dict)
                                 and snapshot_cache_data[lidx].get("meta_state")
                                 and snapshot_cache_data[lidx]["meta_state"] != ()
@@ -2597,6 +2604,7 @@ class BlockAwarePrefixCache(CacheManager):
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
+            token_count = int(meta.get("token_count") or self.block_size)
             new_data: list[Any] = []
             replaced_indices: list[int] = []
             for i, layer in enumerate(data):
@@ -2637,6 +2645,21 @@ class BlockAwarePrefixCache(CacheManager):
                     if subs is None:
                         return True
                     new_data.append(("__cache_list__", subs))
+                elif type_name == "DeepseekV41Cache":
+                    state = compact_v41_state(
+                        snap_state,
+                        snap_layer.get("meta_state", ()),
+                        boundary_tc - token_count,
+                        boundary_tc,
+                    )
+                    marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
+                    new_data.append(
+                        (
+                            "__nstate__",
+                            marker_class,
+                            [self._clone_tensor(elem) for elem in state],
+                        )
+                    )
                 else:
                     return True
                 replaced_indices.append(i)
@@ -2755,7 +2778,10 @@ class BlockAwarePrefixCache(CacheManager):
                         layer_idx
                     ].class_name
 
-                if layer_state.get("class_name") in _PACKED_CACHE_TYPES:
+                if layer_state.get("class_name") in (
+                    *_PACKED_CACHE_TYPES,
+                    *_QSA_QUANTIZED_CACHE_TYPES,
+                ):
                     cache_type_name = layer_state["class_name"]
                 handler = CacheTypeRegistry.get_handler_by_class_name(cache_type_name)
 
@@ -4225,8 +4251,13 @@ class BlockAwarePrefixCache(CacheManager):
                 for info, elem in zip(axis_info, elements):
                     state_dict[info.name] = elem
                 layer_states.append(state_dict)
+            layer_meta_state = (
+                first_block_meta_states[layer_idx]
+                if first_block_meta_states and layer_idx < len(first_block_meta_states)
+                else None
+            )
             concat_state = marker_handler.concatenate_states(layer_states)
-            cache = marker_handler.reconstruct_cache(concat_state, None)
+            cache = marker_handler.reconstruct_cache(concat_state, layer_meta_state)
             if cache is None:
                 logger.error(
                     f"Layer {layer_idx}: failed to reconstruct {marker_class}"
@@ -5319,89 +5350,3 @@ class BlockAwarePrefixCache(CacheManager):
     def __len__(self) -> int:
         """Return number of active request entries."""
         return len(self._request_tables)
-
-    # =========================================================================
-    # CacheManager ABC Interface Implementation
-    # =========================================================================
-
-    def fetch(self, key: Any) -> tuple[Any | None, bool]:
-        """
-        Fetch cached prefix for a request.
-
-        Args:
-            key: Tuple of (request_id: str, tokens: List[int]).
-
-        Returns:
-            Tuple of ((block_table, remaining_tokens), True) if found,
-            (None, False) otherwise.
-        """
-        if not isinstance(key, tuple) or len(key) != 2:
-            return None, False
-
-        request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
-            return None, False
-
-        block_table, remaining = self.fetch_cache(request_id, tokens)
-        if block_table is not None:
-            return (block_table, remaining), True
-        return None, False
-
-    def store(self, key: Any, value: Any) -> bool:
-        """
-        Store cache for a request.
-
-        Args:
-            key: Tuple of (request_id: str, tokens: List[int]).
-            value: Cache data (List[Any]).
-
-        Returns:
-            True if stored successfully.
-        """
-        if not isinstance(key, tuple) or len(key) != 2:
-            return False
-
-        request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
-            return False
-
-        block_table = self.store_cache(request_id, tokens, value)
-        return block_table is not None
-
-    def evict(self, key: Any) -> bool:
-        """
-        Evict cache for a specific request.
-
-        Args:
-            key: Request ID (str) to evict.
-
-        Returns:
-            True if evicted, False if not found.
-        """
-        if not isinstance(key, str):
-            return False
-
-        if key in self._request_tables:
-            self.release_cache(key)
-            return True
-        return False
-
-    @property
-    def size(self) -> int:
-        """
-        Get the current number of cached entries.
-
-        Returns:
-            Number of active request entries.
-        """
-        return len(self._request_tables)
-
-    @property
-    def max_size(self) -> int:
-        """
-        Get the maximum cache capacity.
-
-        Returns:
-            Maximum number of blocks from the underlying PagedCacheManager.
-        """
-        return self.paged_cache.max_blocks

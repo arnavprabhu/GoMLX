@@ -33,7 +33,75 @@ struct ChatToolCall: Codable, Equatable, Sendable {
     var arguments: String
 }
 
-/// A function the model may call; every argument is a required string.
+/// Arbitrary JSON value for tool parameter schemas and MCP payloads.
+enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let bool = try? container.decode(Bool.self) {
+            self = .bool(bool)
+        } else if let int = try? container.decode(Int.self) {
+            self = .int(int)
+        } else if let double = try? container.decode(Double.self) {
+            self = .double(double)
+        } else if let string = try? container.decode(String.self) {
+            self = .string(string)
+        } else if let array = try? container.decode([JSONValue].self) {
+            self = .array(array)
+        } else if let object = try? container.decode([String: JSONValue].self) {
+            self = .object(object)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported JSON value"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    /// Foundation representation for JSONSerialization (e.g. Realtime `session.update`).
+    var foundationObject: Any {
+        switch self {
+        case .null: NSNull()
+        case .bool(let value): value
+        case .int(let value): value
+        case .double(let value): value
+        case .string(let value): value
+        case .array(let value): value.map(\.foundationObject)
+        case .object(let value): value.mapValues(\.foundationObject)
+        }
+    }
+}
+
+/// A function the model may call, with an arbitrary JSON Schema parameter object.
 struct ChatTool: Equatable, Sendable {
     struct Argument: Equatable, Sendable {
         let name: String
@@ -42,7 +110,34 @@ struct ChatTool: Equatable, Sendable {
 
     let name: String
     let description: String
-    var arguments: [Argument] = []
+    /// JSON Schema object for the function's parameters.
+    var parameters: [String: JSONValue]
+
+    /// Convenience initializer for built-in tools whose arguments are all required strings.
+    init(name: String, description: String, arguments: [Argument] = []) {
+        self.name = name
+        self.description = description
+        let properties: [String: JSONValue] = Dictionary(uniqueKeysWithValues: arguments.map {
+            ($0.name, .object([
+                "type": .string("string"),
+                "description": .string($0.description),
+            ]))
+        })
+        self.parameters = [
+            "type": .string("object"),
+            "properties": .object(properties),
+            "required": .array(arguments.map { .string($0.name) }),
+        ]
+    }
+
+    /// Initializer for tools with an arbitrary JSON Schema parameter object (e.g. MCP tools).
+    init(name: String, description: String, parameters: [String: JSONValue]) {
+        self.name = name
+        self.description = description
+        self.parameters = parameters.isEmpty
+            ? ["type": .string("object"), "properties": .object([:])]
+            : parameters
+    }
 }
 
 /// One streamed piece of a tool call. The first piece of a call carries its
@@ -147,32 +242,22 @@ struct ChatCompletionBody: Encodable {
         let enableThinking: Bool
     }
 
-    /// OpenAI function tool with string arguments.
+    /// OpenAI function tool with an arbitrary JSON Schema parameter object.
     struct Tool: Encodable {
         struct Function: Encodable {
-            struct Parameters: Encodable {
-                struct Property: Encodable {
-                    let type = "string"
-                    let description: String
-                }
-                let type = "object"
-                let properties: [String: Property]
-                let required: [String]
-            }
             let name: String
             let description: String
-            let parameters: Parameters
+            let parameters: [String: JSONValue]
         }
         let type = "function"
         let function: Function
 
         init(_ tool: ChatTool) {
-            let properties = Dictionary(uniqueKeysWithValues: tool.arguments.map {
-                ($0.name, Function.Parameters.Property(description: $0.description))
-            })
-            function = Function(name: tool.name, description: tool.description,
-                                parameters: .init(properties: properties,
-                                                  required: tool.arguments.map(\.name)))
+            function = Function(
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters
+            )
         }
     }
 

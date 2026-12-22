@@ -118,7 +118,9 @@ def _scores(indices):
     return s / s.sum(axis=-1, keepdims=True)
 
 
-@pytest.fixture(params=["native", "fallback"])
+@pytest.fixture(
+    params=[pytest.param("native", marks=pytest.mark.native_kernel), "fallback"]
+)
 def kernels(request, monkeypatch):
     """With the native GLM/DSv4 kernels, or without them as on a CI runner:
     the module then returns sorted routes unsummed and the caller applies the

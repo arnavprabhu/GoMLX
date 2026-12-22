@@ -39,6 +39,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    "mistral_large5",
 }
 
 
@@ -339,6 +340,23 @@ def _extract_multimodal_content_list(content: list) -> list:
                 if url:
                     parts.append({"type": "video_url", "video_url": {"url": url}})
     return parts
+
+
+def _extract_media_parts(content: list) -> list:
+    return [
+        part
+        for part in _extract_multimodal_content_list(content)
+        if part["type"] != "text"
+    ]
+
+
+def _flush_pending_tool_images(
+    messages: list[dict[str, object]],
+    pending_images: list[dict[str, object]],
+) -> None:
+    if pending_images:
+        messages.append({"role": "user", "content": list(pending_images)})
+        pending_images.clear()
 
 
 # Roles eligible for merging when consecutive.
@@ -1137,6 +1155,7 @@ def _extract_message_content(
     consolidate_system_messages: bool = True,
 ) -> list[dict[str, Any]]:
     processed_messages = []
+    tool_media: list[dict[str, object]] = []
     multimodal_types = {"image_url", "video_url", "input_audio"}
 
     for msg in messages:
@@ -1157,6 +1176,9 @@ def _extract_message_content(
             name = getattr(msg, "name", None)
             partial = bool(getattr(msg, "partial", False))
 
+        if preserve_multimodal and role != "tool":
+            _flush_pending_tool_images(processed_messages, tool_media)
+
         content, reasoning_out = _apply_reasoning_reconstruction(
             role, content, reasoning, native_reasoning_content
         )
@@ -1172,11 +1194,12 @@ def _extract_message_content(
 
         if role == "tool":
             tool_call_id = tool_call_id_raw or ""
-            tool_content = (
-                _extract_text_from_content_list(content)
-                if isinstance(content, list)
-                else (content if content else "")
-            )
+            if isinstance(content, list):
+                tool_content = _extract_text_from_content_list(content)
+                if preserve_multimodal:
+                    tool_media += _extract_media_parts(content)
+            else:
+                tool_content = content if content else ""
             if max_tool_result_tokens and tokenizer and tool_content:
                 from .anthropic_utils import truncate_tool_result
 
@@ -1260,6 +1283,8 @@ def _extract_message_content(
         else:
             processed_messages.append({"role": role, "content": str(content), **_extra})
 
+    if preserve_multimodal:
+        _flush_pending_tool_images(processed_messages, tool_media)
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)

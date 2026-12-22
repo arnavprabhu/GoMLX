@@ -246,8 +246,12 @@
                 'bg-700': `color-mix(in srgb, ${hex}, #000 25%)`,
                 'bg-800': `color-mix(in srgb, ${hex}, #000 40%)`,
                 'bg-900': `color-mix(in srgb, ${hex}, #000 50%)`,
-                'fg-400': `color-mix(in srgb, var(--${token}-text), ${hex} 70%)`,
-                'fg-500': `color-mix(in srgb, var(--${token}-text), ${hex} 45%)`,
+                'fg-400': mode === 'light' && token !== 'success'
+                    ? `var(--${token}-text)`
+                    : `color-mix(in srgb, var(--${token}-text), ${hex} 70%)`,
+                'fg-500': mode === 'light'
+                    ? `var(--${token}-text)`
+                    : `color-mix(in srgb, var(--${token}-text), ${hex} 45%)`,
                 'fg-600': `color-mix(in srgb, var(--${token}-text), ${hex} 20%)`,
                 'fg-700': `var(--${token}-text)`,
                 'fg-800': `color-mix(in srgb, var(--${token}-text), ${tint.toward} 18%)`,

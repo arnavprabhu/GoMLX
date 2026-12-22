@@ -172,8 +172,9 @@ final class AskAIConversation {
         )
     }
 
-    /// Restores a previously saved thread into the active conversation.
-    func restore(from thread: AskAIHistoryThread) {
+    /// Restores a previously saved thread whose attachments were hydrated off the main actor.
+    func restore(from hydrated: AskAIHydratedThread) {
+        let thread = hydrated.thread
         cancelStream()
         id = thread.id
         createdAt = thread.createdAt
@@ -182,11 +183,11 @@ final class AskAIConversation {
         promptTemplate = thread.profile.systemPrompt
         lastActivity = thread.updatedAt
         autoCopiedTurnID = nil
-        turns = thread.turns.map { saved in
+        turns = hydrated.turns.map { saved in
             Turn(
                 id: saved.id,
                 question: saved.question,
-                images: saved.images.compactMap { AskAIImage(id: $0.id, jpegData: $0.jpegData) },
+                images: saved.images,
                 files: saved.files,
                 answer: saved.answer,
                 reasoning: saved.reasoning,
@@ -337,8 +338,14 @@ final class AskAIConversation {
                     guard let result = try await self?.streamRound(client.stream(body), turn: turnID,
                                                                    generation: gen),
                           !result.calls.isEmpty, let runner else { break }
-                    guard let messages = await self?.runTools(result.calls, text: result.text,
-                                                              runner: runner, turn: turnID, generation: gen)
+                    guard let messages = await self?.runTools(
+                        result.calls,
+                        text: result.text,
+                        offeredToolNames: Set(tools.map(\.name)),
+                        runner: runner,
+                        turn: turnID,
+                        generation: gen
+                    )
                     else { return }
                     exchanges += messages
                     self?.finishRound(exchanges, turn: turnID, generation: gen)
@@ -398,13 +405,14 @@ final class AskAIConversation {
 
     /// Runs one round of calls and returns the messages that record it, or
     /// nil when the answer was stopped meanwhile.
-    private func runTools(_ calls: [ChatToolCall], text: String, runner: any AskAIToolRunning,
+    private func runTools(_ calls: [ChatToolCall], text: String, offeredToolNames: Set<String>,
+                          runner: any AskAIToolRunning,
                           turn id: UUID, generation gen: Int) async -> [ChatMessage]? {
         var messages = [ChatMessage(role: .assistant, content: text, toolCalls: calls)]
         var images: [AskAIImage] = []
         for call in calls {
             guard gen == generation, let index = turns.firstIndex(where: { $0.id == id }) else { return nil }
-            let slot = AskAITool.activity(for: call).map { activity in
+            let slot = AskAITool.activity(for: call, offeredToolNames: offeredToolNames).map { activity in
                 turns[index].activities.append(activity)
                 return turns[index].activities.count - 1
             }

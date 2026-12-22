@@ -185,7 +185,7 @@ def status_to_anthropic_error_type(status_code: int) -> str:
 def prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
     """Format the actionable human detail for a prefill memory-guard error."""
     if isinstance(exc, PrefillMemoryAbortedError):
-        return f"oMLX memory guard aborted this request mid-prefill: {str(exc)}"
+        return f"oMLX memory guard: {str(exc)}"
     return (
         "oMLX prefill memory guard rejected this prompt: "
         f"{str(exc)} "

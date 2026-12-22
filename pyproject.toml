@@ -238,6 +238,7 @@ web-ui = [
     "jinja2>=3.1.6",
     "uvicorn>=0.23.0",
     "playwright",
+    "axe-playwright-python",
 ]
 
 [project.urls]
