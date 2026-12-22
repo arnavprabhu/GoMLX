@@ -865,7 +865,11 @@
                             {% endmacro %}
                             {% macro hf_browse_table(tab_expr, is_search=false) %}
                             <div{% if is_search %} x-show="hfSearchResults.length > 0" x-cloak{% endif %} class="overflow-x-auto">
-                                <table class="w-full">
+                                {% call ui.data_table(
+                                    caption=t('models.browse.tab.search_results') if is_search else t('models.browse.section_label'),
+                                    caption_expr='' if is_search else "hfRecommendedTab === 'popular' ? window.t('models.browse.tab.popular') : window.t('models.browse.tab.trending')",
+                                    cls='w-full'
+                                ) %}
                                     <thead>
                                         <tr class="border-b border-neutral-200">
                                             {% if not is_search %}{{ ui.sort_th('rank', '#', 'max-md:hidden px-4 py-3 text-left w-12') }}{% endif %}
@@ -873,7 +877,7 @@
                                             {{ ui.sort_th('size', t('models.table.size')) }}
                                             {{ ui.sort_th('downloads', t('models.table.downloads')) }}
                                             {{ ui.sort_th('likes', t('models.table.likes')) }}
-                                            <th class="max-md:hidden px-4 py-3"></th>
+                                            <th scope="col" class="max-md:hidden px-4 py-3"><span class="sr-only">{{ t('models.table.actions') }}</span></th>
                                         </tr>
                                     </thead>
                                     <tbody class="divide-y divide-neutral-100">
@@ -891,7 +895,7 @@
                                                 {% if not is_search %}
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-400 tabular-nums" x-text="model.rank"></td>
                                                 {% endif %}
-                                                <td class="px-4 py-3">
+                                                <th scope="row" class="px-4 py-3 text-left font-normal">
                                                     {% if is_search %}
                                                     <button @click="openModelDetail(model.repo_id)"
                                                             :title="model.repo_id"
@@ -921,7 +925,7 @@
                                                     </div>
                                                     <!-- Mobile: badge + download button on their own row -->
                                                     <div class="md:hidden flex items-center gap-2 mt-2">{{ hf_action_badges() }}</div>
-                                                </td>
+                                                </th>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="{{ 'model.size > 0 ? model.size_formatted : \'-\'' if is_search else 'model.size_formatted' }}"></td>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="formatDownloads(model.downloads)"></td>
                                                 <td class="max-md:hidden px-4 py-3 text-xs text-neutral-500 whitespace-nowrap" x-text="model.likes"></td>
@@ -931,7 +935,7 @@
                                             </tr>
                                         </template>
                                     </tbody>
-                                </table>
+                                {% endcall %}
                             </div>
                             <!-- Pagination -->
                             <template x-if="getTotalPages({{ tab_expr }}) > 1">
@@ -1752,36 +1756,36 @@
                                     <h4 id="oq-about-oqe-heading" class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h4>
                                     <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
                                     {% call ui.scrollable_region(aria_labelledby='oq-about-oqe-heading', cls='mt-3 overflow-x-auto') %}
-                                        <table class="w-full text-xs">
+                                        {% call ui.data_table(caption=t('models.oq.about_oqe_heading'), cls='w-full text-xs') %}
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_path') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_bit_allocation') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_affine') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_best_use') }}</th>
+                                                    <th scope="col" class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_path') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_bit_allocation') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_affine') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_best_use') }}</th>
                                                 </tr>
                                             </thead>
                                             <tbody class="text-neutral-500">
                                                 <tr class="border-b border-neutral-100">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oq') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_oq') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_use') }}</td>
                                                 </tr>
                                                 <tr class="border-b border-neutral-100">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_use') }}</td>
                                                 </tr>
                                                 <tr>
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_sym') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600">{{ t('models.oq.about_table_sym') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_bit') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_affine') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_sym_use') }}</td>
                                                 </tr>
                                             </tbody>
-                                        </table>
+                                        {% endcall %}
                                     {% endcall %}
                                 </div>
 
@@ -1790,26 +1794,26 @@
                                     <p class="mt-2">{{ t('models.oq.about_sym_body') }}</p>
                                     <p class="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{{ t('models.oq.about_sym_hessian_note') }}</p>
                                     {% call ui.scrollable_region(aria_labelledby='oq-about-sym-heading', cls='mt-3 overflow-x-auto') %}
-                                        <table class="w-full text-xs">
+                                        {% call ui.data_table(caption=t('models.oq.about_sym_heading'), cls='w-full text-xs') %}
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_preset') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_bits') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_experts') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_best_use') }}</th>
+                                                    <th scope="col" class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_preset') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_bits') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_experts') }}</th>
+                                                    <th scope="col" class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_sym_table_best_use') }}</th>
                                                 </tr>
                                             </thead>
                                             <tbody class="text-neutral-500">
                                                 {% for preset_key in ['w8s', 'w6s', 'w4s', 'hybrid_w6_w4', 'hybrid_w8_w4', 'moe_w6_w4', 'moe_w8_w4', 'dense_w6s', 'dense_w8s'] %}
                                                 <tr class="{% if not loop.last %}border-b border-neutral-100{% endif %}">
-                                                    <td class="py-2 pr-4 font-medium text-neutral-600 whitespace-nowrap">{{ t('models.oq.about_sym_' + preset_key + '_name') }}</td>
+                                                    <th scope="row" class="py-2 pr-4 text-left font-medium text-neutral-600 whitespace-nowrap">{{ t('models.oq.about_sym_' + preset_key + '_name') }}</th>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_bits') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_experts') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_sym_' + preset_key + '_use') }}</td>
                                                 </tr>
                                                 {% endfor %}
                                             </tbody>
-                                        </table>
+                                        {% endcall %}
                                     {% endcall %}
                                 </div>
 

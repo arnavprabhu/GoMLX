@@ -2782,6 +2782,174 @@ def test_logs_viewer_keyboard_focus_scroll_and_live_announcements(keyboard_page)
     assert last_ann["options"] == "polite"
 
 
+def test_data_table_macro_requires_accessible_name_and_sort_th_emits_scope():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+
+    with pytest.raises(UndefinedError, match="missing_name_on_data_table"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.data_table(cls='w-full') %}<tbody></tbody>{% endcall %}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_name_on_data_table"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.data_table(caption='   ') %}<tbody></tbody>{% endcall %}"
+        ).render()
+
+    sr_caption_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(caption='Metrics', cls='w-full') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert '<table class="w-full">' in sr_caption_html
+    assert '<caption class="sr-only">Metrics</caption>' in sr_caption_html
+
+    visible_caption_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(caption='Metrics', visible_caption=True, caption_cls='text-sm') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert '<caption class="text-sm">Metrics</caption>' in visible_caption_html
+
+    labelledby_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(aria_labelledby='tbl-heading') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert 'aria-labelledby="tbl-heading"' in labelledby_html
+    assert "<caption" not in labelledby_html
+
+    sort_th_html = env.from_string(
+        '{% import "components/ui.html" as ui %}' "{{ ui.sort_th('name', 'Name') }}"
+    ).render()
+    assert '<th scope="col"' in sort_th_html
+
+
+def test_rendered_dashboard_tables_have_names_column_scopes_and_row_headers():
+    from html.parser import HTMLParser
+
+    rendered = _render_template("dashboard.html")
+
+    class _TableParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.ids = set()
+            self.tables = []
+            self._table = None
+            self._section = None
+            self._in_caption = False
+            self._caption_text = []
+            self._caption_attrs = {}
+            self._in_th = False
+            self._th_text = []
+            self._th_attrs = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if "id" in attr_map:
+                self.ids.add(attr_map["id"])
+            if tag == "table":
+                self._table = {
+                    "attrs": attr_map,
+                    "caption": None,
+                    "thead_ths": [],
+                    "tbody_ths": [],
+                }
+                self.tables.append(self._table)
+            elif self._table is not None:
+                if tag in ("thead", "tbody"):
+                    self._section = tag
+                elif tag == "caption":
+                    self._in_caption = True
+                    self._caption_text = []
+                    self._caption_attrs = attr_map
+                elif tag == "th":
+                    self._in_th = True
+                    self._th_text = []
+                    self._th_attrs = attr_map
+
+        def handle_data(self, data):
+            if self._in_caption:
+                self._caption_text.append(data)
+            if self._in_th:
+                self._th_text.append(data)
+
+        def handle_endtag(self, tag):
+            if self._table is None:
+                return
+            if tag == "caption" and self._in_caption:
+                self._table["caption"] = {
+                    "text": "".join(self._caption_text).strip(),
+                    "attrs": self._caption_attrs,
+                }
+                self._in_caption = False
+            elif tag == "th" and self._in_th:
+                entry = {
+                    "text": "".join(self._th_text).strip(),
+                    "attrs": self._th_attrs,
+                }
+                if self._section == "thead":
+                    self._table["thead_ths"].append(entry)
+                elif self._section == "tbody":
+                    self._table["tbody_ths"].append(entry)
+                self._in_th = False
+            elif tag in ("thead", "tbody"):
+                self._section = None
+            elif tag == "table":
+                self._table = None
+
+    parser = _TableParser()
+    parser.feed(rendered)
+
+    assert (
+        len(parser.tables) == 10
+    ), f"Expected 10 rendered dashboard tables, got {len(parser.tables)}"
+
+    for idx, table in enumerate(parser.tables):
+        attrs = table["attrs"]
+        caption = table["caption"]
+        has_caption = caption is not None and bool(
+            caption["text"] or caption["attrs"].get("x-text", "").strip()
+        )
+        has_aria_label = bool(
+            attrs.get("aria-label", "").strip() or attrs.get(":aria-label", "").strip()
+        )
+        labelledby = attrs.get("aria-labelledby", "").strip()
+        has_labelledby = bool(labelledby and labelledby in parser.ids)
+        assert (
+            has_caption or has_aria_label or has_labelledby
+        ), f"Table #{idx} missing accessible name: {table}"
+
+        assert table["thead_ths"], f"Table #{idx} has no <thead> <th> headers"
+        for th in table["thead_ths"]:
+            assert (
+                th["attrs"].get("scope") == "col"
+            ), f"Table #{idx} <thead> <th> missing scope='col': {th}"
+            assert th["text"], f"Table #{idx} <thead> <th> has empty text: {th}"
+
+        assert table["tbody_ths"], f"Table #{idx} has no <th scope='row'> in <tbody>"
+        for th in table["tbody_ths"]:
+            assert (
+                th["attrs"].get("scope") == "row"
+            ), f"Table #{idx} <tbody> <th> missing scope='row': {th}"
+            cls_tokens = th["attrs"].get("class", "").split()
+            assert (
+                "text-left" in cls_tokens
+            ), f"Table #{idx} <th scope='row'> missing text-left class: {th}"
+
+
+def test_data_table_i18n_keys_exist_in_all_12_locales():
+    required = (
+        "models.table.actions",
+        "acc_bench.results.category_breakdown",
+    )
+    locale_files = sorted(I18N.glob("*.json"))
+    assert len(locale_files) == 12
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required:
+            assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
 @pytest.mark.integration
 def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads():
     from playwright.sync_api import expect, sync_playwright
