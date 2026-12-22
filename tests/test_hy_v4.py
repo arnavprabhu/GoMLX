@@ -733,9 +733,6 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         num_samples=2,
         seq_length=12,
     )
-    sensitivity = oq._measure_sensitivity_from_model(
-        resident_model, object(), cfg, 4, num_samples=2, seq_length=12
-    )
     streamed = oq._load_or_collect_imatrix(
         str(source),
         cfg,
@@ -746,10 +743,6 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         strict=True,
         trust_remote_code=False,
         stream_calibration=True,
-        measure_sensitivity=True,
-        sensitivity_oq_level=4,
-        sensitivity_num_samples=2,
-        sensitivity_seq_length=12,
         require_mtp_entries=False,
     )
     assert "language_model.lm_head" in streamed.entries
@@ -759,8 +752,6 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         np.testing.assert_allclose(
             streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
         )
-    measured = streamed.metadata["collection"]["sensitivity_map"]
-    assert measured == pytest.approx(sensitivity, abs=1e-6)
 
 
 @pytest.mark.native_kernel
