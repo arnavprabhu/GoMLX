@@ -175,4 +175,54 @@ final class SystemStatsTests: XCTestCase {
         XCTAssertEqual(memory.usedFraction, 0.4816, accuracy: 0.001)
         XCTAssertEqual(memory.freeBytes, 265_430_000_000)
     }
+
+    func testMakeMemorySnapshotPopulatesBreakdownAndFreeBytes() {
+        let sample = SystemMetricsPoller.MemorySample.fromPages(
+            wired: 1_000,
+            active: 2_000,
+            compressed: 500,
+            pageSize: 16_384
+        )
+        let memory = SystemStatsSampler.makeMemorySnapshot(
+            totalBytes: 100_000_000,
+            sample: sample
+        )
+
+        XCTAssertEqual(memory.totalBytes, 100_000_000)
+        XCTAssertEqual(memory.wiredBytes, 16_384_000)
+        XCTAssertEqual(memory.activeBytes, 32_768_000)
+        XCTAssertEqual(memory.compressedBytes, 8_192_000)
+        XCTAssertEqual(memory.usedBytes, 57_344_000)
+        XCTAssertEqual(memory.freeBytes, 42_656_000)
+    }
+
+    func testMakeMemorySnapshotClampsFreeBytesWhenUsedReachesOrExceedsTotal() {
+        let sample = SystemMetricsPoller.MemorySample(
+            wiredBytes: 20_000,
+            activeBytes: 30_000,
+            compressedBytes: 10_000
+        )
+
+        let exact = SystemStatsSampler.makeMemorySnapshot(totalBytes: 60_000, sample: sample)
+        XCTAssertEqual(exact.usedBytes, 60_000)
+        XCTAssertEqual(exact.freeBytes, 0)
+
+        let overflow = SystemStatsSampler.makeMemorySnapshot(totalBytes: 50_000, sample: sample)
+        XCTAssertEqual(overflow.usedBytes, 60_000)
+        XCTAssertEqual(overflow.freeBytes, 0)
+    }
+
+    func testMakeMemorySnapshotReturnsZeroedBreakdownWhenSampleIsNil() {
+        let memory = SystemStatsSampler.makeMemorySnapshot(
+            totalBytes: 34_359_738_368,
+            sample: nil
+        )
+
+        XCTAssertEqual(memory.totalBytes, 34_359_738_368)
+        XCTAssertEqual(memory.wiredBytes, 0)
+        XCTAssertEqual(memory.activeBytes, 0)
+        XCTAssertEqual(memory.compressedBytes, 0)
+        XCTAssertEqual(memory.usedBytes, 0)
+        XCTAssertEqual(memory.freeBytes, 0)
+    }
 }

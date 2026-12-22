@@ -45,7 +45,6 @@ from omlx.config import parse_size as parse_size
 from omlx.utils.formatting import format_bytes
 
 from ..utils.fatal import fatal_exit
-from .interface import CacheManager
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
@@ -2009,7 +2008,7 @@ _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
 _SSD_DIRECTORIES_LOCK = threading.Lock()
 
 
-class PagedSSDCacheManager(CacheManager):
+class PagedSSDCacheManager:
     """
     Manages SSD storage for KV cache blocks.
 
@@ -2017,9 +2016,6 @@ class PagedSSDCacheManager(CacheManager):
     - Block-level safetensors serialization
     - Hash-based subdirectory structure (single level: /a/, /b/, etc.)
     - LRU-based SSD cache size management
-
-    Implements the CacheManager ABC interface for consistency with other
-    cache implementations in oMLX.
 
     Example:
         >>> manager = PagedSSDCacheManager(
@@ -6052,77 +6048,6 @@ class PagedSSDCacheManager(CacheManager):
             f"{format_bytes(self._max_size)}, "
             f"files={self._tracked_ssd_count()})"
         )
-
-    # =========================================================================
-    # CacheManager ABC Interface Implementation
-    # =========================================================================
-
-    def fetch(self, key: Any) -> tuple[Any | None, bool]:
-        """
-        Fetch a cached block from SSD storage.
-
-        Args:
-            key: Block hash (bytes) to look up.
-
-        Returns:
-            Tuple of (cache_data, True) if found, (None, False) otherwise.
-        """
-        if not isinstance(key, bytes):
-            return None, False
-
-        cache_data = self.load_block(key)
-        if cache_data is not None:
-            return cache_data, True
-        return None, False
-
-    def store(self, key: Any, value: Any) -> bool:
-        """
-        Store a block in SSD cache.
-
-        Args:
-            key: Block hash (bytes).
-            value: Tuple of (cache_data, token_count) or just cache_data.
-
-        Returns:
-            True if stored successfully.
-        """
-        if not isinstance(key, bytes):
-            return False
-
-        if isinstance(value, tuple) and len(value) >= 2:
-            cache_data, token_count = value[0], value[1]
-            model_name = value[2] if len(value) > 2 else ""
-        else:
-            cache_data = value
-            token_count = 0
-            model_name = ""
-
-        return self.save_block(key, cache_data, token_count, model_name)
-
-    def evict(self, key: Any) -> bool:
-        """
-        Evict a specific block from SSD cache.
-
-        Args:
-            key: Block hash (bytes) to evict.
-
-        Returns:
-            True if evicted, False if not found.
-        """
-        if not isinstance(key, bytes):
-            return False
-
-        return self.delete_block(key)
-
-    @property
-    def size(self) -> int:
-        """
-        Get the current number of cached blocks.
-
-        Returns:
-            Number of cached blocks.
-        """
-        return self._index.count
 
     @property
     def max_size(self) -> int:

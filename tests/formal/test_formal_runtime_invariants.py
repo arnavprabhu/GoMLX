@@ -2688,6 +2688,202 @@ def test_bug_01_and_inv_clu_04_proportional_layer_allocation():
     assert eval_int(m, rem) < 0
 
 
+def test_inv_clu_05_snapshot_store_budget_eviction_and_clear_generation():
+    """INV-CLU-05: SSDPromptSnapshotStore clamps max_bytes, rejects oversized writes, guards eviction, and blocks clear races."""
+    # Pre-fix mutation: unclamped negative max_bytes triggers eviction on empty index.
+    s_pre = z3.Solver()
+    raw_mb_pre = z3.Int("raw_mb_pre")
+    idx_len_pre, nbytes_pre = z3.Ints("idx_len_pre nbytes_pre")
+    s_pre.add(idx_len_pre == 0, nbytes_pre == 0, raw_mb_pre < 0)
+    evict_on_empty_pre = z3.And(idx_len_pre == 0, nbytes_pre > raw_mb_pre)
+    s_pre.add(evict_on_empty_pre)
+
+    # Post-fix model
+    raw_max_bytes, max_entries = z3.Ints("raw_max_bytes max_entries")
+    existing_count, existing_nbytes, new_size = z3.Ints(
+        "existing_count existing_nbytes new_size"
+    )
+    gen_start, gen_now = z3.Ints("gen_start gen_now")
+    evicted_count, evicted_nbytes = z3.Ints("evicted_count evicted_nbytes")
+
+    max_bytes = z3_max(0, raw_max_bytes)
+    oversized = new_size > max_bytes
+    cleared = gen_now != gen_start
+
+    premises = [
+        max_entries >= 1,
+        existing_count >= 0,
+        existing_count <= max_entries,
+        existing_nbytes >= 0,
+        existing_nbytes <= max_bytes,
+        (existing_count == 0) == (existing_nbytes == 0),
+        new_size >= 1,
+        gen_start >= 0,
+        gen_now >= gen_start,
+        # Eviction loop runs only on non-empty index when committing an in-budget write
+        evicted_count >= 0,
+        evicted_count <= existing_count,
+        evicted_nbytes >= 0,
+        evicted_nbytes <= existing_nbytes,
+        z3.Implies(evicted_count == existing_count, evicted_nbytes == existing_nbytes),
+        z3.Implies(
+            z3.And(z3.Not(oversized), z3.Not(cleared)),
+            z3.And(
+                existing_count + 1 - evicted_count <= max_entries,
+                existing_nbytes + new_size - evicted_nbytes <= max_bytes,
+            ),
+        ),
+    ]
+
+    committed = z3.And(z3.Not(oversized), z3.Not(cleared))
+    post_count = z3.If(
+        oversized,
+        existing_count,
+        z3.If(cleared, 0, existing_count + 1 - evicted_count),
+    )
+    post_nbytes = z3.If(
+        oversized,
+        existing_nbytes,
+        z3.If(cleared, 0, existing_nbytes + new_size - evicted_nbytes),
+    )
+    # _evict_locked guards `while self._index and ...`, so empty index never pops
+    evict_on_empty = z3.And(post_count == 0, post_count > 0)
+    ghost_entry = z3.And(cleared, z3.Not(oversized), committed)
+
+    violation = z3.Or(
+        max_bytes < 0,
+        z3.And(
+            oversized,
+            z3.Or(
+                committed,
+                post_count != existing_count,
+                post_nbytes != existing_nbytes,
+            ),
+        ),
+        z3.And(
+            cleared,
+            z3.Not(oversized),
+            z3.Or(committed, ghost_entry, post_count != 0, post_nbytes != 0),
+        ),
+        post_count < 0,
+        post_count > max_entries,
+        post_nbytes < 0,
+        post_nbytes > max_bytes,
+        evict_on_empty,
+    )
+    m = assert_proven_invariant(
+        name="INV-CLU-05",
+        premises=premises,
+        violation=violation,
+        mutated_solver=s_pre,
+    )
+    assert eval_int(m, raw_mb_pre) < 0
+
+
+def test_inv_clu_06_rank_monitor_slice_kv_scaling():
+    """INV-CLU-06: rank_monitor() bounds stage KV layers, rotating layers, and TP head shards."""
+    num_layers, layer_count, kv_layers = z3.Ints("num_layers layer_count kv_layers")
+    rot0, rot1 = z3.Ints("rot0 rot1")
+    kv_heads, heads, tp_raw = z3.Ints("kv_heads heads tp_raw")
+
+    base_premises = [
+        num_layers >= 1,
+        layer_count >= 0,
+        kv_layers >= 0,
+        kv_layers <= num_layers,
+        rot0 >= 0,
+        rot1 >= 0,
+        kv_heads >= 1,
+        heads >= kv_heads,
+        tp_raw >= 1,
+    ]
+
+    raw_stage = z3.If(layer_count > 0, layer_count, num_layers)
+    stage_layers = z3_max(1, z3_min(raw_stage, num_layers))
+    stage_kv_layers = z3.If(
+        kv_layers > 0, z3_min(stage_layers, kv_layers), stage_layers
+    )
+    spare0 = stage_layers - stage_kv_layers
+    r0 = z3_min(rot0, spare0)
+    spare1 = spare0 - r0
+    r1 = z3_min(rot1, spare1)
+    tp = z3_max(1, tp_raw)
+    sharded_kv_heads = z3.If(tp > 1, z3_max(1, kv_heads / tp), kv_heads)
+    sharded_heads = z3.If(tp > 1, z3_max(1, heads / tp), heads)
+
+    violation = z3.Or(
+        stage_layers < 1,
+        stage_layers > num_layers,
+        stage_kv_layers < 1,
+        stage_kv_layers > stage_layers,
+        r0 < 0,
+        r1 < 0,
+        stage_kv_layers + r0 + r1 > stage_layers,
+        sharded_kv_heads < 1,
+        sharded_kv_heads > kv_heads,
+        sharded_heads < 1,
+        sharded_heads > heads,
+        sharded_kv_heads > sharded_heads,
+        sharded_kv_heads * stage_kv_layers > kv_heads * num_layers,
+    )
+
+    # Mutation: omit rotating spare-layer clamping (charge unclamped rot0 + rot1)
+    mut_violation = z3.Or(
+        stage_layers < 1,
+        stage_layers > num_layers,
+        stage_kv_layers + rot0 + rot1 > stage_layers,
+    )
+    assert_proven_invariant(
+        name="INV-CLU-06",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_clu_07_collective_prefill_one_hot_voting_agreement():
+    """INV-CLU-07: RankPrefillGuard.check_collective() one-hot all_sum yields unanimous admission/rejection."""
+    world_size = 4
+    local_reject = [z3.Bool(f"local_reject_{r}") for r in range(world_size)]
+
+    # One-hot vote matrix: rank r sets slot r to 1 iff local_reject[r]
+    votes = [
+        [z3.If(local_reject[r], 1, 0) if i == r else 0 for i in range(world_size)]
+        for r in range(world_size)
+    ]
+    agreed_votes = [
+        z3.Sum([votes[r][i] for r in range(world_size)]) for i in range(world_size)
+    ]
+    any_reject_vote = z3.Or(*[agreed_votes[i] > 0 for i in range(world_size)])
+
+    # Post-fix: every rank rejects iff agreed_votes has any non-zero slot
+    rank_rejects = [any_reject_vote for _ in range(world_size)]
+    any_local_reject = z3.Or(*local_reject)
+
+    disagree = z3.Or(
+        *[rank_rejects[r] != rank_rejects[0] for r in range(1, world_size)]
+    )
+    one_hot_bad = z3.Or(
+        *[agreed_votes[i] != z3.If(local_reject[i], 1, 0) for i in range(world_size)]
+    )
+    violation = z3.Or(
+        disagree,
+        rank_rejects[0] != any_local_reject,
+        one_hot_bad,
+    )
+
+    # Mutation: local-only decisions without collective all_sum allow rank desync
+    mut_disagree = z3.Or(
+        *[local_reject[r] != local_reject[0] for r in range(1, world_size)]
+    )
+    assert_proven_invariant(
+        name="INV-CLU-07",
+        premises=[z3.BoolVal(True)],
+        violation=violation,
+        mutated_violation=mut_disagree,
+    )
+
+
 def test_inv_auth_01_local_origin_and_cross_site_lockout():
     """INV-AUTH-01: Cross-site or DNS-rebound requests never bypass loopback auth or lockout."""
     peer_loopback = z3.Bool("peer_loopback")

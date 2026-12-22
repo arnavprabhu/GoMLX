@@ -50,17 +50,6 @@ class CacheType(Enum):
 
 
 @dataclass
-class CacheStateInfo:
-    """Information about a cache state for serialization."""
-
-    cache_type: str
-    state_keys: tuple[str, ...]
-    meta_state_keys: tuple[str, ...]
-    supports_block_slicing: bool
-    is_full_state: bool = False
-
-
-@dataclass
 class CacheStateAxisInfo:
     """Per-element metadata of a cache's ``state`` tuple.
 
@@ -112,18 +101,6 @@ class CacheTypeHandler(ABC):
         pass
 
     @abstractmethod
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        """Get sequence length from state.
-
-        Args:
-            state: State dictionary from extract_state()
-
-        Returns:
-            Sequence length (number of tokens)
-        """
-        pass
-
-    @abstractmethod
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -154,23 +131,6 @@ class CacheTypeHandler(ABC):
             Reconstructed mlx-lm cache object
         """
         pass
-
-    def get_state_info(self) -> CacheStateInfo:
-        """Get information about this cache type's state structure."""
-        return CacheStateInfo(
-            cache_type=self.cache_type.value,
-            state_keys=self._get_state_keys(),
-            meta_state_keys=self._get_meta_state_keys(),
-            supports_block_slicing=self.supports_block_slicing,
-        )
-
-    def _get_state_keys(self) -> tuple[str, ...]:
-        """Return keys used in state dictionary."""
-        return ("keys", "values")
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        """Return keys used in meta_state."""
-        return ("offset",)
 
     # ------------------------------------------------------------------
     # N-tuple state interface
@@ -354,14 +314,6 @@ class CacheTypeHandler(ABC):
     ) -> dict[str, Any]:
         return states[-1] if states else {}
 
-    def is_composite_cache(self) -> bool:
-        """Whether this is a composite cache wrapping sub-caches.
-
-        Composite caches (CacheList) need recursive sub-handler dispatch
-        rather than direct state element serialization. Default False.
-        """
-        return False
-
 
 class KVCacheHandler(CacheTypeHandler):
     """Handler for standard KVCache (4D tensors).
@@ -391,13 +343,6 @@ class KVCacheHandler(CacheTypeHandler):
             ),
             "cache_type": self.cache_type.value,
         }
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        """Get sequence length from keys tensor."""
-        keys = state.get("keys")
-        if keys is not None and hasattr(keys, "shape") and len(keys.shape) >= 3:
-            return keys.shape[2]
-        return state.get("offset", 0)
 
     def concatenate_states(
         self,
@@ -559,10 +504,6 @@ class RotatingKVCacheHandler(CacheTypeHandler):
             "cache_type": self.cache_type.value,
         }
 
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        """Get effective sequence length (offset, not buffer size)."""
-        return state.get("offset", 0)
-
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -684,9 +625,6 @@ class RotatingKVCacheHandler(CacheTypeHandler):
         cache._idx = _idx
 
         return cache
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        return ("keep", "max_size", "offset", "_idx")
 
 
 class SizedArraysCache:
@@ -846,9 +784,6 @@ class ArraysCacheHandler(CacheTypeHandler):
             "cache_type": self.cache_type.value,
         }
 
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        return state.get("token_count", 0)
-
     def concatenate_states(
         self,
         states: list[dict[str, Any]],
@@ -901,12 +836,6 @@ class ArraysCacheHandler(CacheTypeHandler):
         # Wrap with SizedArraysCache to provide correct size()
         return SizedArraysCache(cache, token_count)
 
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return ("states",)
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        return ()
-
 
 class CacheListHandler(CacheTypeHandler):
     """Handler for CacheList (composite cache with multiple sub-caches).
@@ -927,9 +856,6 @@ class CacheListHandler(CacheTypeHandler):
     @property
     def cache_type(self) -> CacheType:
         return CacheType.CACHE_LIST
-
-    def is_composite_cache(self) -> bool:
-        return True  # delegate to sub-handlers per sub-cache
 
     def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
         # CacheList wraps sub-caches; per-element axis info is not
@@ -1000,21 +926,6 @@ class CacheListHandler(CacheTypeHandler):
             "cache_type": self.cache_type.value,
             "is_full_state": True,
         }
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        """Get sequence length from sub-caches.
-
-        Returns the maximum seq_len found among sub-caches that have
-        4D tensors (batch, n_kv_heads, seq_len, head_dim).
-        """
-        max_seq_len = 0
-        sub_states = state.get("sub_states", [])
-        for sub_state in sub_states:
-            if isinstance(sub_state, (list, tuple)) and len(sub_state) >= 2:
-                sub_keys = sub_state[0]
-                if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
-                    max_seq_len = max(max_seq_len, sub_keys.shape[2])
-        return max_seq_len
 
     def concatenate_states(
         self,
@@ -1137,12 +1048,6 @@ class CacheListHandler(CacheTypeHandler):
         logger.error("CacheList reconstruction failed for a nested cache")
         return None
 
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return ("sub_states", "sub_class_names", "sub_meta_states")
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        return ("class_names", "sub_meta_states")
-
 
 def _minimax_index_offset(index_keys: Any, meta_state: Any | None = None) -> int:
     if (
@@ -1181,19 +1086,6 @@ class _MiniMaxM3CacheHandlerBase(CacheTypeHandler):
     def serialize_meta_state(self, cache_obj: Any) -> tuple[Any, ...]:
         return (int(getattr(cache_obj, "index_offset", 0) or 0),)
 
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        keys = state.get("keys")
-        if keys is not None and hasattr(keys, "shape") and len(keys.shape) >= 3:
-            return int(keys.shape[2])
-        index_keys = state.get("index_keys")
-        if (
-            index_keys is not None
-            and hasattr(index_keys, "shape")
-            and len(index_keys.shape) >= 3
-        ):
-            return int(index_keys.shape[2])
-        return 0
-
     def extract_state(self, cache_obj: Any) -> dict[str, Any]:
         return self._pack_axis_state(
             self.serialize_state(cache_obj),
@@ -1209,12 +1101,6 @@ class _MiniMaxM3CacheHandlerBase(CacheTypeHandler):
         meta_state: tuple | None = None,
     ) -> Any:
         return self._reconstruct_from_axis_state(state, meta_state)
-
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return tuple(info.name for info in self.get_state_axis_info())
-
-    def _get_meta_state_keys(self) -> tuple[str, ...]:
-        return ("index_offset",)
 
     @staticmethod
     def _load_minimax_cache_class(class_name: str) -> Any:
@@ -1437,18 +1323,11 @@ class _Qwen4QSACacheHandlerBase(CacheTypeHandler):
     def supports_block_slicing(self) -> bool:
         return False
 
-    def _get_state_keys(self) -> tuple[str, ...]:
-        return tuple(info.name for info in self.get_state_axis_info())
-
     def extract_state(self, cache_obj: Any) -> dict[str, Any]:
         return self._pack_axis_state(
             self.serialize_state(cache_obj),
             is_full_state=not self.supports_block_slicing,
         )
-
-    def get_seq_len(self, state: dict[str, Any]) -> int:
-        keys = state.get("keys")
-        return int(keys.shape[2]) if keys is not None else 0
 
     def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         return self._concatenate_last_state(states)

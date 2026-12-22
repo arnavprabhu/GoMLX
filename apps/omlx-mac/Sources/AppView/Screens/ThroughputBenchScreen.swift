@@ -795,8 +795,7 @@ private struct TextExportSection: View {
     }
 
     private func copyToPasteboard() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        Clipboard.copy(text)
     }
 
     /// The tab-separated text with each table padded into columns for display;
@@ -1009,8 +1008,7 @@ private struct OwnerHashRow: View {
             Button(String(localized: "common.copy",
                           defaultValue: "Copy",
                           comment: "Generic Copy button label")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(ownerHash, forType: .string)
+                Clipboard.copy(ownerHash)
             }
             .buttonStyle(.omlx(.plain, size: .small))
         }

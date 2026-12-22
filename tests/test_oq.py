@@ -3311,6 +3311,42 @@ class TestQuantizeChunked:
         assert mx.mean(same.astype(mx.float32)).item() > 0.98
         assert abs(mx.sum(out_err).item() / mx.sum(ref_err).item() - 1) < 1e-4
 
+    def test_lsq_refit_guards_float16_scale_underflow(self):
+        gs = 32
+        w_vals = [-(2.0**-24)] * (gs // 2) + [-8.0 * (2.0**-24)] * (gs // 2)
+        grouped = mx.array([[w_vals]], dtype=mx.float16).astype(mx.float32)
+        imp = mx.array([[[0.1 + 0.3 * i for i in range(gs)]]], dtype=mx.float32)
+        scales = mx.full((1, 1, 1), -(2.0**-25), dtype=mx.float32)
+        biases = mx.full((1, 1, 1), -(2.0**-24), dtype=mx.float32)
+
+        ref_s, ref_b = _weighted_lsq_refit(grouped, imp, scales, biases, 4, mx.float16)
+        mx.eval(ref_s, ref_b)
+        assert bool(mx.all(mx.isfinite(ref_s)).item())
+        assert bool(mx.all(mx.isfinite(ref_b)).item())
+        assert float(mx.min(mx.abs(ref_s)).item()) >= 2.0**-24
+        assert float(ref_s.item()) < 0.0
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_metal_lsq_refit_subnormal_fp16_matches_reference(self):
+        gs = 32
+        w_vals = [-(2.0**-24)] * (gs // 2) + [-8.0 * (2.0**-24)] * (gs // 2)
+        grouped = mx.array([[w_vals]], dtype=mx.float16).astype(mx.float32)
+        imp = mx.array([[[0.1 + 0.3 * i for i in range(gs)]]], dtype=mx.float32)
+        scales = mx.full((1, 1, 1), -(2.0**-25), dtype=mx.float32)
+        biases = mx.full((1, 1, 1), -(2.0**-24), dtype=mx.float32)
+
+        ref = _weighted_lsq_refit(grouped, imp, scales, biases, 4, mx.float16)
+        out = _weighted_lsq_refit_metal(grouped, imp, scales, biases, 4, mx.float16)
+        mx.eval(*ref, *out)
+        for value in out:
+            assert bool(mx.all(mx.isfinite(value)).item())
+            assert mx.array_equal(value.astype(mx.float16).astype(mx.float32), value)
+        assert float(mx.min(mx.abs(out[0])).item()) >= 2.0**-24
+        assert mx.array_equal(out[0], ref[0])
+        assert mx.array_equal(out[1], ref[1])
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
