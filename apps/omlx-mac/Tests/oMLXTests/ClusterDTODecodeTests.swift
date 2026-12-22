@@ -261,3 +261,383 @@ final class ClusterDTODecodeTests: XCTestCase {
         XCTAssertEqual(budgets.nodes.first?.usableBytes, 60129542144)
     }
 }
+
+// MARK: - ClusterScreenVM Tests
+
+@MainActor
+final class ClusterScreenVMTests: XCTestCase {
+    nonisolated override func tearDown() {
+        ClusterStubURLProtocol.reset()
+        super.tearDown()
+    }
+
+    private func makeClient() -> OMLXClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ClusterStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        return OMLXClient(host: "127.0.0.1", port: 8000, apiKey: nil, session: session)
+    }
+
+    private func decodeAutoconfigure(
+        readyToActivate: Bool,
+        stagingReady: Bool = true,
+        includeActivation: Bool = true,
+        preflightIssueMessage: String? = nil
+    ) throws -> ClusterAutoconfigureResponse {
+        let issuesJSON: String
+        if let message = preflightIssueMessage {
+            issuesJSON = #"[{"node_id":"mac-studio","code":"missing_weights","message":"\#(message)"}]"#
+        } else {
+            issuesJSON = "[]"
+        }
+        let activationJSON: String
+        if includeActivation {
+            activationJSON = #"""
+            {
+                "deployment_id": "dep-1",
+                "model_path": "/models/Qwen3-32B",
+                "backend": "mlx-jaccl",
+                "nodes": [
+                    {
+                        "node_id": "local",
+                        "capacity_bytes": 68719476736,
+                        "reserve_bytes": 8589934592,
+                        "role": "headless"
+                    }
+                ],
+                "hosts": [
+                    {
+                        "node_id": "local",
+                        "ssh": "127.0.0.1",
+                        "ips": ["127.0.0.1"]
+                    }
+                ],
+                "approved_placement": "v1:sig"
+            }
+            """#
+        } else {
+            activationJSON = "null"
+        }
+
+        let json = """
+        {
+            "backend": "mlx-jaccl",
+            "fabric_ready": true,
+            "ready_to_activate": \(readyToActivate ? "true" : "false"),
+            "ready_to_stage": true,
+            "staging": {
+                "ready": \(stagingReady ? "true" : "false"),
+                "summary": "Weights missing on peer"
+            },
+            "preflight_issues": \(issuesJSON),
+            "activation": \(activationJSON)
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ClusterAutoconfigureResponse.self, from: Data(json.utf8))
+    }
+
+    func testAppServicesOwnsLongLivedClusterVMAndRetainsProbedPeersAcrossLoad() async {
+        let services = AppServices()
+        let vm = services.cluster
+        let client = makeClient()
+
+        ClusterStubURLProtocol.setGlobalSettingsResponses([(200, ClusterStubURLProtocol.activeSettingsJSON)])
+        ClusterStubURLProtocol.setPeerProbeJSON(#"""
+        {
+            "node": {
+                "hostname": "Mac Studio",
+                "chip_name": "Apple M3 Ultra",
+                "admission_ceiling_bytes": 103079215104
+            },
+            "transport": {
+                "rdma": {
+                    "enabled": true,
+                    "addresses": {"en2": "169.254.1.2"}
+                }
+            }
+        }
+        """#)
+
+        await vm.load(client: client)
+        vm.probeHostText = "user@mac-studio.local"
+        await vm.probePeer(client: client)
+
+        XCTAssertEqual(vm.statusNotice, "Connected to Mac Studio.")
+        XCTAssertTrue(vm.members.contains(where: { $0.nodeId == "Mac Studio" }))
+
+        // Simulate returning to Cluster tab where `.task` re-runs `load(client:)`.
+        await services.cluster.load(client: client)
+        XCTAssertTrue(services.cluster.members.contains(where: { $0.nodeId == "Mac Studio" }))
+    }
+
+    func testCanActivatePreviewEnforcesReadinessPreflightAndStagingGuards() throws {
+        let vm = ClusterScreenVM()
+
+        let ready = try decodeAutoconfigure(readyToActivate: true, stagingReady: true, includeActivation: true)
+        XCTAssertTrue(vm.canActivatePreview(ready))
+        XCTAssertNil(vm.activationBlockerNote(for: ready))
+
+        let needsStaging = try decodeAutoconfigure(readyToActivate: false, stagingReady: false, includeActivation: true)
+        XCTAssertFalse(vm.canActivatePreview(needsStaging))
+        XCTAssertEqual(vm.activationBlockerNote(for: needsStaging), "Complete weight staging to activate")
+
+        let preflightBlocked = try decodeAutoconfigure(
+            readyToActivate: true,
+            stagingReady: true,
+            includeActivation: true,
+            preflightIssueMessage: "RDMA link down"
+        )
+        XCTAssertFalse(vm.canActivatePreview(preflightBlocked))
+        XCTAssertEqual(vm.activationBlockerNote(for: preflightBlocked), "Resolve preflight issues to activate")
+
+        let missingActivation = try decodeAutoconfigure(readyToActivate: true, stagingReady: true, includeActivation: false)
+        XCTAssertFalse(vm.canActivatePreview(missingActivation))
+        XCTAssertNotNil(vm.activationBlockerNote(for: missingActivation))
+    }
+
+    func testReloadAfterRestartRetriesUntilHealthyAndPreservesFinalFailure() async {
+        let client = makeClient()
+        let vm = ClusterScreenVM()
+
+        // Transient 503 followed by 200 clears lastError on recovery.
+        ClusterStubURLProtocol.setGlobalSettingsResponses([
+            (503, #"{"detail":"Starting"}"#),
+            (200, ClusterStubURLProtocol.activeSettingsJSON),
+        ])
+        await vm.reloadAfterRestart(client: client, maxAttempts: 3, retryDelay: .milliseconds(1))
+        XCTAssertNil(vm.lastError)
+        XCTAssertTrue(vm.distributedInferenceActive)
+
+        // Persistent 503 leaves lastError populated after bounded retries exhaust.
+        ClusterStubURLProtocol.setGlobalSettingsResponses([
+            (503, #"{"detail":"Server crashed"}"#),
+            (503, #"{"detail":"Server crashed"}"#),
+        ])
+        await vm.reloadAfterRestart(client: client, maxAttempts: 2, retryDelay: .milliseconds(1))
+        XCTAssertNotNil(vm.lastError)
+        XCTAssertTrue(vm.lastError?.contains("Server crashed") == true)
+    }
+
+    func testStageCompletionAutomaticallyRerunsAutoconfigure() async throws {
+        let client = makeClient()
+        let vm = ClusterScreenVM()
+
+        ClusterStubURLProtocol.setGlobalSettingsResponses([(200, ClusterStubURLProtocol.activeSettingsJSON)])
+        ClusterStubURLProtocol.setAutoconfigureResponses([
+            (200, ClusterStubURLProtocol.autoconfigureJSON(readyToActivate: false, stagingReady: false)),
+            (200, ClusterStubURLProtocol.autoconfigureJSON(readyToActivate: true, stagingReady: true)),
+        ])
+        ClusterStubURLProtocol.setStageStartJSON(#"""
+        {"job_id":"stage-1","status":"running","ready":false,"nodes":{}}
+        """#)
+        ClusterStubURLProtocol.setStageStatusResponses([
+            (200, #"{"job_id":"stage-1","status":"completed","ready":true,"nodes":{}}"#),
+        ])
+
+        await vm.load(client: client)
+        vm.selectedModelPath = "/models/Qwen3-32B"
+        await vm.runAutoconfigure(client: client)
+        XCTAssertEqual(vm.autoconfigureResult?.readyToActivate, false)
+
+        await vm.startStaging(client: client, pollInterval: .milliseconds(5))
+        // Wait briefly for background pollStageLoop to observe "completed" and re-run autoconfigure.
+        for _ in 0..<50 {
+            if !vm.isStaging && vm.autoconfigureResult?.readyToActivate == true {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertFalse(vm.isStaging)
+        XCTAssertEqual(vm.autoconfigureResult?.readyToActivate, true)
+        XCTAssertEqual(ClusterStubURLProtocol.autoconfigureCallCount(), 2)
+    }
+}
+
+private final class ClusterStubState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var globalSettingsResponses: [(Int, String)] = []
+    private var autoconfigureResponses: [(Int, String)] = []
+    private var stageStatusResponses: [(Int, String)] = []
+    private var peerProbeJSON = #"{"node":{"hostname":"Mac Studio"}}"#
+    private var stageStartJSON = #"{"job_id":"stage-1","status":"completed","ready":true,"nodes":{}}"#
+    private var autoconfigureCalls = 0
+
+    func reset() {
+        lock.withLock {
+            globalSettingsResponses = []
+            autoconfigureResponses = []
+            stageStatusResponses = []
+            peerProbeJSON = #"{"node":{"hostname":"Mac Studio"}}"#
+            stageStartJSON = #"{"job_id":"stage-1","status":"completed","ready":true,"nodes":{}}"#
+            autoconfigureCalls = 0
+        }
+    }
+
+    func setGlobalSettingsResponses(_ responses: [(Int, String)]) {
+        lock.withLock { globalSettingsResponses = responses }
+    }
+
+    func setAutoconfigureResponses(_ responses: [(Int, String)]) {
+        lock.withLock { autoconfigureResponses = responses }
+    }
+
+    func setStageStatusResponses(_ responses: [(Int, String)]) {
+        lock.withLock { stageStatusResponses = responses }
+    }
+
+    func setPeerProbeJSON(_ json: String) {
+        lock.withLock { peerProbeJSON = json }
+    }
+
+    func setStageStartJSON(_ json: String) {
+        lock.withLock { stageStartJSON = json }
+    }
+
+    func autoconfigureCallCount() -> Int {
+        lock.withLock { autoconfigureCalls }
+    }
+
+    func response(for path: String) -> (Int, Data) {
+        lock.withLock {
+            if path == "/admin/api/global-settings" {
+                if !globalSettingsResponses.isEmpty {
+                    let next = globalSettingsResponses.count > 1
+                        ? globalSettingsResponses.removeFirst()
+                        : globalSettingsResponses[0]
+                    return (next.0, Data(next.1.utf8))
+                }
+                return (200, Data(ClusterStubURLProtocol.activeSettingsJSON.utf8))
+            }
+            if path == AdminAPI.clusterNodeRoles {
+                return (200, Data(#"{"default":"headless","roles":[{"key":"headless","label":"Headless","summary":"Dedicated"}]}"#.utf8))
+            }
+            if path == AdminAPI.clusterDeployments {
+                return (200, Data(#"{"schema_version":2,"deployments":[]}"#.utf8))
+            }
+            if path == AdminAPI.clusterRuntime {
+                return (200, Data(#"{"jobs":[],"warnings":[],"launchers":[]}"#.utf8))
+            }
+            if path == AdminAPI.clusterNodeBudgets {
+                return (200, Data(#"{"nodes":[]}"#.utf8))
+            }
+            if path == AdminAPI.clusterModels {
+                return (200, Data(#"{"models":[{"id":"qwen","display_name":"Qwen3-32B","model_path":"/models/Qwen3-32B"}]}"#.utf8))
+            }
+            if path == AdminAPI.clusterCatalogue {
+                return (200, Data(#"{"models":[]}"#.utf8))
+            }
+            if path == AdminAPI.clusterPeerProbe {
+                return (200, Data(peerProbeJSON.utf8))
+            }
+            if path == AdminAPI.clusterAutoconfigure {
+                autoconfigureCalls += 1
+                if !autoconfigureResponses.isEmpty {
+                    let next = autoconfigureResponses.count > 1
+                        ? autoconfigureResponses.removeFirst()
+                        : autoconfigureResponses[0]
+                    return (next.0, Data(next.1.utf8))
+                }
+                return (200, Data(ClusterStubURLProtocol.autoconfigureJSON(readyToActivate: true, stagingReady: true).utf8))
+            }
+            if path == AdminAPI.clusterStage {
+                return (200, Data(stageStartJSON.utf8))
+            }
+            if path.hasPrefix("\(AdminAPI.clusterStage)/") {
+                if !stageStatusResponses.isEmpty {
+                    let next = stageStatusResponses.count > 1
+                        ? stageStatusResponses.removeFirst()
+                        : stageStatusResponses[0]
+                    return (next.0, Data(next.1.utf8))
+                }
+                return (200, Data(#"{"job_id":"stage-1","status":"completed","ready":true,"nodes":{}}"#.utf8))
+            }
+            return (404, Data())
+        }
+    }
+}
+
+private final class ClusterStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = ClusterStubState()
+
+    static let activeSettingsJSON = #"""
+    {
+        "server": {
+            "host": "127.0.0.1",
+            "port": 8000,
+            "log_level": "info",
+            "server_aliases": [],
+            "distributed_inference_enabled": true,
+            "distributed_inference_active": true
+        },
+        "system": {
+            "total_memory_bytes": 68719476736
+        }
+    }
+    """#
+
+    static func autoconfigureJSON(readyToActivate: Bool, stagingReady: Bool) -> String {
+        """
+        {
+            "backend": "mlx-jaccl",
+            "fabric_ready": true,
+            "ready_to_activate": \(readyToActivate ? "true" : "false"),
+            "ready_to_stage": true,
+            "staging": {
+                "ready": \(stagingReady ? "true" : "false")
+            },
+            "preflight_issues": [],
+            "activation": {
+                "deployment_id": "dep-1",
+                "model_path": "/models/Qwen3-32B",
+                "backend": "mlx-jaccl",
+                "nodes": [
+                    {
+                        "node_id": "local",
+                        "capacity_bytes": 68719476736,
+                        "reserve_bytes": 8589934592,
+                        "role": "headless"
+                    }
+                ],
+                "hosts": [
+                    {
+                        "node_id": "local",
+                        "ssh": "127.0.0.1",
+                        "ips": ["127.0.0.1"]
+                    }
+                ],
+                "approved_placement": "v1:sig"
+            }
+        }
+        """
+    }
+
+    static func reset() { state.reset() }
+    static func setGlobalSettingsResponses(_ responses: [(Int, String)]) { state.setGlobalSettingsResponses(responses) }
+    static func setAutoconfigureResponses(_ responses: [(Int, String)]) { state.setAutoconfigureResponses(responses) }
+    static func setStageStatusResponses(_ responses: [(Int, String)]) { state.setStageStatusResponses(responses) }
+    static func setPeerProbeJSON(_ json: String) { state.setPeerProbeJSON(json) }
+    static func setStageStartJSON(_ json: String) { state.setStageStartJSON(json) }
+    static func autoconfigureCallCount() -> Int { state.autoconfigureCallCount() }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let (status, body) = Self.state.response(for: path)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

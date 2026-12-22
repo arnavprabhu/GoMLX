@@ -1997,7 +1997,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         self._prefill_helper: PrefillHelperManager | None = None
         self._native_video = False
         self._adapter = None
-        self._vision_cache = None
+        self._vision_cache: VisionFeatureSSDCache | None = None
         self._vision_cache_enabled = True
         self._vlm_mtp_drafter: Any | None = None
         self._diffusion_family: str | None = None
@@ -2431,12 +2431,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 vision_ssd_dir = (
                     Path(self._scheduler_config.paged_ssd_cache_dir) / "vision_features"
                 )
-            self._vision_cache = VisionFeatureSSDCache(
+            numerics = numerics_revision_for_model(self._vlm_model)
+            self._vision_cache = await asyncio.to_thread(
+                VisionFeatureSSDCache,
                 cache_dir=vision_ssd_dir,
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
-                numerics=numerics_revision_for_model(self._vlm_model),
+                numerics=numerics,
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
@@ -5243,6 +5245,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         self,
         prompt: str,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls (VLM)."""
@@ -5254,7 +5257,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 kwargs=kwargs,
             )
             return
-        await super().preflight_completion(prompt, request_id=request_id, **kwargs)
+        await super().preflight_completion(
+            prompt,
+            request_id=request_id,
+            prompt_token_ids=prompt_token_ids,
+            **kwargs,
+        )
 
     async def stream_chat(
         self,

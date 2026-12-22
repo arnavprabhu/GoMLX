@@ -34,7 +34,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NewType, Optional, Tuple
 
-from .interface import CacheManager
 from .stats import PagedCacheStats
 
 logger = logging.getLogger(__name__)
@@ -440,7 +439,8 @@ class BlockTable:
 # PagedCacheManager - Main manager (vLLM BlockPool style)
 # =============================================================================
 
-class PagedCacheManager(CacheManager):
+
+class PagedCacheManager:
     """
     Paged KV cache manager following vLLM's BlockPool architecture.
 
@@ -449,9 +449,6 @@ class PagedCacheManager(CacheManager):
     - Prefix sharing via chain-based hash deduplication
     - Copy-on-Write for efficient forking
     - O(1) LRU eviction using doubly linked list
-
-    Implements the CacheManager ABC interface for consistency with other
-    cache implementations in oMLX.
 
     Args:
         block_size: Number of tokens per block (default: 64)
@@ -819,27 +816,6 @@ class PagedCacheManager(CacheManager):
     # =========================================================================
     # Prefix Caching (vLLM chain-hash style)
     # =========================================================================
-
-    def get_cached_block(self, block_hash: BlockHash) -> Optional[CacheBlock]:
-        """
-        Get a cached block by its hash (vLLM style).
-
-        Args:
-            block_hash: Content hash of the block
-
-        Returns:
-            Cached block if found, None otherwise
-        """
-        if not self.enable_caching:
-            return None
-
-        with self._lock:
-            block = self.cached_block_hash_to_block.get_block(block_hash)
-            if block:
-                self.stats.hits += 1
-            else:
-                self.stats.misses += 1
-            return block
 
     def record_lookup_stats(self, hits: int, misses: int) -> None:
         """Apply deferred lookup hit and miss counts under the cache lock."""
@@ -1368,89 +1344,3 @@ class PagedCacheManager(CacheManager):
         """Number of blocks with data on paged SSD."""
         with self._lock:
             return sum(1 for b in self.blocks if b.block_hash is not None and not b.is_null)
-
-    # =========================================================================
-    # CacheManager ABC Interface Implementation
-    # =========================================================================
-
-    def fetch(self, key: Any) -> Tuple[Optional[Any], bool]:
-        """
-        Fetch a cached block by its hash.
-
-        Args:
-            key: BlockHash (bytes) to look up.
-
-        Returns:
-            Tuple of (CacheBlock, True) if found, (None, False) otherwise.
-        """
-        if not isinstance(key, bytes):
-            return None, False
-
-        block = self.get_cached_block(BlockHash(key))
-        if block is not None:
-            return block, True
-        return None, False
-
-    def store(self, key: Any, value: Any) -> bool:
-        """
-        Store a block in the cache.
-
-        For PagedCacheManager, use allocate_block() and register_block_hash()
-        for the full workflow. This method provides a simplified interface.
-
-        Args:
-            key: BlockHash (bytes) for the block.
-            value: CacheBlock to store.
-
-        Returns:
-            True if stored successfully.
-        """
-        if not isinstance(key, bytes) or not isinstance(value, CacheBlock):
-            return False
-
-        with self._lock:
-            block_hash = BlockHash(key)
-            value.block_hash = block_hash
-            self.cached_block_hash_to_block.insert(block_hash, value)
-            return True
-
-    def evict(self, key: Any) -> bool:
-        """
-        Evict a specific block from the cache.
-
-        Args:
-            key: BlockHash (bytes) or block_id (int) to evict.
-
-        Returns:
-            True if evicted, False if not found.
-        """
-        if isinstance(key, bytes):
-            # Evict by block hash
-            block = self.cached_block_hash_to_block.get_block(BlockHash(key))
-            if block is not None:
-                return self.evict_block_permanently(block.block_id)
-            return False
-        elif isinstance(key, int):
-            # Evict by block ID
-            return self.evict_block_permanently(key)
-        return False
-
-    @property
-    def size(self) -> int:
-        """
-        Get the current number of allocated blocks.
-
-        Returns:
-            Number of allocated blocks (excluding null block).
-        """
-        return max(0, len(self.allocated_blocks) - 1)  # Exclude null block
-
-    @property
-    def max_size(self) -> int:
-        """
-        Get the maximum number of blocks.
-
-        Returns:
-            Maximum number of blocks.
-        """
-        return self.max_blocks

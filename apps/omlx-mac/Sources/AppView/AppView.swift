@@ -178,7 +178,7 @@ struct AppView: View {
     private func screen(for section: AppSection) -> some View {
         switch section {
         case .server:       ServerScreen()
-        case .cluster:      ClusterScreen()
+        case .cluster:      ClusterScreen(vm: services.cluster)
         case .appearance:   AppearanceScreen()
         case .network:      NetworkScreen()
         case .performance:  PerformanceScreen()
