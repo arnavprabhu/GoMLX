@@ -28422,6 +28422,78 @@
         }
       }
     },
+    "quant.advanced.bundled_dspark.label" : {
+      "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Integriertes DSpark-Entwurfsmodell"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled DSpark drafter"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello bozza DSpark incluso"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Встроенная черновая модель DSpark"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 DSpark 草稿模型"
+          }
+        }
+      }
+    },
+    "quant.advanced.bundled_dspark.sub" : {
+      "comment" : "Row sublabel: the bundled DSpark draft is always kept",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird bei der Quantisierung automatisch beibehalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically preserved during quantization."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conservato automaticamente durante la quantizzazione."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Автоматически сохраняется при квантовании."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "量化过程中会自动保留。"
+          }
+        }
+      }
+    },
     "quant.advanced.dtype.label" : {
       "comment" : "Segmented row label: precision for tensors not getting quantized",
       "extractionState" : "manual",
@@ -32387,6 +32459,114 @@
         }
       }
     },
+    "security.api_key.error.ascii" : {
+      "comment" : "Validation warning when an API key or sub-key contains non-ASCII or non-printable characters",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel darf nur druckbare ASCII-Zeichen enthalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must contain only printable ASCII characters."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API deve contenere solo caratteri ASCII stampabili."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ должен содержать только печатные символы ASCII."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥只能包含可打印的 ASCII 字符。"
+          }
+        }
+      }
+    },
+    "security.api_key.error.too_short" : {
+      "comment" : "Validation warning when an API key or sub-key has fewer than 4 characters",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel muss mindestens 4 Zeichen lang sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must be at least 4 characters."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API deve contenere almeno 4 caratteri."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ должен содержать не менее 4 символов."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥至少需要 4 个字符。"
+          }
+        }
+      }
+    },
+    "security.api_key.error.whitespace" : {
+      "comment" : "Validation warning when an API key or sub-key contains whitespace",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der API-Schlüssel darf keine Leerzeichen enthalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key must not contain whitespace."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave API non può contenere spazi."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-ключ не должен содержать пробелы."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥不能包含空白字符。"
+          }
+        }
+      }
+    },
     "security.api_key.generate" : {
       "comment" : "Tooltip on the API key regenerate button",
       "extractionState" : "manual",
@@ -32743,6 +32923,150 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许未经身份验证的 /v1 和管理员请求。仅用于开发。"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_button" : {
+      "comment" : "Destructive confirmation button that disables all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Authentifizierung deaktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Authentication"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattiva autenticazione"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отключить аутентификацию"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "禁用身份验证"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_message" : {
+      "comment" : "Warning shown before disabling all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeder, der diesen lokalen Server erreichen kann, kann /v1- und /admin-Endpunkte ohne API-Schlüssel aufrufen. Aktivieren Sie dies nur für die lokale Entwicklung."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anyone who can reach this local server will be able to call /v1 and /admin endpoints without an API key. Turn this on only for local development."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiunque possa raggiungere questo server locale potrà chiamare gli endpoint /v1 e /admin senza una chiave API. Attiva questa opzione solo per lo sviluppo locale."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Любой, кто может подключиться к этому локальному серверу, сможет вызывать конечные точки /v1 и /admin без API-ключа. Включайте это только для локальной разработки."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任何能访问此本地服务器的人都将可以无需 API 密钥调用 /v1 和 /admin 接口。请仅在本地开发时开启。"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.confirm_title" : {
+      "comment" : "Title of the warning shown before disabling all authentication",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gesamte Authentifizierung deaktivieren?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable all authentication?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivare tutta l'autenticazione?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отключить всю аутентификацию?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "禁用所有身份验证？"
+          }
+        }
+      }
+    },
+    "security.auth.disable_verify.loopback_warning" : {
+      "comment" : "Inline warning shown when Disable All Authentication is unavailable because the server is bound to a non-loopback host",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur verfügbar, wenn der Server-Host ein Loopback-Host ist (z. B. 127.0.0.1 oder localhost)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Available only when the server host is loopback (for example, 127.0.0.1 or localhost)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disponibile solo quando l'host del server è di loopback (ad esempio, 127.0.0.1 o localhost)."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Доступно только если хост сервера является loopback-адресом (например, 127.0.0.1 или localhost)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅当服务器主机为回环地址（例如 127.0.0.1 或 localhost）时可用。"
           }
         }
       }
@@ -33499,6 +33823,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "撤销"
+          }
+        }
+      }
+    },
+    "security.sub_keys.revoke.confirm_message" : {
+      "comment" : "Confirmation message shown before revoking a sub-key; placeholder is the sub-key name or masked key value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ widerrufen? Clients, die diesen Unterschlüssel verwenden, verlieren sofort den Zugriff."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke \"%@\"? Clients using this sub key will immediately lose access."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revocare \"%@\"? I client che usano questa sottochiave perderanno immediatamente l'accesso."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отозвать «%@»? Клиенты, использующие этот дополнительный ключ, немедленно потеряют доступ."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销“%@”？使用此子密钥的客户端将立即失去访问权限。"
+          }
+        }
+      }
+    },
+    "security.sub_keys.revoke.confirm_title" : {
+      "comment" : "Title of the confirmation alert before revoking a sub-key",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterschlüssel widerrufen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revoke sub key?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revocare la sottochiave?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отозвать дополнительный ключ?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销子密钥？"
           }
         }
       }
@@ -48315,6 +48711,18 @@
             "value" : "Utilizzo GPU"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU使用率"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 사용률"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -48326,41 +48734,11 @@
             "state" : "translated",
             "value" : "GPU 使用率"
           }
-        }
-      }
-    },
-    "status.row.gpu_utilization.sub" : {
-      "comment" : "Sublabel for GPU utilization row",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ungefähr · Last aktiver Anfragen"
-          }
         },
-        "en" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approximate · active request load"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Approssimativo · carico delle richieste attive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приблизительно · нагрузка активных запросов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "近似值 · 活跃请求负载"
+            "value" : "GPU 使用率"
           }
         }
       }
@@ -65243,7 +65621,7 @@
           }
         }
       }
-     },
+    },
     "cluster.pair.placeholder_ssh" : {
       "comment" : "Cluster screen",
       "extractionState" : "manual",
@@ -65443,7 +65821,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Rank %lld \u00b7 %@"
+            "value" : "Rank %lld · %@"
           }
         }
       }
@@ -65528,6 +65906,306 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loading"
+          }
+        }
+      }
+    },
+    "cluster.activate.blocked_staging_in_progress" : {
+      "comment" : "Inline note next to disabled Approve & Activate button while weight staging is running",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warten, bis das Bereitstellen der Gewichte abgeschlossen ist"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wait for weight staging to finish before activating"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attendi il completamento del trasferimento dei pesi prima di attivare"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请等待权重分发完成后再激活"
+          }
+        }
+      }
+    },
+    "cluster.activate.blocked_preflight" : {
+      "comment" : "Inline note next to disabled Approve & Activate button when preflight checks fail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vorabprüfungsprobleme beheben, um zu aktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolve preflight issues to activate"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Risolvi i problemi di preflight per attivare"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先解决预检问题后再激活"
+          }
+        }
+      }
+    },
+    "cluster.activate.blocked_staging_required" : {
+      "comment" : "Inline note next to disabled Approve & Activate button when weights must be staged first",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gewichte bereitstellen, um zu aktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Complete weight staging to activate"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completa il trasferimento dei pesi per attivare"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成权重分发后即可激活"
+          }
+        }
+      }
+    },
+    "cluster.activate.blocked_not_ready" : {
+      "comment" : "Fallback inline note next to disabled Approve & Activate button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Platzierung ist noch nicht bereit zur Aktivierung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Placement is not ready to activate"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il posizionamento non è pronto per l'attivazione"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前部署方案尚未就绪，无法激活"
+          }
+        }
+      }
+    },
+    "cluster.forget.confirm_title" : {
+      "comment" : "Confirmation dialog title shown before forgetting a paired peer Mac",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diesen gekoppelten Mac entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forget this peer Mac?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dimenticare questo Mac associato?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除此配对 Mac？"
+          }
+        }
+      }
+    },
+    "cluster.forget.confirm_button" : {
+      "comment" : "Destructive button label inside the forget-peer confirmation dialog; placeholder is the peer display name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forget %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dimentica %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 %@"
+          }
+        }
+      }
+    },
+    "cluster.forget.confirm_message" : {
+      "comment" : "Body text inside the forget-peer confirmation dialog explaining the impact",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entkoppelt %@ und stoppt oder entfernt alle verteilten Deployments, die diesen Mac verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unpairs %@ and stops or removes any distributed deployments using this Mac."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disassocia %@ e arresta o rimuove i deployment distribuiti che utilizzano questo Mac."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将取消与 %@ 的配对，并停止或移除使用此 Mac 的分布式部署。"
+          }
+        }
+      }
+    },
+    "cluster.remove.confirm_title" : {
+      "comment" : "Confirmation dialog title shown before removing a distributed deployment",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses verteilte Deployment entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove this distributed deployment?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovere questo deployment distribuito?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除此分布式部署？"
+          }
+        }
+      }
+    },
+    "cluster.remove.confirm_button" : {
+      "comment" : "Destructive button label inside the remove-deployment confirmation dialog; placeholder is the deployment display name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 %@"
+          }
+        }
+      }
+    },
+    "cluster.remove.confirm_message" : {
+      "comment" : "Body text inside the remove-deployment confirmation dialog explaining the impact",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deaktiviert %@ und entfernt die Cluster-Deployment-Konfiguration. Modelldateien auf der Festplatte bleiben erhalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deactivates %@ and removes its cluster deployment configuration. Model files on disk are kept."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattiva %@ e rimuove la configurazione del deployment del cluster. I file del modello su disco vengono mantenuti."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将停用 %@ 并移除其集群部署配置。磁盘上的模型文件会被保留。"
           }
         }
       }

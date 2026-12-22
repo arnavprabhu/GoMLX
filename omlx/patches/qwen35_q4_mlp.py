@@ -822,49 +822,17 @@ def _make_patched_muse_attention(
         ):
             return orig_call(self, x, mask=mask, cache=cache)
 
-        # Mirrors the vendored muse_glimmer Attention.__call__ body with the
-        # projections routed through the native qmm tile. The vendor file
-        # lives in this repo (patches/mlx_vlm_muse_glimmer_compat), so body
-        # drift is caught by wrapper parity and native BF16 tolerance tests.
-        from mlx_vlm.models.muse_glimmer import language as muse_language
+        from .mlx_vlm_muse_glimmer_compat import muse_attention_sdpa
 
-        batch, length, _ = x.shape
-        queries = _linear_qmm(self.q_proj, x, variant).reshape(
-            batch, length, self.n_heads, self.head_dim
-        )
-        keys = _linear_qmm(self.k_proj, x, variant).reshape(
-            batch, length, self.n_kv_heads, self.head_dim
-        )
-        values = _linear_qmm(self.v_proj, x, variant).reshape(
-            batch, length, self.n_kv_heads, self.head_dim
-        )
-
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
-        queries = queries.transpose(0, 2, 1, 3)
-        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
-        values = values.transpose(0, 2, 1, 3)
-
-        if self.use_rope:
-            offset = cache.offset if cache is not None else 0
-            queries = self.rope(queries, offset=offset)
-            keys = self.rope(keys, offset=offset)
-
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
-
-        output = muse_language.scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
+        output = muse_attention_sdpa(
+            self,
+            _linear_qmm(self.q_proj, x, variant),
+            _linear_qmm(self.k_proj, x, variant),
+            _linear_qmm(self.v_proj, x, variant),
+            _linear_qmm(self.gate_proj, x, variant),
             mask=mask,
+            cache=cache,
         )
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        output = output * mx.sigmoid(_linear_qmm(self.gate_proj, x, variant))
         return _linear_qmm(self.o_proj, output, variant)
 
     return patched
