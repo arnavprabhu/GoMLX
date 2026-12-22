@@ -12,13 +12,16 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
 
+from omlx.cluster import prompt_snapshot_cache as _psc
 from omlx.cluster.control_plane import (
     _COORDINATOR_AUTH_DOMAIN,
     _HANDSHAKE,
@@ -54,8 +57,11 @@ from omlx.cluster.planner import (
     tensor_split_from_dict,
     tensor_split_to_dict,
 )
+from omlx.cluster.prefill_guard import RankPrefillGuard, rank_monitor
+from omlx.cluster.prompt_snapshot_cache import SSDPromptSnapshotStore
 from omlx.cluster.ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options
 from omlx.engine.distributed import DistributedBatchedEngine
+from omlx.exceptions import PrefillMemoryExceededError
 from omlx.prefill_helper.manager import (
     _DISK_SPARE_BYTES,
     copy_plan,
@@ -577,3 +583,339 @@ def test_cluster_shard_planner_and_tensor_split_invariants(
     assert sum(split[1]) == expert_count
     assert all(p >= 1 for parts in split for p in parts)
     assert tensor_split_from_dict(tensor_split_to_dict(split)) == split
+
+
+# ---------------------------------------------------------------------------
+# Family 9.5: Cluster Snapshot Store State Machine & Prefill Guard Invariants
+# ---------------------------------------------------------------------------
+
+
+class SSDPromptSnapshotStoreStateMachine(RuleBasedStateMachine):
+    """Stateful model check for SSDPromptSnapshotStore budget, LRU, and clear races."""
+
+    _STEP = 4
+    _MODEL = ("prop-snapshot-model", None, None)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._tmp = tempfile.TemporaryDirectory(prefix="omlx_prop_snapshot_")
+        self._dir = Path(self._tmp.name)
+        self._store: SSDPromptSnapshotStore | None = None
+        self._patches: list[Any] = [
+            patch.object(_psc, "_register_snapshot_classes", lambda: None),
+            patch.object(
+                _psc,
+                "_wrap_for_save",
+                lambda cache, *, boundary=0, segment_start=0: (cache, True),
+            ),
+            patch.object(_psc, "_save_prompt_snapshot", self._fake_save),
+            patch.object(_psc, "_load_prompt_snapshot", self._fake_load),
+            patch.object(_psc, "_assemble_chain", lambda files, boundary: files[-1]),
+        ]
+        for p in self._patches:
+            p.start()
+
+    @staticmethod
+    def _fake_save(path: str, wrapped: list[int]) -> None:
+        size = max(1, int(wrapped[0]))
+        with open(path, "wb") as handle:
+            handle.write(b"s" * size)
+
+    @staticmethod
+    def _fake_load(path: str) -> list[int]:
+        with open(path, "rb") as handle:
+            return [len(handle.read())]
+
+    def teardown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _tokens_for(self, prompt_id: int, depth: int) -> list[int]:
+        return [prompt_id * 1000 + i for i in range(depth * self._STEP)]
+
+    @initialize(
+        max_entries=st.integers(min_value=1, max_value=6),
+        max_bytes=st.one_of(st.none(), st.integers(min_value=-4, max_value=256)),
+        persistent=st.booleans(),
+    )
+    def init_store(
+        self,
+        max_entries: int,
+        max_bytes: int | None,
+        persistent: bool,
+    ) -> None:
+        self._store = SSDPromptSnapshotStore(
+            self._dir,
+            step=self._STEP,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+            persistent=persistent,
+        )
+        if max_bytes is None:
+            assert self._store.max_bytes is None
+        else:
+            assert self._store.max_bytes == max(0, int(max_bytes))
+
+    @rule(
+        prompt_id=st.integers(min_value=0, max_value=7),
+        depth=st.integers(min_value=1, max_value=3),
+        payload_size=st.integers(min_value=1, max_value=160),
+    )
+    def put_snapshot(self, prompt_id: int, depth: int, payload_size: int) -> None:
+        assert self._store is not None
+        tokens = self._tokens_for(prompt_id, depth)
+        key = self._store._chain_keys(self._MODEL, tuple(tokens))[-1]
+        already_indexed = key in self._store._index
+        before_len = len(self._store)
+        before_nbytes = self._store.nbytes
+        before_keys = list(self._store._index.keys())
+
+        ok = self._store.put(self._MODEL, tokens, [payload_size])
+        if (
+            not already_indexed
+            and self._store.max_bytes is not None
+            and payload_size > self._store.max_bytes
+        ):
+            assert ok is False
+            assert len(self._store) == before_len
+            assert self._store.nbytes == before_nbytes
+            assert list(self._store._index.keys()) == before_keys
+        else:
+            assert ok is True
+
+    @rule(
+        prompt_id=st.integers(min_value=0, max_value=5),
+        extra=st.integers(min_value=1, max_value=3),
+    )
+    def put_unaligned(self, prompt_id: int, extra: int) -> None:
+        assert self._store is not None
+        assert self._store.put(self._MODEL, [prompt_id] * extra, [16]) is False
+
+    @rule(
+        prompt_id=st.integers(min_value=0, max_value=7),
+        depth=st.integers(min_value=1, max_value=3),
+    )
+    def load_snapshot(self, prompt_id: int, depth: int) -> None:
+        assert self._store is not None
+        tokens = self._tokens_for(prompt_id, depth)
+        boundary = depth * self._STEP
+        present = self._store.present_boundaries(self._MODEL, tokens)
+        loaded = self._store.load(self._MODEL, tokens, boundary)
+        if boundary in present:
+            assert loaded is not None
+        else:
+            assert loaded is None
+
+    @rule()
+    def clear_store(self) -> None:
+        assert self._store is not None
+        self._store.clear()
+        assert len(self._store) == 0
+        assert self._store.nbytes == 0
+
+    @rule(
+        prompt_id=st.integers(min_value=0, max_value=7),
+        payload_size=st.integers(min_value=1, max_value=128),
+    )
+    def concurrent_clear_during_put(self, prompt_id: int, payload_size: int) -> None:
+        assert self._store is not None
+        store = self._store
+        tokens = self._tokens_for(prompt_id, 1)
+        # Ensure we exercise the write path rather than the already-indexed fast path
+        key = store._chain_keys(self._MODEL, tuple(tokens))[-1]
+        if key in store._index:
+            store.clear()
+
+        def _save_and_clear(path: str, wrapped: list[int]) -> None:
+            self._fake_save(path, wrapped)
+            store.clear()
+
+        with patch.object(_psc, "_save_prompt_snapshot", _save_and_clear):
+            ok = store.put(self._MODEL, tokens, [payload_size])
+        assert ok is False
+        assert len(store) == 0
+        assert store.nbytes == 0
+        assert list(self._dir.glob("*.safetensors")) == []
+
+    @invariant()
+    def store_accounting_and_disk_invariants(self) -> None:
+        if self._store is None:
+            return
+        store = self._store
+        assert store.max_bytes is None or store.max_bytes >= 0
+        assert len(store) <= store.max_entries
+        expected_nbytes = sum(entry.nbytes for entry in store._index.values())
+        assert store.nbytes == expected_nbytes
+        if store.max_bytes is not None:
+            assert store.nbytes <= store.max_bytes
+        for key, entry in store._index.items():
+            path = store._path(key)
+            assert path.is_file(), f"Missing on-disk file for indexed key {key}"
+            assert path.stat().st_size == entry.nbytes
+        disk_safetensors = {p.name for p in self._dir.glob("*.safetensors")}
+        indexed_files = {entry.filename for entry in store._index.values()}
+        assert disk_safetensors == indexed_files
+        assert not [p for p in self._dir.iterdir() if p.name.startswith(".")]
+
+
+TestSSDPromptSnapshotStoreStateMachine = SSDPromptSnapshotStoreStateMachine.TestCase
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    num_layers=st.integers(min_value=1, max_value=128),
+    layer_count=st.integers(min_value=0, max_value=160),
+    kv_heads=st.sampled_from([1, 2, 4, 8, 16, 32]),
+    attn_mult=st.integers(min_value=1, max_value=8),
+    head_dim=st.sampled_from([64, 128, 256]),
+    tp_size=st.sampled_from([1, 2, 4, 8]),
+    num_tokens=st.integers(min_value=1, max_value=16384),
+)
+def test_rank_monitor_slice_kv_scaling_invariants(
+    num_layers: int,
+    layer_count: int,
+    kv_heads: int,
+    attn_mult: int,
+    head_dim: int,
+    tp_size: int,
+    num_tokens: int,
+) -> None:
+    attn_heads = kv_heads * attn_mult
+    model = SimpleNamespace(
+        args=SimpleNamespace(
+            num_hidden_layers=num_layers,
+            num_key_value_heads=kv_heads,
+            num_attention_heads=attn_heads,
+            head_dim=head_dim,
+            hidden_size=attn_heads * head_dim,
+        )
+    )
+    whole = rank_monitor(model)
+    sliced = rank_monitor(
+        model,
+        layer_count=layer_count,
+        tensor_parallel_size=tp_size,
+    )
+    assert whole is not None
+    assert sliced is not None
+
+    expected_stage = max(1, min(layer_count or num_layers, num_layers))
+    expected_kv_heads = max(1, kv_heads // tp_size) if tp_size > 1 else kv_heads
+    expected_attn_heads = max(1, attn_heads // tp_size) if tp_size > 1 else attn_heads
+
+    assert sliced._num_kv_cache_layers == expected_stage
+    assert 1 <= sliced._num_kv_cache_layers <= num_layers
+    assert sliced._num_kv_heads == expected_kv_heads
+    assert 1 <= sliced._num_kv_heads <= kv_heads
+    assert sliced._num_attention_heads == expected_attn_heads
+    assert sliced._num_kv_heads <= sliced._num_attention_heads
+
+    whole_kv = whole.estimate_prompt_kv_bytes(num_tokens)
+    sliced_kv = sliced.estimate_prompt_kv_bytes(num_tokens)
+    assert 0.0 <= sliced_kv <= whole_kv + 1e-6
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    world_size=st.integers(min_value=1, max_value=6),
+    ceilings_gib=st.lists(
+        st.integers(min_value=0, max_value=32), min_size=6, max_size=6
+    ),
+    usage_gib=st.integers(min_value=0, max_value=16),
+    prompt_tokens=st.integers(min_value=1024, max_value=200_000),
+    cached_tokens=st.integers(min_value=0, max_value=200_000),
+)
+def test_rank_prefill_guard_collective_voting_invariants(
+    world_size: int,
+    ceilings_gib: list[int],
+    usage_gib: int,
+    prompt_tokens: int,
+    cached_tokens: int,
+) -> None:
+    gib = 1 << 30
+    model = SimpleNamespace(
+        args=SimpleNamespace(
+            num_hidden_layers=64,
+            num_key_value_heads=8,
+            num_attention_heads=64,
+            head_dim=128,
+            hidden_size=5120,
+        )
+    )
+    monitor = rank_monitor(model, layer_count=16)
+    assert monitor is not None
+
+    guards = [
+        RankPrefillGuard(
+            monitor,
+            rank=r,
+            node_id=f"node-{r}",
+            ceiling_bytes=ceilings_gib[r] * gib,
+        )
+        for r in range(world_size)
+    ]
+
+    local_rejects: list[bool] = []
+    for r, guard in enumerate(guards):
+        if ceilings_gib[r] == 0:
+            assert guard.active is False
+        try:
+            guard.check(
+                prompt_tokens,
+                cached_tokens=cached_tokens,
+                current_usage_bytes=usage_gib * gib,
+            )
+            local_rejects.append(False)
+        except PrefillMemoryExceededError:
+            assert guard.active is True
+            local_rejects.append(True)
+
+    summed_votes = [1 if rej else 0 for rej in local_rejects]
+
+    class _CollectiveVal:
+        def __init__(self, vals: list[int]) -> None:
+            self._vals = vals
+
+        def tolist(self) -> list[int]:
+            return self._vals
+
+    class _CollectiveMX:
+        def __init__(self, rank: int) -> None:
+            self._rank = rank
+            self.distributed = self
+
+        def init(self) -> _CollectiveMX:
+            return self
+
+        def rank(self) -> int:
+            return self._rank
+
+        def size(self) -> int:
+            return world_size
+
+        def array(self, v: list[int]) -> list[int]:
+            return v
+
+        def all_sum(self, _v: list[int]) -> _CollectiveVal:
+            return _CollectiveVal(summed_votes)
+
+    collective_rejects: list[bool] = []
+    lowest_rejecting = next((idx for idx, rej in enumerate(local_rejects) if rej), None)
+    for r, guard in enumerate(guards):
+        try:
+            guard.check_collective(
+                prompt_tokens,
+                cached_tokens=cached_tokens,
+                current_usage_bytes=usage_gib * gib,
+                mx_module=_CollectiveMX(r),
+            )
+            collective_rejects.append(False)
+        except PrefillMemoryExceededError as exc:
+            collective_rejects.append(True)
+            if world_size > 1 and not local_rejects[r]:
+                assert lowest_rejecting is not None
+                assert f"rejected by rank {lowest_rejecting}" in str(exc)
+
+    assert len(set(collective_rejects)) == 1
+    assert collective_rejects[0] is any(local_rejects)

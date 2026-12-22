@@ -2340,6 +2340,46 @@ class TestGlobalSettings:
             assert settings.cache.enabled is False
             assert settings.cache.ssd_cache_dir == "/cli/cache"
 
+    def test_cli_override_cache_enabled_false_beats_paged_ssd_cache_dir(self):
+        """--no-cache (cache_enabled=False) wins over --paged-ssd-cache-dir."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = GlobalSettings.load(
+                base_path=tmpdir,
+                cli_args=Namespace(
+                    paged_ssd_cache_dir="/cli/cache",
+                    cache_enabled=False,
+                ),
+            )
+            assert settings.cache.enabled is False
+            assert settings.cache.ssd_cache_dir == "/cli/cache"
+
+    def test_save_cli_overrides_reverses_boolean_flags(self):
+        """--cache, --no-hot-cache-write-through, and --no-tls reverse saved booleans."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = Path(tmpdir)
+            stored = GlobalSettings(base_path=base_path)
+            stored.cache.enabled = False
+            stored.cache.hot_cache_write_through = True
+            stored.tls.enabled = True
+            stored.save()
+
+            args = Namespace(
+                cache_enabled=True,
+                hot_cache_write_through=False,
+                no_tls=True,
+            )
+            runtime = GlobalSettings.load(base_path=base_path, cli_args=args)
+            changes = runtime.save_cli_overrides(args)
+
+            assert "cache.enabled: False -> True" in changes
+            assert "cache.hot_cache_write_through: True -> False" in changes
+            assert "tls.enabled: True -> False" in changes
+
+            persisted = GlobalSettings.load(base_path=base_path)
+            assert persisted.cache.enabled is True
+            assert persisted.cache.hot_cache_write_through is False
+            assert persisted.tls.enabled is False
+
     def test_save_cli_overrides_preserves_runtime_secrets_and_env(self):
         """Saving a CLI setting must not serialize transient overrides."""
         with tempfile.TemporaryDirectory() as tmpdir:
