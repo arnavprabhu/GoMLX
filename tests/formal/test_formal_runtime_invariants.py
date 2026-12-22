@@ -3913,6 +3913,51 @@ def test_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
     )
 
 
+def test_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read():
+    """INV-CAC-13: _rotating_snapshots bounds skip spans to [8+length, size] and terminal files read in full."""
+    size, length, start, end, idx, n_files = z3.Ints(
+        "size_c13 length_c13 start_c13 end_c13 idx_c13 n_files_c13"
+    )
+    skip_enabled = z3.Bool("skip_enabled_c13")
+    max_hdr = z3.IntVal(8 * 1024 * 1024)
+    base = 8 + length
+    premises = [
+        size >= 16,
+        length > 0,
+        length <= size - 8,
+        length <= max_hdr,
+        n_files >= 1,
+        idx >= 0,
+        idx < n_files,
+        start >= 0,
+        start <= end,
+        end <= size - base,
+    ]
+
+    def build_violation(guard_terminal: bool) -> z3.BoolRef:
+        do_skip = (
+            z3.And(skip_enabled, idx + 1 < n_files) if guard_terminal else skip_enabled
+        )
+        abs_start = base + start
+        abs_end = base + end
+        skipped = z3.If(do_skip, abs_end - abs_start, z3.IntVal(0))
+        read_bytes = size - skipped
+        return z3.Or(
+            abs_start < base,
+            abs_end > size,
+            abs_start > abs_end,
+            read_bytes + skipped != size,
+            read_bytes < base,
+            read_bytes > size,
+            z3.And(idx + 1 == n_files, read_bytes != size),
+        )
+
+    assert_proven_invariant(
+        name="INV-CAC-13-rotating-snapshot-skip-bounds",
+        premises=premises,
+        violation=build_violation(guard_terminal=True),
+        mutated_violation=build_violation(guard_terminal=False),
+    )
 def test_inv_cac_18_paged_ssd_striped_lock_order_and_guarded_unlink():
     """INV-CAC-18: Striped lock hierarchy is acyclic and guarded unlink never deletes a live file."""
 

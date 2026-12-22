@@ -18,6 +18,8 @@ from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
 
+pytestmark = pytest.mark.native_kernel
+
 
 def _native_available() -> bool:
     return fast.is_native_available() and fast.has_symbol(

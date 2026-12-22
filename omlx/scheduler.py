@@ -5027,6 +5027,10 @@ class Scheduler:
         ):
             with mx.stream(self._stream):
                 self._apply_turboquant_kv_convert(prompt_cache)
+            from .affine4 import Affine4KVCache
+
+            if prompt_cache and isinstance(prompt_cache[-1], Affine4KVCache):
+                prompt_cache[-1].final_layer = True
 
     @staticmethod
     def _qwen4_actual_gathered_pricing(
@@ -5445,6 +5449,7 @@ class Scheduler:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
+                del prefill_out
                 mx.eval([c.state for c in prompt_cache])
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
@@ -6738,9 +6743,9 @@ class Scheduler:
         hidden = getattr(output, "hidden_states", None)
         if drafter is None or not hidden:
             return
-        drafter.seed_request(
-            request.request_id, [layer[:, keep_from:] for layer in hidden], position
-        )
+        captured = [layer[:, keep_from:] for layer in hidden]
+        mx.eval(captured)
+        drafter.seed_request(request.request_id, captured, position)
 
     def _dflash_bind_uid(self, request_id: str, uid: int) -> None:
         drafter = _block_drafter_for(self.model)
@@ -12018,9 +12023,14 @@ class Scheduler:
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
             )
+        from .cache.paged_ssd_cache import PagedSSDCacheManager
+
         self._ssd_prefetches[rid] = _SsdPrefetch(
             future=self._ssd_prefetch_executor.submit(
-                PagedSSDCacheManager.warm_files, files, self._ssd_prefetch_stop
+                PagedSSDCacheManager.warm_files,
+                files,
+                self._ssd_prefetch_stop,
+                not self.config.hot_cache_max_size,
             ),
             started_s=time.monotonic(),
             blocks=len(files),

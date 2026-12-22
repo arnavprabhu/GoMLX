@@ -52,6 +52,10 @@ struct AppConfig: Sendable, Equatable, Codable {
     var modelDirs: [String] = []
     /// HuggingFace endpoint override. Empty = default `huggingface.co`.
     var hfEndpoint: String
+    /// Read-only discovery of Ollama's local model store.
+    var ollamaModelsEnabled: Bool = false
+    /// Read-only discovery of LM Studio's local model store.
+    var lmstudioModelsEnabled: Bool = false
 
     init(
         bindAddress: String,
@@ -61,7 +65,9 @@ struct AppConfig: Sendable, Equatable, Codable {
         basePath: String,
         modelDir: String,
         modelDirs: [String]? = nil,
-        hfEndpoint: String
+        hfEndpoint: String,
+        ollamaModelsEnabled: Bool = false,
+        lmstudioModelsEnabled: Bool = false
     ) {
         self.bindAddress = bindAddress
         self.port = port
@@ -77,6 +83,8 @@ struct AppConfig: Sendable, Equatable, Codable {
             self.modelDir = primary
         }
         self.hfEndpoint = hfEndpoint
+        self.ollamaModelsEnabled = ollamaModelsEnabled
+        self.lmstudioModelsEnabled = lmstudioModelsEnabled
     }
 
     static var `default`: AppConfig {
@@ -257,6 +265,83 @@ struct AppConfig: Sendable, Equatable, Codable {
         return home.appendingPathComponent(".omlx", isDirectory: true).path
     }
 
+    static func defaultOllamaModelsDir() -> String {
+        if let custom = ProcessInfo.processInfo.environment["OLLAMA_MODELS"], !custom.isEmpty {
+            return normalize(path: custom)
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home
+            .appendingPathComponent(".ollama", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .path
+    }
+
+    static func defaultLMStudioModelsDir() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home
+            .appendingPathComponent(".lmstudio", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .path
+    }
+
+    /// Returns the number of manifest entries in an Ollama model store, or `nil`
+    /// if the store does not exist on disk.
+    static func detectedOllamaModelCount(at path: String = defaultOllamaModelsDir()) -> Int? {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.appendingPathComponent("blobs").path, isDirectory: &isDir),
+              isDir.boolValue
+        else { return nil }
+        let manifestRoots = ["manifests", "manifests-v2"].compactMap { name -> URL? in
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            var dirFlag: ObjCBool = false
+            return (fm.fileExists(atPath: url.path, isDirectory: &dirFlag) && dirFlag.boolValue) ? url : nil
+        }
+        guard !manifestRoots.isEmpty else { return nil }
+        var count = 0
+        for manifestRoot in manifestRoots {
+            guard let enumerator = fm.enumerator(
+                at: manifestRoot,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let fileURL as URL in enumerator {
+                if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    /// Returns the number of GGUF model files in an LM Studio model store, or `nil`
+    /// if the store does not exist on disk.
+    static func detectedLMStudioModelCount(at path: String = defaultLMStudioModelsDir()) -> Int? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var count = 0
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent.lowercased()
+            guard name.hasSuffix(".gguf"), !name.contains("mmproj"), !name.contains("imatrix") else {
+                continue
+            }
+            if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                count += 1
+            }
+        }
+        return count
+    }
+
     static func settingsURL(basePath: String) -> URL {
         URL(fileURLWithPath: basePath, isDirectory: true)
             .appendingPathComponent("settings.json")
@@ -310,6 +395,8 @@ struct AppConfig: Sendable, Equatable, Codable {
                 c.modelDirs = [m]
             }
             if let hf = slice.hfEndpoint { c.hfEndpoint = hf }
+            if let ollama = slice.ollamaModelsEnabled { c.ollamaModelsEnabled = ollama }
+            if let lmstudio = slice.lmstudioModelsEnabled { c.lmstudioModelsEnabled = lmstudio }
         }
 
         // Env overrides for non-path fields. basePath is already env-driven
@@ -357,6 +444,8 @@ struct AppConfig: Sendable, Equatable, Codable {
         let dirs = effectiveModelDirs
         model["model_dirs"] = dirs
         model["model_dir"] = dirs[0]
+        model["ollama_models_enabled"] = ollamaModelsEnabled
+        model["lmstudio_models_enabled"] = lmstudioModelsEnabled
         json["model"] = model
 
         var hf = (json["huggingface"] as? [String: Any]) ?? [:]
@@ -407,6 +496,8 @@ struct AppConfig: Sendable, Equatable, Codable {
         var apiKey: String?
         var modelDirs: [String]?
         var modelDir: String?
+        var ollamaModelsEnabled: Bool?
+        var lmstudioModelsEnabled: Bool?
         var hfEndpoint: String?
     }
 
@@ -438,6 +529,8 @@ struct AppConfig: Sendable, Equatable, Codable {
             apiKey: auth?["api_key"] as? String,
             modelDirs: model?["model_dirs"] as? [String],
             modelDir: model?["model_dir"] as? String,
+            ollamaModelsEnabled: model?["ollama_models_enabled"] as? Bool,
+            lmstudioModelsEnabled: model?["lmstudio_models_enabled"] as? Bool,
             hfEndpoint: hf?["endpoint"] as? String
         )
     }
@@ -512,4 +605,3 @@ enum DistributionConfig: Sendable {
         return #"=anchor apple generic and identifier "\#(identifier)" and certificate leaf[subject.OU] = "\#(teamID)""#
     }
 }
-

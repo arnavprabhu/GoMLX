@@ -1143,7 +1143,13 @@ def _build_batch_class(tq_base):
                 value_states.append((vs, rows, p))
                 rows += _state_rows(ks)
 
-            if rows:
+            if len(caches) == 1 and rows == 1:
+                source = caches[0]
+                slice_state = globals()["_slice_state"]
+                state_length = globals()["_state_length"]
+                batch.keys = slice_state(source.keys, state_length(source.keys))
+                batch.values = slice_state(source.values, state_length(source.values))
+            elif rows:
                 capacity = _spare_capacity(max_length)
                 batch.keys = _place_states(reference_key_state, key_states, rows, capacity)
                 batch.values = _place_states(

@@ -1250,6 +1250,7 @@ def test_oqh_checkpoint_is_offload_eligible(tmp_path):
     assert moe_offload_compatibility(_oqh_checkpoint(tmp_path)) == (True, "")
 
 
+@pytest.mark.native_kernel
 @_NEEDS_OQH
 def test_oqh_checkpoint_loads_and_streams_its_experts(tmp_path):
     target = _oqh_checkpoint(tmp_path)
