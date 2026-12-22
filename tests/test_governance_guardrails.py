@@ -199,10 +199,15 @@ def test_triage_workflows_split_pr_trigger_without_pull_request_target() -> None
                 ref
             ), f"{workflow_name} unpinned action: {ref}"
 
-    # triage.js must dispatch workflow_run to onPullRequest and validate TRIAGE_PR_NUMBER.
+    # triage.js must dispatch workflow_run to onPullRequest, validate TRIAGE_PR_NUMBER,
+    # and bind the artifact PR number to the triggering workflow_run.
     assert "context.eventName === 'workflow_run'" in triage_js
     assert "process.env.TRIAGE_PR_NUMBER" in triage_js
     assert "/^[1-9][0-9]*$/" in triage_js
+    assert "headRefOid" in triage_js
+    assert "workflow_run.head_sha" in triage_js
+    assert "workflow_run.pull_requests" in triage_js
+    assert "pr.headRefOid !== workflowRun.head_sha" in triage_js
 
 
 def test_ratchet_blocks_new_suppressions_and_new_flags(tmp_path: Path) -> None:
