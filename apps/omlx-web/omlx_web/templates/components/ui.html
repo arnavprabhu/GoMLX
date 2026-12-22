@@ -231,7 +231,7 @@
 {%- endmacro %}
 
 {% macro sort_th(col, label, th_cls='max-md:hidden px-4 py-3 text-left') -%}
-<th class="{{ th_cls }}"
+<th scope="col" class="{{ th_cls }}"
     :aria-sort="hfTableSort === '{{ col }}' ? (hfTableSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
     <button type="button" @click="toggleTableSort('{{ col }}')" class="flex items-center gap-1 min-w-6 min-h-6 bg-transparent border-0 p-0 text-xs font-bold uppercase tracking-wider text-neutral-500 hover:text-neutral-900 transition-colors rounded">
         {{ label }}
@@ -559,4 +559,18 @@
     {{ missing_aria_label_on_scrollable_region() }}
 {%- endif -%}
 <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% endif %} tabindex="0"{% if role %} role="{{ role }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if style %} style="{{ style }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</{{ tag }}>
+{%- endmacro %}
+
+{#- Accessible data table with required accessible name via `caption`, `caption_expr`,
+    `aria_label`, `aria_label_expr`, or `aria_labelledby`. -#}
+{% macro data_table(caption='', caption_expr='', aria_label='', aria_label_expr='', aria_labelledby='', visible_caption=False, caption_cls='', cls='', id_attr='', attrs='') -%}
+{%- if not (caption | default('', true) | trim) and not (caption_expr | default('', true) | trim) and not (aria_label | default('', true) | trim) and not (aria_label_expr | default('', true) | trim) and not (aria_labelledby | default('', true) | trim) -%}
+    {{ missing_name_on_data_table() }}
+{%- endif -%}
+<table{% if id_attr %} id="{{ id_attr }}"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}{% if aria_label_expr %} :aria-label="{{ aria_label_expr }}"{% endif %}{% if aria_labelledby %} aria-labelledby="{{ aria_labelledby }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caption or caption_expr %}
+    <caption{% if visible_caption %}{% if caption_cls %} class="{{ caption_cls }}"{% endif %}{% else %} class="sr-only{% if caption_cls %} {{ caption_cls }}{% endif %}"{% endif %}{% if caption_expr %} x-text="{{ caption_expr }}"{% endif %}>{% if caption %}{{ caption }}{% endif %}</caption>
+    {%- endif %}
+    {{ caller() }}
+</table>
 {%- endmacro %}

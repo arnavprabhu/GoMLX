@@ -1,6 +1,6 @@
 {% import "components/ui.html" as ui %}
             {% macro bench_th(label_key, tooltip_key, align='right') %}
-            <th class="text-{{ align }} px-4 py-3 font-semibold text-neutral-600">
+            <th scope="col" class="text-{{ align }} px-4 py-3 font-semibold text-neutral-600">
                 <div class="inline-flex items-center gap-1 {% if align == 'right' %}justify-end{% endif %}">
                     <span>{{ t(label_key) }}</span>
                     {{ ui.tooltip_button(
@@ -278,7 +278,7 @@
                     <div x-show="benchSingleResults.length > 0" x-cloak class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                         {{ ui.section_head('zap', 'bench.results.single.section_label') }}
                         <div class="overflow-x-auto">
-                            <table class="w-full text-sm">
+                            {% call ui.data_table(caption=t('bench.results.single.section_label'), cls='w-full text-sm') %}
                                 <thead>
                                     <tr class="border-b border-neutral-200 bg-neutral-50">
                                         {{ bench_th('bench.results.single.test', 'bench.metrics.test.tooltip', align='left') }}
@@ -294,7 +294,7 @@
                                 <tbody>
                                     <template x-for="r in benchSingleResults" :key="benchRequestedPp(r)">
                                         <tr class="border-b border-neutral-100 hover:bg-neutral-50">
-                                            <td class="px-4 py-3 font-medium text-neutral-900" x-text="benchSingleTestLabel(r)"></td>
+                                            <th scope="row" class="px-4 py-3 text-left font-medium text-neutral-900" x-text="benchSingleTestLabel(r)"></th>
                                             <td class="px-4 py-3 text-right tabular-nums text-neutral-700" x-text="benchFmtNum(r.ttft_ms, 1)"></td>
                                             <td class="px-4 py-3 text-right tabular-nums text-neutral-700" x-text="benchFmtNum(r.tpot_ms, 2)"></td>
                                             <td class="px-4 py-3 text-right tabular-nums text-neutral-700" x-text="benchFmtNum(r.processing_tps, 1, ' tok/s')"></td>
@@ -305,7 +305,7 @@
                                         </tr>
                                     </template>
                                 </tbody>
-                            </table>
+                            {% endcall %}
                         </div>
                     </div>
 
@@ -315,7 +315,7 @@
                             <span class="text-xs text-neutral-400" x-text="benchBatchPromptSummary()"></span>
                         {% endcall %}
                         <div class="overflow-x-auto">
-                            <table class="w-full text-sm">
+                            {% call ui.data_table(caption=t('bench.results.batch.section_label'), cls='w-full text-sm') %}
                                 <thead>
                                     <tr class="border-b border-neutral-200 bg-neutral-50">
                                         {{ bench_th('bench.results.batch.batch_size', 'bench.metrics.batch_size.tooltip', align='left') }}
@@ -330,7 +330,7 @@
                                 <tbody>
                                     <!-- 1x baseline from single request -->
                                     <tr x-show="benchFindSingle(1024)" class="border-b border-neutral-100 bg-neutral-50/50">
-                                        <td class="px-4 py-3 font-medium text-neutral-500">{{ t('bench.results.batch.baseline') }}</td>
+                                        <th scope="row" class="px-4 py-3 text-left font-medium text-neutral-500">{{ t('bench.results.batch.baseline') }}</th>
                                         <td class="px-4 py-3 text-right tabular-nums text-neutral-500" x-text="(benchFindSingle(1024)?.gen_tps?.toFixed(1) || '-') + ' tok/s'"></td>
                                         <td class="px-4 py-3 text-right tabular-nums text-neutral-500">1.00x</td>
                                         <td class="px-4 py-3 text-right tabular-nums text-neutral-500" x-text="(benchFindSingle(1024)?.processing_tps?.toFixed(1) || '-') + ' tok/s'"></td>
@@ -340,7 +340,7 @@
                                     </tr>
                                     <template x-for="r in benchBatchResults" :key="r.batch_size">
                                         <tr class="border-b border-neutral-100 hover:bg-neutral-50">
-                                            <td class="px-4 py-3 font-medium text-neutral-900" x-text="r.batch_size + 'x'"></td>
+                                            <th scope="row" class="px-4 py-3 text-left font-medium text-neutral-900" x-text="r.batch_size + 'x'"></th>
                                             <td class="px-4 py-3 text-right tabular-nums font-medium text-neutral-900" x-text="benchFmtNum(r.tg_tps, 1, ' tok/s')"></td>
                                             <td class="px-4 py-3 text-right tabular-nums font-medium" :class="benchGetSpeedup(r) !== null && benchGetSpeedup(r) >= 1.5 ? 'text-green-700' : 'text-neutral-700'" x-text="benchGetSpeedup(r) !== null ? benchGetSpeedup(r).toFixed(2) + 'x' : 'N/A'"></td>
                                             <td class="px-4 py-3 text-right tabular-nums text-neutral-700" x-text="benchFmtNum(r.pp_tps, 1, ' tok/s')"></td>
@@ -350,7 +350,7 @@
                                         </tr>
                                     </template>
                                 </tbody>
-                            </table>
+                            {% endcall %}
                         </div>
                     </div>
 
