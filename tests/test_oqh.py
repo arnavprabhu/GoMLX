@@ -413,6 +413,36 @@ def test_reinvest_raises_gate_and_up_together():
     assert plan["model.layers.0.mlp.down_proj"] == 6
 
 
+def test_reinvest_uses_routed_scores_for_routed_targets():
+    shapes = {
+        "model.layers.0.mlp.switch_mlp.down_proj": (4, 256, 256),
+        "model.layers.1.mlp.switch_mlp.down_proj": (4, 256, 256),
+        "model.layers.0.self_attn.q_proj": (256, 256),
+        "model.layers.1.self_attn.q_proj": (256, 256),
+    }
+    base = {"bits": 3, "group_size": 64, "mode": "affine"}
+    planned = {p: dict(base) for p in shapes}
+    layer_scores = {"0": 1.0, "1": 5.0}
+    routed_scores = {"0": 9.0, "1": 1.0}
+    plan = targets.reinvest(
+        shapes,
+        planned,
+        layer_scores,
+        routed_scores=routed_scores,
+    )
+    affine = sum(targets._affine_bytes(shapes[p], planned[p]) for p in plan)
+    assert sum(targets.price(shapes[p], plan[p]) for p in plan) <= affine
+    assert all(plan[p] >= planned[p]["bits"] for p in plan)
+    assert (
+        plan["model.layers.0.mlp.switch_mlp.down_proj"]
+        >= plan["model.layers.1.mlp.switch_mlp.down_proj"]
+    )
+    assert (
+        plan["model.layers.1.self_attn.q_proj"]
+        >= plan["model.layers.0.self_attn.q_proj"]
+    )
+
+
 def _tiny_qwen(tmp_path, moe: bool, group_size=None):
     """A tiny Qwen3.5 checkpoint whose decoder linears are oQh, and its float twin."""
     from mlx.utils import tree_flatten

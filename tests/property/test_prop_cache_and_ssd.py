@@ -2158,6 +2158,169 @@ def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
         restore_chain([block[mid]], [metas[mid]], block_size, replay=None)
 
 
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    bits=st.sampled_from([4, 8]),
+    l0=st.integers(min_value=1, max_value=24),
+    l1=st.integers(min_value=1, max_value=24),
+    trim_k=st.integers(min_value=0, max_value=24),
+    use_mrope=st.booleans(),
+)
+def test_qsa_quantized_cache_merge_extract_trim_and_handler_roundtrip(
+    bits: int,
+    l0: int,
+    l1: int,
+    trim_k: int,
+    use_mrope: bool,
+) -> None:
+    """QSAQuantizedKVCache / BatchQSAQuantizedKVCache preserve packed state, left_padding, trim bounds, and handler roundtrip."""
+    import importlib
+
+    from omlx.cache.type_registry import CacheTypeRegistry
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qsa = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    def _populate(length: int, seed: int):
+        mx.random.seed(seed)
+        cache = qsa.QSAQuantizedKVCache(group_size=64, bits=bits)
+        cache.update_and_fetch(
+            mx.random.normal((1, 2, length, 64)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, length, 64)).astype(mx.bfloat16),
+        )
+        if use_mrope:
+            base = mx.arange(length, dtype=mx.int32)[None]
+            pos = mx.stack([base, base + 1, base + 2])
+        else:
+            pos = mx.arange(length, dtype=mx.int32)[None]
+        cache.update_indexer(
+            mx.random.normal((1, length, 16)).astype(mx.bfloat16),
+            pos,
+        )
+        return cache
+
+    c0 = _populate(l0, 100 + bits)
+    c1 = _populate(l1, 200 + bits)
+
+    # Single-cache handler roundtrip preserves packed state and metadata.
+    h0 = CacheTypeRegistry.get_handler_for_object(c0)
+    r0 = h0.deserialize_state(
+        h0.serialize_state(c0), meta_state=h0.extract_state(c0)["meta_state"]
+    )
+    assert type(r0) is qsa.QSAQuantizedKVCache
+    assert (r0.bits, r0.group_size, r0.offset) == (bits, 64, l0)
+    for orig_p, rest_p in zip(c0.keys + c0.values, r0.keys + r0.values):
+        assert mx.array_equal(orig_p[..., :l0, :], rest_p).item()
+
+    # Merge -> BatchQSAQuantizedKVCache preserves left_padding, offset, extract, and batch handler roundtrip.
+    merged = qsa.QSAQuantizedKVCache.merge([c0, c1])
+    max_len = max(l0, l1)
+    assert type(merged) is qsa.BatchQSAQuantizedKVCache
+    assert merged.offset.tolist() == [l0, l1]
+    assert merged.left_padding.tolist() == [max_len - l0, max_len - l1]
+
+    hb = CacheTypeRegistry.get_handler_for_object(merged)
+    rb = hb.deserialize_state(
+        hb.serialize_state(merged), meta_state=hb.extract_state(merged)["meta_state"]
+    )
+    assert type(rb) is qsa.BatchQSAQuantizedKVCache
+    assert rb.offset.tolist() == [l0, l1]
+    assert rb.left_padding.tolist() == [max_len - l0, max_len - l1]
+    for orig_p, rest_p in zip(merged.keys + merged.values, rb.keys + rb.values):
+        assert mx.array_equal(orig_p, rest_p).item()
+
+    for idx, expected_len in enumerate((l0, l1)):
+        extracted = merged.extract(idx)
+        assert type(extracted) is qsa.QSAQuantizedKVCache
+        assert (extracted.bits, extracted.group_size, extracted.offset) == (
+            bits,
+            64,
+            expected_len,
+        )
+        assert extracted.index_keys.shape == (1, expected_len, 16)
+
+    # Trimming beyond a shorter row's offset must yield an empty extracted cache, never a negative slice.
+    clamped_trim = min(trim_k, max_len)
+    merged.trim(clamped_trim)
+    for idx, orig_len in enumerate((l0, l1)):
+        ext_after = merged.extract(idx)
+        expected_after = max(0, orig_len - clamped_trim)
+        assert ext_after.offset == expected_after
+@profile_settings(ci_max_examples=25)
+@given(
+    self_pid=st.integers(min_value=100, max_value=50000),
+    peer_pid=st.integers(min_value=100, max_value=50000),
+    peer_alive=st.booleans(),
+    block_size=st.integers(min_value=2, max_value=8),
+    block_index=st.integers(min_value=1, max_value=4),
+)
+def test_boundary_snapshot_live_peer_ownership_and_v41_backfill_compaction(
+    self_pid: int,
+    peer_pid: int,
+    peer_alive: bool,
+    block_size: int,
+    block_index: int,
+) -> None:
+    """Live peer snapshots survive reset_boundary_snapshot_root, and V4.1 backfill compaction bounds match [boundary_tc - token_count, boundary_tc]."""
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import mlx.core as mx
+
+    from omlx.cache.boundary_snapshot_store import (
+        _owned_by_live_peer,
+        reset_boundary_snapshot_root,
+    )
+    from omlx.cache.deepseek_v41_delta import compact_state, is_delta
+
+    with (
+        patch("omlx.cache.boundary_snapshot_store.os.getpid", return_value=self_pid),
+        patch(
+            "omlx.cache.boundary_snapshot_store._pid_alive",
+            side_effect=lambda pid: pid == peer_pid and peer_alive,
+        ),
+    ):
+        expected_keep = peer_pid != self_pid and peer_alive
+        assert _owned_by_live_peer(f"{peer_pid}-session") is expected_keep
+        assert _owned_by_live_peer(f"{self_pid}-session") is False
+        assert _owned_by_live_peer("no-pid-prefix") is False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root = base / "_boundary_snapshots"
+            promote = root / "_promote"
+            promote.mkdir(parents=True)
+            peer_session = root / f"{peer_pid}-session"
+            peer_session.mkdir()
+            (peer_session / "1024.safetensors").write_text("state", encoding="utf-8")
+            peer_promote = promote / f"{peer_pid}-session-a.safetensors"
+            peer_promote.write_text("state", encoding="utf-8")
+            orphan = root / "orphan-session"
+            orphan.mkdir()
+
+            reset_boundary_snapshot_root(base)
+
+            assert not orphan.exists()
+            assert peer_session.exists() is expected_keep
+            assert peer_promote.exists() is expected_keep
+
+    boundary_tc = block_index * block_size
+    start = boundary_tc - block_size
+    state = (
+        mx.array([boundary_tc], mx.int32),
+        mx.zeros((1, block_size, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 8), mx.uint8),
+        mx.zeros((1, boundary_tc, 4), mx.uint8),
+        mx.zeros((1, 0, 8), mx.bfloat16),
+        mx.zeros((1, 0, 8), mx.float32),
+        mx.zeros((1, 0), mx.int64),
+    )
+    compacted = compact_state(state, ("deepseek_v41", "3", "1"), start, boundary_tc)
+    assert is_delta(compacted)
+    assert int(compacted[7][1].item()) == start
+    assert int(compacted[7][2].item()) == boundary_tc
 # ---------------------------------------------------------------------------
 # Family 2.5: VisionFeatureSSDCache Unlocked Lifecycle, Paged Index Sync &
 #             Guarded Unlink Races, and Safetensors Header Scan Fuzzing
