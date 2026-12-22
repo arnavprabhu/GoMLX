@@ -26,7 +26,8 @@
                         </div>
 
                         <!-- Local Models Section -->
-                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden"
+                             :aria-busy="managerModelsRefreshing ? 'true' : 'false'">
                             {% call ui.section_head('hard-drive', 'models.manager.local_models', pad_cls='px-4 sm:px-6 py-4', cls='flex-wrap gap-2', icon_cls='w-4 h-4 text-neutral-500 flex-shrink-0', title_wrap_cls='flex items-center gap-2.5 min-w-0', title_extra='<span class="text-xs text-neutral-400 tabular-nums" x-text="window.t(\'models.manager.models_count\').replace(\'{count}\', sortedManagerModels.length)"></span>') %}
                                 <div class="flex items-center gap-1 flex-wrap">
                                     <span x-show="hfUpdatesStatus" x-cloak class="hidden sm:inline text-xs text-neutral-400 mr-1" x-text="hfUpdatesStatus"></span>
@@ -39,6 +40,7 @@
                                         <span x-text="hfUpdatesChecking ? window.t('models.manager.checking_updates') : window.t('models.manager.check_updates')"></span>
                                     </button>
                                     <button type="button"
+                                            id="models-manager-refresh-btn"
                                             @click="refreshManagerModels()"
                                             :disabled="managerModelsRefreshing"
                                             class="px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700
@@ -64,8 +66,9 @@
                                             <div class="mt-5 flex flex-wrap items-center justify-center gap-3">
                                                 <button type="button"
                                                         @click="refreshManagerModels()"
-                                                        :disabled="managerModelsRefreshing"
-                                                        class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+                                                        :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
+                                                        :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
+                                                        class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors inline-flex items-center gap-2">
                                                     <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
                                                     <span>{{ t('models.error.retry') }}</span>
                                                 </button>
@@ -90,8 +93,9 @@
                                     </div>
                                     <button type="button"
                                             @click="refreshManagerModels()"
-                                            :disabled="managerModelsRefreshing"
-                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 flex-shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                                            :aria-disabled="managerModelsRefreshing ? 'true' : 'false'"
+                                            :class="managerModelsRefreshing && 'opacity-50 cursor-not-allowed'"
+                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 flex-shrink-0">
                                         <span class="inline-flex" :class="managerModelsRefreshing && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
                                         <span>{{ t('models.error.retry') }}</span>
                                     </button>
@@ -108,7 +112,8 @@
                                     input_cls='w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white',
                                     clear_aria_label=t('chat.clear_search'),
                                     clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all',
-                                    clear_icon_cls='w-3.5 h-3.5'
+                                    clear_icon_cls='w-3.5 h-3.5',
+                                    input_id='models-manager-search'
                                 ) }}
                                 <button @click="resetManagerSort()" :disabled="isManagerSortDefault"
                                         class="px-3 py-2 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-full transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap self-start sm:self-auto">
@@ -118,11 +123,10 @@
                             </div>
 
                             <!-- Initial loading state -->
-                            <div x-show="managerModelsLoadState === 'loading' && unifiedManagerModels.length === 0"
-                                 class="px-6 py-12 text-center">
-                                <div class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
+                            {% call ui.status_banner("!managerModelsError && managerModelsLoadState === 'loading' && unifiedManagerModels.length === 0", kind='status', cls='px-6 py-12 text-center') %}
+                                <div aria-hidden="true" class="inline-block w-5 h-5 border-2 border-neutral-300 border-t-neutral-600 rounded-full animate-spin mb-3"></div>
                                 <p class="text-sm text-neutral-500">{{ t('models.manager.loading') }}</p>
-                            </div>
+                            {% endcall %}
 
                             <!-- Empty (no models) -->
                             <template x-if="managerModelsLoadState === 'empty' && unifiedManagerModels.length === 0">
@@ -131,6 +135,7 @@
                                     <p class="text-sm text-neutral-500">{{ t('models.manager.no_models') }}</p>
                                     <div class="mt-4 flex flex-wrap items-center justify-center gap-3">
                                         <button type="button"
+                                                id="models-manager-open-downloader-btn"
                                                 @click="setModelsTab('downloader')"
                                                 class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
                                             {{ t('models.manager.open_downloader') }}

@@ -307,13 +307,15 @@
     clear_title_expr='',
     clear_cls='absolute right-1.5 top-1/2 -translate-y-1/2 min-w-6 min-h-6 flex items-center justify-center p-0.5 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 transition-all',
     clear_icon_cls='w-3.5 h-3.5',
-    clear_icon_style=''
+    clear_icon_style='',
+    input_id=''
 ) -%}
 <div data-clearable-search{% if show_expr %} x-show="{{ show_expr }}"{% endif %}
      @click="if ($event.target.closest('[data-clearable-search-clear]')) window.omlxRestoreFocus?.([$el.querySelector('[data-clearable-search-input]')], { nextTick: $nextTick })"
      class="{{ wrapper_cls }}">
     <i data-lucide="search" class="{{ search_icon_cls }}"{% if search_icon_style %} style="{{ search_icon_style }}"{% endif %} aria-hidden="true"></i>
     <input type="text" data-clearable-search-input x-model="{{ model_expr }}"
+           {% if input_id %}id="{{ input_id }}"{% endif %}
            aria-label="{{ aria_label }}"
            {% if placeholder_expr %}:placeholder="{{ placeholder_expr }}"{% elif placeholder %}placeholder="{{ placeholder }}"{% endif %}
            {% if input_ref %}x-ref="{{ input_ref }}"{% endif %}
