@@ -55,7 +55,6 @@ from .vision_feature_cache import (
 from .type_handlers import (
     CacheType,
     CacheTypeHandler,
-    CacheStateInfo,
     KVCacheHandler,
     RotatingKVCacheHandler,
     ArraysCacheHandler,
@@ -104,7 +103,6 @@ __all__ = [
     # Type handlers
     "CacheType",
     "CacheTypeHandler",
-    "CacheStateInfo",
     "KVCacheHandler",
     "RotatingKVCacheHandler",
     "ArraysCacheHandler",

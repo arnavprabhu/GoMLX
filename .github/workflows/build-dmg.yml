@@ -208,6 +208,7 @@ jobs:
           if-no-files-found: error
 
   attach-dmg-to-release:
+    if: github.event_name == 'release'
     needs: build-dmg
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -246,7 +247,6 @@ jobs:
           subject-path: dist/*.dmg
 
       - name: Attach DMG and checksums to the release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}

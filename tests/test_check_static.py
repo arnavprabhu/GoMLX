@@ -671,3 +671,336 @@ def test_merge_commit_on_main_checks_merged_changes(tmp_path: Path) -> None:
             ]
         )
         assert rc != 0, base
+
+
+_LEGACY_RENAME_SOURCE = (
+    "import sys\n"
+    "\n"
+    "\n"
+    "def legacy_bad(x:int)->int:\n"
+    "    return 'wrong'\n"
+    "\n"
+    "\n"
+    "def keep_one(v: int) -> int:\n"
+    "    return v + 10\n"
+    "\n"
+    "\n"
+    "def ok_helper(v: int) -> int:\n"
+    "    return v + 1\n"
+)
+
+
+@_REQUIRES_ALL_TOOLS
+def test_renamed_legacy_file_pure_and_compliant_edit_pass(tmp_path: Path) -> None:
+    repo, base_sha = _init_repo(tmp_path, {"pkg/legacy.py": _LEGACY_RENAME_SOURCE})
+
+    _git(repo, "mv", "pkg/legacy.py", "pkg/renamed.py")
+    assert (
+        check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)]) == 0
+    )
+    _git(repo, "commit", "-m", "pure rename")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )
+
+    prev_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "mv", "pkg/renamed.py", "pkg/renamed_again.py")
+    compliant = _LEGACY_RENAME_SOURCE.replace(
+        "    return v + 1\n", "    return v + 2\n"
+    )
+    (repo / "pkg/renamed_again.py").write_text(compliant, encoding="utf-8")
+    _git(repo, "add", "pkg/renamed_again.py")
+
+    # Unstaged violations on the renamed destination must not leak into --staged.
+    (repo / "pkg/renamed_again.py").write_text(
+        compliant.replace("    return v + 2\n", "    unused = 1\n    return 'bad'+v\n"),
+        encoding="utf-8",
+    )
+    assert (
+        check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)]) == 0
+    )
+
+    (repo / "pkg/renamed_again.py").write_text(compliant, encoding="utf-8")
+    _git(repo, "add", "pkg/renamed_again.py")
+    _git(repo, "commit", "-m", "rename with compliant edit")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                prev_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("check_name", "replacement"),
+    [
+        ("ruff", "    unused = 1\n    return v + 2\n"),
+        ("black", "    return v+2\n"),
+        ("mypy", "    return 'bad-type'\n"),
+    ],
+)
+def test_renamed_file_violation_on_changed_line_fails(
+    tmp_path: Path, check_name: str, replacement: str
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    repo, base_sha = _init_repo(tmp_path, {"pkg/legacy.py": _LEGACY_RENAME_SOURCE})
+    _git(repo, "mv", "pkg/legacy.py", "pkg/renamed.py")
+    updated = _LEGACY_RENAME_SOURCE.replace("    return v + 1\n", replacement)
+    (repo / "pkg/renamed.py").write_text(updated, encoding="utf-8")
+    _git(repo, "add", "pkg/renamed.py")
+
+    status = _git(repo, "diff", "--cached", "--name-status")
+    assert any(
+        line.startswith("R") and line.endswith("\tpkg/renamed.py")
+        for line in status.splitlines()
+    ), status
+
+    assert (
+        check_static.main(["--check", check_name, "--staged", "--repo-root", str(repo)])
+        != 0
+    )
+    if not _MISSING_TOOLS:
+        assert (
+            check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+            != 0
+        )
+
+    _git(repo, "commit", "-m", "rename with violation")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                check_name,
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        != 0
+    )
+    if not _MISSING_TOOLS:
+        assert (
+            check_static.main(
+                [
+                    "--check",
+                    "all",
+                    "--base",
+                    base_sha,
+                    "--head",
+                    "HEAD",
+                    "--repo-root",
+                    str(repo),
+                ]
+            )
+            != 0
+        )
+
+
+@pytest.mark.parametrize(
+    ("check_name", "replacement"),
+    [
+        ("ruff", "    unused = 1\n    return v + 2\n"),
+        ("black", "    return v+2\n"),
+        ("mypy", "    return 'bad-type'\n"),
+    ],
+)
+def test_copied_file_violation_on_changed_line_fails(
+    tmp_path: Path, check_name: str, replacement: str
+) -> None:
+    if shutil.which(check_name) is None:
+        pytest.skip(f"requires {check_name} on PATH")
+    repo, base_sha = _init_repo(tmp_path, {"pkg/legacy.py": _LEGACY_RENAME_SOURCE})
+    _git(repo, "config", "diff.renames", "copies")
+
+    edited_source = _LEGACY_RENAME_SOURCE.replace(
+        "    return v + 10\n", "    return v + 11\n"
+    )
+    copied_bad = _LEGACY_RENAME_SOURCE.replace("    return v + 1\n", replacement)
+    (repo / "pkg/legacy.py").write_text(edited_source, encoding="utf-8")
+    (repo / "pkg/copied.py").write_text(copied_bad, encoding="utf-8")
+    _git(repo, "add", "pkg/legacy.py", "pkg/copied.py")
+
+    status = _git(repo, "diff", "--cached", "--name-status")
+    assert any(
+        line.startswith("C") and line.endswith("\tpkg/copied.py")
+        for line in status.splitlines()
+    ), status
+
+    assert (
+        check_static.main(["--check", check_name, "--staged", "--repo-root", str(repo)])
+        != 0
+    )
+    if not _MISSING_TOOLS:
+        assert (
+            check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)])
+            != 0
+        )
+
+    _git(repo, "commit", "-m", "copy with violation")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                check_name,
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        != 0
+    )
+    if not _MISSING_TOOLS:
+        assert (
+            check_static.main(
+                [
+                    "--check",
+                    "all",
+                    "--base",
+                    base_sha,
+                    "--head",
+                    "HEAD",
+                    "--repo-root",
+                    str(repo),
+                ]
+            )
+            != 0
+        )
+
+
+@_REQUIRES_ALL_TOOLS
+def test_copied_legacy_file_compliant_edit_passes(tmp_path: Path) -> None:
+    repo, base_sha = _init_repo(tmp_path, {"pkg/legacy.py": _LEGACY_RENAME_SOURCE})
+    _git(repo, "config", "diff.renames", "copies")
+
+    (repo / "pkg/legacy.py").write_text(
+        _LEGACY_RENAME_SOURCE.replace("    return v + 10\n", "    return v + 11\n"),
+        encoding="utf-8",
+    )
+    (repo / "pkg/copied.py").write_text(
+        _LEGACY_RENAME_SOURCE.replace("    return v + 1\n", "    return v + 2\n"),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pkg/legacy.py", "pkg/copied.py")
+
+    status = _git(repo, "diff", "--cached", "--name-status")
+    assert any(
+        line.startswith("C") and line.endswith("\tpkg/copied.py")
+        for line in status.splitlines()
+    ), status
+
+    assert (
+        check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)]) == 0
+    )
+    _git(repo, "commit", "-m", "copy with compliant edit")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )
+
+
+def test_renamed_and_copied_vendor_files_remain_excluded(tmp_path: Path) -> None:
+    repo, base_sha = _init_repo(tmp_path, {"pkg/source.py": _LEGACY_RENAME_SOURCE})
+    _git(repo, "config", "diff.renames", "copies")
+
+    vendor_dir = repo / "omlx/patches/demo_compat/vendor"
+    vendor_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo, "mv", "pkg/source.py", "omlx/patches/demo_compat/vendor/renamed.py")
+    bad_edit = _LEGACY_RENAME_SOURCE.replace(
+        "    return v + 1\n", "    unused = 1\n    return 'bad'+str(v)\n"
+    )
+    (vendor_dir / "renamed.py").write_text(bad_edit, encoding="utf-8")
+    _git(repo, "add", "omlx/patches/demo_compat/vendor/renamed.py")
+
+    assert (
+        check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)]) == 0
+    )
+    _git(repo, "commit", "-m", "rename into vendor")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )
+
+    prev_sha = _git(repo, "rev-parse", "HEAD")
+    (vendor_dir / "renamed.py").write_text(
+        bad_edit.replace("    return v + 10\n", "    return v + 11\n"),
+        encoding="utf-8",
+    )
+    (vendor_dir / "copied.py").write_text(
+        bad_edit.replace("    return v + 10\n", "    return 'also-bad'\n"),
+        encoding="utf-8",
+    )
+    _git(
+        repo,
+        "add",
+        "omlx/patches/demo_compat/vendor/renamed.py",
+        "omlx/patches/demo_compat/vendor/copied.py",
+    )
+    assert (
+        check_static.main(["--check", "all", "--staged", "--repo-root", str(repo)]) == 0
+    )
+    _git(repo, "commit", "-m", "copy inside vendor")
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                prev_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )
