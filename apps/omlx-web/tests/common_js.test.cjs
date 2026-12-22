@@ -377,6 +377,86 @@ test('downloadBlob defers object URL revocation when revokeDelayMs is positive',
     assert.deepEqual(revoked, ['blob:delayed']);
 });
 
+test('focusFirstAvailable resolves refs, IDs, and selectors and skips unavailable controls', () => {
+    const focused = [];
+    const makeControl = (name, {
+        connected = true,
+        hidden = false,
+        disabled = false,
+        ariaDisabled = null,
+        inert = false,
+        visibility = 'visible',
+        display = 'block',
+        rects = [{}],
+    } = {}) => ({
+        name,
+        isConnected: connected,
+        hidden,
+        disabled,
+        _style: { visibility, display },
+        focus() { focused.push(name); },
+        matches(sel) { return sel === ':disabled' && disabled; },
+        getAttribute(attr) { return attr === 'aria-disabled' ? ariaDisabled : null; },
+        closest() { return inert ? {} : null; },
+        getClientRects() { return rects; },
+    });
+
+    const hiddenBtn = makeControl('hiddenBtn', { hidden: true });
+    const disabledBtn = makeControl('disabledBtn', { disabled: true });
+    const ariaDisabledBtn = makeControl('ariaDisabledBtn', { ariaDisabled: 'true' });
+    const disconnectedBtn = makeControl('disconnectedBtn', { connected: false });
+    const inertBtn = makeControl('inertBtn', { inert: true });
+    const zeroRectBtn = makeControl('zeroRectBtn', { rects: [] });
+    const invisibleBtn = makeControl('invisibleBtn', { visibility: 'hidden' });
+    const pickerBtn = makeControl('pickerBtn');
+    const composerInput = makeControl('composerInput');
+
+    const byId = {
+        'hidden-btn': hiddenBtn,
+        'chat-model-picker-trigger': pickerBtn,
+    };
+    const bySelector = {
+        '#disabled-btn': disabledBtn,
+        '#aria-disabled-btn': ariaDisabledBtn,
+        '#chat-model-picker-trigger': pickerBtn,
+        '.composer-fallback': composerInput,
+    };
+
+    const { common } = loadCommon({
+        document: {
+            getElementById: (id) => byId[id] || null,
+            querySelector: (sel) => bySelector[sel] || null,
+        },
+        getComputedStyle: (el) => el._style || { visibility: 'visible', display: 'block' },
+    });
+
+    const first = common.focusFirstAvailable([
+        null,
+        'hidden-btn',
+        '#disabled-btn',
+        '#aria-disabled-btn',
+        disconnectedBtn,
+        inertBtn,
+        zeroRectBtn,
+        invisibleBtn,
+        '#chat-model-picker-trigger',
+        composerInput,
+    ]);
+    assert.equal(first, pickerBtn);
+    assert.deepEqual(focused, ['pickerBtn']);
+
+    // Falls back to selector when earlier target becomes disabled
+    pickerBtn.disabled = true;
+    const second = common.focusFirstAvailable(['chat-model-picker-trigger', '.composer-fallback']);
+    assert.equal(second, composerInput);
+    assert.deepEqual(focused, ['pickerBtn', 'composerInput']);
+
+    // Accepts a single non-array target and returns null if nothing is focusable
+    pickerBtn.disabled = false;
+    assert.equal(common.focusFirstAvailable(pickerBtn), pickerBtn);
+    assert.equal(common.focusFirstAvailable(['#missing', disabledBtn]), null);
+});
+
 test('domId generates deterministic, valid, collision-resistant HTML IDs', () => {
     const { common } = loadCommon();
     const idDot = common.domId('mcp-server-tools', 'my.srv');
