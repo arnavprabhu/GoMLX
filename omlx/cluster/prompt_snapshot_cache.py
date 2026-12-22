@@ -477,9 +477,10 @@ class SSDPromptSnapshotStore:
         self.directory = Path(directory)
         self.step = max(1, int(step))
         self.max_entries = max(1, int(max_entries))
-        self.max_bytes = max_bytes
+        self.max_bytes = None if max_bytes is None else max(0, int(max_bytes))
         self.persistent = bool(persistent)
         self._lock = threading.RLock()
+        self._clear_generation = 0
         # Access-ordered: most-recently-used at the end. The order is advanced
         # only by put/load, both driven by the identical request stream every
         # rank sees, so eviction is the same decision on every rank.
@@ -513,6 +514,7 @@ class SSDPromptSnapshotStore:
         del timeout
         with self._lock:
             count = len(self._index)
+            self._clear_generation += 1
             self._clear_directory()
             self._serialisable = True
             self._persist_index_locked()
@@ -677,6 +679,7 @@ class SSDPromptSnapshotStore:
                 self._index.move_to_end(key)
                 self._persist_index_locked()
                 return True
+            clear_generation = self._clear_generation
         target = self._path(key)
         temporary = None
         try:
@@ -688,7 +691,6 @@ class SSDPromptSnapshotStore:
             os.close(descriptor)
             _save_prompt_snapshot(temporary, wrapped)
             size = os.path.getsize(temporary)
-            os.replace(temporary, target)
         except OSError:
             # A transient disk problem: drop this snapshot, keep the store live.
             if temporary is not None:
@@ -708,7 +710,21 @@ class SSDPromptSnapshotStore:
                 error,
             )
             return False
+        if self.max_bytes is not None and size > self.max_bytes:
+            with suppress(OSError):
+                os.unlink(temporary)
+            return False
         with self._lock:
+            if self._clear_generation != clear_generation:
+                with suppress(OSError):
+                    os.unlink(temporary)
+                return False
+            try:
+                os.replace(temporary, target)
+            except OSError:
+                with suppress(OSError):
+                    os.unlink(temporary)
+                return False
             previous = self._index.pop(key, None)
             if previous is not None:
                 self._nbytes -= previous.nbytes
@@ -794,8 +810,9 @@ class SSDPromptSnapshotStore:
         return assembled
 
     def _evict_locked(self) -> None:
-        while len(self._index) > self.max_entries or (
-            self.max_bytes is not None and self._nbytes > self.max_bytes
+        while self._index and (
+            len(self._index) > self.max_entries
+            or (self.max_bytes is not None and self._nbytes > self.max_bytes)
         ):
             key, entry = self._index.popitem(last=False)
             self._nbytes -= entry.nbytes

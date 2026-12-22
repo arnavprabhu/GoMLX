@@ -1,18 +1,43 @@
 ## TL;DR
 
-<!-- Write this yourself in 1 to 3 sentences, in any language. What does this fix, and why this way? An AI must not write, suggest or edit this section. An AI may translate your text into English, sentence for sentence. -->
+<!-- 1-3 sentences summarizing what this PR changes and why. -->
+
+## AI Disclosure
+
+<!-- Check all that apply. If using Anthropic/Claude models, you MUST open a PR and clearly state that it was written by Claude. -->
+
+- [ ] No AI was used
+- [ ] Written by Claude (Anthropic) — double-checked before opening
+- [ ] Assisted by Claude (Anthropic) — double-checked before opening
+- [ ] Assisted by another AI tool (specify below)
+
+<!-- Details (model/tool used and what was double-checked, or "None"): -->
 
 ## Summary
 
-<!-- What does this PR change and why? Link the related issue or idea. -->
+<!-- What problem does this solve, and why this approach? Link related issues/PRs. -->
+
+## Changes
+
+- <!-- Key change 1 -->
+- <!-- Key change 2 -->
 
 ## Validation
 
-<!-- What did you run (unit tests, tests/formal/, tests/property/), on which Mac (chip/RAM) and model? For performance or LOC-reduction changes, include before/after numbers. -->
+<!-- Commands run, Mac chip/RAM, model, and what remains untested. -->
+
+| Metric | Before (`main`) | After |
+| --- | --- | --- |
+| <!-- Optional for perf/size changes --> | | |
+
+- Tests run:
+- Hardware / model:
+- Untested / limitations:
 
 ## Checklist
 
-- [ ] I wrote the TL;DR myself. No AI wrote or edited it.
-- [ ] I read [CONTRIBUTING.md](https://github.com/arnavprabhu/GoMLX/blob/main/docs/CONTRIBUTING.md).
+- [ ] I read [CONTRIBUTING.md](https://github.com/arnavprabhu/GoMLX/blob/main/CONTRIBUTING.md).
 - [ ] I understand every change in this PR and can explain it in review.
+- [ ] I double-checked my work (required if Anthropic/Claude models helped author this PR).
+- [ ] I used the consistent commit message format (see `.gitmessage`).
 - [ ] For UI or UX changes, I attached before and after screenshots.

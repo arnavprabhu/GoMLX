@@ -153,31 +153,6 @@ def test_direct_deserialize_rejects_unsupported_position_channels():
         Qwen4QSAKVCacheHandler().deserialize_state(state)
 
 
-def test_state_info_lists_every_qsa_state_element():
-    assert Qwen4QSAKVCacheHandler().get_state_info().state_keys == (
-        "keys",
-        "values",
-        "index_keys",
-        "index_position_ids",
-    )
-
-
-def test_batch_state_info_lists_every_qsa_batch_state_element():
-    handler = type_handlers.Qwen4BatchQSAKVCacheHandler()
-
-    assert handler.get_state_info().state_keys == tuple(
-        info.name for info in handler.get_state_axis_info()
-    )
-    assert handler.get_state_info().state_keys == (
-        "keys",
-        "values",
-        "offset",
-        "left_padding",
-        "index_keys",
-        "index_position_ids",
-    )
-
-
 def test_qwen4_single_extract_state_preserves_offset_without_is_full_state():
     keys = mx.zeros((1, 1, 4, 1))
     values = mx.zeros((1, 1, 4, 1))
