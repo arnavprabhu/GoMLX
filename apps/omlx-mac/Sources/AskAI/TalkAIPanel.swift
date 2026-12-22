@@ -142,7 +142,7 @@ struct TalkAIPanelView: View {
     let controller: TalkAIController
 
     @Environment(\.omlxTheme) private var theme
-    @State private var copied = false
+    @State private var copyFeedback = CopyFeedbackState()
 
     private var failure: String? {
         if case .failed(let message) = controller.phase { return message }
@@ -208,14 +208,10 @@ struct TalkAIPanelView: View {
                         controller.switchToText()
                     }
                 }
-                roundButton(copied ? "checkmark" : "doc.on.doc", tint: theme.text,
+                roundButton(copyFeedback.isCopied ? "checkmark" : "doc.on.doc", tint: theme.text,
                             help: TalkAIPanelStrings.copy) {
                     controller.copyReplies()
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.2))
-                        copied = false
-                    }
+                    copyFeedback.trigger()
                 }
                 .disabled(!controller.canCopyReplies && controller.transcript.isEmpty)
                 roundButton("xmark", tint: theme.redDot, help: TalkAIPanelStrings.end) {
