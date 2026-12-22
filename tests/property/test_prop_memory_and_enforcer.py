@@ -476,3 +476,55 @@ def test_mistral_large5_keys_only_indexer_kv_pricing_properties(
         index_head_dim=index_head_dim,
     )
     assert estimate_mistral_large5_kv_bytes_per_token(cfg_more_gdp, kv_bytes) == got
+
+
+@given(
+    total_ram_gb=st.integers(min_value=24, max_value=256),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    custom_gb=st.integers(min_value=0, max_value=300),
+    cap_gb=st.integers(min_value=8, max_value=300),
+)
+def test_wired_limit_target_and_metal_cap_custom_ceiling_invariants(
+    total_ram_gb: int,
+    tier: str,
+    custom_gb: int,
+    cap_gb: int,
+) -> None:
+    """Property (#6577): wired limit target clamps to positive custom ceilings on custom tier and falls back otherwise."""
+    from unittest.mock import MagicMock
+
+    total_bytes = total_ram_gb * 1024**3
+    custom_bytes = custom_gb * 1024**3
+    cap_bytes = cap_gb * 1024**3
+
+    enforcer = ProcessMemoryEnforcer(
+        engine_pool=MagicMock(),
+        memory_guard_tier=tier,
+        memory_guard_custom_ceiling_gb=float(custom_gb),
+    )
+    with (
+        patch("omlx.settings.get_system_memory", return_value=total_bytes),
+        patch(
+            "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+            return_value=cap_bytes,
+        ),
+        patch(
+            "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+            return_value=cap_bytes,
+        ),
+        patch("omlx.process_memory_enforcer.mx") as mock_mx,
+    ):
+        mock_mx.set_wired_limit.return_value = 0
+        static_ceiling = enforcer._get_static_ceiling()
+        target = enforcer._get_wired_limit_target()
+
+        if tier == "custom" and custom_gb > 0:
+            assert target == min(static_ceiling, custom_bytes)
+        else:
+            assert target == static_ceiling
+
+        applied, _ = pme._apply_metal_wired_limit(target, wired_bytes=static_ceiling)
+        expected_wired = max(target, static_ceiling)
+        expected_applied = min(cap_bytes, expected_wired)
+        assert applied == expected_applied
+        mock_mx.set_wired_limit.assert_called_once_with(expected_applied)

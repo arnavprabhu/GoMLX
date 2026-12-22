@@ -314,7 +314,9 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
             ), f":root {channel} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
     for selector in (
+        r"\.text-green-500",
         r"\.text-green-600",
+        r"\.text-amber-400",
         r"\.text-red-500",
         r"\.text-red-900",
         r"\.hover\\:text-red-500:hover",
@@ -326,12 +328,18 @@ def test_light_neutral_scale_and_status_fallbacks_meet_aa_contrast():
                 ratio >= 4.5
             ), f"status.css {selector} ({fg}) on {surface_name} ({bg}) = {ratio:.2f}:1"
 
+    amber_light_fg = _status_fallback_color(r"\.text-amber-400")
+    amber_soft_bg = _palette_hex("amber-50")
+    assert _contrast_ratio(amber_light_fg, amber_soft_bg) >= 3.0
+
     dark_bg_primary = dark_surfaces["--bg-primary"]
     dark_status_checks = (
+        (r'\[data-theme="dark"\] \.text-green-500', "green-500"),
         (r'\[data-theme="dark"\] \.text-green-600', "green-500"),
         (r'\[data-theme="dark"\] \.text-green-700', "green-500"),
         (r'\[data-theme="dark"\] \.text-green-800', "green-500"),
         (r'\[data-theme="dark"\] \.text-green-900', "green-500"),
+        (r'\[data-theme="dark"\] \.text-amber-400', "amber-500"),
         (r'\[data-theme="dark"\] \.text-amber-500', "amber-500"),
         (r'\[data-theme="dark"\] \.text-amber-700', "amber-500"),
         (r'\[data-theme="dark"\] \.text-amber-800', "amber-500"),
@@ -416,9 +424,15 @@ def test_solid_control_tokens_and_templates_meet_aa_contrast():
         content = (ROOT / rel_path).read_text(encoding="utf-8")
         assert "bg-amber-600 text-white" not in content, rel_path
         assert "bg-emerald-500 text-white" not in content, rel_path
+        assert "bg-emerald-600 text-white" not in content, rel_path
         assert "bg-red-500 text-white" not in content, rel_path
         assert "text-white bg-red-500" not in content, rel_path
         assert "bg-neutral-400 text-white" not in content, rel_path
+
+    model_settings = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    assert model_settings.count("? 'solid-success border'") >= 3
 
 
 def test_syntax_highlight_tokens_meet_aa_contrast_on_code_bg():

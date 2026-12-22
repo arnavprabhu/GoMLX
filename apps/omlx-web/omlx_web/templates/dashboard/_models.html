@@ -228,6 +228,16 @@
                                                                       :title="window.t('models.manager.hf_cache_tooltip')"
                                                                       x-text="window.t('models.manager.hf_cache_badge')"></span>
                                                             </template>
+                                                            <template x-if="model.source_type === 'ollama'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.ollama_tooltip')"
+                                                                      x-text="window.t('models.manager.ollama_badge')"></span>
+                                                            </template>
+                                                            <template x-if="model.source_type === 'lmstudio'">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
+                                                                      :title="window.t('models.manager.lmstudio_tooltip')"
+                                                                      x-text="window.t('models.manager.lmstudio_badge')"></span>
+                                                            </template>
                                                             <template x-if="model.model_format === 'gguf'">
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                                       tabindex="0"
@@ -448,10 +458,10 @@
                                                         <template x-if="!model.virtual && model.model_format !== 'lora' && managerModelInfo(model.name)">
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm !== model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm !== model.name">
                                                             {{ ui.icon_button('trash-2', 'hfDeleteConfirm = model.name', aria_label_expr="window.t('models.manager.delete_tooltip')", title_expr="window.t('models.manager.delete_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
-                                                        <template x-if="!model.virtual && model.has_disk_entry && hfDeleteConfirm === model.name">
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm === model.name">
                                                             <div class="flex items-center gap-1.5 flex-wrap justify-end">
                                                                 <span class="text-xs text-red-600"
                                                                       x-text="model.source_type === 'hf_cache' ? window.t('models.manager.delete_confirm_hf_cache') : window.t('models.manager.delete_confirm')"></span>
@@ -1562,6 +1572,24 @@
                                     </div>
                                 </div>
                                 <p x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="mt-3 text-xs text-neutral-500 leading-relaxed">{{ t('models.oq.v41_policy_hint') }}</p>
+                                <!-- Model Load Error -->
+                                {% call ui.status_banner('oqModelsError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-start gap-2 min-w-0">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+                                        <div class="min-w-0">
+                                            <span class="font-semibold text-red-800">{{ t('models.oq.load_error_title') }}</span>
+                                            <span class="mx-1.5 text-red-400">&middot;</span>
+                                            <span class="break-words" x-text="oqModelsError"></span>
+                                        </div>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadOQModels()"
+                                            :disabled="oqModelsLoading"
+                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="oqModelsLoading && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                        <span>{{ t('models.error.retry') }}</span>
+                                    </button>
+                                {% endcall %}
                                 <!-- Error -->
                                 {% call ui.status_banner('oqError', kind='alert', cls='mt-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex items-start gap-2') %}
                                     <i data-lucide="alert-circle" class="w-4 h-4 mt-0.5 shrink-0"></i>
@@ -1573,7 +1601,7 @@
                                     <span x-text="oqSuccess"></span>
                                 {% endcall %}
                                 <!-- No models -->
-                                <div x-show="oqModelsLoaded && (quantFormat === 'gomlx_sym' ? symSourceModels().length === 0 : oqModels.length === 0)" x-cloak
+                                <div x-show="oqModelsLoaded && !oqModelsError && (quantFormat === 'gomlx_sym' ? symSourceModels().length === 0 : oqModels.length === 0)" x-cloak
                                      class="mt-3 px-4 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl text-sm text-neutral-500 flex items-start gap-2">
                                     <i data-lucide="info" class="w-4 h-4 mt-0.5 shrink-0"></i>
                                     <span x-text="quantFormat === 'gomlx_sym' && symPresetIsHybrid(symPreset) ? window.t('models.oq.no_mlx_quantized_models') : window.t('models.oq.no_models')"></span>
@@ -1582,12 +1610,24 @@
                         </div>
 
                         <!-- oQ Queue Section -->
-                        <template x-if="oqTasks.length > 0">
+                        <template x-if="oqTasks.length > 0 || oqTasksError">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                                 <div class="flex items-center gap-3 px-4 sm:px-6 py-4 bg-neutral-50 border-b border-neutral-200">
                                     <i data-lucide="list" class="w-4 h-4 text-neutral-500"></i>
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('models.oq.queue_section') }}</span>
                                 </div>
+                                <!-- Queue Polling Error -->
+                                {% call ui.status_banner('oqTasksError', kind='alert', cls='px-4 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0"></i>
+                                        <span class="break-words" x-text="window.t('models.queue.refresh_paused').replace('{error}', oqTasksError)"></span>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadOQTasks()"
+                                            class="px-3 py-1 min-h-6 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors shrink-0">
+                                        {{ t('models.queue.retry_now') }}
+                                    </button>
+                                {% endcall %}
                                 <div class="divide-y divide-neutral-100">
                                     <template x-for="task in oqTasks" :key="task.task_id">
                                         <div class="px-6 py-4">
@@ -1623,17 +1663,21 @@
                                                 <div class="flex items-center gap-2 ml-4 shrink-0">
                                                     <button type="button" x-show="['pending','loading','quantizing','saving'].includes(task.status)"
                                                             @click="cancelOQTask(task.task_id)"
-                                                            class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                                            :disabled="Boolean(oqBusyTasks[task.task_id])"
+                                                            class="min-w-6 min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                             :title="t('models.oq.cancel_tooltip')"
                                                             :aria-label="t('models.oq.cancel_tooltip')">
-                                                        <i data-lucide="x" class="w-4 h-4"></i>
+                                                        <svg aria-hidden="true" focusable="false" x-show="oqBusyTasks[task.task_id]" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                        <i x-show="!oqBusyTasks[task.task_id]" data-lucide="x" class="w-4 h-4"></i>
                                                     </button>
                                                     <button type="button" x-show="['completed','failed','cancelled'].includes(task.status)"
                                                             @click="removeOQTask(task.task_id)"
-                                                            class="p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                                            :disabled="Boolean(oqBusyTasks[task.task_id])"
+                                                            class="min-w-6 min-h-6 inline-flex items-center justify-center p-1.5 text-neutral-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                             :title="t('models.oq.remove_tooltip')"
                                                             :aria-label="t('models.oq.remove_tooltip')">
-                                                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                                        <svg aria-hidden="true" focusable="false" x-show="oqBusyTasks[task.task_id]" x-cloak class="animate-spin w-4 h-4" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                        <i x-show="!oqBusyTasks[task.task_id]" data-lucide="trash-2" class="w-4 h-4"></i>
                                                     </button>
                                                 </div>
                                             </div>
@@ -1857,10 +1901,34 @@
                                         <span x-text="window.t('models.uploader.oq_models_label')"></span>
                                         <span class="text-xs font-normal text-neutral-400" x-text="'(' + uploadOqModels.length + ')'"></span>
                                     </h3>
-                                    {{ ui.icon_button('rotate-cw', 'loadUploadOqModels()', aria_label=t('models.manager.refresh'), cls='px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all flex items-center gap-1.5', icon_cls='w-3.5 h-3.5') }}
+                                    <button type="button"
+                                            @click="loadUploadOqModels()"
+                                            :disabled="uploadModelsLoading"
+                                            aria-label="{{ t('models.manager.refresh') }}"
+                                            class="min-w-6 min-h-6 px-3 py-1.5 text-xs font-medium text-neutral-500 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all inline-flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="uploadModelsLoading && 'animate-spin'"><i data-lucide="rotate-cw" class="w-3.5 h-3.5" aria-hidden="true"></i></span>
+                                    </button>
                                 </div>
+                                <!-- Model Load Error -->
+                                {% call ui.status_banner('uploadModelsError', kind='alert', cls='mx-4 sm:mx-6 my-4 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-start gap-2 min-w-0">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 text-red-600 shrink-0 mt-0.5"></i>
+                                        <div class="min-w-0">
+                                            <span class="font-semibold text-red-800">{{ t('models.uploader.load_error_title') }}</span>
+                                            <span class="mx-1.5 text-red-400">&middot;</span>
+                                            <span class="break-words" x-text="uploadModelsError"></span>
+                                        </div>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadUploadOqModels()"
+                                            :disabled="uploadModelsLoading"
+                                            class="px-3 py-1.5 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <span class="inline-flex" :class="uploadModelsLoading && 'animate-spin'"><i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i></span>
+                                        <span>{{ t('models.error.retry') }}</span>
+                                    </button>
+                                {% endcall %}
                                 <!-- Empty state -->
-                                <div x-show="uploadOqModels.length === 0" class="px-6 py-12 text-center">
+                                <div x-show="uploadOqModelsLoaded && !uploadModelsError && uploadOqModels.length === 0" class="px-6 py-12 text-center">
                                     <i data-lucide="package-x" class="w-8 h-8 text-neutral-300 mx-auto mb-3"></i>
                                     <p class="text-sm text-neutral-500" x-text="window.t('models.uploader.no_oq_models')"></p>
                                 </div>
@@ -1881,7 +1949,7 @@
                         </div>
 
                         <!-- Upload Queue -->
-                        <div x-show="uploadTasks.length > 0" x-cloak>
+                        <div x-show="uploadTasks.length > 0 || uploadTasksError" x-cloak>
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
                                 <div class="px-4 sm:px-6 py-4 border-b border-neutral-100">
                                     <h3 class="text-sm font-semibold text-neutral-900 flex items-center gap-2">
@@ -1889,6 +1957,18 @@
                                         <span x-text="window.t('models.uploader.queue_section')"></span>
                                     </h3>
                                 </div>
+                                <!-- Queue Polling Error -->
+                                {% call ui.status_banner('uploadTasksError', kind='alert', cls='px-4 sm:px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3') %}
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <i data-lucide="alert-triangle" class="w-4 h-4 text-red-600 shrink-0"></i>
+                                        <span class="break-words" x-text="window.t('models.queue.refresh_paused').replace('{error}', uploadTasksError)"></span>
+                                    </div>
+                                    <button type="button"
+                                            @click="loadUploadTasks()"
+                                            class="px-3 py-1 min-h-6 text-xs font-medium rounded-full bg-white border border-red-200 text-red-700 hover:bg-red-100 transition-colors shrink-0">
+                                        {{ t('models.queue.retry_now') }}
+                                    </button>
+                                {% endcall %}
                                 <template x-for="task in uploadTasks" :key="task.task_id">
                                     <div class="px-4 sm:px-6 py-4 border-b border-neutral-50 last:border-b-0">
                                         <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
@@ -1916,18 +1996,22 @@
                                                 <!-- Cancel button -->
                                                 <button type="button" x-show="task.status === 'pending' || task.status === 'uploading'"
                                                         @click="cancelUploadTask(task.task_id)"
-                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-red-500 rounded transition-colors"
+                                                        :disabled="Boolean(uploadBusyTasks[task.task_id])"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-red-500 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                         :title="window.t('models.uploader.cancel_tooltip')"
                                                         :aria-label="window.t('models.uploader.cancel_tooltip')">
-                                                    <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                                                    <svg aria-hidden="true" focusable="false" x-show="uploadBusyTasks[task.task_id]" x-cloak class="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                    <i x-show="!uploadBusyTasks[task.task_id]" data-lucide="x" class="w-3.5 h-3.5"></i>
                                                 </button>
                                                 <!-- Remove button -->
                                                 <button type="button" x-show="task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'"
                                                         @click="removeUploadTask(task.task_id)"
-                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors"
+                                                        :disabled="Boolean(uploadBusyTasks[task.task_id])"
+                                                        class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-neutral-400 hover:text-neutral-600 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                                                         :title="window.t('models.uploader.remove_tooltip')"
                                                         :aria-label="window.t('models.uploader.remove_tooltip')">
-                                                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                                                    <svg aria-hidden="true" focusable="false" x-show="uploadBusyTasks[task.task_id]" x-cloak class="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                    <i x-show="!uploadBusyTasks[task.task_id]" data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                                                 </button>
                                             </div>
                                         </div>
