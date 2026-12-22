@@ -465,17 +465,20 @@ def test_inv_sch_09_memory_requeue_atomicity_and_vlm_prefix():
 
 
 def test_inv_sch_10_live_prefix_deferral_and_async_publish():
-    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, gate capacity, and no worker-thread eval."""
+    """INV-SCH-10: Live-prefix publication requires >=1 new block, matching keys, non-bypass waiter, gate capacity, and no worker-thread eval."""
     block, reusable, common, prompt_len, source_len = z3.Ints(
         "block_10 reusable_10 common_10 prompt_10 source_10"
     )
     in_flight, cap = z3.Ints("in_flight_10 cap_10")
-    keys_match, published, worker_eval = z3.Bools("keys_10 pub_10 worker_eval_10")
+    keys_match, published, worker_eval, waiter_bypass = z3.Bools(
+        "keys_10 pub_10 worker_eval_10 waiter_bypass_10"
+    )
 
     limit = z3_min(prompt_len, source_len - 1)
     target = z3_min(common, limit)
     restorable = (target / block) * block
     eligible = z3.And(
+        z3.Not(waiter_bypass),
         keys_match,
         limit >= reusable + block,
         target >= reusable + block,
@@ -498,12 +501,13 @@ def test_inv_sch_10_live_prefix_deferral_and_async_publish():
     ]
     mut_premises = [
         *base_premises,
-        # Mutation: allow publishing without checking key match or gate capacity
+        # Mutation: allow publishing without checking key match, bypass, or gate capacity
         z3.Implies(published, z3.Not(worker_eval)),
     ]
     violation = z3.And(
         published,
         z3.Or(
+            waiter_bypass,
             z3.Not(keys_match),
             restorable - reusable < block,
             in_flight + 1 > cap,
@@ -3502,18 +3506,22 @@ def test_inv_ds41_03_dspark_batch_offset_alignment():
 
 
 def test_inv_sch_14_prefix_cache_bypass_isolation():
-    """INV-SCH-14: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, and 0 requeue store."""
-    bypass, req_skip, has_cache, has_vlm_keys = z3.Bools(
-        "bypass req_skip has_cache has_vlm_keys"
+    """INV-SCH-14: bypass_prefix_cache forces skip_cache_store, null cache, no drafter reuse, 0 requeue store, and no live-prefix deferral/publish/freshness wait."""
+    bypass, req_skip, has_cache, has_vlm_keys, has_live_producer = z3.Bools(
+        "bypass req_skip has_cache has_vlm_keys has_live_producer"
     )
-    stored_tokens = z3.Int("stored_tokens")
+    stored_tokens, candidate_prefix_len = z3.Ints("stored_tokens candidate_prefix_len")
 
     eff_skip = z3.Or(bypass, req_skip)
     eff_cache = z3.And(z3.Not(bypass), has_cache)
     can_reuse_drafter = z3.And(z3.Not(bypass), z3.Not(has_vlm_keys))
     requeue_stored = z3.If(bypass, 0, stored_tokens)
+    live_prefix_len = z3.If(eff_cache, candidate_prefix_len, 0)
+    defer_live_prefix = z3.And(has_live_producer, live_prefix_len > 0)
+    publish_live_prefix = z3.And(eff_cache, has_live_producer, live_prefix_len > 0)
+    freshness_wait_inserted = publish_live_prefix
 
-    premises = [stored_tokens >= 0]
+    premises = [stored_tokens >= 0, candidate_prefix_len >= 0]
     violation = z3.And(
         bypass,
         z3.Or(
@@ -3521,17 +3529,30 @@ def test_inv_sch_14_prefix_cache_bypass_isolation():
             eff_cache,
             can_reuse_drafter,
             requeue_stored != 0,
+            live_prefix_len != 0,
+            defer_live_prefix,
+            publish_live_prefix,
+            freshness_wait_inserted,
         ),
     )
-    # Mutation: forget to force skip_cache_store when bypass_prefix_cache is set.
-    mut_eff_skip = req_skip
+    # Mutation: forget to gate live-prefix helpers on _prefix_cache_for when bypass_prefix_cache is set.
+    mut_live_prefix_len = z3.If(has_cache, candidate_prefix_len, 0)
+    mut_defer_live_prefix = z3.And(has_live_producer, mut_live_prefix_len > 0)
+    mut_publish_live_prefix = z3.And(
+        has_cache, has_live_producer, mut_live_prefix_len > 0
+    )
+    mut_freshness_wait_inserted = mut_publish_live_prefix
     mutated_violation = z3.And(
         bypass,
         z3.Or(
-            z3.Not(mut_eff_skip),
+            z3.Not(eff_skip),
             eff_cache,
             can_reuse_drafter,
             requeue_stored != 0,
+            mut_live_prefix_len != 0,
+            mut_defer_live_prefix,
+            mut_publish_live_prefix,
+            mut_freshness_wait_inserted,
         ),
     )
     assert_proven_invariant(
