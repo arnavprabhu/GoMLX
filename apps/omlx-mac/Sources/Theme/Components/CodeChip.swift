@@ -2,14 +2,13 @@
 // shell commands, and aliases throughout the design.
 
 import SwiftUI
-import AppKit
 
 struct CodeChip: View {
     let value: String
     var maxWidth: CGFloat? = nil
 
     @Environment(\.omlxTheme) private var theme
-    @State private var copied = false
+    @State private var copyFeedback = CopyFeedbackState()
 
     var body: some View {
         Button(action: copy) {
@@ -19,10 +18,10 @@ struct CodeChip: View {
                     .foregroundStyle(theme.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Image(systemName: copied ? "checkmark" : "document.on.document")
+                Image(systemName: copyFeedback.isCopied ? "checkmark" : "document.on.document")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(copied ? theme.successText : theme.textSecondary)
-                    .animation(.easeOut(duration: 0.12), value: copied)
+                    .foregroundStyle(copyFeedback.isCopied ? theme.successText : theme.textSecondary)
+                    .animation(.easeOut(duration: 0.12), value: copyFeedback.isCopied)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -37,13 +36,7 @@ struct CodeChip: View {
     }
 
     private func copy() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(value, forType: .string)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            copied = false
-        }
+        copyFeedback.copy(value)
     }
 }
 
@@ -55,16 +48,16 @@ struct CopyIconButton: View {
                           comment: "Tooltip and accessibility label for a button that copies a model identifier")
 
     @Environment(\.omlxTheme) private var theme
-    @State private var copied = false
+    @State private var copyFeedback = CopyFeedbackState()
 
     var body: some View {
         Button(action: copy) {
-            Image(systemName: copied ? "checkmark" : "document.on.document")
+            Image(systemName: copyFeedback.isCopied ? "checkmark" : "document.on.document")
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(copied ? theme.successText : theme.textSecondary)
+                .foregroundStyle(copyFeedback.isCopied ? theme.successText : theme.textSecondary)
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
-                .animation(.easeOut(duration: 0.12), value: copied)
+                .animation(.easeOut(duration: 0.12), value: copyFeedback.isCopied)
         }
         .buttonStyle(.plain)
         .help(helpText)
@@ -82,13 +75,7 @@ struct CopyIconButton: View {
     }
 
     private func paste(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            copied = false
-        }
+        copyFeedback.copy(text)
     }
 }
 
