@@ -6259,3 +6259,550 @@ class TestCli401GuidanceAndKeylessLoopback:
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestCLIStatusAndLogs:
+    """Tests for `omlx status`, `omlx logs`, and `/admin/api/logs` access filtering."""
+
+    def test_help_lists_status_and_logs(self):
+        main_help = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert main_help.returncode == 0
+        assert "status" in main_help.stdout
+        assert "logs" in main_help.stdout
+
+        status_help = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "status", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert status_help.returncode == 0
+        for flag in ("--json", "--quiet", "--host", "--port", "--api-key"):
+            assert flag in status_help.stdout
+
+        logs_help = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "logs", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert logs_help.returncode == 0
+        for flag in (
+            "--lines",
+            "--file",
+            "--list-files",
+            "--filter",
+            "--json",
+            "--follow",
+            "--interval",
+            "--host",
+            "--port",
+            "--api-key",
+        ):
+            assert flag in logs_help.stdout
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["logs", "--lines", "0"],
+            ["logs", "--lines", "-5"],
+            ["logs", "--interval", "0"],
+            ["logs", "--interval", "-1.5"],
+            ["logs", "--follow", "--list-files"],
+            ["logs", "--follow", "--file", "server.log.2026-12-17"],
+        ],
+    )
+    def test_logs_cli_rejects_invalid_args_before_http(self, argv):
+        from omlx import cli
+
+        with (
+            patch.object(sys, "argv", ["omlx", *argv]),
+            patch("requests.request") as mock_request,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli.main()
+        assert exc_info.value.code == 2
+        mock_request.assert_not_called()
+
+    def test_cli_dispatches_status_and_logs(self):
+        from omlx import cli, cli_models
+
+        captured: dict[str, object] = {}
+
+        def _capture(name):
+            def _fn(args):
+                captured["name"] = name
+                captured["args"] = args
+                return 0
+
+            return _fn
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["omlx", "status", "--json", "--host", "127.0.0.1", "--port", "9000"],
+            ),
+            patch.object(cli_models, "status_command", _capture("status")),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli.main()
+        assert exc_info.value.code == 0
+        assert captured["name"] == "status"
+        assert captured["args"].json is True
+        assert captured["args"].port == 9000
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "logs",
+                    "-n",
+                    "50",
+                    "-q",
+                    "error",
+                    "--file",
+                    "server.log.2026-12-17",
+                    "--json",
+                ],
+            ),
+            patch.object(cli_models, "logs_command", _capture("logs")),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli.main()
+        assert exc_info.value.code == 0
+        assert captured["name"] == "logs"
+        assert captured["args"].lines == 50
+        assert captured["args"].filter == "error"
+        assert captured["args"].file == "server.log.2026-12-17"
+        assert captured["args"].json is True
+
+    def test_status_healthy_human_json_and_quiet(self, capsys):
+        from omlx.cli_models import status_command
+
+        health_resp = MagicMock(status_code=200)
+        health_resp.json.return_value = {
+            "status": "healthy",
+            "pid": 4242,
+            "engine_pool": {
+                "model_count": 3,
+                "loaded_count": 1,
+                "final_ceiling": 48 * 1024**3,
+                "current_model_memory": 8 * 1024**3,
+            },
+        }
+        health_resp.raise_for_status.return_value = None
+
+        status_resp = MagicMock(status_code=200, headers={})
+        status_resp.json.return_value = {
+            "status": "ok",
+            "version": "0.9.0",
+            "uptime_seconds": 3665,
+            "models_discovered": 3,
+            "models_loaded": 1,
+            "models_loading": 0,
+            "loaded_models": ["qwen3-8b"],
+            "total_requests": 42,
+            "active_requests": 1,
+            "waiting_requests": 2,
+            "model_memory_used": 8 * 1024**3,
+            "model_memory_max": 48 * 1024**3,
+            "model_memory_used_formatted": "8.00GB",
+            "model_memory_max_formatted": "48.00GB",
+        }
+
+        with (
+            patch("omlx.cli_models.requests.get", return_value=health_resp),
+            patch("omlx.cli_models.requests.request", return_value=status_resp),
+        ):
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=False, quiet=False
+                )
+            )
+            assert rc == 0
+            out = capsys.readouterr().out
+            assert "healthy" in out
+            assert "http://127.0.0.1:8000" in out
+            assert "4242" in out
+            assert "0.9.0" in out
+            assert "1h 1m" in out
+            assert "qwen3-8b" in out
+            assert "8.00GB / 48.00GB" in out
+            assert "1 active, 2 waiting, 42 total" in out
+
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=True, quiet=False
+                )
+            )
+            assert rc == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["running"] is True
+            assert payload["status"] == "healthy"
+            assert payload["url"] == "http://127.0.0.1:8000"
+            assert payload["pid"] == 4242
+            assert payload["version"] == "0.9.0"
+            assert payload["uptime_seconds"] == 3665
+            assert payload["loaded_models"] == ["qwen3-8b"]
+            assert payload["memory"]["used_formatted"] == "8.00GB"
+            assert payload["requests"] == {"active": 1, "waiting": 2, "total": 42}
+
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=False, quiet=True
+                )
+            )
+            assert rc == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert captured.err == ""
+
+    def test_status_loading_state(self, capsys):
+        from omlx.cli_models import status_command
+
+        health_resp = MagicMock(status_code=503)
+        health_resp.json.return_value = {
+            "status": "loading",
+            "pid": 5150,
+            "engine_pool": {"model_count": 2, "loaded_count": 0},
+        }
+        status_resp = MagicMock(status_code=200, headers={})
+        status_resp.json.return_value = {
+            "status": "ok",
+            "version": "0.9.0",
+            "uptime_seconds": 12,
+            "models_discovered": 2,
+            "models_loaded": 0,
+            "models_loading": 1,
+            "loaded_models": [],
+            "total_requests": 0,
+            "active_requests": 0,
+            "waiting_requests": 0,
+            "model_memory_used": 0,
+            "model_memory_max": None,
+            "model_memory_used_formatted": "0B",
+            "model_memory_max_formatted": "unlimited",
+        }
+
+        with (
+            patch("omlx.cli_models.requests.get", return_value=health_resp),
+            patch("omlx.cli_models.requests.request", return_value=status_resp),
+        ):
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=False, quiet=False
+                )
+            )
+            assert rc == 0
+            out = capsys.readouterr().out
+            assert "loading" in out
+            assert "5150" in out
+            assert "1 loading" in out
+
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=True, quiet=False
+                )
+            )
+            assert rc == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["running"] is True
+            assert payload["status"] == "loading"
+            assert payload["pid"] == 5150
+
+    def test_status_stopped_state_and_quiet(self, capsys):
+        import requests as req_mod
+
+        from omlx.cli_models import status_command
+
+        with patch(
+            "omlx.cli_models.requests.get",
+            side_effect=req_mod.ConnectionError("refused"),
+        ):
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=False, quiet=False
+                )
+            )
+            assert rc == 1
+            out = capsys.readouterr().out
+            assert "stopped" in out.lower()
+            assert "http://127.0.0.1:8000" in out
+
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=True, quiet=False
+                )
+            )
+            assert rc == 1
+            payload = json.loads(capsys.readouterr().out)
+            assert payload == {
+                "running": False,
+                "status": "stopped",
+                "url": "http://127.0.0.1:8000",
+                "pid": None,
+                "version": None,
+                "uptime_seconds": None,
+                "loaded_models": [],
+                "memory": None,
+                "requests": None,
+            }
+
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="", json=False, quiet=True
+                )
+            )
+            assert rc == 1
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert captured.err == ""
+
+    def test_status_health_ok_but_api_status_401(self, capsys):
+        from omlx.cli_models import status_command
+
+        health_resp = MagicMock(status_code=200)
+        health_resp.json.return_value = {"status": "healthy", "pid": 9001}
+        health_resp.raise_for_status.return_value = None
+
+        unauth_resp = MagicMock(status_code=401, reason="Unauthorized", text="")
+        unauth_resp.json.return_value = {"detail": "Invalid API key"}
+
+        with (
+            patch("omlx.cli_models.requests.get", return_value=health_resp),
+            patch("omlx.cli_models.requests.request", return_value=unauth_resp),
+        ):
+            rc = status_command(
+                SimpleNamespace(
+                    host="127.0.0.1", port=8000, api_key="bad", json=False, quiet=False
+                )
+            )
+            assert rc == 0
+            captured = capsys.readouterr()
+            assert "healthy" in captured.out
+            assert "9001" in captured.out
+            assert "HTTP 401" in captured.err
+            assert "--api-key" in captured.err
+
+    def test_logs_options_and_errors(self, capsys):
+        from omlx.cli_models import logs_command
+
+        resp_ok = MagicMock(status_code=200, headers={"ETag": '"e1"'})
+        resp_ok.json.return_value = {
+            "logs": "2026-12-17 ERROR boom\n",
+            "total_lines": 50,
+            "log_file": "server.log.2026-12-17",
+            "available_files": ["server.log", "server.log.2026-12-17"],
+        }
+
+        with patch(
+            "omlx.cli_models.requests.request", return_value=resp_ok
+        ) as mock_req:
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="",
+                    lines=20000,
+                    file="server.log.2026-12-17",
+                    list_files=False,
+                    filter="error",
+                    json=False,
+                    follow=False,
+                    interval=1.0,
+                )
+            )
+            assert rc == 0
+            assert capsys.readouterr().out == "2026-12-17 ERROR boom\n"
+            assert mock_req.call_args.kwargs["params"] == {
+                "lines": 10000,
+                "file": "server.log.2026-12-17",
+                "q": "error",
+            }
+
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="",
+                    lines=50,
+                    file=None,
+                    list_files=True,
+                    filter=None,
+                    json=False,
+                    follow=False,
+                    interval=1.0,
+                )
+            )
+            assert rc == 0
+            assert capsys.readouterr().out == "server.log\nserver.log.2026-12-17\n"
+
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="",
+                    lines=50,
+                    file=None,
+                    list_files=False,
+                    filter=None,
+                    json=True,
+                    follow=False,
+                    interval=1.0,
+                )
+            )
+            assert rc == 0
+            parsed = json.loads(capsys.readouterr().out)
+            assert parsed["log_file"] == "server.log.2026-12-17"
+            assert parsed["total_lines"] == 50
+
+        resp_401 = MagicMock(status_code=401, reason="Unauthorized", text="")
+        resp_401.json.return_value = {"detail": "Invalid API key"}
+        with patch("omlx.cli_models.requests.request", return_value=resp_401):
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="wrong",
+                    lines=50,
+                    file=None,
+                    list_files=False,
+                    filter=None,
+                    json=False,
+                    follow=False,
+                    interval=1.0,
+                )
+            )
+            assert rc == 1
+            err = capsys.readouterr().err
+            assert "HTTP 401" in err
+            assert "--api-key" in err
+
+        resp_404 = MagicMock(status_code=404, reason="Not Found", text="")
+        resp_404.json.return_value = {"detail": "Log file not found: missing.log"}
+        with patch("omlx.cli_models.requests.request", return_value=resp_404):
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="",
+                    lines=50,
+                    file="missing.log",
+                    list_files=False,
+                    filter=None,
+                    json=False,
+                    follow=False,
+                    interval=1.0,
+                )
+            )
+            assert rc == 1
+            assert "HTTP 404" in capsys.readouterr().err
+
+    def test_logs_follow_etag_304_growth_rotation_and_interrupt(self, capsys):
+        from omlx.cli_models import logs_command
+
+        resp_initial = MagicMock(status_code=200, headers={"ETag": '"etag-1"'})
+        resp_initial.json.return_value = {
+            "logs": "line 1\nline 2\n",
+            "total_lines": 2,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+
+        resp_304 = MagicMock(status_code=304, headers={"ETag": '"etag-1"'})
+        resp_304.json.side_effect = ValueError("empty")
+
+        resp_grown = MagicMock(status_code=200, headers={"ETag": '"etag-2"'})
+        resp_grown.json.return_value = {
+            "logs": "line 1\nline 2\nline 3\n",
+            "total_lines": 3,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+
+        resp_rotated = MagicMock(status_code=200, headers={"ETag": '"etag-3"'})
+        resp_rotated.json.return_value = {
+            "logs": "rotated 1\n",
+            "total_lines": 1,
+            "log_file": "server.log",
+            "available_files": ["server.log", "server.log.2026-12-17"],
+        }
+
+        sleep_calls = 0
+
+        def _fake_sleep(_interval):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 4:
+                raise KeyboardInterrupt
+
+        with (
+            patch(
+                "omlx.cli_models.requests.request",
+                side_effect=[resp_initial, resp_304, resp_grown, resp_rotated],
+            ) as mock_req,
+            patch("omlx.cli_models.time.sleep", side_effect=_fake_sleep),
+        ):
+            rc = logs_command(
+                SimpleNamespace(
+                    host="127.0.0.1",
+                    port=8000,
+                    api_key="",
+                    lines=100,
+                    file=None,
+                    list_files=False,
+                    filter=None,
+                    json=False,
+                    follow=True,
+                    interval=0.25,
+                )
+            )
+
+        assert rc == 0
+        assert capsys.readouterr().out == "line 1\nline 2\nline 3\nrotated 1\n"
+        assert mock_req.call_count == 4
+        assert "If-None-Match" not in mock_req.call_args_list[0].kwargs["headers"]
+        assert (
+            mock_req.call_args_list[1].kwargs["headers"]["If-None-Match"] == '"etag-1"'
+        )
+        assert (
+            mock_req.call_args_list[2].kwargs["headers"]["If-None-Match"] == '"etag-1"'
+        )
+        assert (
+            mock_req.call_args_list[3].kwargs["headers"]["If-None-Match"] == '"etag-2"'
+        )
+
+    def test_admin_stats_access_filter_suppresses_logs_endpoint(self):
+        import logging
+
+        from omlx.logging_config import AdminStatsAccessFilter
+
+        access_filter = AdminStatsAccessFilter()
+        logs_record = logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg='127.0.0.1 - "GET /admin/api/logs?lines=100 HTTP/1.1" 304',
+            args=(),
+            exc_info=None,
+        )
+        health_record = logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname="",
+            lineno=0,
+            msg='127.0.0.1 - "GET /health HTTP/1.1" 200',
+            args=(),
+            exc_info=None,
+        )
+        assert access_filter.filter(logs_record) is False
+        assert access_filter.filter(health_record) is True

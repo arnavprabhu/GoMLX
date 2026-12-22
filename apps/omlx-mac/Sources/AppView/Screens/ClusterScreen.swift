@@ -3,7 +3,10 @@ import SwiftUI
 struct ClusterScreen: View {
     @Environment(AppServices.self) private var services
     @Environment(\.omlxTheme) private var theme
-    @State private var vm = ClusterScreenVM()
+    @Bindable var vm: ClusterScreenVM
+
+    @State private var pendingForgetMember: ClusterScreenVM.ClusterMember?
+    @State private var pendingRemoveDeployment: ClusterDeploymentDTO?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -11,6 +14,12 @@ struct ClusterScreen: View {
                 message: vm.lastError,
                 onRetry: { Task { await vm.load(client: services.client) } },
                 onDismiss: { vm.lastError = nil }
+            )
+
+            ErrorBanner(
+                message: vm.statusNotice,
+                tone: .info,
+                onDismiss: { vm.statusNotice = nil }
             )
 
             if services.config.tlsEnabled && vm.distributedInferenceEnabled {
@@ -49,8 +58,63 @@ struct ClusterScreen: View {
             guard vm.distributedInferenceActive else { return }
             await vm.pollRuntime(client: services.client)
         }
-        .onDisappear {
-            vm.cancelPolling()
+        .confirmationDialog(
+            String(localized: "cluster.forget.confirm_title",
+                   defaultValue: "Forget this peer Mac?",
+                   comment: "Confirmation dialog title shown before forgetting a paired peer Mac"),
+            isPresented: Binding(
+                get: { pendingForgetMember != nil },
+                set: { if !$0 { pendingForgetMember = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingForgetMember
+        ) { member in
+            Button(String(localized: "cluster.forget.confirm_button",
+                          defaultValue: "Forget \(member.displayName)",
+                          comment: "Destructive button label inside the forget-peer confirmation dialog; placeholder is the peer display name"),
+                   role: .destructive) {
+                pendingForgetMember = nil
+                Task { await vm.forgetMember(nodeId: member.nodeId, client: services.client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Cancel button label"),
+                   role: .cancel) {
+                pendingForgetMember = nil
+            }
+        } message: { member in
+            Text(String(localized: "cluster.forget.confirm_message",
+                        defaultValue: "Unpairs \(member.displayName) and stops or removes any distributed deployments using this Mac.",
+                        comment: "Body text inside the forget-peer confirmation dialog explaining the impact"))
+        }
+        .confirmationDialog(
+            String(localized: "cluster.remove.confirm_title",
+                   defaultValue: "Remove this distributed deployment?",
+                   comment: "Confirmation dialog title shown before removing a distributed deployment"),
+            isPresented: Binding(
+                get: { pendingRemoveDeployment != nil },
+                set: { if !$0 { pendingRemoveDeployment = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingRemoveDeployment
+        ) { dep in
+            Button(String(localized: "cluster.remove.confirm_button",
+                          defaultValue: "Remove \(dep.displayName)",
+                          comment: "Destructive button label inside the remove-deployment confirmation dialog; placeholder is the deployment display name"),
+                   role: .destructive) {
+                pendingRemoveDeployment = nil
+                Task { await vm.deactivateDeployment(id: dep.deploymentId, client: services.client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Cancel button label"),
+                   role: .cancel) {
+                pendingRemoveDeployment = nil
+            }
+        } message: { dep in
+            Text(String(localized: "cluster.remove.confirm_message",
+                        defaultValue: "Deactivates \(dep.displayName) and removes its cluster deployment configuration. Model files on disk are kept.",
+                        comment: "Body text inside the remove-deployment confirmation dialog explaining the impact"))
         }
     }
 
@@ -234,7 +298,7 @@ struct ClusterScreen: View {
                                     Button(String(localized: "cluster.button.forget",
                                                   defaultValue: "Forget",
                                                   comment: "Button to forget/unpair a peer Mac")) {
-                                        Task { await vm.forgetMember(nodeId: member.nodeId, client: services.client) }
+                                        pendingForgetMember = member
                                     }
                                     .buttonStyle(.omlx(.normal, size: .small))
                                     .disabled(!vm.distributedInferenceActive)
@@ -274,7 +338,7 @@ struct ClusterScreen: View {
                                  defaultValue: "Distributed Deployments",
                                  comment: "Section heading for distributed model deployments"))
             ListGroup {
-                FreeRow(isLast: !vm.showingAutoconfigure && vm.deployments.isEmpty) {
+                FreeRow(isLast: false) {
                     HStack(spacing: 8) {
                         Button(String(localized: "cluster.button.autoconfigure",
                                       defaultValue: "Auto-Configure Deployment",
@@ -300,9 +364,7 @@ struct ClusterScreen: View {
                     autoconfigureBuilderRow
                 }
 
-                if vm.deployments.isEmpty && !vm.showingAutoconfigure {
-                    EmptyView()
-                } else if vm.deployments.isEmpty {
+                if vm.deployments.isEmpty {
                     FreeRow(isLast: true) {
                         HintLine(text: String(localized: "cluster.deployments.empty",
                                               defaultValue: "No distributed deployments configured yet.",
@@ -322,7 +384,7 @@ struct ClusterScreen: View {
     }
 
     private var autoconfigureBuilderRow: some View {
-        FreeRow(isLast: vm.deployments.isEmpty) {
+        FreeRow(isLast: false) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     if vm.inventoryModels.isEmpty {
@@ -504,7 +566,14 @@ struct ClusterScreen: View {
                     Task { await vm.activatePreviewedPlan(client: services.client) }
                 }
                 .buttonStyle(.omlx(.primary, size: .small))
-                .disabled(vm.isActivating || result.activation == nil)
+                .disabled(!vm.canActivatePreview(result))
+
+                if let blockerNote = vm.activationBlockerNote(for: result) {
+                    Text(blockerNote)
+                        .font(.omlxText(11.5))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 Spacer()
             }
@@ -561,7 +630,7 @@ struct ClusterScreen: View {
                     .disabled(busy)
                 } else {
                     Button(String(localized: "cluster.button.remove", defaultValue: "Remove", comment: "Button to deactivate and remove a cluster deployment")) {
-                        Task { await vm.deactivateDeployment(id: dep.deploymentId, client: services.client) }
+                        pendingRemoveDeployment = dep
                     }
                     .buttonStyle(.omlx(.normal, size: .small))
                     .disabled(busy)

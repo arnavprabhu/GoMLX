@@ -130,6 +130,42 @@ final class ClusterScreenVM {
         catalogueModels.first(where: { $0.modelPath == modelPath })
     }
 
+    func canActivatePreview(_ result: ClusterAutoconfigureResponse) -> Bool {
+        guard !isActivating,
+              !isStaging,
+              result.activation != nil,
+              result.readyToActivate == true,
+              (result.preflightIssues ?? []).isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    func activationBlockerNote(for result: ClusterAutoconfigureResponse) -> String? {
+        guard !isActivating, !canActivatePreview(result) else { return nil }
+        if isStaging {
+            return String(localized: "cluster.activate.blocked_staging_in_progress",
+                          defaultValue: "Wait for weight staging to finish before activating",
+                          comment: "Inline note next to disabled Approve & Activate button while weight staging is running")
+        }
+        if !(result.preflightIssues ?? []).isEmpty {
+            return String(localized: "cluster.activate.blocked_preflight",
+                          defaultValue: "Resolve preflight issues to activate",
+                          comment: "Inline note next to disabled Approve & Activate button when preflight checks fail")
+        }
+        if result.staging?.ready == false {
+            return String(localized: "cluster.activate.blocked_staging_required",
+                          defaultValue: "Complete weight staging to activate",
+                          comment: "Inline note next to disabled Approve & Activate button when weights must be staged first")
+        }
+        if result.fabricReady == false, let blocker = result.fabricBlocker, !blocker.isEmpty {
+            return blocker
+        }
+        return String(localized: "cluster.activate.blocked_not_ready",
+                      defaultValue: "Placement is not ready to activate",
+                      comment: "Fallback inline note next to disabled Approve & Activate button")
+    }
+
     // MARK: - Lifecycle
 
     func load(client: OMLXClient) async {
@@ -189,11 +225,6 @@ final class ClusterScreenVM {
         }
     }
 
-    func cancelPolling() {
-        stagePollTask?.cancel()
-        stagePollTask = nil
-    }
-
     // MARK: - Settings Toggle & Server Restart
 
     func setDistributedInferenceEnabled(_ enabled: Bool, client: OMLXClient) async {
@@ -213,13 +244,29 @@ final class ClusterScreenVM {
     func restartServer(services: AppServices) async {
         isRestarting = true
         defer { isRestarting = false }
+        lastError = nil
         do {
             try await services.restartServer()
-            try? await Task.sleep(for: .seconds(2))
-            await load(client: services.client)
-            lastError = nil
         } catch {
             lastError = error.omlxDescription
+            return
+        }
+        await reloadAfterRestart(client: services.client)
+    }
+
+    func reloadAfterRestart(
+        client: OMLXClient,
+        maxAttempts: Int = 10,
+        retryDelay: Duration = .seconds(1)
+    ) async {
+        let attempts = max(1, maxAttempts)
+        for _ in 0..<attempts {
+            try? await Task.sleep(for: retryDelay)
+            if Task.isCancelled { return }
+            await load(client: client)
+            if lastError == nil {
+                return
+            }
         }
     }
 
@@ -321,6 +368,10 @@ final class ClusterScreenVM {
     func forgetMember(nodeId: String, client: OMLXClient) async {
         do {
             _ = try await client.clusterForget(nodeId: nodeId)
+            stagePollTask?.cancel()
+            stagePollTask = nil
+            isStaging = false
+            stageJob = nil
             members.removeAll { $0.nodeId == nodeId && !$0.isLocal }
             autoconfigureResult = nil
             replanPreview = nil
@@ -415,21 +466,27 @@ final class ClusterScreenVM {
 
     // MARK: - Weight Staging & Activation
 
-    func startStaging(client: OMLXClient) async {
+    func startStaging(client: OMLXClient, pollInterval: Duration = .seconds(2)) async {
         guard let activation = autoconfigureResult?.activation else { return }
         stagePollTask?.cancel()
+        stagePollTask = nil
         isStaging = true
         do {
             let job = try await client.clusterStartStage(ClusterStageRequest(activation: activation))
             stageJob = job
             lastError = nil
             if job.isTerminal {
+                if job.status == "completed" {
+                    await runAutoconfigure(client: client)
+                } else if job.status == "failed", let err = job.error, !err.isEmpty {
+                    lastError = err
+                }
                 isStaging = false
                 return
             }
             let jobId = job.jobId
             stagePollTask = Task { [weak self] in
-                await self?.pollStageLoop(client: client, jobId: jobId)
+                await self?.pollStageLoop(client: client, jobId: jobId, pollInterval: pollInterval)
             }
         } catch {
             isStaging = false
@@ -437,16 +494,21 @@ final class ClusterScreenVM {
         }
     }
 
-    private func pollStageLoop(client: OMLXClient, jobId: String) async {
-        defer { isStaging = false }
+    private func pollStageLoop(client: OMLXClient, jobId: String, pollInterval: Duration) async {
+        defer {
+            isStaging = false
+            stagePollTask = nil
+        }
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: pollInterval)
             if Task.isCancelled { return }
             do {
                 let updated = try await client.clusterStageStatus(jobId: jobId)
                 stageJob = updated
                 if updated.isTerminal {
-                    if updated.status == "failed", let err = updated.error, !err.isEmpty {
+                    if updated.status == "completed" {
+                        await runAutoconfigure(client: client)
+                    } else if updated.status == "failed", let err = updated.error, !err.isEmpty {
                         lastError = err
                     }
                     return
