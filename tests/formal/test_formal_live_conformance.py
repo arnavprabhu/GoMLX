@@ -754,7 +754,10 @@ def test_live_bug_a3_repair_json_value_trailing_backslash():
 
 def test_live_bug_a4_stop_string_on_closing_think_token():
     """BUG-A4 live: stop_skips_reasoning=True must strip STOP on '</think>STOP' closing token."""
-    from tests.test_scheduler import _StopSequenceDetokenizer, _ThinkingStopSequenceTokenizer
+    from tests.test_scheduler import (
+        _StopSequenceDetokenizer,
+        _ThinkingStopSequenceTokenizer,
+    )
 
     tok = _ThinkingStopSequenceTokenizer()
     tok.pieces = {**tok.pieces, 300: "</think>STOP"}
@@ -2734,6 +2737,7 @@ def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
 def test_live_inv_cac_07_ssd_cache_index_and_views_conservation():
     """Live conformance for INV-CAC-07: PagedSSDCacheIndex _total_size == sum(sizes) & views."""
     from pathlib import Path
+
     from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
 
     s = z3.Solver()
@@ -2795,6 +2799,7 @@ def test_live_inv_cac_08_ssd_effective_capacity_and_headroom(tmp_path):
 def test_live_inv_cac_09_safetensors_alignment_and_write_commit_ordering(tmp_path):
     """Live conformance for INV-CAC-09: _write_safetensors_no_mx produces 8-byte aligned header."""
     import struct
+
     from omlx.cache.paged_ssd_cache import _write_safetensors_no_mx
 
     s = z3.Solver()
@@ -3199,6 +3204,7 @@ def test_live_inv_mem_09_usable_memory_budget_and_scenario_dominance(monkeypatch
 def test_live_inv_eng_01_pool_resident_memory_conservation():
     """Live conformance for INV-ENG-01: _current_model_memory tracks sum of loaded entry sizes."""
     from unittest.mock import AsyncMock
+
     from omlx.engine_pool import EngineEntry, EnginePool
 
     async def _run():
@@ -3257,7 +3263,12 @@ def test_live_inv_eng_02_lease_and_pin_protection_against_eviction():
 
 def test_live_inv_eng_03_preload_admission_ceiling_refusal(tmp_path):
     """Live conformance for INV-ENG-03: get_engine refuses model exceeding hard ceiling."""
-    from omlx.engine_pool import EngineEntry, EnginePool, InsufficientMemoryError, ModelTooLargeError
+    from omlx.engine_pool import (
+        EngineEntry,
+        EnginePool,
+        InsufficientMemoryError,
+        ModelTooLargeError,
+    )
 
     async def _run():
         gb = 1024 ** 3
@@ -4801,7 +4812,7 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
     from omlx.oqh import format as fmt
     from omlx.oqh import modules as oqh_mod
 
-    in_dims, out_dims, block = 256, 64, 128
+    in_dims, out_dims, num_experts, block = 256, 64, 4, 128
     signs = mx.ones((in_dims // block, block), dtype=mx.bfloat16)
 
     for bits in fmt.SUPPORTED_BITS:
@@ -4832,6 +4843,121 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
         assert mod_aff.bits == bits
         assert mod_aff.group_size == 128
 
+        w_switch = mx.zeros((num_experts, out_dims, packed_cols), dtype=mx.uint32)
+        mod_sw = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_switch,
+                "p.oqh_signs": signs,
+                "p.rscale": mx.ones((num_experts, out_dims), dtype=mx.bfloat16),
+            },
+        )
+        assert isinstance(mod_sw, oqh_mod.OqhSwitchLinear)
+        assert mod_sw.bits == bits
+        assert mod_sw.num_experts == num_experts
+
+        mod_sw_aff = oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w_switch,
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones(
+                    (num_experts, out_dims, in_dims // 128), dtype=mx.bfloat16
+                ),
+                "p.oqh_biases": mx.zeros(
+                    (num_experts, out_dims, in_dims // 128), dtype=mx.bfloat16
+                ),
+            },
+        )
+        assert isinstance(mod_sw_aff, oqh_mod.OqhAffineSwitchLinear)
+        assert mod_sw_aff.bits == bits
+        assert mod_sw_aff.group_size == 128
+
+    w4 = mx.zeros((out_dims, (in_dims * 4) // 32), dtype=mx.uint32)
+    rscale_ok = mx.ones((out_dims,), dtype=mx.bfloat16)
+
+    # Reject non-power-of-two rotation blocks (block=12, block=192)
+    for bad_block in (12, 192):
+        with pytest.raises(ValueError, match="power of two"):
+            oqh_mod.from_tensors(
+                "p",
+                {
+                    "p.weight": mx.zeros(
+                        (out_dims, (bad_block * 2 * 4) // 32), dtype=mx.uint32
+                    ),
+                    "p.oqh_signs": mx.ones((2, bad_block), dtype=mx.bfloat16),
+                    "p.rscale": rscale_ok,
+                },
+            )
+
+    # Reject 1D oqh_signs
+    with pytest.raises(ValueError, match="oqh_signs must be 2D"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w4,
+                "p.oqh_signs": mx.ones((in_dims,), dtype=mx.bfloat16),
+                "p.rscale": rscale_ok,
+            },
+        )
+
+    # Reject 4D weight
+    with pytest.raises(ValueError, match="weight must be 2D or 3D"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": mx.zeros(
+                    (1, 2, out_dims, (in_dims * 4) // 32), dtype=mx.uint32
+                ),
+                "p.oqh_signs": signs,
+                "p.rscale": rscale_ok,
+            },
+        )
+
+    # Reject missing or mismatched rscale
+    with pytest.raises(ValueError, match="missing rscale"):
+        oqh_mod.from_tensors("p", {"p.weight": w4, "p.oqh_signs": signs})
+    with pytest.raises(ValueError, match="rscale shape"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w4,
+                "p.oqh_signs": signs,
+                "p.rscale": mx.ones((out_dims + 1,), dtype=mx.bfloat16),
+            },
+        )
+
+    # Reject missing or mismatched oqh_biases and mismatched oqh_scales leading shape
+    scales_ok = mx.ones((out_dims, in_dims // 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="missing oqh_biases"):
+        oqh_mod.from_tensors(
+            "p", {"p.weight": w4, "p.oqh_signs": signs, "p.oqh_scales": scales_ok}
+        )
+    with pytest.raises(ValueError, match="oqh_biases shape"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w4,
+                "p.oqh_signs": signs,
+                "p.oqh_scales": scales_ok,
+                "p.oqh_biases": mx.zeros((out_dims, 1), dtype=mx.bfloat16),
+            },
+        )
+    with pytest.raises(ValueError, match="oqh_scales leading shape"):
+        oqh_mod.from_tensors(
+            "p",
+            {
+                "p.weight": w4,
+                "p.oqh_signs": signs,
+                "p.oqh_scales": mx.ones(
+                    (out_dims + 1, in_dims // 128), dtype=mx.bfloat16
+                ),
+                "p.oqh_biases": mx.zeros(
+                    (out_dims + 1, in_dims // 128), dtype=mx.bfloat16
+                ),
+            },
+        )
+
     # Reject in_dims == 0
     with pytest.raises(ValueError):
         oqh_mod.from_tensors(
@@ -4839,6 +4965,7 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
             {
                 "p.weight": mx.zeros((out_dims, 8), dtype=mx.uint32),
                 "p.oqh_signs": mx.zeros((0, 128), dtype=mx.bfloat16),
+                "p.rscale": rscale_ok,
             },
         )
 
@@ -4849,6 +4976,7 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
             {
                 "p.weight": mx.zeros((out_dims, 33), dtype=mx.uint32),
                 "p.oqh_signs": signs,
+                "p.rscale": rscale_ok,
             },
         )
 
@@ -4859,6 +4987,7 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
             {
                 "p.weight": mx.zeros((out_dims, (in_dims * 7) // 32), dtype=mx.uint32),
                 "p.oqh_signs": signs,
+                "p.rscale": rscale_ok,
             },
         )
 
@@ -4867,10 +4996,281 @@ def test_live_inv_q36_oqh_from_tensors_validation_and_inference():
         oqh_mod.from_tensors(
             "p",
             {
-                "p.weight": mx.zeros((out_dims, (in_dims * 4) // 32), dtype=mx.uint32),
+                "p.weight": w4,
                 "p.oqh_signs": signs,
                 "p.oqh_scales": mx.ones((out_dims, 3), dtype=mx.bfloat16),
                 "p.oqh_biases": mx.zeros((out_dims, 3), dtype=mx.bfloat16),
+            },
+        )
+
+
+def test_live_inv_q45_oqh_dequantize_input_validation():
+    """Live conformance for INV-Q45: dequantize and dequantize_affine validate bits, divisibility, block, and groups."""
+    from omlx.oqh import quantize as oqh_q
+
+    out_dim, in_dim, block = 8, 128, 128
+    signs = mx.ones((in_dim,), dtype=mx.float32)
+    packed4 = mx.zeros((out_dim, (in_dim * 4) // 32), dtype=mx.uint32)
+    rscale = mx.ones((out_dim,), dtype=mx.bfloat16)
+    scales = mx.ones((out_dim, 2), dtype=mx.bfloat16)
+    biases = mx.zeros((out_dim, 2), dtype=mx.bfloat16)
+
+    # Valid row-scale and affine dequantize succeed
+    out_row = oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=block)
+    out_aff = oqh_q.dequantize_affine(
+        packed4, scales, biases, bits=4, signs=signs, block=block
+    )
+    mx.eval(out_row, out_aff)
+    assert out_row.shape == (out_dim, in_dim)
+    assert out_aff.shape == (out_dim, in_dim)
+
+    # Unsupported bit widths
+    for bad_bits in (0, 1, 7, 9):
+        with pytest.raises(ValueError, match="oQh bits"):
+            oqh_q.dequantize(packed4, rscale, bits=bad_bits, signs=signs, block=block)
+        with pytest.raises(ValueError, match="oQh bits"):
+            oqh_q.dequantize_affine(
+                packed4, scales, biases, bits=bad_bits, signs=signs, block=block
+            )
+
+    # Non-divisible packed width (1 * 32 = 32, 32 % 3 != 0)
+    packed_trunc = mx.zeros((out_dim, 1), dtype=mx.uint32)
+    with pytest.raises(ValueError, match="not divisible by bits"):
+        oqh_q.dequantize(packed_trunc, rscale, bits=3, signs=signs, block=32)
+    with pytest.raises(ValueError, match="not divisible by bits"):
+        oqh_q.dequantize_affine(
+            packed_trunc, scales, biases, bits=3, signs=signs, block=32
+        )
+
+    # Valid offline block=512 succeeds when n_in=512 (used by offline tests/helpers)
+    packed512 = mx.zeros((out_dim, (512 * 4) // 32), dtype=mx.uint32)
+    signs512 = mx.ones((512,), dtype=mx.float32)
+    out_512 = oqh_q.dequantize(packed512, rscale, bits=4, signs=signs512, block=512)
+    mx.eval(out_512)
+    assert out_512.shape == (out_dim, 512)
+
+    # Non-positive and non-power-of-two blocks
+    for bad_block in (0, -8, 12, 192):
+        with pytest.raises(ValueError, match="positive power of two"):
+            oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=bad_block)
+        with pytest.raises(ValueError, match="positive power of two"):
+            oqh_q.dequantize_affine(
+                packed4, scales, biases, bits=4, signs=signs, block=bad_block
+            )
+
+    # Input width not divisible by block (128 % 256 != 0, 128 % 512 != 0)
+    for bad_block in (256, 512):
+        with pytest.raises(ValueError, match="not divisible by rotation block"):
+            oqh_q.dequantize(packed4, rscale, bits=4, signs=signs, block=bad_block)
+
+    # Affine invalid group counts (0 or non-dividing 3)
+    for bad_groups in (0, 3):
+        bad_sc = mx.ones((out_dim, bad_groups), dtype=mx.bfloat16)
+        bad_bi = mx.zeros((out_dim, bad_groups), dtype=mx.bfloat16)
+        with pytest.raises(ValueError, match="scale groups"):
+            oqh_q.dequantize_affine(
+                packed4, bad_sc, bad_bi, bits=4, signs=signs, block=block
+            )
+
+
+def test_live_inv_q46_oqh_writer_shard_flush_and_manifest_completeness(tmp_path):
+    """Live conformance for INV-Q46: OqhWriter shard flush, weight_map tracking, and finish completeness."""
+    from omlx.oqh.writer import OqhWriter
+
+    class _StubRefine:
+        def __init__(self, out_dir):
+            self.output = out_dir
+            self.weight_map: dict[str, str] = {}
+            self.layers_done: list[int] = []
+            self.finished = False
+
+        def layer_done(self, idx: int) -> None:
+            self.layers_done.append(idx)
+
+        def finish(self) -> None:
+            self.finished = True
+
+    class _StubScheme:
+        def rotation(self, name: str, in_dim: int):
+            return (f"k_{name}", 64)
+
+    refine = _StubRefine(tmp_path)
+    targets = {"l0.proj": 4, "l1.proj": 4}
+    writer = OqhWriter(
+        refine=refine,
+        target_bits=targets,
+        dtype=mx.bfloat16,
+        shard_index=10,
+        scheme=_StubScheme(),
+    )
+
+    signs = mx.ones((64,), dtype=mx.float32)
+    packed = mx.zeros((8, 8), dtype=mx.uint32)
+    rscale = mx.ones((8,), dtype=mx.bfloat16)
+
+    # Emit first target and flush via layer_done threshold
+    writer._emit("l0.proj", {"weight": packed, "rscale": rscale}, signs, 64, 4)
+    assert len(writer._out) == 3
+    with patch.object(oq, "_MAX_SHARD_BYTES", 1):
+        writer.layer_done(0)
+    assert writer.shard_index == 11
+    assert writer._out == {}
+    assert set(refine.weight_map) == {
+        "l0.proj.weight",
+        "l0.proj.rscale",
+        "l0.proj.oqh_signs",
+    }
+
+    # Empty _flush_oqh is a no-op
+    writer._flush_oqh()
+    assert writer.shard_index == 11
+
+    # finish() before all targets emitted raises RuntimeError
+    with pytest.raises(RuntimeError, match="got no calibration input"):
+        writer.finish()
+
+    # Emit remaining target and finish() flushes and succeeds
+    writer._emit("l1.proj", {"weight": packed, "rscale": rscale}, signs, 64, 4)
+    writer.finish()
+    assert refine.finished
+    assert writer.shard_index == 12
+    assert writer._out == {}
+    assert set(writer.entries) == set(targets)
+    assert set(refine.weight_map) == {
+        "l0.proj.weight",
+        "l0.proj.rscale",
+        "l0.proj.oqh_signs",
+        "l1.proj.weight",
+        "l1.proj.rscale",
+        "l1.proj.oqh_signs",
+    }
+    for shard_name in set(refine.weight_map.values()):
+        assert (tmp_path / shard_name).is_file()
+
+
+def test_live_inv_q47_oqh_runtime_install_release_idempotence_and_handoff():
+    """Live conformance for INV-Q47: runtime install/release_wrapped idempotence, _rebase, and _bind_gated_norm."""
+    from omlx.oqh import modules as oqh_mod
+    from omlx.oqh import runtime as oqh_rt
+
+    class _DummyMLP(nn.Module):
+        def __init__(self, in_dims: int, out_dims: int):
+            super().__init__()
+            signs = mx.ones((in_dims // 256, 256), dtype=mx.bfloat16)
+            self.gate_proj = oqh_mod.OqhLinear(in_dims, out_dims, 4, 256)
+            self.up_proj = oqh_mod.OqhLinear(in_dims, out_dims, 4, 256)
+            self.down_proj = oqh_mod.OqhLinear(in_dims, out_dims, 4, 256)
+            self.gate_proj.oqh_signs = signs
+            self.up_proj.oqh_signs = signs
+            self.down_proj.oqh_signs = signs
+
+    class _DummyMixer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.RMSNorm(128)
+            self.out_proj = oqh_mod.OqhLinear(256, 64, 4, 256)
+
+    class _DummyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256)
+            self.post_attention_layernorm = nn.RMSNorm(256)
+            self.linear_attn = _DummyMixer()
+            self.mlp = _DummyMLP(256, 64)
+
+    class _DummyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer0 = _DummyLayer()
+
+    # _rebase idempotence on a standalone norm
+    standalone_norm = nn.RMSNorm(128)
+    oqh_rt._rebase(standalone_norm, oqh_rt._DualNorm)
+    cls_after_first = type(standalone_norm)
+    oqh_rt._rebase(standalone_norm, oqh_rt._DualNorm)
+    assert type(standalone_norm) is cls_after_first
+
+    # _bind_gated_norm: skips non-128 norm weight, binds matching keys for 128
+    bad_norm = nn.RMSNorm(64)
+    out_proj = oqh_mod.OqhLinear(256, 64, 4, 256)
+    oqh_rt._bind_gated_norm(bad_norm, out_proj)
+    assert out_proj._oqh_handoff is None
+
+    good_norm = nn.RMSNorm(128)
+    oqh_rt._bind_gated_norm(good_norm, out_proj)
+    assert good_norm._oqh_handoff is not None
+    assert good_norm._oqh_handoff == out_proj._oqh_handoff
+    assert isinstance(good_norm, oqh_rt._DualGatedNorm)
+
+    # install idempotence and release_wrapped restoration
+    model = _DummyModel()
+    orig_mlp_cls = type(model.layer0.mlp)
+    first_count = oqh_rt.install(model)
+    assert first_count == 1
+    assert isinstance(model.layer0.mlp, oqh_rt._FusedMLP)
+    assert (
+        model.layer0.linear_attn.norm._oqh_handoff
+        == model.layer0.linear_attn.out_proj._oqh_handoff
+    )
+    assert oqh_rt.install(model) == 0
+
+    # All projections are still OQH_MODULES -> release_wrapped leaves fused MLP intact
+    assert oqh_rt.release_wrapped(model) == 0
+    assert isinstance(model.layer0.mlp, oqh_rt._FusedMLP)
+
+    # Wrap one projection with a non-oQh module -> release_wrapped restores base class
+    model.layer0.mlp.gate_proj = nn.Linear(256, 64)
+    assert oqh_rt.release_wrapped(model) == 1
+    assert type(model.layer0.mlp) is orig_mlp_cls
+    assert oqh_rt.release_wrapped(model) == 0
+
+
+def test_live_inv_q48_oqh_loading_swap_modules_and_require_native_gating():
+    """Live conformance for INV-Q48: loading._swap_modules and require_native version/native gating."""
+    from omlx.custom_kernels.oqh import fast as oqh_fast
+    from omlx.oqh import loading as oqh_load
+    from omlx.oqh import modules as oqh_mod
+
+    # require_native: non-oQh config passes; v2/v0/invalid refused; v1 gated by has_native
+    oqh_load.require_native({})
+    with pytest.raises(ValueError, match="version 2"):
+        oqh_load.require_native({"omlx_oqh": {"version": 2}})
+    with pytest.raises(ValueError, match="format version 0"):
+        oqh_load.require_native({"omlx_oqh": {"version": 0}})
+    with patch.object(oqh_fast, "has_native", return_value=True):
+        oqh_load.require_native({"omlx_oqh": {"version": 1}})
+    with (
+        patch.object(oqh_fast, "has_native", return_value=False),
+        pytest.raises(ValueError, match="native kernels"),
+    ):
+        oqh_load.require_native({"omlx_oqh": {"version": 1}})
+
+    # _swap_modules: plain weights -> 0 swapped; valid oQh -> swapped; unknown prefix -> ValueError
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(256, 32)
+
+    model = _ToyModel()
+    assert oqh_load._swap_modules(model, {"proj.weight": mx.zeros((32, 256))}) == 0
+    assert isinstance(model.proj, nn.Linear)
+
+    valid_weights = {
+        "proj.weight": mx.zeros((32, (256 * 4) // 32), dtype=mx.uint32),
+        "proj.oqh_signs": mx.ones((2, 128), dtype=mx.bfloat16),
+        "proj.rscale": mx.ones((32,), dtype=mx.bfloat16),
+    }
+    assert oqh_load._swap_modules(model, valid_weights) == 1
+    assert isinstance(model.proj, oqh_mod.OqhLinear)
+    assert model.proj.bits == 4
+
+    with pytest.raises(ValueError, match="has no matching module"):
+        oqh_load._swap_modules(
+            model,
+            {
+                "missing.weight": valid_weights["proj.weight"],
+                "missing.oqh_signs": valid_weights["proj.oqh_signs"],
+                "missing.rscale": valid_weights["proj.rscale"],
             },
         )
 
