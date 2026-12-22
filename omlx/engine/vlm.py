@@ -88,6 +88,7 @@ from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
+    get_image_source_digest,
     image_hash_prefixes,
 )
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
@@ -95,6 +96,7 @@ from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
+    VideoInfo,
     attach_native_video_processor,
     estimate_native_video_tokens,
     expand_video_parts,
@@ -118,6 +120,8 @@ logger = logging.getLogger(__name__)
 
 _vlm_gpu_offload = threading.local()
 
+_DEFAULT_ESTIMATE_NATIVE_VIDEO_TOKENS = estimate_native_video_tokens
+
 _VisionInputsResult = tuple[
     list[int],
     mx.array | None,
@@ -126,6 +130,36 @@ _VisionInputsResult = tuple[
     int,
     list[tuple[int, str]],
 ]
+
+
+@dataclass
+class PreparedRequestMedia:
+    """Request-scoped extracted media reused across prompt prep, preflight, and generation."""
+
+    media_messages: list[dict[str, Any]]
+    text_messages: list[dict[str, Any]]
+    images: list[Any]
+    image_digests: list[str | None]
+    audio: list[Any]
+    videos: list[str]
+    video_infos: list[VideoInfo] | None = None
+    video_digests: list[str] | None = None
+
+
+class _PreparedChatPrompt(tuple[str, list[int]]):
+    """Two-tuple (prompt, token_ids) carrying request-scoped extracted media."""
+
+    media: PreparedRequestMedia | None
+
+    def __new__(
+        cls,
+        prompt: str,
+        token_ids: list[int],
+        media: PreparedRequestMedia | None = None,
+    ) -> "_PreparedChatPrompt":
+        obj = super().__new__(cls, (prompt, token_ids))
+        obj.media = media
+        return obj
 
 
 @dataclass
@@ -147,6 +181,7 @@ class _VisionInputsPreparation:
     images: list[Any]
     fast_cached_features: Any
     model_type: str
+    image_digests: list[str | None] | None = None
 
 
 _VOICE_BACKENDS = {
@@ -610,6 +645,9 @@ def _load_text_model_with_tokenizer_fallback(
 
 
 _video_processor_patched = False
+_KEEP_VIDEO_PROCESSORS = frozenset(
+    {"Qwen3OmniMoeProcessor", "EmbeddingGemma2Processor"}
+)
 
 
 def _patch_video_processor_bug():
@@ -626,10 +664,10 @@ def _patch_video_processor_bug():
        own ProcessorMixin.__init__ rejects unexpected kwargs, so it is
        patched to silently drop ``video_processor``.
 
-    mlx-vlm's Qwen3-Omni processor needs its video processor: the modality
-    entry is restored while that processor initializes, because
-    ProcessorMixin derives its attribute list from the mapping. Other
-    processors still drop it.
+    mlx-vlm's Qwen3-Omni and EmbeddingGemma 2 processors need their video
+    processor: the modality entry is restored while those processors
+    initialize, because ProcessorMixin derives its attribute list from the
+    mapping. Other processors still drop it.
     """
     global _video_processor_patched
     if _video_processor_patched:
@@ -660,13 +698,15 @@ def _patch_video_processor_bug():
             if video is None and "video_processor" in params:
                 index = params.index("video_processor")
                 video = args[index] if index < len(args) else None
-            keeps_video = type(self).__name__ == "Qwen3OmniMoeProcessor"
+            keeps_video = type(self).__name__ in _KEEP_VIDEO_PROCESSORS
             if keeps_video and video is not None and video_entry is not None:
+                had_video = "video_processor" in mapping
                 mapping["video_processor"] = video_entry
                 try:
                     return _orig_pm_init(self, *args, **kwargs)
                 finally:
-                    mapping.pop("video_processor", None)
+                    if not had_video:
+                        mapping.pop("video_processor", None)
             kwargs.pop("video_processor", None)
             return _orig_pm_init(self, *args, **kwargs)
 
@@ -2681,6 +2721,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     if a8_prefill_on(settings)
                     else None
                 ),
+                getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
 
     @property
@@ -3450,8 +3491,9 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
     def _try_build_cached_vision_inputs(
         self,
-        prompt: str,
+        prompt: object,
         images: List[Any],
+        image_digests: list[str | None] | None = None,
     ) -> Optional[Dict[str, Any]]:
         """Build ``prepare_inputs``-style inputs, preprocessing only cache misses.
 
@@ -3497,7 +3539,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             if prompt.count(marker) != len(images):
                 return None
 
-            per_hashes = compute_per_image_hashes(images)
+            per_hashes = compute_per_image_hashes(images, image_digests=image_digests)
             feats: List[Optional[mx.array]] = []
             grids: List[Optional[List[int]]] = []
             for h in per_hashes:
@@ -3853,6 +3895,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         add_generation_prompt: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
+        image_digests: list[str | None] | None = None,
     ) -> Tuple[
         List[int],
         Optional[mx.array],
@@ -3906,6 +3949,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 add_generation_prompt=add_generation_prompt,
                 videos=videos,
                 video_hashes=video_hashes,
+                image_digests=image_digests,
             )
         if not prepared.has_multimodal:
             return prepared.token_ids, None, None, None, 0, []
@@ -3925,6 +3969,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         add_generation_prompt: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
+        image_digests: list[str | None] | None = None,
     ) -> _VisionInputsPreparation:
         from mlx_vlm.prompt_utils import apply_chat_template, get_chat_template
         from mlx_vlm.utils import load_audio as _load_audio
@@ -3971,7 +4016,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
+        cumulative_hashes = image_hash_prefixes(images, image_digests=image_digests)
         if model_type == QWEN4_EXP_MODEL_TYPE:
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
@@ -4136,7 +4181,9 @@ class VLMBatchedEngine(_BatchedEngineBase):
         fast_cached_features = None
         inputs = None
         if num_audios == 0 and num_videos == 0:
-            fast = self._try_build_cached_vision_inputs(prompt, images)
+            fast = self._try_build_cached_vision_inputs(
+                prompt, images, image_digests=image_digests
+            )
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
@@ -4383,6 +4430,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             images=images,
             fast_cached_features=fast_cached_features,
             model_type=model_type,
+            image_digests=image_digests,
         )
 
     def _finalize_vision_inputs(
@@ -4443,7 +4491,9 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 # Fast path already assembled the combined features.
                 and fast_cached_features is None
             ):
-                per_hashes = compute_per_image_hashes(images)
+                per_hashes = compute_per_image_hashes(
+                    images, image_digests=prepared.image_digests
+                )
                 cached_per_image = [
                     self._vision_cache.get(h, self._model_name) for h in per_hashes
                 ]
@@ -5068,7 +5118,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # strips images first via ``extract_images_from_messages`` (see
         # ``_process_chat_messages``), so mirroring that here keeps
         # preflight and execution on the same template input.
-        _, text_messages, images, _, videos = self._extract_request_media(messages)
+        prepared_media = kwargs.get("_prepared_media")
+        if isinstance(prepared_media, PreparedRequestMedia):
+            text_messages = prepared_media.text_messages
+            images = prepared_media.images
+            videos = prepared_media.videos
+        else:
+            prepared_media = None
+            _, text_messages, images, _, videos = self._extract_request_media(messages)
         if (
             images
             and self.model_type in {"gemma4", "gemma4_unified", "muse_spark"}
@@ -5129,9 +5186,28 @@ class VLMBatchedEngine(_BatchedEngineBase):
         video_tokens = 0
         if videos:
             video_processor = getattr(self._processor, "video_processor", None)
-            video_tokens = sum(
-                estimate_native_video_tokens(uri, video_processor) for uri in videos
-            )
+            if (
+                prepared_media is not None
+                and estimate_native_video_tokens
+                is _DEFAULT_ESTIMATE_NATIVE_VIDEO_TOKENS
+            ):
+                video_infos: list[VideoInfo] = []
+                video_digests: list[str] = []
+                for uri in videos:
+                    path, digest = write_video_data_uri(uri)
+                    try:
+                        info = probe_video(path)
+                    finally:
+                        path.unlink(missing_ok=True)
+                    video_tokens += native_video_token_count(info, video_processor)
+                    video_infos.append(info)
+                    video_digests.append(digest)
+                prepared_media.video_infos = video_infos
+                prepared_media.video_digests = video_digests
+            else:
+                video_tokens = sum(
+                    estimate_native_video_tokens(uri, video_processor) for uri in videos
+                )
         num_tokens += video_tokens
         return num_tokens
 
@@ -5387,6 +5463,21 @@ class VLMBatchedEngine(_BatchedEngineBase):
             )
         return media_messages, text_messages, images, audio, videos
 
+    def _prepare_request_media(
+        self, messages: list[dict[str, Any]]
+    ) -> PreparedRequestMedia:
+        media_messages, text_messages, images, audio, videos = (
+            self._extract_request_media(messages)
+        )
+        return PreparedRequestMedia(
+            media_messages=media_messages,
+            text_messages=text_messages,
+            images=images,
+            image_digests=[get_image_source_digest(img) for img in images],
+            audio=audio,
+            videos=videos,
+        )
+
     def _process_chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -5401,9 +5492,20 @@ class VLMBatchedEngine(_BatchedEngineBase):
         Returns:
             Tuple of (prompt_or_token_ids, vlm_embeds, vlm_kwargs, image_hash)
         """
-        media_messages, text_messages, images, audio, videos = (
-            self._extract_request_media(messages)
-        )
+        prepared_media = kwargs.pop("_prepared_media", None)
+        if isinstance(prepared_media, PreparedRequestMedia):
+            media_messages = prepared_media.media_messages
+            text_messages = prepared_media.text_messages
+            images = prepared_media.images
+            image_digests = prepared_media.image_digests
+            audio = prepared_media.audio
+            videos = prepared_media.videos
+        else:
+            prepared_media = None
+            media_messages, text_messages, images, audio, videos = (
+                self._extract_request_media(messages)
+            )
+            image_digests = [get_image_source_digest(img) for img in images]
         model_type = self.model_type or _read_config_model_type(self._model_name)
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
@@ -5426,24 +5528,28 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # mlx-vlm samples frames from a file, so inline clips are written to
         # temporary files that live only until preprocessing is done.
         video_files: list[tuple[Path, str]] = []
+        video_validated = (
+            prepared_media is not None
+            and prepared_media.video_infos is not None
+            and len(prepared_media.video_infos) == len(videos)
+        )
         try:
             with self._vlm_cpu_lock:
                 video_processor = getattr(self._processor, "video_processor", None)
                 for uri in videos:
                     video_files.append(write_video_data_uri(uri))
-                    # Rejects undecodable or degenerate clips with a 400 before
-                    # mlx-vlm samples them.
-                    native_video_token_count(
-                        probe_video(video_files[-1][0]), video_processor
-                    )
-            video_kwargs = (
-                {
-                    "videos": [str(path) for path, _ in video_files],
-                    "video_hashes": [digest for _, digest in video_files],
-                }
-                if video_files
-                else {}
-            )
+                    if not video_validated:
+                        # Rejects undecodable or degenerate clips with a 400 before
+                        # mlx-vlm samples them.
+                        native_video_token_count(
+                            probe_video(video_files[-1][0]), video_processor
+                        )
+            media_kwargs: dict[str, Any] = {}
+            if video_files:
+                media_kwargs["videos"] = [str(path) for path, _ in video_files]
+                media_kwargs["video_hashes"] = [digest for _, digest in video_files]
+            if any(digest is not None for digest in image_digests):
+                media_kwargs["image_digests"] = image_digests
             (
                 token_ids,
                 vlm_embeds,
@@ -5459,7 +5565,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 tools=template_tools,
                 is_partial=partial,
                 add_generation_prompt=add_generation_prompt,
-                **video_kwargs,
+                **media_kwargs,
             )
         finally:
             for path, _ in video_files:
@@ -5672,7 +5778,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
         tools: list[dict] | None,
         kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        text_messages, images, audio = extract_images_from_messages(messages)
+        kwargs.pop("_prepared_prompt", None)
+        prepared_media = kwargs.pop("_prepared_media", None)
+        if isinstance(prepared_media, PreparedRequestMedia):
+            text_messages = prepared_media.text_messages
+            images = prepared_media.images
+            audio = prepared_media.audio
+        else:
+            text_messages, images, audio = extract_images_from_messages(messages)
         self._validate_diffusion_request(
             tools=tools,
             audio=audio if audio else None,
@@ -6005,24 +6118,26 @@ class VLMBatchedEngine(_BatchedEngineBase):
         add_special_tokens: bool | None = None,
     ) -> tuple[str, list[int]]:
         """Render and tokenize a chat prompt while guarding literal media tokens."""
-        messages, tools, chat_template_kwargs, literal_image_guard = (
+        prepared_media = VLMBatchedEngine._prepare_request_media(self, messages)
+        text_messages, tools, chat_template_kwargs, literal_image_guard = (
             VLMBatchedEngine._guard_literal_media_inputs(
-                self, messages, tools, chat_template_kwargs
+                self, prepared_media.text_messages, tools, chat_template_kwargs
             )
         )
         prompt, token_ids = _BatchedEngineBase.prepare_chat_prompt(
             self,
-            messages,
+            text_messages,
             tools,
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
             add_generation_prompt=add_generation_prompt,
             add_special_tokens=add_special_tokens,
+            _messages_prepared=True,
         )
         if literal_image_guard is not None:
             prompt = literal_image_guard.restore_text(prompt)
             token_ids = literal_image_guard.restore_token_ids(token_ids)
-        return prompt, token_ids
+        return _PreparedChatPrompt(prompt, token_ids, media=prepared_media)
 
     async def tokenize_chat(
         self,

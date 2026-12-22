@@ -651,7 +651,7 @@ struct ModelCardSheet: View {
             onDownload(target.repoId, nil)
             dismiss()
         } label: {
-            Text(allSize > 0 ? "\(downloadAllLabel) · \(formatBytes(allSize))" : downloadAllLabel)
+            Text(allSize > 0 ? "\(downloadAllLabel) · \(ByteFormat.binary(allSize))" : downloadAllLabel)
         }
         .buttonStyle(.omlx(.normal))
         .disabled(!fitsDisk(allSize, dto))
@@ -659,7 +659,7 @@ struct ModelCardSheet: View {
             onDownload(target.repoId, picked.map(\.name))
             dismiss()
         } label: {
-            Label(pickedSize > 0 ? "\(downloadSelectedLabel) · \(formatBytes(pickedSize))" : downloadSelectedLabel,
+            Label(pickedSize > 0 ? "\(downloadSelectedLabel) · \(ByteFormat.binary(pickedSize))" : downloadSelectedLabel,
                   systemImage: "icloud.and.arrow.down")
                 .labelStyle(.titleAndIcon)
         }
@@ -671,7 +671,7 @@ struct ModelCardSheet: View {
                 onDownload(target.repoId, update.sorted())
                 dismiss()
             } label: {
-                Label("\(updateLabel) · \(formatBytes(updateSize))",
+                Label("\(updateLabel) · \(ByteFormat.binary(updateSize))",
                       systemImage: "arrow.triangle.2.circlepath")
                     .labelStyle(.titleAndIcon)
             }
