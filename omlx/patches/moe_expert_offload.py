@@ -40,6 +40,7 @@ import threading
 import time
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
@@ -83,11 +84,7 @@ _DTYPES = {
 }
 
 
-def _minimum_experts(model_dir):
-    path = Path(model_dir) / "config.json"
-    if not path.exists():
-        return 8
-    config = json.loads(path.read_text())
+def _minimum_experts_from_config(config: dict) -> int:
     text = config.get("text_config", config)
     return max(
         8,
@@ -100,6 +97,13 @@ def _minimum_experts(model_dir):
             )
         ),
     )
+
+
+def _minimum_experts(model_dir):
+    path = Path(model_dir) / "config.json"
+    if not path.exists():
+        return 8
+    return _minimum_experts_from_config(json.loads(path.read_text()))
 
 
 class CheckpointExpertStore:
@@ -1228,46 +1232,62 @@ def apply_moe_expert_offload(
     return wrapped
 
 
-def estimate_offload_admission_bytes(
+@dataclass(frozen=True)
+class OffloadAdmissionSummary:
+    """Static per-container expert byte and count summary for offload admission."""
+
+    minimum_experts: int
+    containers: tuple[tuple[int, int], ...]
+
+    def admission_bytes(self, full_size: int, resident_fraction: float = 0.25) -> int:
+        """Compute admission-time bytes in memory for a resident fraction."""
+        if not self.containers:
+            return full_size
+        try:
+            saved = 0.0
+            for total_bytes, n in self.containers:
+                capacity = min(
+                    n, max(self.minimum_experts, round(n * resident_fraction))
+                )
+                saved += total_bytes * (1.0 - capacity / n)
+            if saved <= 0:
+                return full_size
+            return full_size - int(saved)
+        except Exception:
+            logger.debug("offload admission estimate failed", exc_info=True)
+            return full_size
+
+
+_EMPTY_ADMISSION_SUMMARY = OffloadAdmissionSummary(minimum_experts=8, containers=())
+
+
+def summarize_offload_admission(
     model_path: str | Path,
-    full_size: int,
-    resident_fraction: float = 0.25,
     *,
     mtp_resident: bool = False,
-) -> int:
-    """Admission-time size estimate with offload active.
-
-    Derived from the same structural rules ``apply_moe_expert_offload``
-    enforces, so the estimate cannot promise savings the wrapper will not
-    deliver: a container counts only when all three ``{gate,up,down}_proj``
-    projections are present *with quantization scales* (unquantized
-    checkpoints wrap nothing) in a supported layout — stacked 3-D tensors
-    or per-expert ``.experts.<n>.<proj>.<field>`` names. Renamed layouts
-    (Mixtral-style ``w1/w2/w3``) match neither and discount nothing. Each
-    layer's savings honor the runtime's routing-aware capacity floor:
-    ``capacity = min(E, max(8, top_k, round(E * fraction)))``, so tiny fractions
-    do not under-report the resident share. Falls back to ``full_size`` on
-    any failure — admission must never get more permissive by accident.
-    """
+) -> OffloadAdmissionSummary:
+    """Scan checkpoint headers once and return static offload container data."""
     try:
         model_dir = _resolve_model_dir(model_path)
         if model_dir is None:
-            return full_size
-        minimum = _minimum_experts(model_dir)
+            return _EMPTY_ADMISSION_SUMMARY
         config_path = Path(model_dir) / "config.json"
+        minimum = 8
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            minimum = _minimum_experts_from_config(config)
+            kind = config.get("model_type", "")
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
-                return full_size
+                return _EMPTY_ADMISSION_SUMMARY
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
             if kind in ("qwen3_5_moe", "inkling2_loop"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:
-                    return full_size
+                    return _EMPTY_ADMISSION_SUMMARY
         # stacked: container -> {"bytes", "fields": {(proj, field)}, "e": set}
         # per-expert: container -> {"bytes", "per_e": {idx: {(proj, field)}}}
         # Field completeness is tracked PER EXPERT, not container-wide: the
@@ -1309,8 +1329,10 @@ def estimate_offload_admission_bytes(
                     nvfp4.add(name.rsplit(".", 2)[0])
                 elif len(shape) == 3:
                     parts = name.rsplit(".", 2)
-                    if len(parts) == 3 and parts[1] in projs and parts[2] in (
-                        "weight", "scales", "biases"
+                    if (
+                        len(parts) == 3
+                        and parts[1] in projs
+                        and parts[2] in ("weight", "scales", "biases")
                     ):
                         b = stacked.setdefault(
                             parts[0], {"bytes": 0, "fields": set(), "e": set()}
@@ -1320,7 +1342,7 @@ def estimate_offload_admission_bytes(
                         b["e"].add(int(shape[0]))
 
         required = {(p, f) for p in projs for f in ("weight", "scales")}
-        saved = 0.0
+        containers: list[tuple[int, int]] = []
         for container, b in stacked.items():
             if not required <= b["fields"] or (container in nvfp4 and not nvfp4_ok):
                 continue  # unquantized, partial or NVFP4: wraps nothing
@@ -1329,21 +1351,48 @@ def estimate_offload_admission_bytes(
             n = next(iter(b["e"]))
             if n <= 0:
                 continue
-            capacity = min(n, max(minimum, round(n * resident_fraction)))
-            saved += b["bytes"] * (1.0 - capacity / n)
+            containers.append((b["bytes"], n))
         for b in per_expert.values():
             per_e = b["per_e"]
             if not per_e or any(not required <= s for s in per_e.values()):
                 continue  # any incomplete expert: the wrapper rejects the layer
-            n = len(per_e)
-            capacity = min(n, max(minimum, round(n * resident_fraction)))
-            saved += b["bytes"] * (1.0 - capacity / n)
-        if saved <= 0:
-            return full_size
-        return full_size - int(saved)
+            containers.append((b["bytes"], len(per_e)))
+        return OffloadAdmissionSummary(
+            minimum_experts=minimum,
+            containers=tuple(containers),
+        )
     except Exception:
         logger.debug("offload admission estimate failed", exc_info=True)
-        return full_size
+        return _EMPTY_ADMISSION_SUMMARY
+
+
+def estimate_offload_admission_bytes(
+    model_path: str | Path,
+    full_size: int,
+    resident_fraction: float = 0.25,
+    *,
+    mtp_resident: bool = False,
+) -> int:
+    """Admission-time size estimate with offload active.
+
+    Derived from the same structural rules ``apply_moe_expert_offload``
+    enforces, so the estimate cannot promise savings the wrapper will not
+    deliver: a container counts only when all three ``{gate,up,down}_proj``
+    projections are present *with quantization scales* (unquantized
+    checkpoints wrap nothing) in a supported layout — stacked 3-D tensors
+    or per-expert ``.experts.<n>.<proj>.<field>`` names. Renamed layouts
+    (Mixtral-style ``w1/w2/w3``) match neither and discount nothing. Each
+    layer's savings honor the runtime's routing-aware capacity floor:
+    ``capacity = min(E, max(8, top_k, round(E * fraction)))``, so tiny fractions
+    do not under-report the resident share. Falls back to ``full_size`` on
+    any failure — admission must never get more permissive by accident.
+    """
+    return summarize_offload_admission(
+        model_path, mtp_resident=mtp_resident
+    ).admission_bytes(full_size, resident_fraction)
+
+
+_estimate_offload_admission_bytes_default = estimate_offload_admission_bytes
 
 
 def materialize_offload_state(model) -> int:
