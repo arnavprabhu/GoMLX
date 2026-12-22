@@ -4,8 +4,23 @@
 import time
 import uuid
 from enum import StrEnum
+from typing import Self
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
+
+from omlx.residency import (
+    ResidencyValue,
+    parse_keep_alive,
+    resolve_residency_seconds,
+)
+
+__all__ = [
+    "BaseUsage",
+    "IDPrefix",
+    "ResidencyMixin",
+    "generate_id",
+    "get_unix_timestamp",
+]
 
 
 class IDPrefix(StrEnum):
@@ -67,7 +82,9 @@ class BaseUsage(BaseModel):
 
     def model_post_init(self, __context) -> None:
         """Calculate total_tokens and sync Anthropic-style aliases."""
-        if self.total_tokens == 0 and (self.prompt_tokens > 0 or self.completion_tokens > 0):
+        if self.total_tokens == 0 and (
+            self.prompt_tokens > 0 or self.completion_tokens > 0
+        ):
             object.__setattr__(
                 self,
                 "total_tokens",
@@ -77,3 +94,31 @@ class BaseUsage(BaseModel):
             object.__setattr__(self, "input_tokens", self.prompt_tokens)
         if self.output_tokens == 0 and self.completion_tokens > 0:
             object.__setattr__(self, "output_tokens", self.completion_tokens)
+
+
+class ResidencyMixin(BaseModel):
+    """Optional per-request model residency controls (`keep_alive` and `ttl`)."""
+
+    keep_alive: ResidencyValue | None = None
+    ttl: ResidencyValue | None = None
+
+    @field_validator("keep_alive", "ttl", mode="before")
+    @classmethod
+    def _validate_residency_field(
+        cls,
+        value: object,
+        info: ValidationInfo,
+    ) -> object:
+        if value is None:
+            return None
+        parse_keep_alive(value, field_name=info.field_name or "keep_alive")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_residency_pair(self) -> Self:
+        resolve_residency_seconds(self.keep_alive, self.ttl)
+        return self
+
+    def resolved_residency_seconds(self) -> int | None:
+        """Return parsed residency seconds (-1, 0, or >0), or None if omitted."""
+        return resolve_residency_seconds(self.keep_alive, self.ttl)

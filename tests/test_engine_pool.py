@@ -5231,6 +5231,72 @@ class TestEnginePoolInUseLease:
         assert entry.pending_unload_reason == "settings changed"
 
     @pytest.mark.asyncio
+    async def test_unload_pending_if_idle_locked_does_not_deadlock_under_lock(self):
+        """Calling _unload_pending_if_idle_locked under pool._lock schedules teardown safely."""
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("model-a")
+        entry.engine.stop = AsyncMock()
+        pool._entries = {"model-a": entry}
+        pool._current_model_memory = entry.estimated_size
+        pool._metal_sync_clear_cache = AsyncMock()
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            async with pool._lock:
+                assert pool._mark_pending_unload_locked("model-a", "settings changed")
+                scheduled = await asyncio.wait_for(
+                    pool._unload_pending_if_idle_locked("model-a"),
+                    timeout=1.0,
+                )
+                assert scheduled is True
+                pending_task = pool._pending_unload_tasks["model-a"]
+
+            await asyncio.wait_for(pending_task, timeout=2.0)
+
+        assert entry.engine is None
+        assert entry.pending_unload_reason is None
+        assert pool._current_model_memory == 0
+
+    @pytest.mark.asyncio
+    async def test_unload_pending_if_idle_locked_caller_cancellation_does_not_hang(
+        self,
+    ):
+        """Cancelling a caller holding pool._lock after scheduling pending unload exits promptly."""
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("model-a")
+        entry.engine.stop = AsyncMock()
+        pool._entries = {"model-a": entry}
+        pool._current_model_memory = entry.estimated_size
+        pool._metal_sync_clear_cache = AsyncMock()
+
+        started = asyncio.Event()
+        release_caller = asyncio.Event()
+
+        async def _caller() -> None:
+            async with pool._lock:
+                pool._mark_pending_unload_locked("model-a", "settings changed")
+                assert await pool._unload_pending_if_idle_locked("model-a") is True
+                started.set()
+                await release_caller.wait()
+
+        with (
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            caller_task = asyncio.create_task(_caller())
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            pending_task = pool._pending_unload_tasks["model-a"]
+            caller_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller_task, timeout=1.0)
+            await asyncio.wait_for(pending_task, timeout=2.0)
+
+        assert entry.engine is None
+        assert entry.pending_unload_reason is None
+
+    @pytest.mark.asyncio
     async def test_acquire_leases_then_releases_on_success(self):
         """acquire() leases on enter and releases in finally on normal exit."""
         pool = _make_pool(ceiling=0)

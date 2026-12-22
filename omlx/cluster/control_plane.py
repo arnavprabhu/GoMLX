@@ -8,7 +8,6 @@ import hmac
 import logging
 import pickle
 import secrets
-import selectors
 import socket
 import struct
 import threading
@@ -18,6 +17,7 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager, suppress
 from typing import Any
 
+from ._net_helpers import accept_one, bind_tcp_listeners, recv_exact
 from .system_socket_proxy import (
     SystemSocketProxy,
     open_system_tcp_proxy,
@@ -51,13 +51,12 @@ _BARRIER_AUTH_DOMAIN = b"omlx-rank-control-barrier-v1"
 
 
 def _recv_exact(stream: socket.socket, size: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < size:
-        part = stream.recv(size - len(chunks))
-        if not part:
-            raise ConnectionError("rank-control peer closed its socket")
-        chunks.extend(part)
-    return bytes(chunks)
+    return recv_exact(
+        stream,
+        size,
+        error_cls=ConnectionError,
+        message="rank-control peer closed its socket",
+    )
 
 
 class RankControlPlane(AbstractContextManager["RankControlPlane"]):
@@ -132,22 +131,15 @@ class RankControlPlane(AbstractContextManager["RankControlPlane"]):
         ).digest()
 
     def _accept_one(self, timeout: float) -> tuple[socket.socket, Any] | None:
-        with selectors.DefaultSelector() as selector:
-            for listener in self._listeners:
-                selector.register(listener, selectors.EVENT_READ)
-            for key, _events in selector.select(timeout):
-                with suppress(BlockingIOError):
-                    return key.fileobj.accept()
-        return None
+        return accept_one(self._listeners, timeout)
 
     def _accept_workers(self) -> None:
-        for host in self._listen_hosts:
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._listeners.append(listener)
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((host, self.port))
-            listener.listen(self.world_size - 1)
-            listener.setblocking(False)
+        bind_tcp_listeners(
+            self._listen_hosts,
+            self.port,
+            backlog=self.world_size - 1,
+            listeners=self._listeners,
+        )
         logger.info(
             "[ControlPlane R0] listening on %s port %d (world_size=%d)",
             ", ".join(self._listen_hosts),

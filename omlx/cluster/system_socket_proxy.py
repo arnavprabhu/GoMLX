@@ -21,6 +21,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._net_helpers import SYSTEM_PYTHON, find_system_python, format_helper_error
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
@@ -91,14 +93,11 @@ if __name__ == "__main__":
 """
 
 
-_SYSTEM_PYTHON = "/usr/bin/python3"
+_SYSTEM_PYTHON = SYSTEM_PYTHON
 
 
 def _system_python() -> str | None:
-    candidate = Path(_SYSTEM_PYTHON)
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return None
+    return find_system_python(_SYSTEM_PYTHON)
 
 
 def should_proxy_control_socket(host: str) -> bool:
@@ -142,13 +141,7 @@ class SystemSocketProxy:
 
 
 def _helper_error(process: subprocess.Popen[bytes]) -> str:
-    status = process.poll()
-    detail = b""
-    if status is not None and process.stderr is not None:
-        detail = process.stderr.read()
-    text = detail.decode("utf-8", "replace").strip()
-    suffix = f": {text[-1000:]}" if text else ""
-    return f"control socket helper stopped (status={status}){suffix}"
+    return format_helper_error(process, "control socket helper")
 
 
 def _read_line(process: subprocess.Popen[bytes], *, deadline: float) -> bytes:
