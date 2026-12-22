@@ -627,7 +627,69 @@ jobs:
           path: test-results.xml
           retention-days: 14
 
-  mac-app-build:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mac_app: ${{ steps.detect.outputs.mac_app }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect macOS app changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Unconditional run for event: $EVENT_NAME"
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_REF="$PR_BASE_SHA"
+            DIFF_SPEC="${BASE_REF}...HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          else
+            BASE_REF="HEAD~1"
+            DIFF_SPEC="${BASE_REF}..HEAD"
+          fi
+
+          if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" > /dev/null; then
+            echo "Base ref '$BASE_REF' not available; running macOS app build and tests."
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git -c core.quotepath=false diff --name-only "$DIFF_SPEC")"
+          matched=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              apps/omlx-mac/*|.github/workflows/ci.yml)
+                matched=true
+                echo "Matched macOS app-relevant path: $path"
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          if [ "$matched" = "true" ]; then
+            echo "mac_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No macOS app changes detected; skipping macOS app build and tests."
+            echo "mac_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  mac-app-build-run:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.mac_app == 'true' }}
     runs-on: macos-26
     timeout-minutes: 30
     env:
@@ -657,6 +719,36 @@ jobs:
           -testRegion US
           CODE_SIGNING_ALLOWED=NO
           test
+
+  mac-app-build:
+    needs: [changes, mac-app-build-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify macOS app build gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          MAC_APP_CHANGED: ${{ needs.changes.outputs.mac_app }}
+          BUILD_RESULT: ${{ needs.mac-app-build-run.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Change detection failed or was cancelled (changes=$CHANGES_RESULT)."
+            exit 1
+          fi
+
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "macOS app build and tests succeeded."
+            exit 0
+          fi
+
+          if [ "$MAC_APP_CHANGED" = "false" ] && [ "$BUILD_RESULT" = "skipped" ]; then
+            echo "No macOS app changes detected; mac-app-build-run skipped."
+            exit 0
+          fi
+
+          echo "::error::mac-app-build-run did not succeed (mac_app=$MAC_APP_CHANGED, mac-app-build-run=$BUILD_RESULT)."
+          exit 1
 
   custom-kernels:
     runs-on: macos-26
