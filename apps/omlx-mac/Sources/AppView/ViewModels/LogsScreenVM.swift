@@ -145,9 +145,7 @@ final class LogsScreenVM {
     }
 
     func copyToPasteboard() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(viewMode == .raw ? rawText : logText, forType: .string)
+        Clipboard.copy(viewMode == .raw ? rawText : logText)
     }
 
     func exportDiagnostics() async {
@@ -163,6 +161,7 @@ final class LogsScreenVM {
     }
 
     func apply(logs: String, totalLines: Int) {
+        guard logs != logText || totalLines != self.totalLines else { return }
         logText = logs
         self.totalLines = totalLines
         records = LogParser.parse(logs, totalLines: totalLines)

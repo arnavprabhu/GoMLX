@@ -1,0 +1,14 @@
+<type>(<scope>): <imperative summary, max 72 chars>
+
+# Types: feat | fix | perf | refactor | test | docs | build | ci | chore
+# Scope (optional): kernels, quant, cache, scheduler, server, cli, web, mac, tests, ci
+# Example: fix(cache): avoid extra copy during SSD LRU eviction
+
+# Why this change is needed and what approach was taken:
+# - ...
+
+# Validation:
+# - Commands run (e.g., python -m pytest tests/...)
+# - Hardware / model (when applicable)
+
+# Refs / Fixes: #123

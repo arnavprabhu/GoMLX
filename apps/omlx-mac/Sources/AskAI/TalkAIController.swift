@@ -279,8 +279,7 @@ final class TalkAIController {
         let current = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !current.isEmpty, current != replies.last { text.append(current) }
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text.joined(separator: "\n\n"), forType: .string)
+        Clipboard.copy(text.joined(separator: "\n\n"))
     }
 
     private func keepReply(_ text: String) {

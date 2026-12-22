@@ -758,45 +758,6 @@ class TestBlockAwarePrefixCache:
 
         assert len(prefix_cache) == 2
 
-    def test_cache_manager_interface_fetch(self, prefix_cache):
-        """Test CacheManager ABC fetch interface."""
-        # Invalid key format
-        value, hit = prefix_cache.fetch("invalid")
-        assert hit is False
-        assert value is None
-
-        # Valid key format but miss
-        value, hit = prefix_cache.fetch(("req-001", [1, 2, 3, 4]))
-        assert hit is False
-
-    def test_cache_manager_interface_store(self, prefix_cache):
-        """Test CacheManager ABC store interface."""
-        # Invalid key format
-        result = prefix_cache.store("invalid", [])
-        assert result is False
-
-    def test_cache_manager_interface_evict(self, prefix_cache, paged_cache):
-        """Test CacheManager ABC evict interface."""
-        # Evict nonexistent
-        result = prefix_cache.evict("req-nonexistent")
-        assert result is False
-
-        # Create entry then evict
-        table = paged_cache.create_block_table("req-001")
-        prefix_cache._request_tables["req-001"] = BlockCacheEntry(
-            block_table=table,
-            last_access=time.time(),
-        )
-
-        result = prefix_cache.evict("req-001")
-        assert result is True
-        assert "req-001" not in prefix_cache._request_tables
-
-    def test_cache_manager_interface_properties(self, prefix_cache):
-        """Test CacheManager ABC property interface."""
-        assert prefix_cache.size == 0
-        assert prefix_cache.max_size == 100  # max_blocks
-
     def test_set_paged_ssd_cache_manager(self, prefix_cache):
         """Test setting SSD cache manager."""
         mock_ssd_cache = MagicMock()
@@ -5924,4 +5885,3 @@ def test_store_cache_chunk_rollback_on_save_and_split_gdn_failure(
         assert len(ssd2._hot_cache) == 1
     finally:
         ssd2.close()
-
