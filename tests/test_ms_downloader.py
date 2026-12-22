@@ -1492,3 +1492,136 @@ class TestMSDownloaderThreadOffloading:
         assert rmtree_threads
         assert all(tid != loop_thread for tid in rmtree_threads)
         assert not (tmp_path / "owner" / "ms-cancel").exists()
+
+
+class TestMSPauseResume:
+    """Pause and resume lifecycle, target preservation, and routes for ModelScope."""
+
+    @pytest.mark.asyncio
+    async def test_pause_downloading_stops_via_abort_and_preserves_files(
+        self, tmp_path
+    ):
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        started = threading.Event()
+        abort_seen = threading.Event()
+
+        def pausable_snapshot(**kwargs):
+            from pathlib import Path
+
+            target = Path(kwargs["local_dir"])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "weights.bin").write_bytes(b"w" * 2048)
+            cb_cls = kwargs["progress_callbacks"][0]
+            cb = cb_cls("weights.bin", 4096)
+            started.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    cb.update(16)
+                except BaseException:
+                    abort_seen.set()
+                    raise
+                time.sleep(0.01)
+
+        mock_api = MagicMock()
+        mock_api.get_model_files.return_value = [{"Size": 4096}]
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=pausable_snapshot,
+            ),
+        ):
+            task = await downloader.start_download("owner/ms-pause")
+            await asyncio.to_thread(started.wait, 5.0)
+            task.downloaded_size = 2048
+            task.progress = 50.0
+            task.speed_bps = 999.0
+
+            assert await downloader.pause_download(task.task_id) is True
+            await _wait_for(lambda: task.task_id not in downloader._active_tasks)
+
+        assert abort_seen.is_set()
+        assert task.status == DownloadStatus.PAUSED
+        assert task.speed_bps == 0.0
+        assert (tmp_path / "owner" / "ms-pause" / "weights.bin").exists()
+        rows = {row["task_id"]: row for row in downloader.get_tasks()}
+        assert rows[task.task_id]["partial_bytes_on_disk"] == 2048
+
+        # Resume completes the same task_id without deleting existing files.
+        def finish_snapshot(**kwargs):
+            from pathlib import Path
+
+            target = Path(kwargs["local_dir"])
+            assert (target / "weights.bin").exists()
+            (target / "weights.bin").write_bytes(b"w" * 4096)
+
+        with (
+            patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api),
+            patch(
+                "omlx.admin.ms_downloader.ms_snapshot_download",
+                side_effect=finish_snapshot,
+            ),
+        ):
+            resumed = await downloader.resume_download(task.task_id)
+            assert resumed.task_id == task.task_id
+            assert resumed.downloaded_size == 2048
+            assert resumed.progress == 50.0
+            await _wait_for(lambda: task.status == DownloadStatus.COMPLETED)
+
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_cancel_paused_cleans_up_target_dir(self, tmp_path):
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        target_dir = tmp_path / "owner" / "ms-cancel-paused"
+        target_dir.mkdir(parents=True)
+        (target_dir / "partial.bin").write_bytes(b"x" * 1024)
+
+        task = DownloadTask(
+            task_id="ms-p1",
+            repo_id="owner/ms-cancel-paused",
+            status=DownloadStatus.PAUSED,
+        )
+        downloader._tasks["ms-p1"] = task
+        downloader._paused.add("ms-p1")
+
+        assert await downloader.cancel_download("ms-p1") is True
+        assert task.status == DownloadStatus.CANCELLED
+        assert not target_dir.exists()
+
+    def test_pause_and_resume_routes_for_ms(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        downloader.pause_download = AsyncMock(return_value=True)
+        resumed_task = DownloadTask(
+            task_id="ms-1",
+            repo_id="owner/ms-model",
+            status=DownloadStatus.PENDING,
+            progress=25.0,
+            downloaded_size=250,
+            total_size=1000,
+        )
+        downloader.resume_download = AsyncMock(return_value=resumed_task)
+
+        from omlx.admin import routes as admin_routes
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        with patch.object(admin_routes, "_ms_downloader", downloader):
+            r_pause = client.post("/admin/api/ms/pause/ms-1")
+            r_resume = client.post("/admin/api/ms/resume/ms-1")
+
+        assert r_pause.status_code == 200
+        assert r_pause.json() == {"success": True}
+        assert r_resume.status_code == 200
+        assert r_resume.json()["task"]["task_id"] == "ms-1"
+        downloader.resume_download.assert_awaited_once_with("ms-1", "")
