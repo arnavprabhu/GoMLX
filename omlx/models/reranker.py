@@ -1127,17 +1127,24 @@ class MLXRerankerModel:
     def _causal_lm_scores(
         self, all_input_ids: list[list[int]], shared_len: int
     ) -> list[float]:
+        model = self.model
+        if model is None:
+            raise ValueError("CausalLM reranker model is not initialized.")
         scores = []
-        cache = make_prompt_cache(self.model)
+        cache = make_prompt_cache(model)
         for index, ids in enumerate(all_input_ids):
             tail = ids if index == 0 else ids[shared_len:]
-            logits = self.model(mx.array([tail]), cache=cache)
+            hidden = model.model(mx.array([tail]), cache=cache)
             trim_prompt_cache(cache, len(ids) - shared_len)
-            last_logits = logits[0, -1, :]
+            last_hidden = hidden[:, -1:, :]
+            if model.args.tie_word_embeddings:
+                last_logits = model.model.embed_tokens.as_linear(last_hidden)
+            else:
+                last_logits = model.lm_head(last_hidden)
             scores.append(
                 self._yes_probability(
-                    last_logits[self._token_true_id].item(),
-                    last_logits[self._token_false_id].item(),
+                    last_logits[0, -1, self._token_true_id].item(),
+                    last_logits[0, -1, self._token_false_id].item(),
                 )
             )
         return scores

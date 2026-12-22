@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+
 import mlx.core as mx
 from mlx_vlm.turboquant import (
     TurboQuantKVCache,
@@ -19,13 +20,15 @@ from mlx_vlm.turboquant import (
 
 from . import affine4 as _affine4
 from .affine4 import (
-    AFFINE4_SCHEME,
-    AFFINE8_SCHEME,
     _BITS,
+    _MAX_LAZY_UNPACKED_BYTES,
     _MAX_NATIVE_QUERY_LENGTH,
     _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM,
     _MAX_PADDED_ROWS,
     _MIN_NATIVE_TOKENS,
+    _ROWS_SIMDGROUPS,
+    AFFINE4_SCHEME,
+    AFFINE8_SCHEME,
     _attention_blocks,
     _attention_warps,
     _float_bits,
@@ -215,6 +218,7 @@ def _native_attention(
     scale: float,
     mask,
     sinks: mx.array | None = None,
+    rows_kernel: bool | None = None,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
@@ -260,16 +264,7 @@ def _native_attention(
     ):
         return None
     repeats = query_heads // kv_heads
-    warps = _attention_warps(dim)
     total_rows = repeats * query_length
-    group = min(total_rows, _MAX_PADDED_ROWS)
-    max_query_length = (
-        _MAX_NATIVE_QUERY_LENGTH if dim > 128 else _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
-    )
-    if not group or dim % warps or query_length > max_query_length:
-        return None
-    chunks = (total_rows + group - 1) // group
-    padded_rows = _padded_rows(group)
     tokens = _state_length(keys_state)
     if (
         tokens < _MIN_NATIVE_TOKENS
@@ -277,6 +272,20 @@ def _native_attention(
         or _state_length(values_state) != tokens
     ):
         return None
+    use_rows = (
+        _affine4._use_rows_kernel(dim, total_rows, query_length, tokens)
+        if rows_kernel is None
+        else bool(rows_kernel)
+    )
+    warps = 1 if use_rows else _attention_warps(dim)
+    group = 16 if use_rows else min(total_rows, _MAX_PADDED_ROWS)
+    max_query_length = (
+        _MAX_NATIVE_QUERY_LENGTH if dim > 128 else _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
+    )
+    if not group or dim % warps or query_length > max_query_length:
+        return None
+    chunks = (total_rows + group - 1) // group
+    padded_rows = _padded_rows(group)
 
     is_batch = isinstance(cache, (BatchAffine4KVCache, BatchAffine8KVCache))
     valid_starts = (
@@ -300,7 +309,14 @@ def _native_attention(
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
 
-    blocks = _attention_blocks(tokens, kv_heads, dim)
+    blocks = (
+        min(
+            (tokens + 63) // 64,
+            max(1, _ROWS_SIMDGROUPS // (batch * kv_heads * chunks)),
+        )
+        if use_rows
+        else _attention_blocks(tokens, kv_heads, dim)
+    )
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
     # signed-code bound leaves headroom below 65,504.
@@ -333,12 +349,26 @@ def _native_attention(
         accumulator,
         has_mask,
         has_sinks,
+        bool(use_rows),
     )
     if _affine4._NATIVE_LAUNCHABLE.get(signature) is False:
+        if use_rows and rows_kernel is None:
+            return _native_attention(
+                cache,
+                queries,
+                keys_state,
+                values_state,
+                scale,
+                "causal" if causal else mask if has_mask else None,
+                sinks,
+                rows_kernel=False,
+            )
         return None
 
     try:
-        pass1 = _affine4._mpp_attention_kernel(*geometry, cache.key_codec.bits)
+        pass1 = _affine4._mpp_attention_kernel(
+            *geometry, cache.key_codec.bits, bool(use_rows)
+        )
         # One launch: threadgroup x = kv_head * chunks + chunk, chunk fastest,
         # so the chunks of a KV head stream the same K/V tiles together.
         partials, sums, maxs = pass1(
@@ -366,6 +396,7 @@ def _native_attention(
                 ("ValuesPerWord", cache.key_codec.values_per_word),
                 ("Accumulator", accumulator),
                 ("HasMask", has_mask),
+                ("LaneLayout", False),
             ],
             output_shapes=[
                 (rows, blocks, dim),
@@ -420,6 +451,25 @@ def _native_attention(
         if is_command_buffer_error(error):
             raise
         _affine4._NATIVE_LAUNCHABLE[signature] = False
+        if use_rows and rows_kernel is None:
+            logger.warning(
+                "Affine%d rows attention unavailable for d=%d r=%d l=%d; "
+                "falling back to chunked kernel",
+                cache.key_codec.bits,
+                dim,
+                repeats,
+                query_length,
+            )
+            return _native_attention(
+                cache,
+                queries,
+                keys_state,
+                values_state,
+                scale,
+                "causal" if causal else mask if has_mask else None,
+                sinks,
+                rows_kernel=False,
+            )
         logger.warning(
             "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d; "
             "using portable attention",
@@ -444,6 +494,7 @@ class Affine4KVCache(TurboQuantKVCache):
     bits = 4
     codec_class = Affine4Codec
     quantization_scheme = AFFINE4_SCHEME
+    final_layer = False
 
     def __init__(self, bits: float | None = None, seed: int = 0):
         bits = self.bits if bits is None else bits
@@ -900,8 +951,13 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
+            if self.final_layer:
+                return output
+            unpacked_bytes = rotated_keys.nbytes + rotated_values.nbytes
+            if unpacked_bytes <= _MAX_LAZY_UNPACKED_BYTES:
+                return output
             # Bound unpacked KV workspaces retained by the lazy graph.
-            _retire_transient(output, rotated_keys.nbytes + rotated_values.nbytes)
+            _retire_transient(output, unpacked_bytes)
             return output
         fallback_dtype = (
             queries.dtype if queries.dtype in (mx.float16, mx.bfloat16) else mx.float32
@@ -921,7 +977,12 @@ class Affine4KVCache(TurboQuantKVCache):
         output = self.value_codec._rotate_inverse(
             rotated_output.astype(mx.float32)
         ).astype(queries.dtype)
-        _retire_transient(output, rotated_keys.nbytes + rotated_values.nbytes)
+        if self.final_layer:
+            return output
+        unpacked_bytes = rotated_keys.nbytes + rotated_values.nbytes
+        if unpacked_bytes <= _MAX_LAZY_UNPACKED_BYTES:
+            return output
+        _retire_transient(output, unpacked_bytes)
         return output
 
     decode_attention = attention

@@ -73,6 +73,7 @@ def test_moe_weighted_sum_route_gate(monkeypatch):
     assert not patch._should_route(sharded, x, False, min_tokens=1024)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 def test_external_prefill_evaluates_native_weighted_sum_on_engine_stream():
     """The issue #2170 native op must stay on the per-engine worker stream."""
@@ -145,6 +146,7 @@ def test_external_prefill_evaluates_native_weighted_sum_on_engine_stream():
     assert result == pytest.approx(1.0)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 @pytest.mark.parametrize("top_k", [8, 10])
 def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):

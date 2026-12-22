@@ -237,3 +237,102 @@ test('roving tabindex grid navigation moves with Arrow/Home/End/Page keys, dismi
     assert.equal(view.activeTrendHour, 0);
     assert.equal(view.inspected, null);
 });
+
+test('usageHistory respects shared telemetry pause controller and supports manual refresh', async () => {
+    const commonSource = fs.readFileSync(
+        path.join(__dirname, '..', 'omlx_web/static/js/common.js'),
+        'utf8',
+    );
+    const intervals = [];
+    const cleared = [];
+    const urls = [];
+    const storage = new Map([['omlx-telemetry-paused', 'true']]);
+    const listeners = new Map();
+
+    const windowObj = {
+        t: key => key,
+        omlxAnnounce() {},
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            listeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(evt) {
+            for (const fn of (listeners.get(evt.type) || [])) fn(evt);
+            return true;
+        },
+    };
+    const context = vm.createContext({
+        fetch: async (url) => {
+            urls.push(url);
+            return { ok: true, json: async () => data };
+        },
+        AbortController,
+        URLSearchParams,
+        Intl,
+        window: windowObj,
+        document: { hidden: false, documentElement: { lang: 'en' } },
+        localStorage: {
+            getItem: k => (storage.has(k) ? storage.get(k) : null),
+            setItem: (k, v) => storage.set(k, String(v)),
+        },
+        CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
+        setInterval: (fn, ms) => {
+            const handle = { id: intervals.length + 1, fn, ms, active: true };
+            intervals.push(handle);
+            return handle;
+        },
+        clearInterval: (handle) => {
+            if (handle) {
+                handle.active = false;
+                cleared.push(handle.id);
+            }
+        },
+    });
+    vm.runInContext(commonSource, context);
+    vm.runInContext(countSource, context);
+    vm.runInContext(source, context);
+
+    const view = context.usageHistory();
+    view.mainTab = 'status';
+    let watchCb = null;
+    view.$watch = (prop, cb) => { if (prop === 'mainTab') watchCb = cb; };
+
+    // Init while paused loads one initial snapshot and creates zero setInterval timers.
+    view.init();
+    await new Promise(r => setImmediate(r));
+    assert.equal(urls.length, 1);
+    assert.equal(intervals.length, 0);
+
+    // Switching tabs back to status while paused with data loaded does not restart polling or refetch.
+    view.mainTab = 'cluster';
+    watchCb('cluster');
+    view.mainTab = 'status';
+    watchCb('status');
+    await new Promise(r => setImmediate(r));
+    assert.equal(urls.length, 1);
+    assert.equal(intervals.length, 0);
+
+    // Manual refresh via shared controller fetches once without starting a timer.
+    context.window.omlxCommon.requestTelemetryRefresh('status');
+    await new Promise(r => setImmediate(r));
+    assert.equal(urls.length, 2);
+    assert.equal(intervals.length, 0);
+
+    // Resuming starts the 15s timer and fetches immediately.
+    context.window.omlxCommon.setTelemetryPaused(false);
+    await new Promise(r => setImmediate(r));
+    assert.equal(urls.length, 3);
+    assert.equal(intervals.length, 1);
+    assert.equal(intervals[0].ms, 15000);
+    assert.equal(intervals[0].active, true);
+
+    // Pausing again clears the timer immediately.
+    context.window.omlxCommon.setTelemetryPaused(true);
+    assert.equal(intervals[0].active, false);
+    assert.deepEqual(cleared, [1]);
+
+    view.destroy();
+});

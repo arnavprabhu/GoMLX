@@ -40,7 +40,7 @@ from omlx.engine.vlm import (
 )
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
-from omlx.exceptions import InvalidRequestError
+from omlx.exceptions import InvalidRequestError, ModelBusyError
 from omlx.model_settings import ModelSettings
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
@@ -52,6 +52,7 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
 )
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
+from omlx.process_memory_enforcer import ProcessMemoryEnforcer
 from omlx.specprefill.draft import _last_reachable_boundary
 from omlx.specprefill.planning import plan_specprefill_target
 from omlx.specprefill.policy import plan_specprefill_scoring
@@ -411,6 +412,274 @@ class EnginePoolResidencyStateMachine(RuleBasedStateMachine):
 
 
 TestEnginePoolResidencyStateMachine = EnginePoolResidencyStateMachine.TestCase
+
+
+class _FakeAbortablePoolEngine(_FakePoolEngine):
+    def __init__(self, *, abort_raises: bool = False) -> None:
+        super().__init__()
+        self.abort_raises = abort_raises
+        self.abort_calls = 0
+
+    async def abort_all_requests(self, **_kwargs: object) -> int:
+        self.abort_calls += 1
+        if self.abort_raises:
+            raise RuntimeError("injected abort failure")
+        return 0
+
+
+class EnginePoolReservationAndTeardownStateMachine(RuleBasedStateMachine):
+    models = Bundle("reservation_models")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop = asyncio.new_event_loop()
+        self.pool = EnginePool()
+        self._patch_stack = ExitStack()
+
+        async def _noop_metal_clear_cache(_model_id: str) -> None:
+            return None
+
+        self._patch_stack.enter_context(
+            patch.object(
+                self.pool, "_metal_sync_clear_cache", new=_noop_metal_clear_cache
+            )
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0)
+        )
+        self._patch_stack.enter_context(
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0)
+        )
+        self.seq = 0
+        self.abort_raises_map: dict[str, bool] = {}
+
+    def _drain_pending_tasks(self) -> None:
+        async def _drain() -> None:
+            await self.pool._drain_lease_release_tasks()
+            for mid, task in list(self.pool._pending_unload_tasks.items()):
+                entry = self.pool._entries.get(mid)
+                if entry is not None and self.pool._entry_is_quiescent(entry):
+                    await asyncio.wait_for(task, timeout=1.0)
+
+        self.loop.run_until_complete(_drain())
+
+    def teardown(self) -> None:
+        async def _cleanup() -> None:
+            self.pool._shutting_down = True
+            for task in list(self.pool._pending_unload_tasks.values()):
+                task.cancel()
+            if self.pool._pending_unload_tasks:
+                await asyncio.gather(
+                    *self.pool._pending_unload_tasks.values(),
+                    return_exceptions=True,
+                )
+            await self.pool._drain_lease_release_tasks()
+
+        try:
+            self.loop.run_until_complete(_cleanup())
+        finally:
+            self._patch_stack.close()
+            self.loop.close()
+
+    @rule(
+        target=models,
+        reserved_bytes=st.integers(min_value=-500, max_value=5000),
+        pin=st.booleans(),
+        abort_raises=st.booleans(),
+    )
+    def begin_loading_new_model(
+        self, reserved_bytes: int, pin: bool, abort_raises: bool
+    ) -> str:
+        self.seq += 1
+        mid = f"res-model-{self.seq}"
+        entry = EngineEntry(
+            model_id=mid,
+            model_path=f"/tmp/fake/{mid}",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=max(100, reserved_bytes),
+            is_pinned=pin,
+            last_access=time.time(),
+        )
+        self.abort_raises_map[mid] = abort_raises
+
+        async def _begin() -> None:
+            async with self.pool._lock:
+                self.pool._entries[mid] = entry
+                self.pool._begin_loading_locked(entry, reserved_bytes)
+
+        self.loop.run_until_complete(_begin())
+        return mid
+
+    @rule(
+        mid=models,
+        reserved_bytes=st.integers(min_value=-200, max_value=5000),
+    )
+    def update_or_restart_loading(self, mid: str, reserved_bytes: int) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                entry = self.pool._entries.get(mid)
+                if entry is None:
+                    return
+                if entry.is_loading:
+                    self.pool._reserve_load_memory_locked(entry, reserved_bytes)
+                elif entry.engine is None and mid not in self.pool._unloading_models:
+                    self.pool._begin_loading_locked(entry, reserved_bytes)
+
+        self.loop.run_until_complete(_step())
+
+    @rule(
+        mid=models,
+        load_completed=st.booleans(),
+        actual_size=st.integers(min_value=100, max_value=5000),
+    )
+    def finish_loading(self, mid: str, load_completed: bool, actual_size: int) -> None:
+        async def _finish() -> None:
+            async with self.pool._lock:
+                entry = self.pool._entries.get(mid)
+                if entry is None or not entry.is_loading:
+                    return
+                if load_completed:
+                    entry.engine = _FakeAbortablePoolEngine(
+                        abort_raises=self.abort_raises_map.get(mid, False)
+                    )
+                    entry.estimated_size = actual_size
+                    entry.last_access = time.time()
+                    self.pool._current_model_memory += actual_size
+                self.pool._finish_loading_locked(
+                    entry,
+                    load_completed=load_completed,
+                    load_event=entry.load_done_event,
+                )
+
+        self.loop.run_until_complete(_finish())
+
+    @rule(mid=models)
+    def acquire_lease(self, mid: str) -> None:
+        entry = self.pool._entries.get(mid)
+        if entry is None or entry.engine is None or entry.is_loading:
+            return
+        if entry.pending_unload_reason:
+            with pytest.raises(ModelBusyError):
+                self.loop.run_until_complete(self.pool.get_engine(mid, _lease=True))
+        else:
+            engine = self.loop.run_until_complete(
+                self.pool.get_engine(mid, _lease=True)
+            )
+            assert engine is entry.engine
+
+    @rule(mid=models)
+    def release_lease(self, mid: str) -> None:
+        self.loop.run_until_complete(self.pool.release_engine(mid))
+        self._drain_pending_tasks()
+
+    @rule(mid=models, allow_pinned=st.booleans())
+    def mark_and_unload_pending_under_lock(self, mid: str, allow_pinned: bool) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                self.pool._mark_pending_unload_locked(
+                    mid,
+                    "property pending unload",
+                    abort_requested=True,
+                    allow_pinned=allow_pinned,
+                )
+                await asyncio.wait_for(
+                    self.pool._unload_pending_if_idle_locked(mid),
+                    timeout=1.0,
+                )
+
+        self.loop.run_until_complete(_step())
+        self._drain_pending_tasks()
+
+    @rule(mid=models)
+    def claim_and_unload_outside_lock(self, mid: str) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                claimed = self.pool._claim_pending_unload_locked(mid)
+            if claimed:
+                await asyncio.wait_for(self.pool._unload_engine(mid), timeout=1.0)
+
+        self.loop.run_until_complete(_step())
+        self._drain_pending_tasks()
+
+    @rule()
+    def enforcer_pressure_tick_with_abort_fault(self) -> None:
+        ceiling = 10 * 1024**3
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=self.pool,
+            memory_guard_tier="standard",
+            poll_interval=60.0,
+            soft_threshold=1.0,
+            hard_threshold=1.0,
+        )
+        enforcer._soft_threshold = 1.0
+        breakdown = {
+            "static": ceiling,
+            "dynamic": ceiling,
+            "metal_cap": ceiling,
+            "hard_limit": ceiling,
+        }
+
+        def _active_mem() -> int:
+            has_victim = any(
+                e.engine is not None
+                and not e.effective_is_pinned
+                and self.pool._entry_is_quiescent(e)
+                for e in self.pool._entries.values()
+            )
+            return 12 * 1024**3 if has_victim else 0
+
+        enforcer_mx = SimpleNamespace(
+            get_active_memory=_active_mem,
+            get_cache_memory=lambda: 0,
+            clear_cache=lambda: None,
+        )
+        with (
+            patch.object(enforcer, "_get_hard_limit_bytes", return_value=ceiling),
+            patch.object(enforcer, "_get_abort_limit_bytes", return_value=ceiling),
+            patch.object(enforcer, "_get_ceiling_breakdown", return_value=breakdown),
+            patch("omlx.process_memory_enforcer.mx", enforcer_mx),
+            patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+        ):
+            self.loop.run_until_complete(
+                asyncio.wait_for(enforcer._check_and_enforce(), timeout=2.0)
+            )
+        self._drain_pending_tasks()
+
+    @invariant()
+    def check_reservation_and_teardown_invariants(self) -> None:
+        expected_reserved = sum(
+            entry.reserved_load_memory for entry in self.pool._entries.values()
+        )
+        assert self.pool._reserved_load_memory == expected_reserved
+        assert self.pool._reserved_load_memory >= 0
+        assert self.pool._current_model_memory >= 0
+        assert (
+            self.pool._tracked_model_memory()
+            == self.pool._current_model_memory + self.pool._reserved_load_memory
+        )
+        for mid, entry in self.pool._entries.items():
+            assert entry.reserved_load_memory >= 0
+            if not entry.is_loading:
+                assert entry.reserved_load_memory == 0
+            if entry.engine is None:
+                assert entry.pending_unload_reason is None
+                assert entry.abort_requested is False
+            elif (
+                entry.pending_unload_reason
+                and not entry.is_loading
+                and mid not in self.pool._unloading_models
+                and (not entry.effective_is_pinned or entry.pending_unload_allow_pinned)
+                and self.pool._entry_is_quiescent(entry)
+            ):
+                # No quiescent eligible entry may be wedged without a pending task.
+                task = self.pool._pending_unload_tasks.get(mid)
+                assert task is not None and not task.done()
+
+
+TestEnginePoolReservationAndTeardownStateMachine = (
+    EnginePoolReservationAndTeardownStateMachine.TestCase
+)
 
 
 @given(
@@ -1799,3 +2068,277 @@ def test_deepseek_v41_dspark_batched_offset_forwarding_invariants(
             cache_offset=other + 1,
         )
         assert rejected is None
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    accepted=st.integers(min_value=0, max_value=2),
+    seed=st.integers(min_value=0, max_value=1000),
+)
+def test_mistral_large5_gdp_depth3_rollback_matches_serial(
+    accepted: int,
+    seed: int,
+) -> None:
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    mx.random.seed(seed)
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=8,
+        v_head_dim=8,
+        layer_types=[
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "moe", "moe"],
+        index_topk_pattern=["D", "D", "D", "F"],
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        moe_latent_size=16,
+        n_shared_experts=1,
+    )
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 4, 7, 11]], dtype=mx.int32)
+    block = [20, 21, 22, 23]  # depth = 3, block_size = 4
+    follow_tok = mx.array([[30]], dtype=mx.int32)
+
+    spec_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=spec_cache).logits, spec_cache)
+    v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+    mx.eval(v_out.logits, spec_cache)
+    assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+    lm.rollback_speculative_cache(spec_cache, v_out.gdn_states, accepted, len(block))
+    spec_next = lm(follow_tok, cache=spec_cache).logits
+    mx.eval(spec_next, spec_cache)
+
+    ser_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=ser_cache).logits, ser_cache)
+    for tok in block[: accepted + 1]:
+        mx.eval(
+            lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache).logits, ser_cache
+        )
+    ser_next = lm(follow_tok, cache=ser_cache).logits
+    mx.eval(ser_next, ser_cache)
+
+    for sc, rc in zip(spec_cache, ser_cache):
+        if isinstance(sc, ArraysCache):
+            assert (
+                mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+            assert (
+                mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+        elif isinstance(sc, KVCache):
+            assert sc.offset == rc.offset
+        elif isinstance(sc, CacheList):
+            for s_sub, r_sub in zip(sc.caches, rc.caches):
+                assert s_sub.offset == r_sub.offset
+    assert (
+        mx.max(
+            mx.abs(spec_next.astype(mx.float32) - ser_next.astype(mx.float32))
+        ).item()
+        < 1e-3
+    )
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    ok_steps=st.integers(min_value=1, max_value=4),
+    waiter_count=st.integers(min_value=1, max_value=4),
+    err_msg=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters=" _-"
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+)
+def test_engine_core_step_burst_error_preserves_outputs_and_drains_waiters(
+    ok_steps: int,
+    waiter_count: int,
+    err_msg: str,
+) -> None:
+    """Property (#6635): mid-burst step errors deliver prior outputs, fail every waiting collector, and release error frames."""
+    import gc
+    import threading
+    import weakref
+
+    from omlx.engine_core import EngineConfig, EngineCore, RequestOutputCollector
+    from omlx.request import RequestOutput
+    from omlx.scheduler import SchedulerOutput
+
+    async def _run() -> None:
+        mock_model = MagicMock()
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.eos_token_ids = {2}
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=EngineConfig(
+                    decode_burst_max_steps=ok_steps + 2,
+                    decode_burst_budget_s=10.0,
+                ),
+            )
+        ok_ids = [f"ok_{i}" for i in range(ok_steps)]
+        wait_ids = [f"wait_{j}" for j in range(waiter_count)]
+        collectors = {rid: RequestOutputCollector() for rid in (*ok_ids, *wait_ids)}
+        engine._output_collectors.update(collectors)
+
+        step_calls = 0
+        failed_refs: list[weakref.ref] = []
+        loop_resumed = threading.Event()
+
+        def _step() -> SchedulerOutput:
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls <= ok_steps:
+                rid = ok_ids[step_calls - 1]
+                return SchedulerOutput(
+                    has_work=True,
+                    outputs=[
+                        RequestOutput(
+                            request_id=rid, finished=True, finish_reason="stop"
+                        )
+                    ],
+                )
+            local_sentinel = threading.Event()
+            failed_refs.append(weakref.ref(local_sentinel))
+            raise ValueError(err_msg)
+
+        def _has_requests() -> bool:
+            if step_calls > ok_steps:
+                loop_resumed.set()
+                return False
+            return True
+
+        try:
+            with (
+                patch.object(engine.scheduler, "step", side_effect=_step),
+                patch.object(
+                    engine.scheduler, "has_requests", side_effect=_has_requests
+                ),
+                patch.object(engine.scheduler, "fail_all_requests", return_value=[]),
+            ):
+                await engine.start()
+                await asyncio.to_thread(loop_resumed.wait, 3.0)
+
+                for rid in ok_ids:
+                    out = collectors[rid].get_nowait()
+                    assert out is not None and out.finish_reason == "stop"
+                for rid in wait_ids:
+                    out = collectors[rid].get_nowait()
+                    assert (
+                        out is not None
+                        and out.finished is True
+                        and out.error == err_msg
+                    )
+                gc.collect()
+                assert failed_refs and failed_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
+    asyncio.run(_run())
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    seq_lens=st.lists(st.integers(min_value=2, max_value=12), min_size=1, max_size=4),
+    tie_embeddings=st.booleans(),
+    yes_logit=st.floats(
+        min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False
+    ),
+    no_logit=st.floats(
+        min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_reranker_causal_lm_projects_only_last_hidden_state(
+    seq_lens: list[int],
+    tie_embeddings: bool,
+    yes_logit: float,
+    no_logit: float,
+) -> None:
+    """Property (#5894): CausalLM reranker projects only hidden[:, -1:, :] through the output head."""
+    from omlx.models.reranker import MLXRerankerModel
+
+    reranker = MLXRerankerModel.__new__(MLXRerankerModel)
+    reranker._token_true_id = 1
+    reranker._token_false_id = 0
+    reranker._prefix_tokens = [1]
+    reranker._suffix_tokens = [2]
+
+    encoded_inputs = [[100 + i for i in range(length)] for length in seq_lens]
+    head_shapes: list[tuple[int, ...]] = []
+
+    def _backbone(input_ids, cache=None):
+        return mx.zeros((1, int(input_ids.shape[1]), 4), dtype=mx.float32)
+
+    def _head(hidden):
+        head_shapes.append(tuple(int(d) for d in hidden.shape))
+        logits = np.zeros((1, 1, 4), dtype=np.float32)
+        logits[0, -1, 1] = yes_logit
+        logits[0, -1, 0] = no_logit
+        return mx.array(logits)
+
+    mock_model = MagicMock()
+    mock_model.args.tie_word_embeddings = tie_embeddings
+    mock_model.model.side_effect = _backbone
+    if tie_embeddings:
+        mock_model.model.embed_tokens.as_linear.side_effect = _head
+    else:
+        mock_model.lm_head.side_effect = _head
+
+    with (
+        patch.object(
+            reranker,
+            "processor",
+            MagicMock(return_value={"input_ids": encoded_inputs}),
+            create=True,
+        ),
+        patch.object(reranker, "model", mock_model, create=True),
+        patch("omlx.models.reranker.make_prompt_cache", return_value=[]),
+        patch("omlx.models.reranker.trim_prompt_cache"),
+    ):
+        output = reranker._rerank_causal_lm(
+            "query", [f"doc_{i}" for i in range(len(seq_lens))]
+        )
+
+    scores = output.scores
+    assert len(scores) == len(seq_lens)
+    assert len(head_shapes) == len(seq_lens)
+    assert all(shape == (1, 1, 4) for shape in head_shapes)
+    mock_model.assert_not_called()
+    expected = reranker._yes_probability(yes_logit, no_logit)
+    for score in scores:
+        assert 0.0 <= score <= 1.0
+        assert abs(score - expected) < 1e-5

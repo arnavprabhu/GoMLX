@@ -9,6 +9,8 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Expert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection
 
+pytestmark = pytest.mark.native_kernel
+
 
 def expert_for(bits):
     expert = Expert(ModelConfig(dim=64, moe_inter_dim=64, n_routed_experts=4), True)
