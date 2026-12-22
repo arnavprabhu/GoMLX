@@ -3339,6 +3339,85 @@ class TestCLIModelCommands:
                     "system": "Be brief",
                 },
             ),
+            (
+                [
+                    "pull",
+                    "bartowski/Qwen3-8B-GGUF:Q4_K_M",
+                    "--no-mmproj",
+                ],
+                {
+                    "command": "pull",
+                    "repo_id": "bartowski/Qwen3-8B-GGUF:Q4_K_M",
+                    "quant": None,
+                    "files": None,
+                    "all_files": False,
+                    "no_mmproj": True,
+                },
+            ),
+            (
+                [
+                    "pull",
+                    "bartowski/Qwen3-8B-GGUF",
+                    "--quant",
+                    "Q4_K_M",
+                    "--all-files",
+                ],
+                {
+                    "command": "pull",
+                    "repo_id": "bartowski/Qwen3-8B-GGUF",
+                    "quant": "Q4_K_M",
+                    "all_files": True,
+                },
+            ),
+            (
+                [
+                    "pull",
+                    "bartowski/Qwen3-8B-GGUF",
+                    "--file",
+                    "Qwen3-8B-Q4_K_M.gguf",
+                    "--file",
+                    "mmproj-BF16.gguf",
+                ],
+                {
+                    "command": "pull",
+                    "repo_id": "bartowski/Qwen3-8B-GGUF",
+                    "files": ["Qwen3-8B-Q4_K_M.gguf", "mmproj-BF16.gguf"],
+                },
+            ),
+            (
+                [
+                    "run",
+                    "bartowski/Qwen3-8B-GGUF:Q4_K_M",
+                    "Hi",
+                    "--no-mmproj",
+                ],
+                {
+                    "command": "run",
+                    "model_id": "bartowski/Qwen3-8B-GGUF:Q4_K_M",
+                    "prompt": "Hi",
+                    "quant": None,
+                    "files": None,
+                    "no_mmproj": True,
+                },
+            ),
+            (
+                [
+                    "run",
+                    "bartowski/Qwen3-8B-GGUF",
+                    "Hi",
+                    "--quant",
+                    "Q4_K_M",
+                    "--file",
+                    "Qwen3-8B-Q4_K_M.gguf",
+                ],
+                {
+                    "command": "run",
+                    "model_id": "bartowski/Qwen3-8B-GGUF",
+                    "prompt": "Hi",
+                    "quant": "Q4_K_M",
+                    "files": ["Qwen3-8B-Q4_K_M.gguf"],
+                },
+            ),
         ],
     )
     def test_model_subcommand_argument_parsing(self, argv, expected_attrs):
@@ -5224,6 +5303,611 @@ class TestCLIModelCommandsEndToEnd:
             [r for r in state["requests"] if r[1] == "/v1/chat/completions"]
         )
         assert after_chats == before_chats
+
+    def test_pull_gguf_quant_tag_flag_split_shards_and_mmproj(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        state["hf_model_info"] = {
+            "repo_id": "bartowski/Qwen3-8B-GGUF",
+            "name": "bartowski/Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                    "size": 5_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                    "size": 4_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+                {
+                    "name": "README.md",
+                    "size": 1024,
+                    "kind": "other",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+
+        # :QUANT tag (case-insensitive) pairs mmproj automatically
+        tag_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF:q4_k_m",
+            source="hf",
+            token="hf_tok",
+        )
+        assert pull_command(tag_args, poll_interval=0.0) == 0
+        assert "Successfully pulled bartowski/Qwen3-8B-GGUF" in capsys.readouterr().out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "hf_token": "hf_tok",
+                "files": ["Qwen3-8B-Q4_K_M.gguf", "mmproj-BF16.gguf"],
+            },
+        ) in state["requests"]
+        assert "hf_tok" in state["hf_tokens_seen"]
+
+        # --quant expands all shards in a split group and pairs mmproj
+        state["pull_polls"] = 0
+        split_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF",
+            source="hf",
+            token="",
+            quant="Q8_0",
+            no_mmproj=False,
+        )
+        assert pull_command(split_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": [
+                    "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                    "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                    "mmproj-BF16.gguf",
+                ],
+            },
+        ) in state["requests"]
+
+        # --no-mmproj skips projector pairing
+        state["pull_polls"] = 0
+        no_mmproj_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF:Q4_K_M",
+            source="hf",
+            token="",
+            no_mmproj=True,
+        )
+        assert pull_command(no_mmproj_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": ["Qwen3-8B-Q4_K_M.gguf"],
+            },
+        ) in state["requests"]
+
+    def test_pull_gguf_file_flag_all_files_and_validation_errors(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        state["hf_model_info"] = {
+            "repo_id": "bartowski/Qwen3-8B-GGUF",
+            "name": "bartowski/Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Qwen3-8B-Q8_0.gguf",
+                    "size": 8_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+
+        # --file sends only specified paths and skips automatic mmproj pairing
+        file_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF",
+            source="hf",
+            token="",
+            files=["Qwen3-8B-Q4_K_M.gguf"],
+        )
+        assert pull_command(file_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": ["Qwen3-8B-Q4_K_M.gguf"],
+            },
+        ) in state["requests"]
+
+        # Unknown --file path fails clearly
+        bad_file_args = SimpleNamespace(
+            **{**vars(file_args), "files": ["does-not-exist.gguf"]}
+        )
+        assert pull_command(bad_file_args, poll_interval=0.0) == 1
+        assert "not found" in capsys.readouterr().err
+
+        # --all-files downloads the full repository without files filter
+        state["pull_polls"] = 0
+        all_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF",
+            source="hf",
+            token="",
+            all_files=True,
+        )
+        assert pull_command(all_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {"repo_id": "bartowski/Qwen3-8B-GGUF"},
+        ) in state["requests"]
+
+        # --source ms rejects --quant, :QUANT, and --file cleanly
+        for bad_ms in (
+            {"repo_id": "Qwen/Model:Q4_K_M", "source": "ms"},
+            {"repo_id": "Qwen/Model", "source": "ms", "quant": "Q4_K_M"},
+            {"repo_id": "Qwen/Model", "source": "ms", "files": ["a.gguf"]},
+        ):
+            ms_args = SimpleNamespace(
+                host="127.0.0.1",
+                port=port,
+                api_key="test-secret-key",
+                token="",
+                **bad_ms,
+            )
+            assert pull_command(ms_args, poll_interval=0.0) == 1
+            assert "--source hf" in capsys.readouterr().err
+
+        # Conflicting flags fail cleanly
+        for bad_combo in (
+            {"repo_id": "bartowski/Qwen3-8B-GGUF:Q4_K_M", "quant": "Q8_0"},
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "quant": "Q4_K_M",
+                "files": ["Qwen3-8B-Q4_K_M.gguf"],
+            },
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "quant": "Q4_K_M",
+                "all_files": True,
+            },
+            {"repo_id": "bartowski/Qwen3-8B-GGUF:"},
+        ):
+            combo_args = SimpleNamespace(
+                host="127.0.0.1",
+                port=port,
+                api_key="test-secret-key",
+                source="hf",
+                token="",
+                **bad_combo,
+            )
+            assert pull_command(combo_args, poll_interval=0.0) == 1
+            assert capsys.readouterr().err
+
+        # Unmatched quantization prints available quantizations
+        unmatched_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF:Q2_K",
+            source="hf",
+            token="",
+        )
+        assert pull_command(unmatched_args, poll_interval=0.0) == 1
+        err = capsys.readouterr().err
+        assert "Q2_K" in err
+        assert "Qwen3-8B-Q4_K_M.gguf" in err
+
+    def test_pull_gguf_multi_interactive_tty_and_non_tty_and_ambiguous_quant(
+        self, mock_server, capsys
+    ):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        state["hf_model_info"] = {
+            "repo_id": "bartowski/Qwen3-8B-GGUF",
+            "name": "bartowski/Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Qwen3-8B-Q4_K_S.gguf",
+                    "size": 4_200_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                    "size": 10_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                    "size": 9_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="bartowski/Qwen3-8B-GGUF",
+            source="hf",
+            token="",
+        )
+
+        # Non-TTY exits with code 1 and prints quantizations + re-run command without blocking
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            assert pull_command(args, poll_interval=0.0) == 1
+        err = capsys.readouterr().err
+        assert "Qwen3-8B-Q4_K_M.gguf" in err
+        assert "Q8_0/Qwen3-8B-Q8_0" in err
+        assert "omlx pull bartowski/Qwen3-8B-GGUF:Qwen3-8B-Q4_K_M" in err
+        assert not [r for r in state["requests"] if r[1] == "/admin/api/hf/download"]
+
+        # Interactive TTY displays numbered table with memory fit and downloads chosen entry
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="3"),
+        ):
+            assert pull_command(args, poll_interval=0.0) == 0
+        out = capsys.readouterr().out
+        assert "QUANT" in out
+        assert "FIT" in out
+        assert "fits" in out
+        assert "too large" in out
+        assert "mmproj-BF16.gguf" in out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": [
+                    "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                    "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                    "mmproj-BF16.gguf",
+                ],
+            },
+        ) in state["requests"]
+
+        # Interactive TTY cancel aborts without starting a whole-repo download
+        downloads_before = len(
+            [r for r in state["requests"] if r[1] == "/admin/api/hf/download"]
+        )
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="q"),
+        ):
+            assert pull_command(args, poll_interval=0.0) == 0
+        assert "Aborted." in capsys.readouterr().out
+        assert (
+            len([r for r in state["requests"] if r[1] == "/admin/api/hf/download"])
+            == downloads_before
+        )
+
+        # Ambiguous --quant fails with matching list in non-TTY and prompts in TTY
+        ambig_args = SimpleNamespace(**{**vars(args), "quant": "Q4_K"})
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            assert pull_command(ambig_args, poll_interval=0.0) == 1
+        err = capsys.readouterr().err
+        assert "Qwen3-8B-Q4_K_M.gguf" in err
+        assert "Qwen3-8B-Q4_K_S.gguf" in err
+        assert "Q8_0/Qwen3-8B-Q8_0" not in err
+
+        state["pull_polls"] = 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="2"),
+        ):
+            assert pull_command(ambig_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": ["Qwen3-8B-Q4_K_S.gguf", "mmproj-BF16.gguf"],
+            },
+        ) in state["requests"]
+
+    def test_pull_single_gguf_downloads_without_prompt(self, mock_server, capsys):
+        from omlx.cli_models import pull_command
+
+        port, state = mock_server
+        state["hf_model_info"] = {
+            "repo_id": "org/Single-GGUF",
+            "name": "org/Single-GGUF",
+            "layout": "gguf",
+            "files": [
+                {
+                    "name": "Single-Q4_K_M.gguf",
+                    "size": 3_000_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-F16.gguf",
+                },
+                {
+                    "name": "mmproj-F16.gguf",
+                    "size": 400_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            repo_id="org/Single-GGUF",
+            source="hf",
+            token="",
+        )
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch("builtins.input", side_effect=AssertionError("should not prompt")),
+        ):
+            assert pull_command(args, poll_interval=0.0) == 0
+        assert "Successfully pulled org/Single-GGUF" in capsys.readouterr().out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "org/Single-GGUF",
+                "files": ["Single-Q4_K_M.gguf", "mmproj-F16.gguf"],
+            },
+        ) in state["requests"]
+
+    def test_run_gguf_quant_tag_and_file_auto_pull(self, mock_server, capsys):
+        from omlx.cli_models import run_command
+
+        port, state = mock_server
+        state["add_pulled_to_models"] = True
+        state["hf_model_info"] = {
+            "repo_id": "bartowski/Qwen3-8B-GGUF",
+            "name": "bartowski/Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Qwen3-8B-Q8_0.gguf",
+                    "size": 8_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+
+        # omlx run owner/model:Q4_K_M auto-pulls selected GGUF + mmproj and chats
+        run_tag_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="bartowski/Qwen3-8B-GGUF:Q4_K_M",
+            prompt="Hi",
+            system=None,
+            source="hf",
+            token="",
+            no_pull=False,
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(run_tag_args, poll_interval=0.0) == 0
+        captured = capsys.readouterr()
+        assert "Successfully pulled bartowski/Qwen3-8B-GGUF" in captured.err
+        assert "Successfully pulled bartowski/Qwen3-8B-GGUF" not in captured.out
+        assert "Hello world!" in captured.out
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": ["Qwen3-8B-Q4_K_M.gguf", "mmproj-BF16.gguf"],
+            },
+        ) in state["requests"]
+
+        # omlx run owner/model --file exact.gguf sends only the requested file
+        state["pull_polls"] = 0
+        state["models"] = [m for m in state["models"] if m.get("id") != "Qwen3-8B-GGUF"]
+        run_file_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="bartowski/Qwen3-8B-GGUF",
+            prompt="Hi",
+            system=None,
+            source="hf",
+            token="",
+            no_pull=False,
+            files=["Qwen3-8B-Q8_0.gguf"],
+        )
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            assert run_command(run_file_args, poll_interval=0.0) == 0
+        assert (
+            "POST",
+            "/admin/api/hf/download",
+            {
+                "repo_id": "bartowski/Qwen3-8B-GGUF",
+                "files": ["Qwen3-8B-Q8_0.gguf"],
+            },
+        ) in state["requests"]
+
+    def test_show_gguf_table_and_unchanged_json(self, mock_server, capsys):
+        from omlx.cli_models import show_command
+
+        port, state = mock_server
+        gguf_info = {
+            "repo_id": "bartowski/Qwen3-8B-GGUF",
+            "name": "bartowski/Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "params": 8_000_000_000,
+            "params_formatted": "8B",
+            "size": 0,
+            "download_all_size": 14_100_000_000,
+            "disk_free": 120 * 1024**3,
+            "pipeline_tag": "text-generation",
+            "tags": ["gguf", "qwen3"],
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                    "size": 5_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                    "size": 4_000_000_000,
+                    "kind": "gguf",
+                    "group": "Q8_0/Qwen3-8B-Q8_0",
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+        state["hf_model_info"] = gguf_info
+
+        show_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="bartowski/Qwen3-8B-GGUF",
+            source="hf",
+            token="",
+            json=False,
+        )
+        assert show_command(show_args) == 0
+        out = capsys.readouterr().out
+        assert "GGUF quantizations:" in out
+        assert "QUANT" in out
+        assert "SHARDS" in out
+        assert "MMPROJ" in out
+        assert "Qwen3-8B-Q4_K_M.gguf" in out
+        assert "4.19GB" in out
+        assert "Q8_0/Qwen3-8B-Q8_0" in out
+        assert "8.38GB" in out
+        assert "mmproj-BF16.gguf" in out
+
+        # --json output stays identical to the raw /admin/api/hf/model-info payload
+        json_args = SimpleNamespace(**{**vars(show_args), "json": True})
+        assert show_command(json_args) == 0
+        assert json.loads(capsys.readouterr().out) == gguf_info
 
     def test_run_repl_readline_history_fallback_and_unwritable_path(
         self, mock_server, tmp_path, monkeypatch

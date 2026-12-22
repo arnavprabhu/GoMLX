@@ -2346,7 +2346,7 @@ Example directory structure:
     pull_parser.add_argument(
         "repo_id",
         type=str,
-        help="Repository ID (owner/model) or search query to download",
+        help="Repository ID (owner/model[:QUANT]) or search query to download",
     )
     pull_parser.add_argument(
         "--source",
@@ -2359,6 +2359,32 @@ Example directory structure:
         type=str,
         default="",
         help="Optional HuggingFace or ModelScope access token",
+    )
+    pull_parser.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="GGUF quantization to download (e.g. Q4_K_M); alternative to repo:QUANT",
+    )
+    pull_parser.add_argument(
+        "--file",
+        action="append",
+        dest="files",
+        default=None,
+        metavar="PATH",
+        help="Exact repository file path to download (repeatable; skips automatic mmproj pairing)",
+    )
+    pull_parser.add_argument(
+        "--all-files",
+        action="store_true",
+        default=False,
+        help="Download all files in a multi-GGUF repository without prompting",
+    )
+    pull_parser.add_argument(
+        "--no-mmproj",
+        action="store_true",
+        default=False,
+        help="Do not automatically download the paired mmproj vision projector",
     )
     _add_connection_args(pull_parser)
 
@@ -2454,7 +2480,7 @@ Example directory structure:
     run_parser.add_argument(
         "model_id",
         type=str,
-        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or mlx-community/Qwen3-8B-4bit)",
+        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or owner/model[:QUANT])",
     )
     run_parser.add_argument(
         "prompt",
@@ -2509,6 +2535,26 @@ Example directory structure:
         action="store_true",
         default=False,
         help="Do not automatically pull missing repository models",
+    )
+    run_parser.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="GGUF quantization to download when auto-pulling (e.g. Q4_K_M)",
+    )
+    run_parser.add_argument(
+        "--file",
+        action="append",
+        dest="files",
+        default=None,
+        metavar="PATH",
+        help="Exact repository file path to download when auto-pulling (repeatable)",
+    )
+    run_parser.add_argument(
+        "--no-mmproj",
+        action="store_true",
+        default=False,
+        help="Do not automatically download the paired mmproj projector when auto-pulling",
     )
     _add_connection_args(run_parser)
 
