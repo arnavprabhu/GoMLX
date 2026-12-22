@@ -11,7 +11,6 @@ This module provides HTTP routes for the admin panel including:
 import asyncio
 import copy
 import hashlib
-import importlib
 import inspect
 import json
 import logging
@@ -48,6 +47,7 @@ from pydantic import (
 )
 
 from .. import gguf
+from .._lazy import make_lazy_exports
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import (
     MARKITDOWN_MODEL_ID,
@@ -239,31 +239,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 _ORIG_LAZY_EXPORTS: dict[str, Any] = {}
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_EXPORTS[name]
-    mod = importlib.import_module(mod_name, __package__)
-    val = getattr(mod, attr_name)
-    _ORIG_LAZY_EXPORTS.setdefault(name, val)
-    globals()[name] = val
-    return val
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(),
+    _LAZY_EXPORTS,
+    package=__package__,
+    on_load=lambda name, val: _ORIG_LAZY_EXPORTS.setdefault(name, val),
+)
 
 
 def _is_lazy_unpatched(name: str) -> bool:
     if name not in globals():
         return True
     return name in _ORIG_LAZY_EXPORTS and globals()[name] is _ORIG_LAZY_EXPORTS[name]
-
-
-def __getattr__(name: str):
-    if name in _LAZY_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 PRESET_REMOTE_URL = "https://omlx.ai/assets/omlx_preset.json"
 

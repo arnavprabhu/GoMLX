@@ -972,6 +972,8 @@
   "logs.repeat_tooltip": "連續 {count} 行完全相同 — 展開可查看每次出現",
   "logs.detail.title": "記錄",
   "logs.detail.close": "關閉",
+  "logs.detail.body_label": "日誌項目詳情",
+  "logs.detail.occurrences_label": "日誌項目出現記錄",
   "logs.detail.occurrences": "出現次數（{count} 次）",
   "logs.detail.occurrences_more": "…還有 {count} 次",
   "logs.memory.usage": "已用",
