@@ -1641,6 +1641,7 @@ _LAZY_TIERED_CACHE_EXPORTS = frozenset(
         "MemoryMonitor",
         "collect_kv_layer_specs",
         "estimate_mla_kv_bytes_per_token",
+        "estimate_mistral_large5_kv_bytes_per_token",
         "estimate_qwen4_exp_kv_bytes_per_token",
         "make_prefill_memory_profile",
         "_ane_prefill_transient_bytes",
@@ -1720,6 +1721,10 @@ def _ensure_tiered_cache_loaded() -> dict[str, Any]:
                 g.setdefault("collect_kv_layer_specs", mm.collect_kv_layer_specs)
                 g.setdefault(
                     "estimate_mla_kv_bytes_per_token", mm.estimate_mla_kv_bytes_per_token
+                )
+                g.setdefault(
+                    "estimate_mistral_large5_kv_bytes_per_token",
+                    mm.estimate_mistral_large5_kv_bytes_per_token,
                 )
                 g.setdefault(
                     "estimate_qwen4_exp_kv_bytes_per_token",
@@ -15787,7 +15792,7 @@ class Scheduler:
                 if not getattr(request, "think_prefix_sent", False):
                     if parser_session is None:
                         think_tag = getattr(self.tokenizer, "think_start", "<think>")
-                        prefix_text = think_tag + "\n"
+                        prefix_text = think_tag
                     else:
                         prefix_text = (
                             self._get_output_parser_thinking_start_output_text() or ""
@@ -18161,6 +18166,11 @@ class Scheduler:
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
                 )
+            _est_mistral5_kv = globals().get(
+                "estimate_mistral_large5_kv_bytes_per_token"
+            )
+            if kv_bytes_per_token is None and _est_mistral5_kv is not None:
+                kv_bytes_per_token = _est_mistral5_kv(config, base_dtype_size)
             prefill_memory_profile = (
                 make_prefill_memory_profile(
                     config,

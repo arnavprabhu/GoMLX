@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck web test-web test-web-py test-web-browser app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck lint-js format-check-js web test-web test-web-py test-web-browser app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -77,6 +77,14 @@ format-check:
 
 typecheck:
 	$(PYTHON) scripts/check_static.py --check mypy $(STATIC_ARGS)
+
+lint-js:
+	$(PYTHON) scripts/check_js.py --check syntax $(FILES)
+	$(PYTHON) scripts/check_js.py --check lint $(STATIC_ARGS)
+
+format-check-js:
+	$(PYTHON) scripts/check_js.py --check syntax $(FILES)
+	$(PYTHON) scripts/check_js.py --check format $(STATIC_ARGS)
 
 # Rebuild the web UI CSS and normalize its translation files.
 web:

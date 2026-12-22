@@ -9620,3 +9620,147 @@ def test_live_inv_cac_17_safetensors_header_bounds_and_tensor_schema(tmp_path):
     meta, st_res = parsed
     assert meta == expected_meta
     assert st_res.st_size == valid_path.stat().st_size
+
+
+def test_live_inv_mem_10_mistral_large5_keys_only_indexer_kv_pricing():
+    """INV-MEM-10 live: estimate_mistral_large5_kv_bytes_per_token matches keys-only indexer formula."""
+    from omlx.memory_monitor import estimate_mistral_large5_kv_bytes_per_token
+    from omlx.patches.mistral_large5.config import TextConfig
+
+    s = z3.Solver()
+    n_attn, n_sparse, n_gdp = z3.Ints("n_attn n_sparse n_gdp")
+    n_kv_heads, head_dim, v_head_dim, idx_dim, dtype_bytes = z3.Ints(
+        "n_kv_heads head_dim v_head_dim idx_dim dtype_bytes"
+    )
+    s.add(
+        n_attn >= 2,
+        n_attn <= 8,
+        n_sparse >= 1,
+        n_sparse <= n_attn,
+        n_gdp >= 1,
+        n_gdp <= 12,
+        n_kv_heads == 2,
+        head_dim == 128,
+        v_head_dim == 128,
+        idx_dim == 64,
+        dtype_bytes == 2,
+    )
+    m = assert_sat_counterexample(s, "INV-MEM-10-live-synth")
+    na = eval_int(m, n_attn)
+    ns = eval_int(m, n_sparse)
+    ng = eval_int(m, n_gdp)
+    kv_h = eval_int(m, n_kv_heads)
+    hd = eval_int(m, head_dim)
+    vhd = eval_int(m, v_head_dim)
+    idim = eval_int(m, idx_dim)
+    db = eval_int(m, dtype_bytes)
+
+    total_layers = na + ng
+    layer_types = ["full_attention"] * na + ["linear_attention"] * ng
+    index_topk_pattern = ["F"] * ns + ["D"] * (total_layers - ns)
+    cfg = TextConfig(
+        num_hidden_layers=total_layers,
+        layer_types=layer_types,
+        ffn_layer_types=["dense"] * total_layers,
+        index_topk_pattern=index_topk_pattern,
+        num_key_value_heads=kv_h,
+        head_dim=hd,
+        v_head_dim=vhd,
+        index_head_dim=idim,
+    )
+    got = estimate_mistral_large5_kv_bytes_per_token(cfg, float(db))
+    kv_width = kv_h * (hd + vhd)
+    expected = float((na * kv_width + ns * idim) * db)
+    overcount = float((na * kv_width + ns * 2 * idim) * db)
+    assert got == expected
+    assert float(na * kv_width * db) < got < overcount
+
+
+def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
+    """INV-SPEC-17 live: LanguageModel.rollback_speculative_cache restores exact GDP state and KV offset."""
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    s = z3.Solver()
+    accepted_v = z3.Int("accepted")
+    s.add(accepted_v >= 0, accepted_v <= 2)
+    m = assert_sat_counterexample(s, "INV-SPEC-17-live-synth")
+    accepted = eval_int(m, accepted_v)
+
+    mx.random.seed(11)
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=8,
+        v_head_dim=8,
+        layer_types=[
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        ffn_layer_types=["dense", "moe", "moe", "moe"],
+        index_topk_pattern=["D", "D", "D", "F"],
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        moe_latent_size=16,
+        n_shared_experts=1,
+    )
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 3, 5, 7]], dtype=mx.int32)
+    block = [10, 11, 12, 13]
+
+    spec_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=spec_cache).logits, spec_cache)
+    v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+    mx.eval(v_out.logits, spec_cache)
+    assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+    lm.rollback_speculative_cache(spec_cache, v_out.gdn_states, accepted, len(block))
+    mx.eval(spec_cache)
+
+    ser_cache = lm.make_cache()
+    mx.eval(lm(prompt, cache=ser_cache).logits, ser_cache)
+    for tok in block[: accepted + 1]:
+        mx.eval(
+            lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache).logits, ser_cache
+        )
+    mx.eval(ser_cache)
+
+    expected_offset = prompt.shape[1] + accepted + 1
+    for sc, rc in zip(spec_cache, ser_cache):
+        if isinstance(sc, ArraysCache):
+            assert (
+                mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+            assert (
+                mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
+                < 1e-4
+            )
+        elif isinstance(sc, KVCache):
+            assert sc.offset == expected_offset == rc.offset
+        elif isinstance(sc, CacheList):
+            for s_sub, r_sub in zip(sc.caches, rc.caches):
+                assert s_sub.offset == expected_offset == r_sub.offset
