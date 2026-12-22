@@ -75,6 +75,7 @@ def _has_cli_overrides(args) -> bool:
         "paged_ssd_cache_max_size",
         "hot_cache_max_size",
         "hot_cache_write_through",
+        "cache_enabled",
         "initial_cache_blocks",
         "mcp_config",
         "hf_endpoint",
@@ -91,8 +92,9 @@ def _has_cli_overrides(args) -> bool:
     if any(getattr(args, field, None) is not None for field in persisted_fields):
         return True
 
-    # --no-cache is the only persistable boolean flag with a False default.
-    return bool(getattr(args, "no_cache", False))
+    return bool(getattr(args, "no_cache", False)) or bool(
+        getattr(args, "no_tls", False)
+    )
 
 
 def _migrate_saved_network_auth(settings, args) -> None:
@@ -379,15 +381,6 @@ def serve_command(args):
             print(f"Configuration error: {error}")
         sys.exit(1)
 
-    # Save CLI args to settings.json if non-default values provided
-    saved_overrides: list[str] = []
-    if _has_cli_overrides(args):
-        try:
-            saved_overrides = settings.save_cli_overrides(args)
-            print("Saved CLI arguments to settings.json")
-        except Exception as e:
-            print(f"Warning: Failed to save settings: {e}")
-
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
     if settings.logging.save_to_disk:
@@ -405,11 +398,6 @@ def serve_command(args):
     else:
         print("Logs: not saved to disk")
         _crash_file = sys.stderr
-    for change in saved_overrides:
-        logging.getLogger("omlx.cli").info(
-            "CLI flag changed a saved setting, it also applies to future runs: %s",
-            change,
-        )
 
     # Enable native crash diagnostics (SIGABRT, SIGSEGV, SIGFPE, SIGBUS).
     # On Metal/MLX crashes (#511, #520), this dumps all Python thread
@@ -471,6 +459,19 @@ def serve_command(args):
             lifespan="off",
         )
 
+    if getattr(args, "save", False) and _has_cli_overrides(args):
+        try:
+            saved_overrides = settings.save_cli_overrides(args)
+            print("Saved CLI arguments to settings.json")
+            for change in saved_overrides:
+                print(f"  {change}")
+                logging.getLogger("omlx.cli").info(
+                    "CLI flag changed a saved setting, it also applies to future runs: %s",
+                    change,
+                )
+        except Exception as e:
+            print(f"Warning: Failed to save settings: {e}")
+
     if not settings.logging.save_to_disk:
         discard_unwatched_output()
 
@@ -502,8 +503,11 @@ def serve_command(args):
 
         # Build scheduler config for BatchedEngine. Settings already include
         # the CLI args and leave the SSD cache dir unset when it is off.
+        no_cache = getattr(args, "cache_enabled", None) is False or bool(
+            getattr(args, "no_cache", False)
+        )
         scheduler_config = settings.to_scheduler_config()
-        if args.no_cache:
+        if no_cache:
             scheduler_config.paged_ssd_cache_dir = None
         paged_ssd_cache_dir = scheduler_config.paged_ssd_cache_dir
         if paged_ssd_cache_dir:
@@ -529,7 +533,7 @@ def serve_command(args):
                 args.hot_cache_write_through
             )
 
-        if args.no_cache:
+        if no_cache:
             print(
                 f"Mode: Multi-model serving (no {PRODUCT_NAME} cache, mlx-lm BatchGenerator only)"
             )
@@ -1720,6 +1724,9 @@ Examples:
         description="""
 Start a multi-model inference server with LRU-based memory management.
 
+CLI flags apply to the current run only unless --save is passed to persist
+explicitly provided non-secret flags to settings.json.
+
 Models are discovered from subdirectories of --model-dir. Each subdirectory
 should contain a valid model with config.json and *.safetensors files.
 
@@ -1779,16 +1786,15 @@ Example directory structure:
         type=str,
         default=None,
         help="Maximum audio upload size for /v1/audio/transcriptions and "
-        "/v1/audio/process (e.g. '100MB', '500MB'). Overrides the value "
-        "in settings.json (built-in default: 100MB). Uploads are buffered "
-        "in memory, so this is also a per-request RAM cap",
+        "/v1/audio/process (e.g. '100MB', '500MB'; default: 100MB). "
+        "Uploads are buffered in memory, so this is also a per-request RAM cap",
     )
     serve_parser.add_argument(
         "--max-image-upload-size",
         type=str,
         default=None,
-        help="Maximum image payload size for VLM inputs (e.g. '50MB', '100MB'). "
-        "Overrides the value in settings.json (built-in default: 50MB).",
+        help="Maximum image payload size for VLM inputs (e.g. '50MB', '100MB'; "
+        "default: 50MB).",
     )
     serve_parser.add_argument(
         "--max-image-side-length",
@@ -1849,15 +1855,18 @@ Example directory structure:
     )
     serve_parser.add_argument(
         "--hot-cache-write-through",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="Persist every hot-cache block to SSD immediately (write-through). "
         "Keeps RAM-speed resume while retaining SSD durability for all sessions.",
     )
     serve_parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help=f"Disable {PRODUCT_NAME} paged SSD cache. mlx-lm BatchGenerator still manages KV states internally.",
+        "--cache",
+        dest="cache_enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=f"Enable or disable {PRODUCT_NAME} paged SSD cache (default: enabled). "
+        "When disabled, mlx-lm BatchGenerator still manages KV states internally.",
     )
     serve_parser.add_argument(
         "--initial-cache-blocks",
@@ -1942,6 +1951,11 @@ Example directory structure:
         default=None,
         help="Path to the PEM private key for HTTPS. Must match --tls-cert",
     )
+    serve_parser.add_argument(
+        "--no-tls",
+        action="store_true",
+        help="Disable HTTPS/TLS listener",
+    )
 
     # Base path and auth
     serve_parser.add_argument(
@@ -1961,6 +1975,11 @@ Example directory structure:
         action="store_true",
         help="Serve the inference and admin APIs without the web UI. "
         "Not saved to settings; same as OMLX_HEADLESS=1",
+    )
+    serve_parser.add_argument(
+        "--save",
+        action="store_true",
+        help="Save explicitly passed non-secret CLI flags to settings.json for future runs",
     )
 
     # Launch command

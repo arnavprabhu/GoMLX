@@ -1827,6 +1827,8 @@ class TestServeCommandFunctions:
             "paged_ssd_cache_dir": None,
             "paged_ssd_cache_max_size": None,
             "hot_cache_max_size": None,
+            "hot_cache_write_through": None,
+            "cache_enabled": None,
             "no_cache": True,
             "initial_cache_blocks": None,
             "mcp_config": None,
@@ -1840,8 +1842,10 @@ class TestServeCommandFunctions:
             "tls_port": None,
             "tls_cert": None,
             "tls_key": None,
+            "no_tls": False,
             "base_path": str(tmp_path),
             "api_key": None,
+            "save": False,
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -2018,7 +2022,7 @@ class TestServeCommandFunctions:
     def test_serve_exits_on_port_conflict_before_importing_server(
         self, tmp_path, monkeypatch
     ):
-        """Port conflicts should fail before server import can preload pinned models."""
+        """Port conflicts should fail before persisting settings or importing server."""
         import uvicorn
 
         from omlx.cli import serve_command
@@ -2026,7 +2030,7 @@ class TestServeCommandFunctions:
         listener = self._reserve_port()
         host, port = listener.getsockname()
         settings = self._make_settings(tmp_path, host=host, port=port)
-        args = self._make_serve_args(tmp_path, host=host, port=port)
+        args = self._make_serve_args(tmp_path, host=host, port=port, save=True)
         previous_server = sys.modules.pop("omlx.server", None)
         events = []
 
@@ -2049,13 +2053,103 @@ class TestServeCommandFunctions:
 
             assert exc.value.code != 0
             assert events == ["bind"]
-            settings.save_cli_overrides.assert_called_once_with(args)
+            settings.save_cli_overrides.assert_not_called()
             settings.save.assert_not_called()
             assert "omlx.server" not in sys.modules
         finally:
             listener.close()
             if previous_server is not None:
                 sys.modules["omlx.server"] = previous_server
+
+    def test_serve_does_not_persist_settings_without_save_flag(
+        self, tmp_path, monkeypatch
+    ):
+        """Serve CLI flags are ephemeral unless --save is explicitly passed."""
+        import omlx
+        from omlx.cli import serve_command
+        from omlx.settings import GlobalSettings
+
+        stored = GlobalSettings(base_path=tmp_path)
+        stored.server.port = 8000
+        stored.cache.enabled = True
+        stored.save()
+        original_content = (tmp_path / "settings.json").read_text(encoding="utf-8")
+
+        probe = self._reserve_port()
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        args = self._make_serve_args(
+            tmp_path,
+            host="127.0.0.1",
+            port=free_port,
+            cache_enabled=False,
+            no_cache=False,
+            save=False,
+        )
+        fake_server = ModuleType("omlx.server")
+        fake_server.app = lambda scope, receive, send: None
+        fake_server.init_server = MagicMock()
+        monkeypatch.setitem(sys.modules, "omlx.server", fake_server)
+        monkeypatch.setattr(omlx, "server", fake_server, raising=False)
+
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.device_info = lambda: {"memory_size": 0}
+        fake_mlx_core.set_cache_limit = MagicMock()
+        fake_mlx.core = fake_mlx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+
+        monkeypatch.setattr(
+            GlobalSettings,
+            "to_scheduler_config",
+            lambda self: SimpleNamespace(
+                paged_ssd_cache_dir=None,
+                paged_ssd_cache_max_size=0,
+                hot_cache_max_size=0,
+            ),
+        )
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging", lambda **kwargs: None
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        monkeypatch.setattr("uvicorn.Server.run", lambda self, sockets=None: None)
+
+        serve_command(args)
+
+        assert (tmp_path / "settings.json").read_text(
+            encoding="utf-8"
+        ) == original_content
+
+    def test_serve_save_skips_persisting_when_https_bind_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """A failed HTTPS bind must prevent --save from persisting overrides."""
+        from omlx.cli import serve_command
+
+        cert, key = _write_tls_pair(tmp_path, "server")
+        https_blocker = self._reserve_port()
+        https_port = https_blocker.getsockname()[1]
+        settings = self._make_settings(tmp_path, host="127.0.0.1", port=0)
+        settings.tls = SimpleNamespace(
+            enabled=True, port=https_port, cert_file=str(cert), key_file=str(key)
+        )
+        args = self._make_serve_args(
+            tmp_path, host="127.0.0.1", port=0, tls_port=https_port, save=True
+        )
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging", lambda **kwargs: None
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            with pytest.raises(SystemExit) as exc:
+                serve_command(args)
+            assert exc.value.code != 0
+            settings.save_cli_overrides.assert_not_called()
+        finally:
+            https_blocker.close()
 
     def test_serve_writes_no_log_files_when_logs_are_not_saved(
         self, tmp_path, monkeypatch
@@ -2081,43 +2175,65 @@ class TestServeCommandFunctions:
         )
 
     def test_serve_logs_cli_flags_saved_to_settings(
-        self, tmp_path, monkeypatch, caplog
+        self, tmp_path, monkeypatch, caplog, capsys
     ):
-        listener = self._reserve_port()
-        host, port = listener.getsockname()
-        settings = self._make_settings(tmp_path, host=host, port=port)
-        change = "cache.enabled: True -> False"
-        settings.save_cli_overrides = MagicMock(return_value=[change])
-        args = self._make_serve_args(tmp_path, host=host, port=port)
-        previous_server = sys.modules.pop("omlx.server", None)
+        import uvicorn
 
-        def reported():
-            return [
-                record
-                for record in caplog.records
-                if record.name == "omlx.cli" and change in record.getMessage()
-            ]
+        import omlx
+        from omlx.cli import serve_command
 
-        reported_before_file_logging = []
+        host, port = "127.0.0.1", 0
+        settings = self._make_settings(tmp_path, host=host, port=port, save_logs=False)
+        settings.server.log_level = "error"
+        change = "server.port: 8000 -> 9000"
+        events = []
+        original_bind_socket = uvicorn.Config.bind_socket
+
+        def tracking_bind_socket(config):
+            events.append("bind")
+            return original_bind_socket(config)
+
+        def tracking_save_cli_overrides(passed_args):
+            events.append("save")
+            return [change]
+
+        settings.save_cli_overrides = MagicMock(side_effect=tracking_save_cli_overrides)
+        args = self._make_serve_args(
+            tmp_path, host=host, port=port, log_level="error", save=True
+        )
+
+        fake_server = ModuleType("omlx.server")
+        fake_server.app = lambda scope, receive, send: None
+        fake_server.init_server = MagicMock()
+        monkeypatch.setitem(sys.modules, "omlx.server", fake_server)
+        monkeypatch.setattr(omlx, "server", fake_server, raising=False)
+
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.device_info = lambda: {"memory_size": 0}
+        fake_mlx_core.set_cache_limit = MagicMock()
+        fake_mlx.core = fake_mlx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+
         monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
         monkeypatch.setattr(
-            "omlx.logging_config.configure_file_logging",
-            lambda **kwargs: reported_before_file_logging.extend(reported()),
+            "omlx.logging_config.configure_file_logging", lambda **kwargs: None
+        )
+        monkeypatch.setattr(
+            "omlx.logging_config.discard_unwatched_output", lambda: None
         )
         monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
-        try:
-            with (
-                caplog.at_level("INFO", logger="omlx.cli"),
-                pytest.raises(SystemExit),
-            ):
-                serve_command(args)
+        monkeypatch.setattr("uvicorn.Config.bind_socket", tracking_bind_socket)
+        monkeypatch.setattr("uvicorn.Server.run", lambda self, sockets=None: None)
 
-            assert reported_before_file_logging == []
-            assert len(reported()) == 1
-        finally:
-            listener.close()
-            if previous_server is not None:
-                sys.modules["omlx.server"] = previous_server
+        with caplog.at_level("INFO", logger="omlx.cli"):
+            serve_command(args)
+
+        out = capsys.readouterr().out
+        assert events == ["bind", "save"]
+        assert "Saved CLI arguments to settings.json" in out
+        assert f"  {change}" in out
 
     def test_offline_secondary_bind_address_is_detected(self):
         assert _is_local_address("127.0.0.1")
@@ -2450,6 +2566,8 @@ class TestHasCliOverrides:
             "paged_ssd_cache_dir": None,
             "paged_ssd_cache_max_size": None,
             "hot_cache_max_size": None,
+            "hot_cache_write_through": None,
+            "cache_enabled": None,
             "no_cache": False,
             "initial_cache_blocks": None,
             "mcp_config": None,
@@ -2463,7 +2581,10 @@ class TestHasCliOverrides:
             "tls_port": None,
             "tls_cert": None,
             "tls_key": None,
+            "no_tls": False,
             "api_key": None,
+            "headless": False,
+            "save": False,
         }
         defaults.update(kwargs)
         return argparse.Namespace(**defaults)
@@ -2528,11 +2649,16 @@ class TestHasCliOverrides:
             ("paged_ssd_cache_dir", "/tmp/cache"),
             ("paged_ssd_cache_max_size", "2GB"),
             ("hot_cache_max_size", "1GB"),
+            ("hot_cache_write_through", True),
+            ("hot_cache_write_through", False),
+            ("cache_enabled", True),
+            ("cache_enabled", False),
             ("no_cache", True),
             ("initial_cache_blocks", 64),
             ("tls_port", 9443),
             ("tls_cert", "/tmp/chain.pem"),
             ("tls_key", "/tmp/key.pem"),
+            ("no_tls", True),
         ],
     )
     def test_all_persisted_serve_flags_count_as_overrides(self, field, value):
@@ -2568,6 +2694,56 @@ class TestHasCliOverrides:
         from omlx.cli import _has_cli_overrides
 
         assert _has_cli_overrides(self._make_args(api_key="test-key")) is False
+        assert _has_cli_overrides(self._make_args(headless=True, save=True)) is False
+
+    @pytest.mark.parametrize(
+        ("argv", "attr", "expected"),
+        [
+            (["omlx", "serve", "--cache"], "cache_enabled", True),
+            (["omlx", "serve", "--no-cache"], "cache_enabled", False),
+            (
+                ["omlx", "serve", "--hot-cache-write-through"],
+                "hot_cache_write_through",
+                True,
+            ),
+            (
+                ["omlx", "serve", "--no-hot-cache-write-through"],
+                "hot_cache_write_through",
+                False,
+            ),
+            (["omlx", "serve", "--no-tls"], "no_tls", True),
+            (["omlx", "serve", "--save"], "save", True),
+        ],
+    )
+    def test_serve_inverse_and_save_flags_parse(
+        self, monkeypatch, argv, attr, expected
+    ):
+        import omlx.cli as cli_mod
+
+        captured = {}
+        monkeypatch.setattr(
+            cli_mod, "serve_command", lambda args: captured.setdefault("args", args)
+        )
+        monkeypatch.setattr(sys, "argv", argv)
+        cli_mod.main()
+        assert getattr(captured["args"], attr) is expected
+
+    def test_serve_help_documents_ephemeral_flags_save_and_inverses(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "serve", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        assert "--save" in result.stdout
+        assert "--cache, --no-cache" in result.stdout
+        assert (
+            "--hot-cache-write-through, --no-hot-cache-write-through" in result.stdout
+        )
+        assert "--no-tls" in result.stdout
+        assert "current run only unless --save" in result.stdout
+        assert "Overrides the value in settings.json" not in result.stdout
 
     def test_multiple_overrides(self):
         from omlx.cli import _has_cli_overrides
