@@ -90,9 +90,11 @@
                             <div class="relative flex-1 min-w-0 max-w-md">
                                 <i data-lucide="search" class="w-4 h-4 text-neutral-400 absolute left-3 pointer-events-none" style="top: 50%; transform: translateY(-50%);" aria-hidden="true"></i>
                                 <input id="logs-search-input"
+                                       x-ref="logSearchInput"
                                        type="text"
                                        x-model="logSearch"
                                        @input="onLogSearchInput()"
+                                       @keydown.escape="if (logSearch) { $event.preventDefault(); $event.stopPropagation(); clearLogSearch(); }"
                                        placeholder="{{ t('logs.search_placeholder') }}"
                                        aria-label="{{ t('logs.search_placeholder') }}"
                                        class="w-full pl-9 pr-9 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
@@ -156,27 +158,35 @@
 
                         <!-- Table view: one row per record, identical warnings collapsed -->
                         <div x-show="logView === 'table'">
-                            <div class="log-detail" x-show="logSelectedRow" x-cloak>
+                            <div id="logs-detail-panel"
+                                 x-ref="logDetailPanel"
+                                 class="log-detail"
+                                 tabindex="-1"
+                                 role="region"
+                                 aria-labelledby="logs-detail-heading"
+                                 x-show="logSelectedRow"
+                                 x-cloak
+                                 @keydown.escape="handleLogDetailEscape($event)">
                                 <div class="log-detail__head">
-                                    <span class="font-semibold uppercase tracking-wider">{{ t('logs.detail.title') }}</span>
+                                    <span id="logs-detail-heading" class="font-semibold uppercase tracking-wider">{{ t('logs.detail.title') }}</span>
                                     <span class="log-time" x-text="logSelectedRow ? logSelectedRow.time : ''"></span>
                                     <span class="badge log-level" :class="logSelectedRow ? logLevelTone(logSelectedRow.level) : ''"
                                           x-text="logSelectedRow && logSelectedRow.level ? logSelectedRow.level : '-'"></span>
                                     <span class="log-module" x-text="logSelectedRow ? logSelectedRow.module : ''"></span>
                                     <span class="flex-grow"></span>
-                                    <button type="button" @click="selectLogRow(null)"
+                                    <button type="button" x-ref="logDetailClose" @click="closeLogDetail()"
                                             class="px-3 py-1 text-xs font-medium rounded-full text-neutral-600 hover:text-neutral-900 hover:bg-neutral-200 transition-colors">
                                         {{ t('logs.detail.close') }}
                                     </button>
                                 </div>
-                                <pre class="log-detail__body" x-text="logSelectedRow ? logSelectedRow.message : ''"></pre>
+                                {% call ui.scrollable_region(aria_label=t('logs.detail.body_label'), tag='pre', cls='log-detail__body', attrs='x-text="logSelectedRow ? logSelectedRow.message : \'\'"') %}{% endcall %}
                                 <div class="log-occurrences" x-show="logSelectedRow && logSelectedRow.count > 1" x-cloak>
                                     <span x-text="window.t('logs.detail.occurrences').replace('{count}', logSelectedRow ? logSelectedRow.count : 0)"></span>
-                                    <div class="log-occurrences__list">
+                                    {% call ui.scrollable_region(aria_label=t('logs.detail.occurrences_label'), tag='div', cls='log-occurrences__list') %}
                                         <template x-for="(time, i) in logOccurrences.shown" :key="i">
                                             <span class="log-occurrence" x-text="time"></span>
                                         </template>
-                                    </div>
+                                    {% endcall %}
                                     <span class="log-occurrences__more" x-show="logOccurrences.hidden > 0" x-cloak
                                           x-text="window.t('logs.detail.occurrences_more').replace('{count}', logOccurrences.hidden)"></span>
                                 </div>
@@ -188,18 +198,21 @@
                                 <span class="log-grid__module">{{ t('logs.col.module') }}</span>
                                 <span>{{ t('logs.col.message') }}</span>
                             </div>
-                            <div class="log-viewport h-[400px] sm:h-[600px]" x-ref="logViewport"
+                            <div class="log-viewport h-[400px] sm:h-[600px]" x-ref="logViewport" tabindex="-1"
                                  @scroll="onLogScroll($event)" @resize.window="measureLogViewport()">
-                                <p class="log-empty" x-show="!logLoading && logRows.length === 0" x-cloak
-                                   x-text="logTotalLines > 0 ? window.t('logs.empty_filtered') : window.t('logs.empty_file')"></p>
+                                {% call ui.status_banner('!logLoading && logRows.length === 0', kind='status', cls='log-empty', attrs='x-text="logTotalLines > 0 ? window.t(\'logs.empty_filtered\') : window.t(\'logs.empty_file\')"') %}{% endcall %}
                                 <div class="log-spacer" :style="'height: ' + (logRows.length * logRowHeight) + 'px'">
                                     <template x-for="(row, i) in visibleLogRows" :key="row.key">
                                         <div class="log-row"
                                              :class="logSelectedKey === row.key && 'log-row--selected'"
                                              :style="'transform: translateY(' + ((logWindow.start + i) * logRowHeight) + 'px)'">
-                                            <button type="button" class="log-row__trigger log-grid"
-                                                    :aria-expanded="logSelectedKey === row.key ? 'true' : 'false'"
-                                                    @click="selectLogRow(row)">
+                                            {% call ui.disclosure_button(
+                                                'logSelectedKey === row.key',
+                                                'selectLogRow(row, $event.currentTarget)',
+                                                cls='log-row__trigger log-grid',
+                                                controls='logs-detail-panel',
+                                                attrs=':data-log-key="row.key"'
+                                            ) %}
                                                 <span class="log-time" x-text="row.time || '-'"
                                                       :title="row.continuation ? window.t('logs.fragment') : row.time"></span>
                                                 <span><span class="badge log-level" :class="logLevelTone(row.level)" x-text="row.level || '-'"></span></span>
@@ -213,7 +226,7 @@
                                                           :title="window.t('logs.multiline').replace('{count}', row.lines)"
                                                           x-text="'≡' + row.lines"></span>
                                                 </span>
-                                            </button>
+                                            {% endcall %}
                                             <div class="log-chips" x-show="logMemoryChips(row).length" x-cloak>
                                                 <template x-for="chip in logMemoryChips(row)" :key="chip.key">
                                                     <span class="log-chip">

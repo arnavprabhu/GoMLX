@@ -429,6 +429,16 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     scroll-margin-top: calc(var(--dashboard-topbar-height, 5rem) + var(--dashboard-subtabs-height, 0px) + 1rem);
     scroll-margin-bottom: calc(var(--dashboard-sticky-bottom-height, 0px) + 1rem);
 }
+/* Keep keyboard focus rings inside scrollable regions so overflow-hidden
+   ancestors (cards, modal bodies) do not clip the outline (WCAG 2.4.7). */
+[tabindex="0"][role="region"]:focus-visible,
+[tabindex="0"][role="group"]:focus-visible,
+[tabindex="0"][role="log"]:focus-visible,
+[tabindex="0"].overflow-auto:focus-visible,
+[tabindex="0"].overflow-x-auto:focus-visible,
+[tabindex="0"].overflow-y-auto:focus-visible {
+    outline-offset: -2px;
+}
 
 /* === Shared form controls === */
 input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),

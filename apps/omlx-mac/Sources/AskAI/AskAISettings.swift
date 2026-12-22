@@ -43,6 +43,7 @@ struct AskAIToolPrefs: Codable, Equatable, Sendable {
     var webSearch = true
     var readLinks = true
     var screenCapture = false
+    var mcpTools = true
 
     init() {}
 
@@ -53,6 +54,7 @@ struct AskAIToolPrefs: Codable, Equatable, Sendable {
         webSearch = c.lenient(Bool.self, .webSearch) ?? fallback.webSearch
         readLinks = c.lenient(Bool.self, .readLinks) ?? fallback.readLinks
         screenCapture = c.lenient(Bool.self, .screenCapture) ?? fallback.screenCapture
+        mcpTools = c.lenient(Bool.self, .mcpTools) ?? fallback.mcpTools
     }
 }
 

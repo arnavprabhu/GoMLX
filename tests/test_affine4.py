@@ -962,3 +962,172 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     for got, want in zip(cache.state, ref.state):
         for a, b in zip(got, want):
             assert mx.array_equal(a, b)
+
+
+def test_get_or_compile_kernel_forwards_compile_options(monkeypatch):
+    from omlx.patches import _shared_metal
+
+    seen = []
+
+    def fake_metal_kernel(**kwargs):
+        seen.append(kwargs)
+        return ("kernel", kwargs["name"])
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", fake_metal_kernel)
+    cache: dict[str, object] = {}
+    first = _shared_metal.get_or_compile_kernel(
+        cache,
+        name="test_fast_math_kernel",
+        input_names=["a"],
+        output_names=["b"],
+        source="b[0] = a[0];",
+        header="// hdr\n",
+        ensure_row_contiguous=False,
+        compile_options={"math_mode": "fast"},
+    )
+    second = _shared_metal.get_or_compile_kernel(
+        cache,
+        name="test_fast_math_kernel",
+        input_names=["a"],
+        output_names=["b"],
+        source="b[0] = a[0];",
+        header="// hdr\n",
+        ensure_row_contiguous=False,
+        compile_options={"math_mode": "fast"},
+    )
+    assert first == second == ("kernel", "test_fast_math_kernel")
+    assert len(seen) == 1
+    assert seen[0]["compile_options"] == {"math_mode": "fast"}
+    assert seen[0]["ensure_row_contiguous"] is False
+
+
+def test_use_rows_kernel_static_nax_and_shape_thresholds(monkeypatch):
+    monkeypatch.setattr(affine4, "nax_available", lambda: True)
+    assert affine4._use_rows_kernel(128, 16, 1, 256) is True
+    assert affine4._use_rows_kernel(96, 8, 2, 512) is True
+    assert affine4._use_rows_kernel(64, 144, 48, 700) is True
+    # Boundary rejections: dim > 128, dim % 32 != 0, single row, short cache, long query
+    assert affine4._use_rows_kernel(256, 16, 1, 1000) is False
+    assert affine4._use_rows_kernel(80, 16, 1, 1000) is False
+    assert affine4._use_rows_kernel(128, 1, 1, 1000) is False
+    assert affine4._use_rows_kernel(128, 16, 1, 255) is False
+    assert affine4._use_rows_kernel(128, 16, 49, 1000) is False
+
+    monkeypatch.setattr(affine4, "nax_available", lambda: False)
+    assert affine4._use_rows_kernel(128, 16, 1, 1000) is False
+
+
+def test_rows_kernel_compile_failure_falls_back_to_chunked_kernel(monkeypatch):
+    from omlx import _affine4_impl
+
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: True)
+    monkeypatch.setattr(affine4, "nax_available", lambda: True)
+    monkeypatch.setattr(affine4, "_NATIVE_LAUNCHABLE", {})
+    launches = []
+
+    def fake_pass1(*args):
+        rows = args[-1]
+        launches.append(rows)
+        if rows:
+            raise RuntimeError("simulated rows compile failure")
+
+        def launch(**kwargs):
+            shapes = kwargs["output_shapes"]
+            dtypes = kwargs["output_dtypes"]
+            return [mx.zeros(s, dtype=d) for s, d in zip(shapes, dtypes)]
+
+        return launch
+
+    def fake_reduce(dim):
+        def launch(**kwargs):
+            return [
+                mx.zeros(kwargs["output_shapes"][0], dtype=kwargs["output_dtypes"][0])
+            ]
+
+        return launch
+
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", fake_pass1)
+    monkeypatch.setattr(affine4, "_mpp_reduce_kernel", fake_reduce)
+
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 300, 128), mx.float16),
+        random((1, 2, 300, 128), mx.float16, 1),
+    )
+    q = random((1, 8, 2, 128), mx.float16, 2)
+    out1 = _affine4_impl._native_attention(cache, q, *cache.state, 128**-0.5, "causal")
+    out2 = _affine4_impl._native_attention(cache, q, *cache.state, 128**-0.5, "causal")
+    assert out1 is not None and out2 is not None
+    assert out1.shape == q.shape
+    # First call tries rows (fails) then chunked; second call skips cached failed rows.
+    assert launches == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,rows,should_retire",
+    [(2, 100, 9, False), (8, 255, 1, False), (9, 255, 1, True)],
+)
+def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
+    monkeypatch, heads, tokens, rows, should_retire
+):
+    from omlx import _affine4_impl
+
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, heads * 16, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    retired = []
+    original_retire = _affine4_impl._retire_transient
+
+    def record_retire(output, nbytes, force_async=False):
+        retired.append(nbytes)
+        return original_retire(output, nbytes, force_async=force_async)
+
+    monkeypatch.setattr(_affine4_impl, "_retire_transient", record_retire)
+    monkeypatch.setattr(_affine4_impl, "_PENDING_TRANSIENT_BYTES", 0)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert bool(retired) is should_retire
+    close(output, expected, atol=8e-3, rtol=8e-3)
+
+
+def test_final_layer_prefill_output_stays_lazy(monkeypatch):
+    from omlx import _affine4_impl
+
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 513, dim), mx.bfloat16),
+        random((1, 2, 513, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 16, 64, dim), mx.bfloat16, 2)
+    eager = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    retired = []
+    evaluations = []
+    original_eval = mx.eval
+    original_async = mx.async_eval
+
+    def count_eval(*args, **kwargs):
+        evaluations.append(("eval", len(args)))
+        return original_eval(*args, **kwargs)
+
+    def count_async(*args, **kwargs):
+        evaluations.append(("async_eval", len(args)))
+        return original_async(*args, **kwargs)
+
+    monkeypatch.setattr(
+        _affine4_impl, "_retire_transient", lambda *a, **k: retired.append(a)
+    )
+    monkeypatch.setattr(mx, "eval", count_eval)
+    monkeypatch.setattr(mx, "async_eval", count_async)
+    cache.final_layer = True
+    lazy = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    assert retired == []
+    assert evaluations == []
+    monkeypatch.undo()
+    assert mx.array_equal(lazy, eager).item()

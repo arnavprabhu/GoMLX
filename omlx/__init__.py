@@ -15,6 +15,7 @@ Features:
 import os
 import sys
 
+from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
 # Apple's Metal driver reads this once, when the process creates its GPU device,
@@ -24,38 +25,27 @@ if sys.platform == "darwin":
     # macOS: unwires an idle process's GPU memory unless MLX renews its residency.
     os.environ.setdefault("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000")
 
-_LAZY = {
-    "Request": "omlx.request",
-    "RequestOutput": "omlx.request",
-    "RequestStatus": "omlx.request",
-    "SamplingParams": "omlx.request",
-    "Scheduler": "omlx.scheduler",
-    "SchedulerConfig": "omlx.scheduler",
-    "SchedulerOutput": "omlx.scheduler",
-    "EngineCore": "omlx.engine_core",
-    "AsyncEngineCore": "omlx.engine_core",
-    "EngineConfig": "omlx.engine_core",
-    "BlockAwarePrefixCache": "omlx.cache.prefix_cache",
-    "PagedCacheManager": "omlx.cache.paged_cache",
-    "CacheBlock": "omlx.cache.paged_cache",
-    "BlockTable": "omlx.cache.paged_cache",
-    "PrefixCacheStats": "omlx.cache.stats",
-    "PagedCacheStats": "omlx.cache.stats",
-    "CacheStats": "omlx.cache.stats",
-    "get_registry": "omlx.model_registry",
-    "ModelOwnershipError": "omlx.model_registry",
+_LAZY: dict[str, tuple[str, str]] = {
+    "Request": ("omlx.request", "Request"),
+    "RequestOutput": ("omlx.request", "RequestOutput"),
+    "RequestStatus": ("omlx.request", "RequestStatus"),
+    "SamplingParams": ("omlx.request", "SamplingParams"),
+    "Scheduler": ("omlx.scheduler", "Scheduler"),
+    "SchedulerConfig": ("omlx.scheduler", "SchedulerConfig"),
+    "SchedulerOutput": ("omlx.scheduler", "SchedulerOutput"),
+    "EngineCore": ("omlx.engine_core", "EngineCore"),
+    "AsyncEngineCore": ("omlx.engine_core", "AsyncEngineCore"),
+    "EngineConfig": ("omlx.engine_core", "EngineConfig"),
+    "BlockAwarePrefixCache": ("omlx.cache.prefix_cache", "BlockAwarePrefixCache"),
+    "PagedCacheManager": ("omlx.cache.paged_cache", "PagedCacheManager"),
+    "CacheBlock": ("omlx.cache.paged_cache", "CacheBlock"),
+    "BlockTable": ("omlx.cache.paged_cache", "BlockTable"),
+    "PrefixCacheStats": ("omlx.cache.stats", "PrefixCacheStats"),
+    "PagedCacheStats": ("omlx.cache.stats", "PagedCacheStats"),
+    "CacheStats": ("omlx.cache.stats", "PagedCacheStats"),
+    "get_registry": ("omlx.model_registry", "get_registry"),
+    "ModelOwnershipError": ("omlx.model_registry", "ModelOwnershipError"),
 }
-
-
-def __getattr__(name: str):
-    import importlib
-    if name in _LAZY:
-        mod = importlib.import_module(_LAZY[name])
-        attr = "PagedCacheStats" if name == "CacheStats" else name
-        val = getattr(mod, attr)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     # Request management
@@ -85,3 +75,7 @@ __all__ = [
     # Version
     "__version__",
 ]
+
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY, extra_dir=__all__
+)

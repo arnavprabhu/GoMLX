@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
-import importlib
 import inspect
 import json
 import logging
@@ -26,6 +25,8 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+
+from ._lazy import make_lazy_exports
 
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
@@ -126,24 +127,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _lazy_import(name: str):
-    if name in globals():
-        return globals()[name]
-    mod_name, attr_name = _LAZY_EXPORTS[name]
-    mod = importlib.import_module(mod_name, __package__)
-    val = getattr(mod, attr_name)
-    globals()[name] = val
-    return val
-
-
-def __getattr__(name: str):
-    if name in _LAZY_EXPORTS:
-        return _lazy_import(name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+_lazy_import, __getattr__, __dir__ = make_lazy_exports(
+    globals(), _LAZY_EXPORTS, package=__package__
+)
 
 
 def _gguf_model_root() -> Path | None:
@@ -465,6 +451,7 @@ class EngineEntry:
     # engine falls back, so identical requests keep reusing that fallback.
     runtime_settings_signature: tuple[tuple[str, str], ...] | None = None
     runtime_ttl_seconds: int | None = None
+    runtime_ttl_never_expire: bool = False
     runtime_pin_override: bool | None = None
     runtime_max_context_window: int | None = None
     load_failed: bool = False  # Sticky until the next discovery refresh
@@ -2824,6 +2811,9 @@ class EnginePool:
                     if a8_prefill_on(settings)
                     else None
                 ),
+                "activation_fp16": bool(
+                    getattr(settings, "activation_fp16_enabled", False)
+                ),
             },
         )
         return True
@@ -2856,9 +2846,12 @@ class EnginePool:
         """Mark a loaded model for unload once it is no longer busy.
 
         Caller must hold ``self._lock``. Returns True when a pending marker was
-        installed. The method deliberately does not unload by itself; call
-        ``_unload_pending_if_idle_locked`` after abort/release state changes.
-        Pinning is respected unless an explicit caller opts out.
+        installed. The method deliberately does not unload by itself; callers
+        holding ``self._lock`` must either schedule teardown with
+        ``_schedule_pending_unload_locked`` or ``_unload_pending_if_idle_locked``,
+        or claim via ``_claim_pending_unload_locked`` and await ``_unload_engine``
+        only after releasing ``self._lock``. Pinning is respected unless an
+        explicit caller opts out.
         """
         entry = self._entries.get(model_id)
         if (
@@ -2893,9 +2886,9 @@ class EnginePool:
         candidates.sort()
         return candidates[0][1]
 
-    def _claim_pending_unload_locked(self, model_id: str) -> bool:
+    def _can_claim_pending_unload_locked(self, model_id: str) -> bool:
         entry = self._entries.get(model_id)
-        if (
+        return not (
             entry is None
             or entry.engine is None
             or not entry.pending_unload_reason
@@ -2903,9 +2896,12 @@ class EnginePool:
             or model_id in self._unloading_models
             or (entry.effective_is_pinned and not entry.pending_unload_allow_pinned)
             or not self._entry_is_quiescent(entry)
-        ):
-            return False
+        )
 
+    def _claim_pending_unload_locked(self, model_id: str) -> bool:
+        if not self._can_claim_pending_unload_locked(model_id):
+            return False
+        entry = self._entries[model_id]
         reason = entry.pending_unload_reason
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
@@ -2918,10 +2914,15 @@ class EnginePool:
         return True
 
     async def _unload_pending_if_idle_locked(self, model_id: str) -> bool:
-        """Unload a pending model if all leases and active requests have drained."""
-        if not self._claim_pending_unload_locked(model_id):
+        """Schedule a pending unload if all leases and active requests have drained.
+
+        Caller must hold ``self._lock``. Never awaits ``_unload_engine`` while
+        locked; the scheduled task claims and unloads after ``self._lock`` is
+        released.
+        """
+        if not self._can_claim_pending_unload_locked(model_id):
             return False
-        await self._unload_engine(model_id)
+        self._schedule_pending_unload_locked(model_id)
         return True
 
     def _finish_pending_unload_task(
@@ -3601,6 +3602,13 @@ class EnginePool:
                 e.in_use -= 1
                 e.last_access = time.time()
             claimed = self._claim_pending_unload_locked(model_id)
+            if (
+                not claimed
+                and e is not None
+                and e.pending_unload_reason
+                and e.in_use == 0
+            ):
+                self._schedule_pending_unload_locked(model_id)
         if claimed:
             await self._unload_engine(model_id)
 
@@ -4414,6 +4422,7 @@ class EnginePool:
             entry.pending_unload_allow_pinned = False
             entry.runtime_settings_signature = None
             entry.runtime_ttl_seconds = None
+            entry.runtime_ttl_never_expire = False
             entry.runtime_pin_override = None
             entry.runtime_max_context_window = None
             entry.runtime_estimated_size = None
@@ -5538,6 +5547,58 @@ class EnginePool:
             "profile": deployment.execution.profile,
         }
 
+    _REQUEST_UNLOAD_REASON = "request keep_alive=0"
+
+    async def apply_request_residency(
+        self,
+        model_id: str | None,
+        residency_seconds: int | None,
+    ) -> None:
+        """Apply a per-request keep_alive / ttl residency override to a loaded model."""
+        if model_id is None or residency_seconds is None:
+            return
+
+        claimed = False
+        async with self._lock:
+            entry = self._entries.get(model_id)
+            if entry is None or entry.engine is None:
+                return
+
+            if residency_seconds > 0:
+                entry.runtime_ttl_seconds = residency_seconds
+                entry.runtime_ttl_never_expire = False
+                if entry.pending_unload_reason == self._REQUEST_UNLOAD_REASON:
+                    entry.pending_unload_reason = None
+                    entry.pending_unload_allow_pinned = False
+                return
+
+            if residency_seconds == -1:
+                entry.runtime_ttl_seconds = None
+                entry.runtime_ttl_never_expire = True
+                if entry.pending_unload_reason == self._REQUEST_UNLOAD_REASON:
+                    entry.pending_unload_reason = None
+                    entry.pending_unload_allow_pinned = False
+                return
+
+            if residency_seconds == 0:
+                if entry.effective_is_pinned:
+                    return
+                entry.runtime_ttl_never_expire = False
+                entry.runtime_ttl_seconds = 0
+                marked = self._mark_pending_unload_locked(
+                    model_id,
+                    self._REQUEST_UNLOAD_REASON,
+                    abort_requested=False,
+                    allow_pinned=False,
+                )
+                if marked:
+                    claimed = self._claim_pending_unload_locked(model_id)
+                    if not claimed and entry.in_use == 0:
+                        self._schedule_pending_unload_locked(model_id)
+
+        if claimed:
+            await self._unload_engine(model_id)
+
     async def check_ttl_expirations(
         self,
         settings_manager: ModelSettingsManager,
@@ -5575,6 +5636,7 @@ class EnginePool:
                     or entry.is_loading
                     or model_id in self._unloading_models
                     or entry.effective_is_pinned
+                    or entry.runtime_ttl_never_expire
                 ):
                     continue
 

@@ -12,7 +12,6 @@ import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
-
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
@@ -175,9 +174,7 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     cache = language.QSAKVCache()
     raw = mx.sin(mx.arange(13 * 8, dtype=mx.float32)).reshape(1, 13, 8)
     _append(cache, raw, 0, 13)
-    pooled = cache.pooled_indexer_keys(
-        4, lambda x: x, _identity_rope, cache_tag=cache
-    )
+    pooled = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
     mx.eval(pooled)
     assert cache._pooled_index_offset == 3
     assert len(cache.state) == 4
@@ -205,9 +202,7 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     assert cache._pooled_index_offset == 2
     replacement = mx.cos(mx.arange(3 * 8, dtype=mx.float32)).reshape(1, 3, 8)
     _append(cache, mx.concatenate([raw[:, :10], replacement], axis=1), 10, 13)
-    rebuilt = cache.pooled_indexer_keys(
-        4, lambda x: x, _identity_rope, cache_tag=cache
-    )
+    rebuilt = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
     expected = qsa_fast.pool_completed_index_keys(
         cache.index_keys,
         cache.index_position_ids,
@@ -314,3 +309,56 @@ def test_qsa_clone_prefix_has_no_gpu_syncs():
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 assert node.attr not in ("eval", "item"), f"GPU sync in {fn.__name__}"
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+
+    cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    raw = (
+        mx.sin(mx.arange(8194 * 64, dtype=mx.float32))
+        .reshape(1, 8194, 64)
+        .astype(mx.bfloat16)
+    )
+    for start, stop in ((0, 4096), (4096, 8194)):
+        length = stop - start
+        keys = mx.broadcast_to(
+            raw[:, start:stop, :].reshape(1, 1, length, 64), (1, 1, length, 64)
+        )
+        values = (keys + 1).astype(mx.bfloat16)
+        cache.update_and_fetch(keys, values)
+        cache.update_indexer(
+            raw[:, start:stop, :8],
+            mx.arange(start, stop, dtype=mx.int32)[None],
+        )
+
+    pooled = cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
+    length = 8191
+    (snapshot,) = prompt_priming._cache_at_offset([cache], length)
+    assert type(snapshot) is language.QSAQuantizedKVCache
+    assert (snapshot.group_size, snapshot.bits, snapshot.offset) == (
+        64,
+        bits,
+        length,
+    )
+    compact_pooled = snapshot.pooled_indexer_keys(
+        4, lambda x: x, _identity_rope, cache_tag=cache
+    )
+    assert mx.array_equal(compact_pooled, pooled[:, : length // 4]).item()
+    for p_snap, p_orig in zip(snapshot.state[0], cache.state[0]):
+        assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
+    for p_snap, p_orig in zip(snapshot.state[1], cache.state[1]):
+        assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
+    assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
+    assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+
+    snap_k0 = mx.array(snapshot.state[0][0])
+    extra_k = mx.ones((1, 1, 2, 64), dtype=mx.bfloat16) * 7
+    cache.update_and_fetch(extra_k, extra_k)
+    cache.update_indexer(
+        mx.ones((1, 2, 8), dtype=mx.bfloat16) * 7,
+        mx.arange(8194, 8196, dtype=mx.int32)[None],
+    )
+    assert snapshot.offset == length
+    assert mx.array_equal(snapshot.state[0][0], snap_k0).item()
