@@ -8152,6 +8152,135 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
+def test_live_inv_a28_gguf_header_alignment_and_stream_seek_bounds(tmp_path):
+    """INV-A28 live: tensor_bytes and _Reader enforce header, alignment, offset, and EOF bounds."""
+    import io
+    import struct
+
+    from omlx.gguf import GgufError, _Reader, tensor_bytes
+
+    def _build_gguf(
+        *,
+        magic: bytes = b"GGUF",
+        version: int = 3,
+        alignment_kv: tuple[int, bytes] | None = None,
+        tensors: list[tuple[str, int]] | None = None,
+        data_bytes: int | None = None,
+        alignment: int = 32,
+        pad_header: bool = True,
+    ) -> bytes:
+        tensors = tensors or []
+        kv_count = 1 if alignment_kv is not None else 0
+        buf = bytearray(magic)
+        buf += struct.pack("<IQQ", version, len(tensors), kv_count)
+        if alignment_kv is not None:
+            key = b"general.alignment"
+            kind, raw = alignment_kv
+            buf += struct.pack("<Q", len(key)) + key + struct.pack("<I", kind) + raw
+        for tname, offset in tensors:
+            tb = tname.encode("utf-8")
+            buf += struct.pack("<Q", len(tb)) + tb
+            buf += struct.pack("<IQI", 1, 4, 0)
+            buf += struct.pack("<Q", offset)
+        if pad_header and tensors:
+            buf += b"\0" * (-len(buf) % alignment)
+        if data_bytes is not None:
+            buf += b"\0" * data_bytes
+        return bytes(buf)
+
+    # Synthesize valid alignment and tensor spans via Z3
+    s = z3.Solver()
+    align_z, size0_z, size1_z = z3.Ints("align_a28_live size0_a28_live size1_a28_live")
+    s.add(
+        z3.Or(align_z == 16, align_z == 32, align_z == 64),
+        size0_z >= 32,
+        size0_z <= 256,
+        size0_z % align_z == 0,
+        size1_z >= 32,
+        size1_z <= 256,
+    )
+    m = assert_sat_counterexample(s, "INV-A28-live-synth")
+    align_val = eval_int(m, align_z)
+    size0 = eval_int(m, size0_z)
+    size1 = eval_int(m, size1_z)
+
+    for ver in (2, 3):
+        p = tmp_path / f"valid_v{ver}.gguf"
+        p.write_bytes(
+            _build_gguf(
+                version=ver,
+                alignment_kv=(4, struct.pack("<I", align_val)),
+                tensors=[("a.weight", 0), ("b.weight", size0)],
+                data_bytes=size0 + size1,
+                alignment=align_val,
+            )
+        )
+        assert tensor_bytes(p, "a.weight") == size0
+        assert tensor_bytes(p, "b.weight") == size1
+        assert tensor_bytes(p, "missing.weight") == 0
+
+    # Bad magic and version < 2 must raise GgufError
+    bad_magic = tmp_path / "bad_magic.gguf"
+    bad_magic.write_bytes(
+        _build_gguf(magic=b"NOPE", version=1, tensors=[("a.weight", 0)], data_bytes=64)
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(bad_magic, "a.weight")
+
+    bad_ver = tmp_path / "bad_ver.gguf"
+    bad_ver.write_bytes(
+        _build_gguf(version=1, tensors=[("a.weight", 0)], data_bytes=64)
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(bad_ver, "a.weight")
+
+    # Invalid general.alignment values (0, negative, bool True/False, string) must raise GgufError
+    bad_alignments = [
+        ("zero", (4, struct.pack("<I", 0))),
+        ("neg", (5, struct.pack("<i", -32))),
+        ("bool_true", (7, struct.pack("<?", True))),
+        ("bool_false", (7, struct.pack("<?", False))),
+        ("str", (8, struct.pack("<Q", 3) + b"bad")),
+    ]
+    for label, kv in bad_alignments:
+        p_bad = tmp_path / f"bad_align_{label}.gguf"
+        p_bad.write_bytes(
+            _build_gguf(alignment_kv=kv, tensors=[("a.weight", 0)], data_bytes=64)
+        )
+        with pytest.raises(GgufError):
+            tensor_bytes(p_bad, "a.weight")
+
+    # Truncated data section (data < 0) and out-of-bounds offset must raise GgufError
+    trunc_data = tmp_path / "trunc_data.gguf"
+    trunc_data.write_bytes(
+        _build_gguf(
+            alignment_kv=(4, struct.pack("<I", 64)),
+            tensors=[("a.weight", 0)],
+            data_bytes=0,
+            alignment=64,
+            pad_header=False,
+        )
+    )
+    with pytest.raises(GgufError):
+        tensor_bytes(trunc_data, "a.weight")
+
+    oob_off = tmp_path / "oob_off.gguf"
+    oob_off.write_bytes(_build_gguf(tensors=[("a.weight", 9999)], data_bytes=64))
+    with pytest.raises(GgufError):
+        tensor_bytes(oob_off, "a.weight")
+
+    # _Reader.skip, skip_strings, and scalar array skip must reject seeks past EOF
+    str_arr = struct.pack("<IQ", 8, 1) + struct.pack("<Q", 10000) + b"short"
+    r_str = _Reader(io.BytesIO(str_arr))
+    with pytest.raises(GgufError):
+        r_str.value(9, keep=False)
+    assert r_str._stream.tell() <= len(str_arr)
+
+    scalar_arr = struct.pack("<IQ", 4, 1000) + b"\0" * 12
+    r_sc = _Reader(io.BytesIO(scalar_arr))
+    with pytest.raises(GgufError):
+        r_sc.value(9, keep=False)
+    assert r_sc._stream.tell() <= len(scalar_arr)
 def test_live_inv_cac_13_paged_ssd_striped_lock_order_and_guarded_unlink(tmp_path):
     """Live conformance for INV-CAC-13: striped lock mapping, guarded unlink, and evicted write cleanup."""
     from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheManager
