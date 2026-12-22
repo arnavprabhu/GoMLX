@@ -3934,28 +3934,6 @@ function clusterWizard() {
             }, timeoutMs);
         },
 
-        dismissToast(id) {
-            this.toasts = this.toasts.filter((toast) => toast.id !== id);
-        },
-
-        toastTone(type) {
-            return {
-                success: 'border-green-200 bg-green-50 text-green-800',
-                error: 'border-red-200 bg-red-50 text-red-800',
-                warning: 'border-amber-200 bg-amber-50 text-amber-800',
-                info: 'border-neutral-200 bg-white text-neutral-800',
-            }[type] || 'border-neutral-200 bg-white text-neutral-800';
-        },
-
-        toastIcon(type) {
-            return {
-                success: 'check-circle-2',
-                error: 'circle-alert',
-                warning: 'triangle-alert',
-                info: 'info',
-            }[type] || 'info';
-        },
-
         retryConnection() {
             this.devicesUnreachable = false;
             this.devicesFailureCount = 0;

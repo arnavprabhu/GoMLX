@@ -2513,6 +2513,33 @@ Example directory structure:
         help="Maximum number of tokens to generate",
     )
     run_parser.add_argument(
+        "--image",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Attach a local image file (repeatable)",
+    )
+    run_parser.add_argument(
+        "--file",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Attach a local document or text file (repeatable)",
+    )
+    run_parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default=None,
+        help="Output format: text (default) or json",
+    )
+    run_parser.add_argument(
+        "--schema",
+        type=str,
+        default=None,
+        metavar="PATH_OR_JSON",
+        help="JSON Schema file path or inline JSON object for structured output",
+    )
+    run_parser.add_argument(
         "--keep-alive",
         "--keepalive",
         dest="keep_alive",

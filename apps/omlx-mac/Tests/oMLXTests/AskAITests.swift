@@ -751,6 +751,10 @@ final class AskAITests: XCTestCase {
         // Flush and reload from disk to verify persistence across app restarts.
         historyStore.flush()
         let reloaded = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(reloaded.hasLoaded)
+        XCTAssertTrue(reloaded.threads.isEmpty)
+        await reloaded.loadIfNeeded()
+        XCTAssertTrue(reloaded.hasLoaded)
         XCTAssertEqual(reloaded.threads.count, 1)
         XCTAssertEqual(reloaded.threads.first?.turns.first?.answer, "Prefix cache uses 256-token blocks.")
 
@@ -768,6 +772,358 @@ final class AskAITests: XCTestCase {
         // Deleting removes the thread from history.
         controller.deleteHistoryThread(threadID)
         XCTAssertTrue(historyStore.threads.isEmpty)
+    }
+
+    @MainActor
+    func testHistoryStoreMigratesLegacyJSONAndBacksUpUnreadableFile() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryMigration-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let image = try await makeTestAskAIImage()
+        let fileData = Data(repeating: 0x42, count: 4096)
+        let file = AskAIFile(filename: "quarterly-report.pdf", mimeType: "application/pdf", data: fileData)
+        let profile = AskAIProfile(model: "Qwen3-VL-32B", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let threadID = UUID()
+        let legacyThread = AskAIHistoryThread(
+            id: threadID,
+            title: "Legacy report review",
+            createdAt: Date().addingTimeInterval(-120),
+            updatedAt: Date().addingTimeInterval(-60),
+            profile: profile,
+            command: nil,
+            turns: [
+                AskAIHistoryTurn(
+                    id: UUID(),
+                    question: "Summarize the attached chart",
+                    images: [AskAIHistoryImage(id: image.id, jpegData: image.jpegData)],
+                    files: [file],
+                    answer: "Revenue grew 24% year over year."
+                ),
+            ]
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([legacyThread]).write(to: historyURL, options: [.atomic])
+
+        // Init must be lazy and perform zero disk I/O.
+        let store = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(store.hasLoaded)
+        XCTAssertTrue(store.threads.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.path))
+
+        await store.loadIfNeeded()
+        XCTAssertTrue(store.hasLoaded)
+        XCTAssertEqual(store.threads.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: historyURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.appendingPathExtension("migrated").path))
+
+        // Search parity works across title, modelName, question, answer, and filename without loading blobs.
+        let summary = try XCTUnwrap(store.threads.first)
+        XCTAssertTrue(summary.matches(query: "Legacy report"))
+        XCTAssertTrue(summary.matches(query: "Qwen3-VL"))
+        XCTAssertTrue(summary.matches(query: "attached chart"))
+        XCTAssertTrue(summary.matches(query: "Revenue grew"))
+        XCTAssertTrue(summary.matches(query: "quarterly-report.pdf"))
+        XCTAssertFalse(summary.matches(query: "nonexistent-token"))
+        XCTAssertEqual(summary.turns.first?.files.first?.data.count, 0)
+        XCTAssertEqual(summary.turns.first?.images.first?.jpegData.count, 0)
+
+        // Raw binary blobs exist on disk without base64 inflation.
+        let imageBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
+        let fileBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        XCTAssertEqual(try Data(contentsOf: imageBlobURL), image.jpegData)
+        XCTAssertEqual(try Data(contentsOf: fileBlobURL), fileData)
+
+        // Thread JSON is compact and omits inline base64 payloads.
+        let threadFileURL = store.persistence.threadsDirectoryURL.appendingPathComponent("\(threadID.uuidString).json")
+        let threadJSON = try String(contentsOf: threadFileURL, encoding: .utf8)
+        XCTAssertFalse(threadJSON.contains("\n  "))
+        XCTAssertFalse(threadJSON.contains(fileData.base64EncodedString()))
+
+        // Hydration loads raw bytes and decodes thumbnails off @MainActor.
+        let hydratedResult = await store.loadHydratedThread(id: threadID)
+        let hydrated = try XCTUnwrap(hydratedResult)
+        XCTAssertEqual(hydrated.turns.first?.files, [file])
+        XCTAssertEqual(hydrated.turns.first?.images.first?.id, image.id)
+        XCTAssertEqual(hydrated.turns.first?.images.first?.jpegData, image.jpegData)
+        XCTAssertGreaterThan(hydrated.turns.first?.images.first?.thumbnail.width ?? 0, 0)
+
+        // Unreadable legacy file is backed up to .bak.
+        let badDir = dir.appendingPathComponent("corrupt")
+        try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
+        let badURL = badDir.appendingPathComponent("ask-ai-history.json")
+        let corruptBytes = Data("{ not valid json".utf8)
+        try corruptBytes.write(to: badURL, options: [.atomic])
+        let badStore = AskAIHistoryStore(url: badURL)
+        await badStore.loadIfNeeded()
+        XCTAssertTrue(badStore.threads.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: badURL.appendingPathExtension("bak")), corruptBytes)
+    }
+
+    @MainActor
+    func testHistoryStorePerThreadSaveReloadWithImagesAndFiles() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryAttachments-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        store.prefs.newConversationAfter = 300
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "spec.md", mimeType: "text/markdown", data: Data("# Spec\nDetails".utf8))
+        let chat = ScriptedChat([[.content("Looks good.")]])
+        let profile = AskAIProfile(model: "vision-model", systemPrompt: "", allowThinking: false, autoCopy: false)
+
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Review both", images: [image], files: [file], using: chat))
+        try await waitUntilDone(controller.conversation)
+
+        let threadID = controller.conversation.id
+        await historyStore.flushAsync()
+
+        let reloadedStore = AskAIHistoryStore(url: historyURL)
+        let reloadedController = AskAIController(store: store, historyStore: reloadedStore)
+        await reloadedController.restoreHistoryThread(threadID)
+
+        XCTAssertEqual(reloadedController.conversation.id, threadID)
+        let restoredTurn = try XCTUnwrap(reloadedController.conversation.turns.first)
+        XCTAssertEqual(restoredTurn.reply, "Looks good.")
+        XCTAssertEqual(restoredTurn.files, [file])
+        XCTAssertEqual(restoredTurn.images.count, 1)
+        XCTAssertEqual(restoredTurn.images.first?.id, image.id)
+        XCTAssertEqual(restoredTurn.images.first?.jpegData, image.jpegData)
+        XCTAssertGreaterThan(restoredTurn.images.first?.thumbnail.width ?? 0, 0)
+    }
+
+    @MainActor
+    func testHistoryStoreEvictionAndDeleteGarbageCollectOrphanBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryGC-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-10_000)
+
+        var created: [(threadID: UUID, imageID: UUID, fileID: UUID)] = []
+        for i in 0..<(AskAIHistoryStore.maxThreads + 1) {
+            let threadID = UUID()
+            let imageID = UUID()
+            let fileID = UUID()
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            let thread = AskAIHistoryThread(
+                id: threadID,
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [
+                    AskAIHistoryTurn(
+                        id: UUID(),
+                        question: "Question \(i)",
+                        images: [AskAIHistoryImage(id: imageID, jpegData: Data("img-\(i)".utf8))],
+                        files: [AskAIFile(id: fileID, filename: "doc-\(i).txt", mimeType: "text/plain", data: Data("file-\(i)".utf8))],
+                        answer: "Answer \(i)"
+                    ),
+                ]
+            )
+            historyStore.upsert(thread)
+            created.append((threadID, imageID, fileID))
+        }
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+        let threadsDir = historyStore.persistence.threadsDirectoryURL
+
+        // Thread 0 was evicted once count exceeded maxThreads = 50.
+        XCTAssertEqual(historyStore.threads.count, AskAIHistoryStore.maxThreads)
+        let evicted = created[0]
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(evicted.threadID.uuidString).json").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.imageID.uuidString).jpg").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.fileID.uuidString).bin").path))
+
+        // Surviving thread 1 still has its thread file and blobs.
+        let survivor = created[1]
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+
+        // Explicit delete removes the thread file and garbage-collects its blobs.
+        historyStore.delete(survivor.threadID)
+        await historyStore.flushAsync()
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+
+        // Other surviving threads remain untouched.
+        let kept = created[2]
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(kept.threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.imageID.uuidString).jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.fileID.uuidString).bin").path))
+    }
+
+    @MainActor
+    func testHistoryStoreLazyLoadDoesNotOverwriteUserStartedConversation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryRace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        store.prefs.newConversationAfter = 300
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+
+        // Persist an existing recent thread on disk.
+        let seedStore = AskAIHistoryStore(url: historyURL)
+        let oldThreadID = UUID()
+        seedStore.upsert(AskAIHistoryThread(
+            id: oldThreadID,
+            title: "Earlier thread",
+            createdAt: Date().addingTimeInterval(-30),
+            updatedAt: Date().addingTimeInterval(-20),
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Old question", answer: "Old answer")]
+        ))
+        await seedStore.flushAsync()
+
+        // Relaunch with lazy store, then user immediately sends a new prompt before load completes.
+        let reloadedStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: reloadedStore)
+        let chat = ScriptedChat([[.content("Fresh answer.")]])
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("New prompt", using: chat))
+        let newThreadID = controller.conversation.id
+        try await waitUntilDone(controller.conversation)
+
+        await controller.loadHistoryIfNeeded(restoreLatest: true)
+
+        // The user's active conversation must not be overwritten, and both threads must be preserved.
+        XCTAssertEqual(controller.conversation.id, newThreadID)
+        XCTAssertEqual(controller.conversation.turns.first?.question, "New prompt")
+        XCTAssertEqual(Set(reloadedStore.threads.map(\.id)), Set([newThreadID, oldThreadID]))
+    }
+
+    @MainActor
+    func testHistoryStoreIncrementalSaveDoesNotRewriteUntouchedThreadsOrBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryIncremental-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-5000)
+
+        var threads: [AskAIHistoryThread] = []
+        for i in 0..<AskAIHistoryStore.maxThreads {
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            let file = AskAIFile(
+                filename: "attachment-\(i).bin",
+                mimeType: "application/octet-stream",
+                data: Data(repeating: UInt8(i % 251), count: 64 * 1024)
+            )
+            let thread = AskAIHistoryThread(
+                id: UUID(),
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [AskAIHistoryTurn(id: UUID(), question: "Q \(i)", files: [file], answer: "A \(i)")]
+            )
+            threads.append(thread)
+            historyStore.upsert(thread)
+        }
+        await historyStore.flushAsync()
+
+        // Reloading store init must do zero disk I/O.
+        let reloaded = AskAIHistoryStore(url: historyURL)
+        XCTAssertFalse(reloaded.hasLoaded)
+        XCTAssertTrue(reloaded.threads.isEmpty)
+        await reloaded.loadIfNeeded()
+        XCTAssertEqual(reloaded.threads.count, AskAIHistoryStore.maxThreads)
+
+        // Capture inodes of all 49 untouched thread files and all 50 existing blob files.
+        let fm = FileManager.default
+        let threadsDir = reloaded.persistence.threadsDirectoryURL
+        let blobsDir = reloaded.persistence.blobsDirectoryURL
+
+        func inode(of url: URL) throws -> UInt64 {
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            return try XCTUnwrap(attrs[.systemFileNumber] as? NSNumber).uint64Value
+        }
+
+        let targetThread = threads[0]
+        var untouchedThreadInodes: [UUID: UInt64] = [:]
+        var existingBlobInodes: [UUID: UInt64] = [:]
+        for thread in threads {
+            if thread.id != targetThread.id {
+                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appendingPathComponent("\(thread.id.uuidString).json"))
+            }
+            let fileID = try XCTUnwrap(thread.turns.first?.files.first?.id)
+            existingBlobInodes[fileID] = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+        }
+
+        // Update only thread 0 (keeping its existing file attachment and adding a second turn).
+        var updatedTarget = targetThread
+        updatedTarget.updatedAt = Date()
+        updatedTarget.turns.append(AskAIHistoryTurn(id: UUID(), question: "Follow-up", answer: "Follow-up answer"))
+        reloaded.upsert(updatedTarget)
+        await reloaded.flushAsync()
+
+        // Untouched thread files and all existing blob files (including thread 0's blob) must not be rewritten.
+        for (id, expectedInode) in untouchedThreadInodes {
+            let currentInode = try inode(of: threadsDir.appendingPathComponent("\(id.uuidString).json"))
+            XCTAssertEqual(currentInode, expectedInode, "Untouched thread file \(id) was unexpectedly rewritten")
+        }
+        for (fileID, expectedInode) in existingBlobInodes {
+            let currentInode = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            XCTAssertEqual(currentInode, expectedInode, "Existing blob file \(fileID) was unexpectedly rewritten")
+        }
+
+        // Updated thread reloads with both turns and its original file bytes intact.
+        let hydratedResult = await reloaded.loadHydratedThread(id: targetThread.id)
+        let hydrated = try XCTUnwrap(hydratedResult)
+        XCTAssertEqual(hydrated.turns.count, 2)
+        XCTAssertEqual(hydrated.turns[1].answer, "Follow-up answer")
+        XCTAssertEqual(hydrated.turns[0].files, targetThread.turns[0].files)
+    }
+
+    @MainActor
+    private func makeTestAskAIImage() async throws -> AskAIImage {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 8,
+            pixelsHigh: 8,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let image = await AskAIImage.make(from: .data(pngData))
+        return try XCTUnwrap(image)
     }
 
     func testPartitionModelsAndPreferredVisionModel() {
@@ -842,6 +1198,239 @@ final class AskAITests: XCTestCase {
         controller.handle(.newConversation)
         XCTAssertNil(controller.sessionModelOverride)
         XCTAssertEqual(controller.pendingTarget?.model, "default-llm")
+    }
+
+    func testChatCompletionBodyAndRealtimeToolsPreserveNestedJSONSchemas() throws {
+        let schema: [String: JSONValue] = [
+            "type": .string("object"),
+            "additionalProperties": .bool(false),
+            "properties": .object([
+                "path": .object(["type": .string("string"), "description": .string("Root directory")]),
+                "limit": .object(["type": .string("integer"), "minimum": .int(1)]),
+                "threshold": .object(["type": .string("number"), "default": .double(0.75)]),
+                "recursive": .object(["type": .string("boolean")]),
+                "tags": .object([
+                    "type": .string("array"),
+                    "items": .object(["type": .string("string")]),
+                ]),
+                "filter": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "maxDepth": .object(["type": .string("integer")]),
+                        "includeHidden": .object(["type": .string("boolean")]),
+                    ]),
+                ]),
+            ]),
+            "required": .array([.string("path")]),
+        ]
+        let mcpTool = ChatTool(
+            name: "filesystem__search",
+            description: "Search files with filters.",
+            parameters: schema
+        )
+
+        let body = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "m",
+                messages: [ChatMessage(role: .user, content: "Find swift files")],
+                allowThinking: false,
+                tools: [mcpTool]
+            ).encoded()
+        ) as! [String: Any]
+
+        let sentTools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        XCTAssertEqual(sentTools.count, 1)
+        let fn = try XCTUnwrap(sentTools[0]["function"] as? [String: Any])
+        XCTAssertEqual(fn["name"] as? String, "filesystem__search")
+        let params = try XCTUnwrap(fn["parameters"] as? [String: Any])
+        XCTAssertEqual(params["type"] as? String, "object")
+        XCTAssertEqual(params["additionalProperties"] as? Bool, false)
+        // Only "path" is required; optional fields must not be forced into required.
+        XCTAssertEqual(params["required"] as? [String], ["path"])
+
+        let props = try XCTUnwrap(params["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(props["limit"]?["type"] as? String, "integer")
+        XCTAssertEqual(props["limit"]?["minimum"] as? Int, 1)
+        XCTAssertEqual(props["threshold"]?["type"] as? String, "number")
+        XCTAssertEqual(props["recursive"]?["type"] as? String, "boolean")
+        XCTAssertEqual(props["tags"]?["type"] as? String, "array")
+        XCTAssertEqual((props["tags"]?["items"] as? [String: Any])?["type"] as? String, "string")
+
+        let filterProps = try XCTUnwrap(props["filter"]?["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(filterProps["maxDepth"]?["type"] as? String, "integer")
+        XCTAssertEqual(filterProps["includeHidden"]?["type"] as? String, "boolean")
+
+        // Realtime tools preserve the same nested schema.
+        let rtTools = AskAITool.realtimeTools([mcpTool])
+        let rtParams = try XCTUnwrap(rtTools.first?["parameters"] as? [String: Any])
+        XCTAssertEqual(rtParams["required"] as? [String], ["path"])
+        let rtProps = try XCTUnwrap(rtParams["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(rtProps["recursive"]?["type"] as? String, "boolean")
+    }
+
+    func testToolPrefsLegacyDecodeDefaultsMCPToolsToTrue() throws {
+        let legacyJSON = #"{"enabled":true,"webSearch":false,"readLinks":true,"screenCapture":true}"#
+        let decoded = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertFalse(decoded.webSearch)
+        XCTAssertTrue(decoded.readLinks)
+        XCTAssertTrue(decoded.screenCapture)
+        XCTAssertTrue(decoded.mcpTools)
+
+        let explicitOffJSON = #"{"enabled":true,"mcpTools":false}"#
+        let explicitOff = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(explicitOffJSON.utf8))
+        XCTAssertFalse(explicitOff.mcpTools)
+
+        let malformedJSON = #"{"enabled":true,"mcpTools":"yes"}"#
+        let malformed = try JSONDecoder().decode(AskAIToolPrefs.self, from: Data(malformedJSON.utf8))
+        XCTAssertTrue(malformed.mcpTools)
+    }
+
+    func testBuiltInToolsOverrideMCPToolsOnNameCollision() {
+        var prefs = AskAIToolPrefs()
+        prefs.enabled = true
+        prefs.webSearch = true
+        prefs.readLinks = true
+        prefs.screenCapture = true
+        prefs.mcpTools = true
+
+        let collidingWebSearch = ChatTool(name: "web_search", description: "MCP web search", parameters: [:])
+        let collidingFetchURL = ChatTool(name: "fetch_url", description: "MCP fetch", parameters: [:])
+        let collidingCapture = ChatTool(name: "capture_screen", description: "MCP capture", parameters: [:])
+        let customMCP = ChatTool(name: "filesystem__read_file", description: "Read file", parameters: [:])
+        let duplicateMCP = ChatTool(name: "filesystem__read_file", description: "Duplicate", parameters: [:])
+
+        let merged = AskAITool.tools(
+            for: prefs,
+            vision: true,
+            mcpTools: [collidingWebSearch, collidingFetchURL, collidingCapture, customMCP, duplicateMCP]
+        )
+        XCTAssertEqual(
+            merged.map(\.name),
+            ["web_search", "fetch_url", "capture_screen", "filesystem__read_file"]
+        )
+        XCTAssertEqual(merged[0], AskAITool.webSearch)
+        XCTAssertEqual(merged[1], AskAITool.fetchURL)
+        XCTAssertEqual(merged[2], AskAITool.captureScreen)
+        XCTAssertEqual(merged[3].description, "Read file")
+
+        // Turning mcpTools off omits MCP tools while keeping built-ins.
+        prefs.mcpTools = false
+        XCTAssertEqual(
+            AskAITool.tools(for: prefs, vision: false, mcpTools: [customMCP]).map(\.name),
+            ["web_search", "fetch_url"]
+        )
+    }
+
+    func testMCPToolFetchAndExecution() async throws {
+        MCPStubURLProtocol.reset()
+        defer { MCPStubURLProtocol.reset() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MCPStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let endpoint = try XCTUnwrap(AskAIEndpoint(remoteAddress: "mcp.test:8000", apiKey: "secret-token"))
+
+        // 1. Fetch /v1/mcp/tools with Bearer auth.
+        MCPStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/mcp/tools")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+            let body = #"""
+            {"tools":[{"name":"fs__read","description":"Read a file","server":"fs","parameters":{"type":"object","properties":{"path":{"type":"string"},"maxLines":{"type":"integer"}},"required":["path"]}}],"count":1}
+            """#
+            return (200, Data(body.utf8))
+        }
+        let fetchedResult = await AskAITool.fetchMCPTools(from: endpoint, session: session)
+        let fetched = try XCTUnwrap(fetchedResult)
+        XCTAssertEqual(fetched.count, 1)
+        XCTAssertEqual(fetched[0].name, "fs__read")
+        XCTAssertEqual(fetched[0].description, "Read a file")
+
+        // 2. Empty MCP tool list is tolerated cleanly.
+        MCPStubURLProtocol.setHandler { _ in (200, Data(#"{"tools":[],"count":0}"#.utf8)) }
+        let emptyResult = await AskAITool.fetchMCPTools(from: endpoint, session: session)
+        let empty = try XCTUnwrap(emptyResult)
+        XCTAssertTrue(empty.isEmpty)
+
+        // 3. Execute MCP tool: posts tool_name + parsed arguments and returns text content.
+        let runner = AskAIToolRunner(endpoint: endpoint, mcpToolNames: ["fs__read"], session: session)
+        MCPStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/v1/mcp/execute")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
+            let bodyData = MCPStubURLProtocol.readBody(from: request)
+            let payload = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+            XCTAssertEqual(payload?["tool_name"] as? String, "fs__read")
+            let args = payload?["arguments"] as? [String: Any]
+            XCTAssertEqual(args?["path"] as? String, "/tmp/demo.txt")
+            XCTAssertEqual(args?["maxLines"] as? Int, 20)
+            let resp = #"{"tool_name":"fs__read","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}],"is_error":false,"error_message":null}"#
+            return (200, Data(resp.utf8))
+        }
+        let okResult = await runner.run(
+            ChatToolCall(id: "c1", name: "fs__read", arguments: #"{"path":"/tmp/demo.txt","maxLines":20}"#)
+        )
+        XCTAssertFalse(okResult.failed)
+        XCTAssertEqual(okResult.text, "line 1\nline 2")
+
+        // 4. Object content is serialized cleanly as JSON text.
+        MCPStubURLProtocol.setHandler { _ in
+            (200, Data(#"{"tool_name":"fs__read","content":{"count":2,"ok":true},"is_error":false}"#.utf8))
+        }
+        let objResult = await runner.run(ChatToolCall(id: "c2", name: "fs__read", arguments: ""))
+        XCTAssertFalse(objResult.failed)
+        XCTAssertEqual(objResult.text, #"{"count":2,"ok":true}"#)
+
+        // 5. is_error == true marks result as failed with structured error payload.
+        MCPStubURLProtocol.setHandler { _ in
+            (200, Data(#"{"tool_name":"fs__read","content":null,"is_error":true,"error_message":"Permission denied"}"#.utf8))
+        }
+        let isErrorResult = await runner.run(ChatToolCall(id: "c3", name: "fs__read", arguments: "{}"))
+        XCTAssertTrue(isErrorResult.failed)
+        XCTAssertTrue(isErrorResult.text.contains("Permission denied"))
+
+        // 6. HTTP 503 marks result as failed and surfaces server detail.
+        MCPStubURLProtocol.setHandler { _ in
+            (503, Data(#"{"detail":"MCP not configured. Start server with --mcp-config"}"#.utf8))
+        }
+        let http503Result = await runner.run(ChatToolCall(id: "c4", name: "fs__read", arguments: "{}"))
+        XCTAssertTrue(http503Result.failed)
+        XCTAssertTrue(http503Result.text.contains("MCP not configured"))
+
+        // 7. Malformed or non-object JSON arguments return invalid_arguments without crashing.
+        let malformedResult = await runner.run(ChatToolCall(id: "c5", name: "fs__read", arguments: "{broken"))
+        XCTAssertTrue(malformedResult.failed)
+        XCTAssertTrue(malformedResult.text.contains("invalid_arguments"))
+
+        let arrayArgsResult = await runner.run(ChatToolCall(id: "c6", name: "fs__read", arguments: "[1,2]"))
+        XCTAssertTrue(arrayArgsResult.failed)
+        XCTAssertTrue(arrayArgsResult.text.contains("invalid_arguments"))
+
+        // 8. Unknown tool name is rejected with unknown_tool.
+        let unknownResult = await runner.run(ChatToolCall(id: "c7", name: "not_offered", arguments: "{}"))
+        XCTAssertTrue(unknownResult.failed)
+        XCTAssertTrue(unknownResult.text.contains("unknown_tool"))
+    }
+
+    @MainActor
+    func testConversationRecordsMCPToolActivityAndSkipsUnknownTools() async throws {
+        let mcpTool = ChatTool(name: "git__status", description: "Git status", parameters: [:])
+        let chat = ScriptedChat([
+            [
+                .toolCall(ChatToolCallDelta(index: 0, id: "c1", name: "git__status", arguments: "{}")),
+                .toolCall(ChatToolCallDelta(index: 1, id: "c2", name: "unlisted_tool", arguments: "{}")),
+            ],
+            [.content("Clean working tree.")],
+        ])
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(conversation.send("Repo status?", tools: [mcpTool], using: chat, runner: StubToolRunner()))
+        try await waitUntilDone(conversation)
+
+        let turn = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(turn.activities, [AskAIToolActivity(kind: .mcp, detail: "git__status", isRunning: false)])
+        XCTAssertEqual(turn.reply, "Clean working tree.")
     }
 
     private func makeTestModel(
@@ -953,5 +1542,54 @@ private final class ScriptedChat: ChatStreaming, @unchecked Sendable {
 private struct StubToolRunner: AskAIToolRunning {
     func run(_ call: ChatToolCall) async -> AskAIToolResult {
         AskAIToolResult(text: #"{"ok":true,"results":[]}"#)
+    }
+}
+
+private final class MCPStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> (Int, Data))?
+
+    static func setHandler(_ newHandler: @escaping @Sendable (URLRequest) -> (Int, Data)) {
+        lock.withLock { handler = newHandler }
+    }
+
+    static func reset() {
+        lock.withLock { handler = nil }
+    }
+
+    static func readBody(from request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "mcp.test"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let current = Self.lock.withLock { Self.handler }
+        let (status, data) = current?(request) ?? (404, Data())
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }
