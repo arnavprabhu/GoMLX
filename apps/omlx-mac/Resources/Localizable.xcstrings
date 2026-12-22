@@ -28422,6 +28422,78 @@
         }
       }
     },
+    "quant.advanced.bundled_dspark.label" : {
+      "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Integriertes DSpark-Entwurfsmodell"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled DSpark drafter"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello bozza DSpark incluso"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Встроенная черновая модель DSpark"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 DSpark 草稿模型"
+          }
+        }
+      }
+    },
+    "quant.advanced.bundled_dspark.sub" : {
+      "comment" : "Row sublabel: the bundled DSpark draft is always kept",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird bei der Quantisierung automatisch beibehalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically preserved during quantization."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conservato automaticamente durante la quantizzazione."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Автоматически сохраняется при квантовании."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "量化过程中会自动保留。"
+          }
+        }
+      }
+    },
     "quant.advanced.dtype.label" : {
       "comment" : "Segmented row label: precision for tensors not getting quantized",
       "extractionState" : "manual",
@@ -48315,6 +48387,18 @@
             "value" : "Utilizzo GPU"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU使用率"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 사용률"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -48326,41 +48410,11 @@
             "state" : "translated",
             "value" : "GPU 使用率"
           }
-        }
-      }
-    },
-    "status.row.gpu_utilization.sub" : {
-      "comment" : "Sublabel for GPU utilization row",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ungefähr · Last aktiver Anfragen"
-          }
         },
-        "en" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approximate · active request load"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Approssimativo · carico delle richieste attive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приблизительно · нагрузка активных запросов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "近似值 · 活跃请求负载"
+            "value" : "GPU 使用率"
           }
         }
       }
