@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import platform
 import re
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,7 @@ from .._loader import native_stream_kwargs as _native_stream_kwargs
 
 logger = logging.getLogger(__name__)
 _ext, _IMPORT_ERROR = load_extension(__package__, Path(__file__).parent)
+_native_dispatch_bypass = threading.local()
 
 
 def is_native_available() -> bool:
@@ -32,7 +36,29 @@ def import_error() -> Exception | None:
     return _IMPORT_ERROR
 
 
+def is_native_dispatch_bypassed() -> bool:
+    """True when the calling thread has temporarily disabled native matmul dispatch."""
+    return getattr(_native_dispatch_bypass, "depth", 0) > 0
+
+
+@contextlib.contextmanager
+def bypass_native_dispatch() -> Iterator[None]:
+    """Disable native ``has_symbol`` dispatch on the calling thread within a scope.
+
+    Re-entrant and exception-safe: nested contexts restore the exact previous
+    depth on exit or error without affecting other threads serving inference.
+    """
+    prev = getattr(_native_dispatch_bypass, "depth", 0)
+    _native_dispatch_bypass.depth = prev + 1
+    try:
+        yield
+    finally:
+        _native_dispatch_bypass.depth = prev
+
+
 def has_symbol(name: str) -> bool:
+    if getattr(_native_dispatch_bypass, "depth", 0) > 0:
+        return False
     return ext_has_symbol(_ext, name)
 
 

@@ -3639,6 +3639,395 @@ async def test_stream_completion_closes_each_prompt_iterator_on_later_failure():
     assert err_chunk["error"]["message"] == "rate limited"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamp_field", ["first_token_at", "generated_at"])
+async def test_stream_anthropic_messages_uses_producer_timestamps_for_ttft(
+    monkeypatch, timestamp_field
+):
+    recorded: list[dict] = []
+
+    class _FakeMetrics:
+        def record_request_complete(self, **kwargs):
+            recorded.append(kwargs)
+
+    perf_values = iter([100.0, 102.5])
+    monkeypatch.setattr(srv.time, "perf_counter", lambda: next(perf_values))
+    monkeypatch.setattr(srv, "get_server_metrics", lambda: _FakeMetrics())
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            out = GenerationOutput(
+                text="hello",
+                new_text="hello",
+                prompt_tokens=10,
+                completion_tokens=2,
+                finished=True,
+                finish_reason="stop",
+            )
+            setattr(out, timestamp_field, 100.25)
+            yield out
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert any("message_stop" in ev for ev in events)
+    assert len(recorded) == 1
+    assert recorded[0]["prefill_duration"] == pytest.approx(0.25)
+    assert recorded[0]["generation_duration"] == pytest.approx(2.25)
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_honors_buffered_stream_content_gating(
+    monkeypatch,
+):
+    from omlx.api.openai_models import FunctionCall, ToolCall
+
+    monkeypatch.setattr(
+        srv,
+        "_create_stream_tool_filters",
+        lambda engine, tools, **kwargs: (None, None, False),
+    )
+
+    class _Engine:
+        tokenizer = None
+        is_diffusion_model = False
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text="<think>plan</think>Checking ",
+                new_text="<think>plan</think>Checking ",
+                prompt_tokens=6,
+                completion_tokens=4,
+                finished=False,
+            )
+            yield GenerationOutput(
+                text='<think>plan</think>Checking <tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                new_text='<tool_call>{"name":"lookup","arguments":{"q":"x"}}</tool_call>',
+                prompt_tokens=6,
+                completion_tokens=10,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr(
+        srv,
+        "_resolve_stream_terminal_phase",
+        lambda *args, **kwargs: (
+            "Checking",
+            [
+                ToolCall(
+                    id="call_1",
+                    function=FunctionCall(name="lookup", arguments='{"q":"x"}'),
+                )
+            ],
+            None,
+            "plan",
+            "Checking",
+            "",
+            "",
+        ),
+    )
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=64,
+        stream=True,
+        messages=[{"role": "user", "content": "Find x"}],
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _Engine(),
+            [{"role": "user", "content": "Find x"}],
+            request,
+            resolved_model="test-model",
+            tools=tools,
+        )
+    ]
+
+    joined = "".join(events)
+    assert "<tool_call>" not in joined
+    assert '"thinking": "plan"' in joined
+    assert '"text": "Checking"' in joined
+    assert '"type": "tool_use"' in joined
+    assert '"name": "lookup"' in joined
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_exception(
+    monkeypatch,
+):
+    logged: list[tuple[Exception, str]] = []
+    monkeypatch.setattr(
+        srv,
+        "_log_stream_exception",
+        lambda exc, context: logged.append((exc, context)),
+    )
+
+    class _FailingEngine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            raise RuntimeError("boom-anthropic")
+            yield
+
+    request = srv.AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=32,
+        stream=True,
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    events = [
+        ev
+        async for ev in srv.stream_anthropic_messages(
+            _FailingEngine(),
+            [{"role": "user", "content": "Hi"}],
+            request,
+            resolved_model="test-model",
+        )
+    ]
+
+    assert len(logged) == 1
+    assert isinstance(logged[0][0], RuntimeError)
+    assert str(logged[0][0]) == "boom-anthropic"
+    assert logged[0][1] == "Anthropic streaming"
+    assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            "/v1/chat/completions",
+            {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        ("/v1/completions", {"model": "test-model", "prompt": "hi"}),
+        ("/v1/embeddings", {"model": "test-emb", "input": "hi"}),
+        ("/v1/responses", {"model": "test-model", "input": "hi"}),
+        (
+            "/v1/messages",
+            {
+                "model": "test-model",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ],
+)
+def test_inference_endpoints_reject_invalid_residency_with_422(
+    monkeypatch, path, payload
+):
+    import omlx.server as srv
+
+    monkeypatch.setattr(srv._server_state, "api_key", None)
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        for bad_fields in (
+            {"keep_alive": "abc"},
+            {"ttl": -5},
+            {"keep_alive": "5m", "ttl": 600},
+        ):
+            resp = client.post(path, json={**payload, **bad_fields})
+            assert resp.status_code in (400, 422), f"{path} {bad_fields}: {resp.text}"
+
+
+def test_inference_endpoints_apply_residency_and_unload_on_zero(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import omlx.server as srv
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    def _make_llm_engine():
+        engine = SimpleNamespace(
+            has_active_requests=lambda: False,
+            stop=AsyncMock(),
+            supports_logprobs=False,
+            is_diffusion_model=False,
+            supports_tool_calling=False,
+            tool_call_start=None,
+            tool_call_end=None,
+            tool_parser_type=None,
+            reasoning_parser_type=None,
+            model_type="llama",
+            model_path="/models/test-llm",
+            tokenizer=SimpleNamespace(
+                encode=lambda _text: [1, 2, 3],
+                apply_chat_template=lambda *_a, **_kw: "prompt",
+            ),
+            count_prompt_tokens=MagicMock(return_value=3),
+            count_chat_tokens=MagicMock(return_value=3),
+            preflight_chat=AsyncMock(return_value=None),
+            preflight_completion=AsyncMock(return_value=None),
+        )
+        output = GenerationOutput(
+            text="hello",
+            new_text="hello",
+            prompt_tokens=3,
+            completion_tokens=1,
+            finished=True,
+            finish_reason="stop",
+        )
+        engine.chat = AsyncMock(return_value=output)
+        engine.generate = AsyncMock(return_value=output)
+
+        async def _stream(**kwargs):
+            yield output
+
+        engine.stream_chat = _stream
+        engine.stream_generate = _stream
+        return engine
+
+    def _make_embedding_engine():
+        return SimpleNamespace(
+            has_active_requests=lambda: False,
+            stop=AsyncMock(),
+            embed=AsyncMock(
+                return_value=SimpleNamespace(
+                    embeddings=[[0.1, 0.2]],
+                    dimensions=2,
+                    total_tokens=2,
+                )
+            ),
+        )
+
+    pool = EnginePool()
+
+    def _reset_entries():
+        llm = _make_llm_engine()
+        emb = _make_embedding_engine()
+        pool._entries["test-llm"] = EngineEntry(
+            model_id="test-llm",
+            model_path="/models/test-llm",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1024,
+            engine=llm,
+            last_access=time.time(),
+        )
+        pool._entries["test-emb"] = EngineEntry(
+            model_id="test-emb",
+            model_path="/models/test-emb",
+            model_type="embedding",
+            engine_type="embedding",
+            estimated_size=512,
+            engine=emb,
+            last_access=time.time(),
+        )
+
+    async def _fake_get_engine(
+        model,
+        engine_type=None,
+        _lease=False,
+        _leased_out=None,
+        _allow_embedding=False,
+    ):
+        entry = pool._entries[model]
+        if _lease:
+            entry.in_use += 1
+            if _leased_out is not None:
+                _leased_out.append(model)
+        return entry.engine
+
+    monkeypatch.setattr(srv._server_state, "api_key", None)
+    monkeypatch.setattr(srv, "get_engine_pool", lambda: pool)
+    monkeypatch.setattr(srv, "get_engine", _fake_get_engine)
+    monkeypatch.setattr(srv, "resolve_model_id", lambda m: m)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda _m: None)
+    monkeypatch.setattr(srv, "validate_context_window", lambda _n, _m: None)
+    monkeypatch.setattr(srv, "_require_not_quantizing", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.synchronize", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.clear_cache", lambda: None)
+    monkeypatch.setattr("omlx.engine_pool.mx.get_active_memory", lambda: 0)
+    monkeypatch.setattr("omlx.engine_pool.get_phys_footprint", lambda: 0)
+
+    endpoints = [
+        (
+            "/v1/chat/completions",
+            "test-llm",
+            {"model": "test-llm", "messages": [{"role": "user", "content": "hi"}]},
+        ),
+        (
+            "/v1/completions",
+            "test-llm",
+            {"model": "test-llm", "prompt": "hi"},
+        ),
+        (
+            "/v1/embeddings",
+            "test-emb",
+            {"model": "test-emb", "input": "hi"},
+        ),
+        (
+            "/v1/responses",
+            "test-llm",
+            {"model": "test-llm", "input": "hi"},
+        ),
+        (
+            "/v1/messages",
+            "test-llm",
+            {
+                "model": "test-llm",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ]
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        for path, model_id, base_body in endpoints:
+            _reset_entries()
+            r1 = client.post(path, json={**base_body, "keep_alive": "5m"})
+            assert r1.status_code == 200, f"{path}: {r1.text}"
+            assert pool._entries[model_id].runtime_ttl_seconds == 300
+            assert pool._entries[model_id].runtime_ttl_never_expire is False
+
+            r2 = client.post(path, json={**base_body, "keep_alive": -1})
+            assert r2.status_code == 200, f"{path}: {r2.text}"
+            assert pool._entries[model_id].runtime_ttl_never_expire is True
+            assert pool._entries[model_id].runtime_ttl_seconds is None
+
+            r3 = client.post(path, json={**base_body, "ttl": 300})
+            assert r3.status_code == 200, f"{path}: {r3.text}"
+            assert pool._entries[model_id].runtime_ttl_seconds == 300
+            assert pool._entries[model_id].runtime_ttl_never_expire is False
+
+            r4 = client.post(path, json={**base_body, "keep_alive": 0})
+            assert r4.status_code == 200, f"{path}: {r4.text}"
+            assert pool._entries[model_id].engine is None
+            assert pool._entries[model_id].in_use == 0
+
+        # Streaming chat completion with keep_alive=0 unloads after stream finishes.
+        _reset_entries()
+        r_stream = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-llm",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "keep_alive": 0,
+            },
+        )
+        assert r_stream.status_code == 200, r_stream.text
+        assert "data: [DONE]" in r_stream.text
+        assert pool._entries["test-llm"].engine is None
+        assert pool._entries["test-llm"].in_use == 0
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prompt_payload", ["hello world", ["first", "second"]])
 def test_completions_batched_engine_offloads_tokenization_and_threads_token_ids(
