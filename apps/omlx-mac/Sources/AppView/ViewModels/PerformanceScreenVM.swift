@@ -439,8 +439,6 @@ final class PerformanceScreenVM: SettingsResettable {
     // (system.memory_guard_preview), so this screen and the web dashboard
     // only render it. Custom is clamped here because its value is a draft.
 
-    private static let bytesPerGB = 1073741824.0
-
     /// Follows the tracked draft fields (tier popup, custom ceiling text)
     /// so the preview updates as the user edits, before Apply.
     var memoryGuardBreakdown: String? {
@@ -448,30 +446,31 @@ final class PerformanceScreenVM: SettingsResettable {
         let tier = canonicalMemoryGuardTier(memoryGuardTier)
         guard let preview = sys.memoryGuardPreview?[tier] else { return nil }
 
-        func gb(_ bytes: Int64?) -> Double { Double(bytes ?? 0) / Self.bytesPerGB }
-        func fmt(_ v: Double) -> String { String(format: "%.1f", v) }
-
+        let bytesPerGiB = ByteFormat.Scale.binary.bytes(for: .gb)
         if tier == "custom" {
             let customGB = parsedMemoryGuardCustomCeiling
             guard customGB > 0 else { return nil }
-            let limits = [gb(preview.staticBytes), gb(preview.metalCapBytes)].filter { $0 > 0 }
+            let staticGB = Double(preview.staticBytes ?? 0) / bytesPerGiB
+            let metalCapGB = Double(preview.metalCapBytes ?? 0) / bytesPerGiB
+            let limits = [staticGB, metalCapGB].filter { $0 > 0 }
             let ceiling = max(0, ([customGB] + limits).min() ?? 0)
-            let metalCapGB = gb(preview.metalCapBytes)
+            let customText = ByteFormat.benchmarkDecimal(customGB)
+            let ceilingText = ByteFormat.benchmarkDecimal(ceiling)
             if metalCapGB > 0 && abs(ceiling - metalCapGB) < 1e-6 && ceiling < customGB {
                 return String(localized: "performance.memory.ceiling_preview.custom_kernel",
-                              defaultValue: "Custom ceiling \(fmt(customGB)) GB → effective ceiling \(fmt(ceiling)) GB (kernel Metal limit)",
+                              defaultValue: "Custom ceiling \(customText) GB → effective ceiling \(ceilingText) GB (kernel Metal limit)",
                               comment: "Ceiling preview when the custom memory guard value is clamped by the kernel Metal limit")
             }
             return String(localized: "performance.memory.ceiling_preview.custom",
-                          defaultValue: "Custom ceiling \(fmt(customGB)) GB → effective ceiling \(fmt(ceiling)) GB",
+                          defaultValue: "Custom ceiling \(customText) GB → effective ceiling \(ceilingText) GB",
                           comment: "Ceiling preview for the custom memory guard tier")
         }
 
-        let free = fmt(gb(preview.freeBytes))
-        let inactive = fmt(gb(preview.inactiveBytes))
-        let other = fmt(gb(preview.otherAppsBytes))
-        let reserve = fmt(gb(preview.reserveBytes))
-        let ceiling = fmt(gb(preview.ceilingBytes))
+        let free = ByteFormat.binary(preview.freeBytes ?? 0, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let inactive = ByteFormat.binary(preview.inactiveBytes ?? 0, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let other = ByteFormat.binary(preview.otherAppsBytes ?? 0, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let reserve = ByteFormat.binary(preview.reserveBytes ?? 0, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
+        let ceiling = ByteFormat.binary(preview.ceilingBytes ?? 0, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         if preview.binding == "metal_cap" {
             return String(localized: "performance.memory.ceiling_preview.reserve_tier_kernel",
                           defaultValue: "Free \(free) GB + inactive \(inactive) GB + other apps' compressible \(other) GB − reserve \(reserve) GB → effective ceiling \(ceiling) GB (kernel Metal limit)",
@@ -490,7 +489,7 @@ final class PerformanceScreenVM: SettingsResettable {
         let kernel = sys.iogpuWiredLimitBytes ?? 0
         let requested = sys.omlxWiredLimitRequestBytes ?? 0
         guard kernel > 0, requested > 0, kernel < requested else { return nil }
-        let kernelGB = String(format: "%.1f", Double(kernel) / Self.bytesPerGB)
+        let kernelGB = ByteFormat.binary(kernel, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         return String(localized: "performance.memory.wired_limit_warning",
                       defaultValue: "Metal caps \(DistributionConfig.productName()) at \(kernelGB) GB (kernel iogpu.wired_limit_mb). Raise it in Terminal:",
                       comment: "Warning shown when the kernel Metal wired limit is below the memory ceiling oMLX requested")

@@ -17,9 +17,6 @@ from .stats import (
     PagedSSDCacheStats,
 )
 
-# Interfaces
-from .interface import CacheManager
-
 # Paged cache implementations
 from .paged_cache import (
     PagedCacheManager,
@@ -79,8 +76,6 @@ __all__ = [
     "PagedCacheStats",
     "VLMCacheStats",
     "PagedSSDCacheStats",
-    # Interfaces
-    "CacheManager",
     # Paged cache
     "PagedCacheManager",
     "CacheBlock",
