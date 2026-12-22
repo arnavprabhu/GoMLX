@@ -96,6 +96,8 @@ enum AdminAPI {
     static let hfUpdates       = "\(prefix)/hf/updates"
     static let hfDownload      = "\(prefix)/hf/download"
     static func hfCancel(_ taskId: String) -> String { "\(prefix)/hf/cancel/\(taskId)" }
+    static func hfPause(_ taskId: String) -> String  { "\(prefix)/hf/pause/\(taskId)" }
+    static func hfResume(_ taskId: String) -> String { "\(prefix)/hf/resume/\(taskId)" }
     static func hfRetry(_ taskId: String) -> String  { "\(prefix)/hf/retry/\(taskId)" }
     static func hfTask(_ taskId: String) -> String   { "\(prefix)/hf/task/\(taskId)" }
     static let hfRecommended   = "\(prefix)/hf/recommended"
@@ -110,6 +112,8 @@ enum AdminAPI {
     static let msTasks         = "\(prefix)/ms/tasks"
     static let msDownload      = "\(prefix)/ms/download"
     static func msCancel(_ taskId: String) -> String { "\(prefix)/ms/cancel/\(taskId)" }
+    static func msPause(_ taskId: String) -> String  { "\(prefix)/ms/pause/\(taskId)" }
+    static func msResume(_ taskId: String) -> String { "\(prefix)/ms/resume/\(taskId)" }
     static func msRetry(_ taskId: String) -> String  { "\(prefix)/ms/retry/\(taskId)" }
     static func msTask(_ taskId: String) -> String   { "\(prefix)/ms/task/\(taskId)" }
     static let msRecommended   = "\(prefix)/ms/recommended"

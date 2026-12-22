@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dashboard zoom and optional Chrome keyboard regression tests."""
 
+import importlib
 import json
 import mimetypes
 import re
@@ -829,7 +830,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2145,6 +2146,21 @@ def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
     expect(settings_popover).to_be_visible()
     expect(settings_popover).to_have_attribute("role", "dialog")
     expect(settings_trigger).to_have_attribute("aria-expanded", "true")
+    edit_profile_btn = settings_popover.get_by_role("button", name="Edit")
+    all_settings_btn = settings_popover.get_by_role("button", name="All settings")
+    _assert_min_target_size(edit_profile_btn)
+    _assert_min_target_size(all_settings_btn)
+    try:
+        axe_mod = importlib.import_module("axe_playwright_python.sync_playwright")
+    except ImportError:
+        axe_mod = None
+    if axe_mod is not None:
+        axe_results = axe_mod.Axe().run(
+            page,
+            context="#chat-settings-popover",
+            options={"runOnly": {"type": "rule", "values": ["target-size"]}},
+        )
+        assert not axe_results.response.get("violations", [])
     profile_select = settings_popover.locator("#chat-active-profile-select")
     profile_select.focus()
     page.keyboard.press("ArrowDown")
@@ -2283,3 +2299,973 @@ def test_model_manager_row_accessible_names_focus_and_badge_tooltips(keyboard_pa
     expect(mobile_api_btn).to_have_attribute(
         "aria-label", re.compile(r"^API: Listed in /v1/models")
     )
+
+
+def test_mcp_settings_a11y_markup_macro_and_announcements():
+    import html
+
+    from jinja2 import Environment, FileSystemLoader
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals["t"] = lambda k: k
+    # Verify ui.disclosure_button supports both static controls and dynamic controls_expr.
+    macro_tpl = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.disclosure_button('openA', 'openA = !openA', controls='static-panel') }}"
+        "{{ ui.disclosure_button('openB', 'openB = !openB', controls_expr=\"window.omlxCommon.domId('p', srv.name)\") }}"
+    )
+    rendered_macro = html.unescape(macro_tpl.render())
+    assert 'aria-controls="static-panel"' in rendered_macro
+    assert ":aria-controls=\"window.omlxCommon.domId('p', srv.name)\"" in rendered_macro
+
+    # Verify ui.setting_row emits id on hint paragraph when hint_id is provided.
+    row_tpl = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call(input_id, label_id) ui.setting_row('lbl', 'hint', input_id='cfg', hint_id='cfg-hint') %}"
+        '<input id="{{ input_id }}">'
+        "{% endcall %}"
+    )
+    rendered_row = html.unescape(row_tpl.render(t=lambda k: k))
+    assert 'id="cfg-hint"' in rendered_row
+
+    settings_html = (TEMPLATES / "dashboard" / "_settings.html").read_text(
+        encoding="utf-8"
+    )
+    start = settings_html.index('id="settings-mcp"')
+    end = settings_html.index('id="settings-usage"', start)
+    mcp_section = settings_html[start:end]
+
+    assert "ui.setting_row('settings.mcp.config_path'" in mcp_section
+    assert "ui.error_attrs('', 'settings-mcp-env-override'" in mcp_section
+    assert mcp_section.count("hint_id='settings-mcp-config-path-hint'") >= 2
+    assert 'id="settings-mcp-env-override"' in mcp_section
+    assert 'id="settings-mcp-servers-heading"' in mcp_section
+    assert 'role="status"' in mcp_section
+    assert 'aria-live="polite"' in mcp_section
+    assert "<ul " in mcp_section and "<li " in mcp_section
+    assert "ui.disclosure_button(" in mcp_section
+    assert (
+        "controls_expr=\"window.omlxCommon.domId('mcp-server-tools', srv.name)\""
+        in mcp_section
+    )
+    assert ':aria-label="mcpReconnectButtonLabel(srv.name)"' in mcp_section
+    assert "ui.status_banner('mcpError', kind='alert'" in mcp_section
+    assert "ui.status_banner('srv.error', kind='alert'" in mcp_section
+    # Per-server state badges must not declare aria-live directly.
+    badge_idx = mcp_section.index("mcpStateLabel(srv.state)")
+    badge_snippet = mcp_section[badge_idx - 500 : badge_idx + 100]
+    assert "aria-live" not in badge_snippet
+
+    dashboard_js = (ADMIN_DIR / "static/js/dashboard.js").read_text(encoding="utf-8")
+    reconnect_idx = dashboard_js.index("async reconnectMcpServer(serverName)")
+    refresh_idx = dashboard_js.index("async refreshMcpTools()", reconnect_idx)
+    toggle_idx = dashboard_js.index("toggleMcpServerTools(serverName)", refresh_idx)
+    assert "this.announceMcpSuccess(" in dashboard_js[reconnect_idx:refresh_idx]
+    assert "this.announceMcpSuccess(" in dashboard_js[refresh_idx:toggle_idx]
+
+    en_locale = json.loads((I18N / "en.json").read_text(encoding="utf-8"))
+    for key in (
+        "settings.mcp.refresh_tools_success",
+        "settings.mcp.reconnect_success",
+        "settings.mcp.tools_toggle_label",
+        "settings.mcp.reconnect_server_label",
+        "settings.mcp.reconnecting_server_label",
+    ):
+        assert en_locale.get(key, "").strip(), f"en.json missing {key}"
+
+
+@pytest.mark.integration
+def test_mcp_settings_accessibility_and_announcements(keyboard_page):
+    page, expect = keyboard_page
+
+    def _mcp_payload(tools_count, second_tools):
+        return json.dumps(
+            {
+                "configured": True,
+                "env_override": "/etc/omlx/mcp.json",
+                "connected_count": 2,
+                "total_count": 2,
+                "tools_count": tools_count,
+                "last_error": None,
+                "servers": [
+                    {
+                        "name": "my.srv",
+                        "transport": "stdio",
+                        "state": "connected",
+                        "tools_count": 2,
+                        "tools": [
+                            {"name": "search_issues", "description": "Search issues"},
+                            {"name": "get_pr", "description": "Fetch PR details"},
+                        ],
+                        "error": None,
+                    },
+                    {
+                        "name": "my-srv",
+                        "transport": "sse",
+                        "state": "connected",
+                        "tools_count": len(second_tools),
+                        "tools": second_tools,
+                        "error": None,
+                    },
+                ],
+                "tools": [],
+            }
+        )
+
+    base_second_tools = [
+        {"name": "list_files", "description": "List workspace files"},
+    ]
+    refreshed_second_tools = [
+        *base_second_tools,
+        {"name": "read_file", "description": "Read file content"},
+    ]
+
+    page.route(
+        "**/admin/api/mcp/reconnect",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_mcp_payload(3, base_second_tools),
+        ),
+    )
+    page.route(
+        "**/admin/api/mcp/refresh-tools",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_mcp_payload(4, refreshed_second_tools),
+        ),
+    )
+
+    page.evaluate("""() => {
+        window.__mcpAnnounceLog = [];
+        const origAnnounce = window.omlxAnnounce;
+        window.omlxAnnounce = function(msg, opts) {
+            window.__mcpAnnounceLog.push({ msg, opts });
+            return origAnnounce ? origAnnounce.call(this, msg, opts) : undefined;
+        };
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mainTab = 'settings';
+        app.activeTab = 'global';
+        app.globalSettingsLoaded = true;
+        app.mcpStatus = {
+            configured: true,
+            config_path: '/tmp/mcp.json',
+            active_config_path: '/tmp/mcp.json',
+            env_override: null,
+            expose_tools: true,
+            connected_count: 1,
+            total_count: 2,
+            tools_count: 3,
+            last_error: null,
+            servers: [
+                {
+                    name: 'my.srv',
+                    transport: 'stdio',
+                    state: 'connected',
+                    tools_count: 2,
+                    tools: [
+                        { name: 'search_issues', description: 'Search issues' },
+                        { name: 'get_pr', description: 'Fetch PR details' },
+                    ],
+                    error: null,
+                },
+                {
+                    name: 'my-srv',
+                    transport: 'sse',
+                    state: 'disconnected',
+                    tools_count: 1,
+                    tools: [
+                        { name: 'list_files', description: 'List workspace files' },
+                    ],
+                    error: null,
+                },
+            ],
+            tools: [],
+        };
+    }""")
+
+    mcp_card = page.locator("#settings-mcp")
+    expect(mcp_card).to_be_visible()
+
+    # 1. Config path aria-describedby links hint and conditional env_override notice.
+    config_input = mcp_card.locator("#settings-mcp-config-path")
+    expect(config_input).to_have_attribute(
+        "aria-describedby", "settings-mcp-config-path-hint"
+    )
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpStatus.env_override = '/etc/omlx/mcp.json';
+    }""")
+    expect(mcp_card.locator("#settings-mcp-env-override")).to_be_visible()
+    expect(config_input).to_have_attribute(
+        "aria-describedby",
+        "settings-mcp-config-path-hint settings-mcp-env-override",
+    )
+
+    # 2. servers_summary sits in a persistent role="status" polite live region.
+    summary = mcp_card.locator("#settings-mcp-servers-heading")
+    expect(summary).to_have_attribute("role", "status")
+    expect(summary).to_have_attribute("aria-live", "polite")
+    expect(summary).to_have_text("Connected Servers · 1 of 2")
+
+    # 3. Semantic ul/li server list with collision-free panel IDs and disclosure controls.
+    server_list = mcp_card.locator('ul[aria-labelledby="settings-mcp-servers-heading"]')
+    expect(server_list).to_be_visible()
+    server_items = server_list.locator("> li")
+    expect(server_items).to_have_count(2)
+
+    toggle_dot = server_items.nth(0).locator("button[aria-expanded]")
+    toggle_dash = server_items.nth(1).locator("button[aria-expanded]")
+    expect(toggle_dot).to_have_attribute("aria-expanded", "false")
+    expect(toggle_dot).to_have_attribute("aria-label", "2 tools for my.srv")
+    expect(toggle_dash).to_have_attribute("aria-label", "1 tools for my-srv")
+
+    panel_id_dot = toggle_dot.get_attribute("aria-controls")
+    panel_id_dash = toggle_dash.get_attribute("aria-controls")
+    assert panel_id_dot and panel_id_dash
+    assert panel_id_dot != panel_id_dash
+
+    # Expand first server tools panel and verify semantic nested ul/li tool list.
+    toggle_dot.click()
+    expect(toggle_dot).to_have_attribute("aria-expanded", "true")
+    panel_dot = mcp_card.locator(f"#{panel_id_dot}")
+    expect(panel_dot).to_be_visible()
+    expect(panel_dot.locator("ul > li")).to_have_count(2)
+
+    # 4. Reconnect buttons expose server name in both idle and reconnecting states.
+    reconnect_dot = server_items.nth(0).locator(
+        'button[\\@click="reconnectMcpServer(srv.name)"]'
+    )
+    reconnect_dash = server_items.nth(1).locator(
+        'button[\\@click="reconnectMcpServer(srv.name)"]'
+    )
+    expect(reconnect_dot).to_have_attribute("aria-label", "Reconnect my.srv")
+    expect(reconnect_dash).to_have_attribute("aria-label", "Reconnect my-srv")
+
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpReconnecting = { 'my-srv': true };
+    }""")
+    expect(reconnect_dash).to_have_attribute("aria-label", "Reconnecting my-srv…")
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.mcpReconnecting = {};
+    }""")
+
+    # 5. Reconnect and Refresh Tools announce completion once via polite live region.
+    live_polite = page.locator("#omlx-sr-polite")
+    reconnect_dash.click()
+    expect(summary).to_have_text("Connected Servers · 2 of 2")
+    expect(live_polite).to_have_text("Reconnected my-srv (Connected).")
+    expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
+        1
+    )
+    # No extra direct window.omlxAnnounce call on top of omlxToast's built-in announcement.
+    assert page.evaluate("() => window.__mcpAnnounceLog.length") == 0
+
+    refresh_btn = mcp_card.locator('button[\\@click="refreshMcpTools()"]')
+    refresh_btn.click()
+    expect(toggle_dash).to_have_attribute("aria-label", "2 tools for my-srv")
+    expect(live_polite).to_have_text("MCP tools refreshed (4 tools).")
+    expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
+        2
+    )
+    assert page.evaluate("() => window.__mcpAnnounceLog.length") == 0
+
+def test_logs_viewer_uses_shared_ui_primitives_and_localized_labels():
+    template_src = (TEMPLATES / "dashboard" / "_logs.html").read_text(encoding="utf-8")
+    assert "ui.scrollable_region(" in template_src
+    assert "ui.disclosure_button(" in template_src
+    assert "ui.status_banner(" in template_src
+    assert 'id="logs-detail-panel"' in template_src
+    assert (
+        "controls='logs-detail-panel'" in template_src
+        or 'controls="logs-detail-panel"' in template_src
+    )
+    assert "clearLogSearch()" in template_src
+    assert "@keydown.escape" in template_src
+
+    required_keys = (
+        "logs.detail.title",
+        "logs.detail.close",
+        "logs.detail.body_label",
+        "logs.detail.occurrences_label",
+        "logs.clear_search",
+        "logs.showing_lines",
+        "logs.showing_lines_filtered",
+        "logs.empty_filtered",
+        "logs.empty_file",
+    )
+    for locale_path in sorted(I18N.glob("*.json")):
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required_keys:
+            if locale_path.name == "en.json" or key in (
+                "logs.detail.body_label",
+                "logs.detail.occurrences_label",
+            ):
+                assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+    rendered = _render_template("dashboard.html")
+    assert 'id="logs-detail-panel"' in rendered
+    assert 'aria-controls="logs-detail-panel"' in rendered
+    assert 'class="log-detail__body"' in rendered
+    assert 'class="log-occurrences__list"' in rendered
+    assert 'role="region"' in rendered
+    assert 'tabindex="0"' in rendered
+
+
+@pytest.mark.integration
+def test_logs_viewer_keyboard_focus_scroll_and_live_announcements(keyboard_page):
+    page, expect = keyboard_page
+
+    # Capture omlxAnnounce calls on the live page
+    page.evaluate("""() => {
+        window.__omlxAnnouncements = [];
+        const origAnnounce = window.omlxAnnounce;
+        window.omlxAnnounce = function(message, options) {
+            window.__omlxAnnouncements.push({ message, options });
+            if (typeof origAnnounce === 'function') {
+                return origAnnounce(message, options);
+            }
+        };
+    }""")
+
+    # Switch to Logs tab and populate multiline + repeated log rows without server polling
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.stopLogRefresh();
+        app.mainTab = 'logs';
+        app.logView = 'table';
+        const lines = [];
+        for (let i = 0; i < 12; i++) {
+            lines.push(`2026-10-08 10:00:${String(i).padStart(2, '0')},000 - omlx.server - WARNING - [-] - repeated warning entry`);
+        }
+        lines.push('2026-10-08 10:01:00,000 - omlx.worker - ERROR - [-] - multiline failure header');
+        for (let i = 1; i <= 30; i++) {
+            lines.push(`  Traceback line ${i}: stack frame detail for overflow scroll testing`);
+        }
+        for (let i = 0; i < 40; i++) {
+            lines.push(`2026-10-08 10:02:${String(i).padStart(2, '0')},000 - omlx.server - INFO - [-] - info line ${i}`);
+        }
+        const raw = lines.join('\\n') + '\\n';
+        app.logContent = raw;
+        app.logTotalLines = lines.length;
+        app.ingestLogText(raw, lines.length);
+    }""")
+
+    expect(page.locator("#panel-logs")).to_be_visible()
+    # Background ingest must not trigger announcements
+    assert page.evaluate("() => window.__omlxAnnouncements.length") == 0
+
+    # 1. Open repeated WARNING row via Enter; verify aria-expanded, aria-controls, and focus move
+    warning_trigger = page.locator("#panel-logs .log-row__trigger").first
+    expect(warning_trigger).to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-controls", "logs-detail-panel")
+    expect(warning_trigger).to_have_attribute("aria-expanded", "false")
+    warning_trigger.focus()
+    page.keyboard.press("Enter")
+
+    detail_panel = page.locator("#logs-detail-panel")
+    expect(detail_panel).to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate(
+        "() => document.getElementById('logs-detail-panel').contains(document.activeElement)"
+    )
+
+    # 2. Verify scrollable regions expose tabindex="0", role="region", non-empty aria-label,
+    #    and .log-occurrences__list scrolls with keyboard ArrowDown
+    body_region = detail_panel.locator(".log-detail__body")
+    occ_region = detail_panel.locator(".log-occurrences__list")
+    expect(body_region).to_have_attribute("tabindex", "0")
+    expect(body_region).to_have_attribute("role", "region")
+    expect(body_region).to_have_attribute("aria-label", re.compile(r".+"))
+    expect(occ_region).to_have_attribute("tabindex", "0")
+    expect(occ_region).to_have_attribute("role", "region")
+    expect(occ_region).to_have_attribute("aria-label", re.compile(r".+"))
+
+    # Make occurrences overflow and scroll via keyboard
+    page.evaluate("""() => {
+        const el = document.querySelector('#logs-detail-panel .log-occurrences__list');
+        el.style.maxHeight = '60px';
+        el.scrollTop = 0;
+    }""")
+    occ_region.focus()
+    expect(occ_region).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("ArrowDown")
+    page.wait_for_function(
+        "() => document.querySelector('#logs-detail-panel .log-occurrences__list').scrollTop > 0"
+    )
+
+    # 3. Press Escape inside #logs-detail-panel -> closes panel and restores focus to opener
+    page.keyboard.press("Escape")
+    expect(detail_panel).not_to_be_visible()
+    expect(warning_trigger).to_have_attribute("aria-expanded", "false")
+    expect(warning_trigger).to_be_focused()
+
+    # 4. Open multiline ERROR row via Space -> verify .log-detail__body scrolls with keyboard
+    error_trigger = page.locator("#panel-logs .log-row__trigger").nth(1)
+    error_trigger.focus()
+    page.keyboard.press("Space")
+    expect(detail_panel).to_be_visible()
+    assert page.evaluate(
+        "() => document.getElementById('logs-detail-panel').contains(document.activeElement)"
+    )
+    page.evaluate("""() => {
+        const el = document.querySelector('#logs-detail-panel .log-detail__body');
+        el.style.maxHeight = '120px';
+        el.scrollTop = 0;
+    }""")
+    body_region.focus()
+    expect(body_region).to_be_focused()
+    page.keyboard.press("PageDown")
+    page.wait_for_function(
+        "() => document.querySelector('#logs-detail-panel .log-detail__body').scrollTop > 0"
+    )
+
+    # 5. Simulate virtualized opener removal while panel is open, then click Close ->
+    #    focus restores to fallback (.log-viewport or #logs-search-input), never document.body
+    page.evaluate("""() => {
+        const vp = document.querySelector('#panel-logs .log-viewport');
+        vp.scrollTop = vp.scrollHeight;
+        vp.dispatchEvent(new Event('scroll'));
+    }""")
+    detail_panel.locator("button", has_text="Close").click()
+    expect(detail_panel).not_to_be_visible()
+    active_info = page.evaluate("""() => ({
+        tag: document.activeElement?.tagName,
+        id: document.activeElement?.id || '',
+        cls: document.activeElement?.className || '',
+    })""")
+    assert active_info["tag"] != "BODY"
+    assert (
+        "log-viewport" in active_info["cls"] or active_info["id"] == "logs-search-input"
+    )
+
+    # 6. Search input -> debounced polite announcement, Clear button keeps focus on #logs-search-input,
+    #    Escape clears and keeps focus on #logs-search-input, level filter announces immediately
+    search_input = page.locator("#logs-search-input")
+    search_input.focus()
+    search_input.fill("multiline failure")
+    page.wait_for_timeout(400)
+    announcements = page.evaluate("() => window.__omlxAnnouncements")
+    assert len(announcements) >= 1
+    assert announcements[-1]["options"] == "polite"
+    assert "filtered" in announcements[-1]["message"].lower()
+
+    # Click Clear search button -> clears search, announces, restores focus to #logs-search-input
+    clear_btn = page.locator('#panel-logs button[aria-label="Clear search"]')
+    expect(clear_btn).to_be_visible()
+    clear_btn.click()
+    expect(search_input).to_have_value("")
+    expect(search_input).to_be_focused()
+
+    # Type a non-matching query -> empty status banner visible, then press Escape to clear
+    search_input.fill("zzz_no_match_xyz")
+    page.wait_for_timeout(400)
+    empty_status = page.locator("#panel-logs .log-empty")
+    expect(empty_status).to_be_visible()
+    expect(
+        page.locator('#panel-logs [role="status"]:has(.log-empty)')
+    ).to_have_attribute("aria-live", "polite")
+    page.keyboard.press("Escape")
+    expect(search_input).to_have_value("")
+    expect(search_input).to_be_focused()
+
+    # Level filter change -> immediate polite announcement
+    count_before_level = page.evaluate("() => window.__omlxAnnouncements.length")
+    page.locator('#panel-logs [role="group"] button', has_text="ERROR").click()
+    count_after_level = page.evaluate("() => window.__omlxAnnouncements.length")
+    assert count_after_level == count_before_level + 1
+    last_ann = page.evaluate("() => window.__omlxAnnouncements.at(-1)")
+    assert last_ann["options"] == "polite"
+
+
+def test_data_table_macro_requires_accessible_name_and_sort_th_emits_scope():
+    from jinja2 import Environment, FileSystemLoader, UndefinedError
+
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+
+    with pytest.raises(UndefinedError, match="missing_name_on_data_table"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.data_table(cls='w-full') %}<tbody></tbody>{% endcall %}"
+        ).render()
+
+    with pytest.raises(UndefinedError, match="missing_name_on_data_table"):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{% call ui.data_table(caption='   ') %}<tbody></tbody>{% endcall %}"
+        ).render()
+
+    sr_caption_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(caption='Metrics', cls='w-full') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert '<table class="w-full">' in sr_caption_html
+    assert '<caption class="sr-only">Metrics</caption>' in sr_caption_html
+
+    visible_caption_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(caption='Metrics', visible_caption=True, caption_cls='text-sm') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert '<caption class="text-sm">Metrics</caption>' in visible_caption_html
+
+    labelledby_html = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.data_table(aria_labelledby='tbl-heading') %}<tbody></tbody>{% endcall %}"
+    ).render()
+    assert 'aria-labelledby="tbl-heading"' in labelledby_html
+    assert "<caption" not in labelledby_html
+
+    sort_th_html = env.from_string(
+        '{% import "components/ui.html" as ui %}' "{{ ui.sort_th('name', 'Name') }}"
+    ).render()
+    assert '<th scope="col"' in sort_th_html
+
+
+def test_rendered_dashboard_tables_have_names_column_scopes_and_row_headers():
+    from html.parser import HTMLParser
+
+    rendered = _render_template("dashboard.html")
+
+    class _TableParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.ids = set()
+            self.tables = []
+            self._table = None
+            self._section = None
+            self._in_caption = False
+            self._caption_text = []
+            self._caption_attrs = {}
+            self._in_th = False
+            self._th_text = []
+            self._th_attrs = {}
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if "id" in attr_map:
+                self.ids.add(attr_map["id"])
+            if tag == "table":
+                self._table = {
+                    "attrs": attr_map,
+                    "caption": None,
+                    "thead_ths": [],
+                    "tbody_ths": [],
+                }
+                self.tables.append(self._table)
+            elif self._table is not None:
+                if tag in ("thead", "tbody"):
+                    self._section = tag
+                elif tag == "caption":
+                    self._in_caption = True
+                    self._caption_text = []
+                    self._caption_attrs = attr_map
+                elif tag == "th":
+                    self._in_th = True
+                    self._th_text = []
+                    self._th_attrs = attr_map
+
+        def handle_data(self, data):
+            if self._in_caption:
+                self._caption_text.append(data)
+            if self._in_th:
+                self._th_text.append(data)
+
+        def handle_endtag(self, tag):
+            if self._table is None:
+                return
+            if tag == "caption" and self._in_caption:
+                self._table["caption"] = {
+                    "text": "".join(self._caption_text).strip(),
+                    "attrs": self._caption_attrs,
+                }
+                self._in_caption = False
+            elif tag == "th" and self._in_th:
+                entry = {
+                    "text": "".join(self._th_text).strip(),
+                    "attrs": self._th_attrs,
+                }
+                if self._section == "thead":
+                    self._table["thead_ths"].append(entry)
+                elif self._section == "tbody":
+                    self._table["tbody_ths"].append(entry)
+                self._in_th = False
+            elif tag in ("thead", "tbody"):
+                self._section = None
+            elif tag == "table":
+                self._table = None
+
+    parser = _TableParser()
+    parser.feed(rendered)
+
+    assert (
+        len(parser.tables) == 10
+    ), f"Expected 10 rendered dashboard tables, got {len(parser.tables)}"
+
+    for idx, table in enumerate(parser.tables):
+        attrs = table["attrs"]
+        caption = table["caption"]
+        has_caption = caption is not None and bool(
+            caption["text"] or caption["attrs"].get("x-text", "").strip()
+        )
+        has_aria_label = bool(
+            attrs.get("aria-label", "").strip() or attrs.get(":aria-label", "").strip()
+        )
+        labelledby = attrs.get("aria-labelledby", "").strip()
+        has_labelledby = bool(labelledby and labelledby in parser.ids)
+        assert (
+            has_caption or has_aria_label or has_labelledby
+        ), f"Table #{idx} missing accessible name: {table}"
+
+        assert table["thead_ths"], f"Table #{idx} has no <thead> <th> headers"
+        for th in table["thead_ths"]:
+            assert (
+                th["attrs"].get("scope") == "col"
+            ), f"Table #{idx} <thead> <th> missing scope='col': {th}"
+            assert th["text"], f"Table #{idx} <thead> <th> has empty text: {th}"
+
+        assert table["tbody_ths"], f"Table #{idx} has no <th scope='row'> in <tbody>"
+        for th in table["tbody_ths"]:
+            assert (
+                th["attrs"].get("scope") == "row"
+            ), f"Table #{idx} <tbody> <th> missing scope='row': {th}"
+            cls_tokens = th["attrs"].get("class", "").split()
+            assert (
+                "text-left" in cls_tokens
+            ), f"Table #{idx} <th scope='row'> missing text-left class: {th}"
+
+
+def test_data_table_i18n_keys_exist_in_all_12_locales():
+    required = (
+        "models.table.actions",
+        "acc_bench.results.category_breakdown",
+    )
+    locale_files = sorted(I18N.glob("*.json"))
+    assert len(locale_files) == 12
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        for key in required:
+            assert data.get(key, "").strip(), f"{locale_path.name} missing {key}"
+
+@pytest.mark.integration
+def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads():
+    from playwright.sync_api import expect, sync_playwright
+
+    dashboard_html = _render_template("dashboard.html")
+    requests_log: list[str] = []
+
+    def route_request(route):
+        path = urlparse(route.request.url).path
+        if path.startswith("/admin/static/"):
+            asset = ADMIN_DIR / "static" / path.removeprefix("/admin/static/")
+            route.fulfill(
+                body=asset.read_bytes(),
+                content_type=mimetypes.guess_type(asset)[0]
+                or "application/octet-stream",
+            )
+            return
+        if (
+            path.startswith("/admin/api/")
+            or path.startswith("/api/cluster/")
+            or path.startswith("/v1/")
+        ):
+            requests_log.append(path)
+            if path == "/admin/api/global-settings":
+                route.fulfill(
+                    json={
+                        "server": {
+                            "distributed_inference_active": True,
+                        }
+                    }
+                )
+            elif path == "/admin/api/usage":
+                route.fulfill(
+                    json={
+                        "enabled": True,
+                        "available": True,
+                        "dropped_requests": 0,
+                        "models": [],
+                        "totals": {
+                            "requests": 0,
+                            "total_tokens": 0,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "cached_tokens": 0,
+                        },
+                        "heatmap": [],
+                    }
+                )
+            elif path == "/api/cluster/devices":
+                route.fulfill(json={"devices": []})
+            elif path == "/admin/api/cluster/deployments":
+                route.fulfill(json={"deployments": []})
+            elif path == "/admin/api/cluster/runtime":
+                route.fulfill(json={"state": "idle"})
+            elif path.endswith("/parsers"):
+                route.fulfill(json=[])
+            else:
+                route.fulfill(json={})
+            return
+        route.fulfill(body=dashboard_html, content_type="text/html")
+
+    with sync_playwright() as p:
+        browser = launch_chromium(p)
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.route("http://omlx.test/**", route_request)
+        page.goto(
+            "http://omlx.test/admin/dashboard?tab=status", wait_until="domcontentloaded"
+        )
+        page.wait_for_timeout(800)
+
+        status_toggle = page.locator("#status-live-updates-toggle")
+        status_refresh = page.locator("#status-live-updates-refresh")
+        expect(status_toggle).to_be_visible()
+        expect(status_toggle).to_have_attribute("aria-label", "Pause live updates")
+        expect(status_toggle).to_have_attribute("aria-pressed", "false")
+        expect(status_refresh).not_to_be_visible()
+
+        # Keyboard focus and activate pause on Status tab
+        status_toggle.focus()
+        expect(status_toggle).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(status_toggle).to_have_attribute("aria-pressed", "true")
+        expect(status_refresh).to_be_visible()
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates paused.")
+
+        # Wait > 1.2s while paused: zero background stats or usage requests
+        page.wait_for_timeout(200)
+        count_after_pause = len(requests_log)
+        page.wait_for_timeout(1200)
+        background_paths = [
+            p
+            for p in requests_log[count_after_pause:]
+            if p in ("/admin/api/stats", "/admin/api/usage")
+        ]
+        assert (
+            background_paths == []
+        ), f"Unexpected background requests while paused: {background_paths}"
+
+        # Manual refresh fetches stats and usage once without restarting timers
+        before_refresh = len(requests_log)
+        status_refresh.click()
+        page.wait_for_timeout(300)
+        refreshed_paths = requests_log[before_refresh:]
+        assert "/admin/api/stats" in refreshed_paths
+        assert "/admin/api/usage" in refreshed_paths
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Telemetry refreshed.")
+
+        after_refresh = len(requests_log)
+        page.wait_for_timeout(1100)
+        assert [
+            p
+            for p in requests_log[after_refresh:]
+            if p in ("/admin/api/stats", "/admin/api/usage")
+        ] == []
+
+        # Switch to Cluster tab: pause state is shared and 1s tick polling stays paused
+        page.locator("#tab-cluster").click()
+        page.wait_for_timeout(300)
+        cluster_toggle = page.locator("#cluster-live-updates-toggle")
+        cluster_refresh = page.locator("#cluster-live-updates-refresh")
+        expect(cluster_toggle).to_be_visible()
+        expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
+        expect(cluster_refresh).to_be_visible()
+
+        after_cluster_open = len(requests_log)
+        page.wait_for_timeout(1400)
+        cluster_bg = [
+            p
+            for p in requests_log[after_cluster_open:]
+            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+        ]
+        assert (
+            cluster_bg == []
+        ), f"Unexpected cluster polling while paused: {cluster_bg}"
+
+        # Cluster manual refresh fetches one snapshot without restarting 1s timer
+        before_cluster_refresh = len(requests_log)
+        cluster_refresh.click()
+        page.wait_for_timeout(300)
+        cluster_refreshed = requests_log[before_cluster_refresh:]
+        assert "/api/cluster/devices" in cluster_refreshed
+        assert "/admin/api/cluster/runtime" in cluster_refreshed
+
+        # Reload preserves paused state from localStorage and does not start polling
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_timeout(600)
+        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        after_reload = len(requests_log)
+        page.wait_for_timeout(1400)
+        assert [
+            p
+            for p in requests_log[after_reload:]
+            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+        ] == []
+
+        # Resume restores polling and announces politely
+        page.locator("#cluster-live-updates-toggle").click()
+        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+            "aria-pressed", "false"
+        )
+        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates resumed.")
+        before_resume_poll = len(requests_log)
+        page.wait_for_timeout(1300)
+        assert "/api/cluster/devices" in requests_log[before_resume_poll:]
+
+        browser.close()
+def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
+    """WCAG 2.2 SC 2.4.3: Chat API key verification and banner dismissal never drop focus to body."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+
+    chat_html = _render_template(
+        "chat.html",
+        api_key="",
+        api_key_configured=True,
+        keyless_allowed=False,
+    )
+    models_mode = {"status": 401}
+
+    def route_chat(route):
+        path = urlparse(route.request.url).path
+        if path == "/v1/models":
+            if models_mode["status"] == 401:
+                route.fulfill(
+                    status=401,
+                    json={"error": {"message": "Invalid API key"}},
+                )
+            else:
+                route.fulfill(
+                    status=200,
+                    json={"data": [{"id": "Qwen3-32B-4bit", "owned_by": "local"}]},
+                )
+        elif path in ("/v1/models/status", "/admin/api/models"):
+            route.fulfill(
+                status=200,
+                json={"models": [{"id": "Qwen3-32B-4bit", "model_type": "llm"}]},
+            )
+        elif path == "/admin/api/chats":
+            route.fulfill(status=200, json={"chats": []})
+        elif path == "/health":
+            route.fulfill(status=200, json={"status": "ok"})
+        else:
+            _route_static_and_html(chat_html)(route)
+
+    with playwright.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.set_default_timeout(5000)
+        errors: list[str] = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", route_chat)
+        page.goto("http://omlx.test/admin/chat", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
+        )
+
+        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+        chat_key = page.locator("#chat_api_key")
+        chat_error = page.locator("#chat_api_key_error")
+        continue_btn = dialog.locator("button", has_text="Continue")
+        expect(dialog).to_be_visible()
+        expect(chat_key).to_be_focused()
+
+        # 1. Submitting an invalid key via Enter keeps focus inside the modal during
+        # verification (readonly + aria-disabled) and leaves focus on #chat_api_key.
+        chat_key.fill("bad-key-1")
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            const origLoad = app.loadModels.bind(app);
+            window._inFlightActiveTag = null;
+            window._inFlightReadonly = null;
+            window._inFlightAriaDisabled = null;
+            app.loadModels = async (opts) => {
+                await new Promise(r => setTimeout(r, 40));
+                const dlg = document.querySelector('dialog[aria-labelledby="api-key-modal-title"]');
+                window._inFlightInModal = dlg.contains(document.activeElement);
+                window._inFlightActiveId = document.activeElement?.id || document.activeElement?.tagName;
+                window._inFlightReadonly = document.getElementById('chat_api_key')?.readOnly;
+                window._inFlightAriaDisabled = dlg.querySelector('button')?.getAttribute('aria-disabled');
+                return origLoad(opts);
+            };
+        }""")
+        page.keyboard.press("Enter")
+        expect(chat_error).to_be_visible()
+        assert page.evaluate("() => window._inFlightInModal") is True
+        assert page.evaluate("() => window._inFlightReadonly") is True
+        assert page.evaluate("() => window._inFlightAriaDisabled") == "true"
+        expect(chat_key).to_be_focused()
+        expect(chat_key).to_have_attribute("aria-invalid", "true")
+        expect(chat_key).to_have_attribute("aria-describedby", "chat_api_key_error")
+
+        # 2. Activating Continue with Space on a failing key keeps focus inside modal
+        # while verifying and returns focus to #chat_api_key once verification fails.
+        continue_btn.focus()
+        expect(continue_btn).to_be_focused()
+        page.keyboard.press("Space")
+        expect(chat_error).to_be_visible()
+        assert page.evaluate("() => window._inFlightInModal") is True
+        expect(chat_key).to_be_focused()
+
+        # 3. Submitting a valid API key closes the modal and moves focus to messageInput.
+        models_mode["status"] = 200
+        chat_key.fill("valid-key")
+        page.keyboard.press("Enter")
+        expect(dialog).not_to_be_visible()
+        message_input = page.locator('textarea[x-ref="messageInput"]')
+        expect(message_input).to_be_enabled()
+        expect(message_input).to_be_focused()
+
+        # 4. Dismissing modelsRefreshError via Enter moves focus to #chat-model-picker-trigger.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.modelsRefreshError = 'Refresh failed';
+        }""")
+        refresh_banner = page.locator("text=Refresh failed").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(refresh_banner).to_be_visible()
+        refresh_dismiss = refresh_banner.locator('button[aria-label="Dismiss"]')
+        refresh_dismiss.focus()
+        expect(refresh_dismiss).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(refresh_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        # 5. Dismissing modelSwitchError via Space moves focus to #chat-model-picker-trigger,
+        # and falls back to messageInput when earlier triggers are disabled.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.modelSwitchError = 'Model settings failed';
+        }""")
+        switch_banner = page.locator("text=Model settings failed").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(switch_banner).to_be_visible()
+        switch_dismiss = switch_banner.locator('button[aria-label="Dismiss"]')
+        switch_dismiss.focus()
+        page.keyboard.press("Space")
+        expect(switch_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            document.getElementById('chat-model-picker-trigger').disabled = true;
+            document.getElementById('chat-attach-trigger').disabled = true;
+            app.modelSwitchError = 'Model settings failed again';
+        }""")
+        expect(switch_banner).to_be_visible()
+        switch_dismiss.focus()
+        page.keyboard.press("Enter")
+        expect(switch_banner).not_to_be_visible()
+        expect(message_input).to_be_focused()
+
+        page.close()
+        browser.close()
+        assert not errors

@@ -25,7 +25,7 @@
 
         <div class="mx-auto px-4 sm:px-6 py-6 sm:py-10 relative z-10" :class="mainTab === 'status' ? dashboardWidthClass : 'max-w-7xl'">
             <!-- Non-blocking model settings / reload status banner -->
-            {% call ui.status_banner('dashboardStatusBanner.visible', kind='status', cls='mb-6 border rounded-2xl px-5 py-3.5 flex items-center justify-between gap-4', attrs=":class=\"dashboardStatusBanner.tone === 'error' ? 'bg-red-50 border-red-200 text-red-900' : 'bg-emerald-50 border-emerald-200 text-emerald-900'\"", dismiss_expr='dismissDashboardStatusBanner()', dismiss_label=t('modal.model_settings.status.dismiss'), dismiss_focus_fallback="'#main-content'") %}
+            {% call ui.status_banner('dashboardStatusBanner.visible', kind='status', cls='mb-6 border rounded-2xl px-5 py-3.5 flex items-center justify-between gap-4', attrs=":class=\"dashboardStatusBanner.tone === 'error' ? 'bg-red-50 border-red-200 text-red-900' : 'bg-emerald-50 border-emerald-200 text-emerald-900'\"", dismiss_expr='dismissDashboardStatusBanner()', dismiss_label=t('modal.model_settings.status.dismiss'), dismiss_focus_targets="['#main-content']") %}
                 <div class="flex items-center gap-2.5 min-w-0">
                     <span :class="dashboardStatusBanner.tone === 'error' ? 'bg-red-500' : 'bg-emerald-500'"
                           class="w-2 h-2 rounded-full flex-shrink-0"></span>

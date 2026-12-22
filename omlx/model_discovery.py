@@ -62,6 +62,7 @@ VLM_MODEL_TYPES = {
     "phi3_v",
     "paligemma",
     "mistral3",
+    "mistral_large5",
     "pixtral",
     "molmo",
     "molmo2",
@@ -103,6 +104,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
     "ernie5_5_moe",
+    "mistral_large5",
     "glm5_next",
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
@@ -471,13 +473,23 @@ class DiscoveredModel:
     engine_type: EngineType  # "batched", "vlm", "embedding", or "reranker"
     estimated_size: int  # Estimated memory usage in bytes
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
-    config_model_type: str = ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
+    config_model_type: str = (
+        ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
+    )
     realtime_voice: bool = False  # Its model type and config allow /v1/realtime
-    thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
-    preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
-    reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
-    model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
-    source_type: str = "local"  # "local" or "hf_cache"
+    thinking_default: bool | None = (
+        None  # True if model thinks by default, False if not, None if unknown
+    )
+    preserve_thinking_default: bool | None = (
+        None  # True when template supports preserve_thinking (Qwen 3.6+)
+    )
+    reasoning_efforts: list[str] | None = (
+        None  # Template effort levels (None = no effort)
+    )
+    model_context_length: int | None = (
+        None  # Declared context length from config.json (None if unknown)
+    )
+    source_type: str = "local"  # "local", "hf_cache", "ollama", or "lmstudio"
     source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
@@ -492,6 +504,16 @@ class HfCacheEntry:
     snapshot_path: Path
     model_id: str
     source_repo_id: str
+
+
+@dataclass(frozen=True)
+class OllamaManifestEntry:
+    """Resolved Ollama manifest entry pointing to validated GGUF blobs."""
+
+    model_id: str
+    blob_path: Path
+    projector_paths: tuple[Path, ...]
+    manifest_path: Path
 
 
 _MISSING = object()
@@ -1677,6 +1699,196 @@ def _resolve_hf_cache_entry(path: Path) -> HfCacheEntry | None:
     return HfCacheEntry(snapshot, model_id, source_repo_id)
 
 
+_OLLAMA_MODEL_MEDIA_TYPE = "application/vnd.ollama.image.model"
+_OLLAMA_PROJECTOR_MEDIA_TYPE = "application/vnd.ollama.image.projector"
+_OLLAMA_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]+)$")
+_OLLAMA_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def is_ollama_models_dir(path: Path) -> bool:
+    """Return True when ``path`` has the Ollama blobs/manifests store layout."""
+    try:
+        return (path / "blobs").is_dir() and (
+            (path / "manifests").is_dir() or (path / "manifests-v2").is_dir()
+        )
+    except OSError:
+        return False
+
+
+def is_lmstudio_models_dir(path: Path) -> bool:
+    """Return True when ``path`` is an LM Studio model store directory."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    default_dir = (Path.home() / ".lmstudio" / "models").resolve()
+    if resolved == default_dir:
+        return True
+    return resolved.name == "models" and resolved.parent.name == ".lmstudio"
+
+
+def _decode_ollama_model_id(manifest_root: Path, manifest_path: Path) -> str | None:
+    try:
+        parts = list(manifest_path.relative_to(manifest_root).parts)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    if len(parts) >= 3 and parts[0] == "registry.ollama.ai":
+        parts = parts[1:]
+    if len(parts) >= 3 and parts[0] == "library":
+        parts = parts[1:]
+    cleaned = [_OLLAMA_SAFE_SEGMENT_RE.sub("-", part).strip("-") for part in parts]
+    cleaned = [part for part in cleaned if part]
+    if not cleaned:
+        return None
+    return "ollama--" + "--".join(cleaned)
+
+
+def _resolve_ollama_blob(blobs_dir: Path, digest: Any) -> Path | None:
+    if not isinstance(digest, str):
+        return None
+    match = _OLLAMA_DIGEST_RE.match(digest.strip())
+    if match is None:
+        return None
+    blob = blobs_dir / f"sha256-{match.group(1).lower()}"
+    try:
+        if not blob.is_file():
+            return None
+        if not blob.resolve().is_relative_to(blobs_dir.resolve()):
+            return None
+    except OSError:
+        return None
+    return blob
+
+
+def _resolve_ollama_manifest(
+    manifest_root: Path, manifest_path: Path, blobs_dir: Path
+) -> OllamaManifestEntry | None:
+    model_id = _decode_ollama_model_id(manifest_root, manifest_path)
+    if model_id is None:
+        return None
+    data = _read_json_dict(manifest_path)
+    if data is None:
+        logger.warning("Skipping unreadable Ollama manifest %s", manifest_path)
+        return None
+    layers = data.get("layers")
+    if not isinstance(layers, list):
+        logger.warning(
+            "Skipping malformed Ollama manifest %s: missing layers", manifest_path
+        )
+        return None
+
+    model_digest: str | None = None
+    projector_digests: list[str] = []
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        media_type = layer.get("mediaType")
+        digest = layer.get("digest")
+        if media_type == _OLLAMA_MODEL_MEDIA_TYPE and model_digest is None:
+            model_digest = digest if isinstance(digest, str) else None
+        elif media_type == _OLLAMA_PROJECTOR_MEDIA_TYPE and isinstance(digest, str):
+            projector_digests.append(digest)
+
+    if model_digest is None:
+        logger.warning(
+            "Skipping Ollama manifest %s: no %s layer",
+            manifest_path,
+            _OLLAMA_MODEL_MEDIA_TYPE,
+        )
+        return None
+
+    blob_path = _resolve_ollama_blob(blobs_dir, model_digest)
+    if blob_path is None:
+        logger.warning(
+            "Skipping Ollama manifest %s: missing or invalid blob for digest %s",
+            manifest_path,
+            model_digest,
+        )
+        return None
+
+    try:
+        gguf.read_metadata(blob_path)
+    except (gguf.GgufError, OSError, ValueError) as exc:
+        logger.warning(
+            "Skipping Ollama blob %s for %s: not a valid GGUF (%s)",
+            blob_path,
+            model_id,
+            exc,
+        )
+        return None
+
+    projector_paths: list[Path] = []
+    for proj_digest in projector_digests:
+        proj_path = _resolve_ollama_blob(blobs_dir, proj_digest)
+        if proj_path is None:
+            logger.warning(
+                "Skipping Ollama manifest %s: missing projector blob for digest %s",
+                manifest_path,
+                proj_digest,
+            )
+            return None
+        try:
+            gguf.read_metadata(proj_path)
+        except (gguf.GgufError, OSError, ValueError) as exc:
+            logger.warning(
+                "Skipping Ollama projector blob %s for %s: not a valid GGUF (%s)",
+                proj_path,
+                model_id,
+                exc,
+            )
+            return None
+        projector_paths.append(proj_path)
+
+    return OllamaManifestEntry(
+        model_id=model_id,
+        blob_path=blob_path,
+        projector_paths=tuple(projector_paths),
+        manifest_path=manifest_path,
+    )
+
+
+def _iter_ollama_manifests(store_dir: Path) -> list[OllamaManifestEntry]:
+    blobs_dir = store_dir / "blobs"
+    entries: list[OllamaManifestEntry] = []
+    for manifest_dir_name in ("manifests", "manifests-v2"):
+        manifest_root = store_dir / manifest_dir_name
+        if not manifest_root.is_dir():
+            continue
+        stack = [manifest_root]
+        while stack:
+            current = stack.pop()
+            try:
+                children = sorted(os.scandir(current), key=lambda entry: entry.name)
+            except OSError as exc:
+                logger.warning(
+                    "Skipping unreadable Ollama directory %s: %s", current, exc
+                )
+                continue
+            dirs: list[Path] = []
+            for child in children:
+                if child.name.startswith("."):
+                    continue
+                child_path = Path(child.path)
+                try:
+                    if child.is_dir(follow_symlinks=False):
+                        dirs.append(child_path)
+                    elif child.is_file(follow_symlinks=True):
+                        resolved = _resolve_ollama_manifest(
+                            manifest_root, child_path, blobs_dir
+                        )
+                        if resolved is not None:
+                            entries.append(resolved)
+                except OSError as exc:
+                    logger.warning(
+                        "Skipping unreadable Ollama entry %s: %s", child_path, exc
+                    )
+            for subdir in reversed(dirs):
+                stack.append(subdir)
+    return entries
+
+
 def _safetensors_has_mlx_metadata(path: Path) -> bool:
     """Return True if any model safetensors shard declares MLX format."""
     try:
@@ -2277,6 +2489,26 @@ def discover_models(
 
     models: dict[str, DiscoveredModel] = {}
 
+    if is_ollama_models_dir(model_dir):
+        if gguf_root is not None:
+            for entry in _iter_ollama_manifests(model_dir):
+                gguf_model = gguf.GgufModel(
+                    model_id=entry.model_id,
+                    parts=(entry.blob_path,),
+                    projectors=entry.projector_paths,
+                    source_folder=model_dir,
+                )
+                _register_gguf_model(
+                    models,
+                    gguf_model,
+                    gguf_root,
+                    source_type="ollama",
+                    source_repo_id=None,
+                )
+        return models
+
+    default_source_type = "lmstudio" if is_lmstudio_models_dir(model_dir) else "local"
+
     for subdir in _iter_readable_entries(model_dir, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
             continue
@@ -2285,11 +2517,15 @@ def discover_models(
 
         if _is_adapter_dir(subdir):
             _register_adapter(adapters, subdir, subdir.name)
-        elif _register_gguf_folder(models, subdir, gguf_root):
+        elif _register_gguf_folder(
+            models, subdir, gguf_root, source_type=default_source_type
+        ):
             pass
         elif _is_model_dir(subdir):
             # Level 1: direct model folder
-            _register_model(models, subdir, subdir.name)
+            _register_model(
+                models, subdir, subdir.name, source_type=default_source_type
+            )
         else:
             # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
             hf_resolved = _resolve_hf_cache_entry(subdir)
@@ -2325,21 +2561,22 @@ def discover_models(
             # Level 2: organization folder — scan children
             has_children = False
             for child in _iter_readable_entries(subdir, "model group"):
-                if (
-                    not _is_readable_dir(child, "model group entry")
-                    or child.name.startswith(".")
-                ):
+                if not _is_readable_dir(
+                    child, "model group entry"
+                ) or child.name.startswith("."):
                     continue
                 if _is_adapter_dir(child):
                     has_children = True
                     _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
-                    has_children = True
-                elif _skip_splash_package(child):
+                elif _register_gguf_folder(
+                    models, child, gguf_root, source_type=default_source_type
+                ) or _skip_splash_package(child):
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
-                    _register_model(models, child, child.name)
+                    _register_model(
+                        models, child, child.name, source_type=default_source_type
+                    )
 
             if not has_children:
                 logger.debug(
@@ -2350,10 +2587,14 @@ def discover_models(
     # Fallback: if no models found and the directory itself is a model, register it.
     # This supports pointing directly at a single model folder, e.g.:
     #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
-    if _register_gguf_folder(models, model_dir, gguf_root):
+    if _register_gguf_folder(
+        models, model_dir, gguf_root, source_type=default_source_type
+    ):
         pass
     elif not models and _is_model_dir(model_dir):
-        _register_model(models, model_dir, model_dir.name)
+        _register_model(
+            models, model_dir, model_dir.name, source_type=default_source_type
+        )
 
     return models
 

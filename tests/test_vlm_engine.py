@@ -27,6 +27,7 @@ import pytest
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.gemma4_audio import apply_gemma4_audio_patch
 from omlx.patches.mlx_vlm_glm5_next_compat import (
     apply_mlx_vlm_glm5_next_compat_patch,
@@ -1443,6 +1444,19 @@ class TestProcessChatMessages:
 
         assert token_ids == engine._tokenizer.encode(prompt)
         assert engine.count_chat_tokens(messages) == len(token_ids)
+
+    def test_prepare_chat_prompt_keeps_renderer_token_ids(self):
+        engine = _make_loaded_engine()
+        engine._apply_chat_template = MagicMock(
+            return_value=TokenizedPrompt("Quote </think>", [7, 8, 9])
+        )
+
+        prompt, token_ids = engine.prepare_chat_prompt(
+            [{"role": "user", "content": "Quote </think>"}]
+        )
+
+        assert prompt == "Quote </think>"
+        assert token_ids == [7, 8, 9]
 
     @patch("omlx.engine.vlm.extract_images_from_messages")
     def test_text_only_passes_tools_to_prepare_vision(self, mock_extract):
@@ -3747,6 +3761,16 @@ def test_flint_rejects_media_input(media):
         engine._prepare_vision_inputs(
             [{"role": "user", "content": "hello"}],
             **{"images": [], media: [object()]},
+        )
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+def test_mistral5_without_vision_encoder_rejects_images():
+    engine = _make_loaded_engine(model_type="mistral_large5")
+
+    with pytest.raises(InvalidRequestError, match="without a vision encoder"):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "hello"}], images=[object()]
         )
 
 

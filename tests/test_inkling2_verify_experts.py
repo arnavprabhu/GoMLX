@@ -232,6 +232,7 @@ def test_prefill_chunks_take_the_q3_kernel_with_gather_qmm_bits(monkeypatch):
     assert mx.array_equal(z, ref)
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(
     is_nax_available() or not fast.is_native_available(),
     reason="needs the native kernels on a non-NAX GPU",

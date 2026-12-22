@@ -134,6 +134,8 @@
         ['settings-model', 'model', 'hide_helper_models', 'hide_helper_models'],
         ['settings-model', 'model', 'model_dirs', 'model_dirs'],
         ['settings-model', 'huggingface', 'hf_cache_enabled', 'hf_cache_enabled'],
+        ['settings-model', 'model', 'ollama_models_enabled', 'ollama_models_enabled'],
+        ['settings-model', 'model', 'lmstudio_models_enabled', 'lmstudio_models_enabled'],
         ['settings-resource', 'memory', 'prefill_memory_guard', 'memory_prefill_memory_guard'],
         ['settings-resource', 'memory', 'memory_guard_tier', 'memory_guard_tier'],
         ['settings-resource', 'memory', 'memory_guard_custom_ceiling_gb', 'memory_guard_custom_ceiling_gb'],
@@ -257,6 +259,8 @@
         { section: 'settings-model', id: 'setting-settings-model-hide_helper_models', labelKeys: ['settings.model.hide_helper_models'], hintKeys: ['settings.model.hide_helper_models_desc'], en: 'Hide helper models', aliases: 'draft assistant dflash speculative api' },
         { section: 'settings-model', id: 'settings-model-dirs', labelKeys: ['settings.model.model_directories'], en: 'Model directories', aliases: 'folder storage path models' },
         { section: 'settings-model', id: 'settings-model-hf-cache', labelKeys: ['settings.model.hf_cache'], hintKeys: ['settings.model.hf_cache_desc'], en: 'HuggingFace cache discovery', aliases: 'hf hub local cache' },
+        { section: 'settings-model', id: 'settings-model-ollama', labelKeys: ['settings.model.ollama_models'], hintKeys: ['settings.model.ollama_models_desc'], en: 'Ollama model store discovery', aliases: 'ollama gguf blobs manifests external store' },
+        { section: 'settings-model', id: 'settings-model-lmstudio', labelKeys: ['settings.model.lmstudio_models'], hintKeys: ['settings.model.lmstudio_models_desc'], en: 'LM Studio model store discovery', aliases: 'lm studio lmstudio gguf external store' },
         { section: 'settings-model', id: 'settings-model-hf-token', labelKeys: ['settings.model.hf_token'], hintKeys: ['settings.model.hf_token_hint'], en: 'HuggingFace token', aliases: 'hf hub gated private download upload immediate' },
         // Resource Management
         { section: 'settings-resource', id: 'settings-prefill-memory-guard', labelKeys: ['settings.resource.prefill_memory_guard'], hintKeys: ['settings.resource.prefill_memory_guard_description'], en: 'Prefill memory guard tier ceiling', aliases: 'ram oom admission limit safe balanced aggressive custom wired memory' },
@@ -481,6 +485,7 @@
                 tools: [],
             },
             mcpLoading: false,
+            mcpLoadFailed: false,
             mcpReloading: false,
             mcpRefreshingTools: false,
             mcpReconnecting: {},
@@ -490,7 +495,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, ollama_models_enabled: false, ollama_models_path: '', ollama_models_exists: false, lmstudio_models_enabled: false, lmstudio_models_path: '', lmstudio_models_exists: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -581,6 +586,8 @@
             reloading: false,
             managerModelsLoadState: 'loading',
             managerModelsRefreshing: false,
+            _managerModelsInFlight: false,
+            _managerStatusRefreshing: false,
             managerModelsError: '',
             _managerRefreshSeq: 0,
             // Manager tab (Models > Manager) sort + search state.
@@ -824,6 +831,8 @@
             _logRequestSeq: 0,
             _logEtag: null,
             _logEtagKey: '',
+            _logAnnounceTimer: null,
+            _logDetailFocus: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -975,11 +984,15 @@
             oqModels: [],
             oqAllModels: [],
             oqModelsLoaded: false,
+            oqModelsLoading: false,
+            oqModelsError: '',
             oqSelectedModelPath: '',
             oqLevel: 4,
             oqStarting: false,
             oqAllowLowMemory: false,
             oqTasks: [],
+            oqTasksError: '',
+            oqBusyTasks: {},
             oqError: '',
             oqSuccess: '',
             _oqRefreshTimer: null,
@@ -1005,7 +1018,11 @@
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
+            uploadModelsLoading: false,
+            uploadModelsError: '',
             uploadTasks: [],
+            uploadTasksError: '',
+            uploadBusyTasks: {},
             uploadError: '',
             uploadSuccess: '',
             _uploadRefreshTimer: null,
@@ -1039,6 +1056,8 @@
             benchRunExternal: null,
             benchRunning: false,
             benchBenchId: null,
+            benchCancelling: false,
+            benchCancelPending: false,
             benchProgress: null,
             benchSingleResults: [],
             benchBatchResults: [],
@@ -1079,6 +1098,8 @@
             ctxBenchTarget: 131072,
             ctxBenchRunning: false,
             ctxBenchBenchId: null,
+            ctxBenchCancelling: false,
+            ctxBenchCancelPending: false,
             ctxBenchProgress: null,   // { phase, progress, message }
             ctxBenchResult: null,
             ctxBenchError: '',
@@ -1155,6 +1176,7 @@
             // Local runs: session-only, since a larger limit makes runs much longer.
             accMaxTokens: '',
             accRunning: false,
+            accCancelling: false,
             _managerStatusTimer: null,
             benchConfirm: null,      // 'throughput' | 'accuracy' | 'context' while asking
             accCurrentModel: '',
@@ -1166,12 +1188,23 @@
             accEventSource: null,
             accShowText: false,
             accCopied: false,
+            telemetryPaused: window.omlxCommon?.isTelemetryPaused?.() || false,
+            telemetryRefreshing: false,
+            _statsLoadedOnce: false,
+            _unsubscribeTelemetryPause: null,
 
             async init() {
                 // Apply theme
                 this.applyTheme();
                 this.applyTabStateFromUrl();
                 localStorage.removeItem('omlx-hf-upload-token');
+
+                this.telemetryPaused = window.omlxCommon?.isTelemetryPaused?.() || false;
+                if (!this._unsubscribeTelemetryPause && window.omlxCommon?.onTelemetryPauseChange) {
+                    this._unsubscribeTelemetryPause = window.omlxCommon.onTelemetryPauseChange((paused) => {
+                        this.syncTelemetryPaused(paused);
+                    });
+                }
 
                 await Promise.all([
                     this.loadGlobalSettings(),
@@ -1267,20 +1300,38 @@
                     if (document.hidden) {
                         this.stopStatsRefresh();
                         this.stopLogRefresh();
+                        this.stopOQRefresh();
+                        this.stopUploadRefresh();
                     } else if (this.mainTab === 'status') {
-                        this.loadStats();
-                        this.startStatsRefresh();
+                        if (!this.isTelemetryPaused()) {
+                            this.loadStats();
+                            this.startStatsRefresh();
+                        }
                     } else if (this.mainTab === 'logs') {
                         this.loadLogs();
                         this.startLogRefresh();
+                    } else if (this.mainTab === 'models') {
+                        if (this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status))) {
+                            this.loadOQTasks();
+                            this.startOQRefresh();
+                        }
+                        if (this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.loadUploadTasks();
+                            this.startUploadRefresh();
+                        }
                     }
                 });
             },
 
             async handleMainTabChange(value) {
                 if (value === 'status') {
-                    await this.loadStats();
-                    this.startStatsRefresh();
+                    if (!this.isTelemetryPaused() || !this._statsLoadedOnce) {
+                        await this.loadStats();
+                        this._statsLoadedOnce = true;
+                    }
+                    if (!this.isTelemetryPaused()) {
+                        this.startStatsRefresh();
+                    }
                     this.$nextTick(() => this.ensureDashboardGrid());
                 } else {
                     this.stopStatsRefresh();
@@ -1310,6 +1361,9 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
+                    if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                        loads.push(this.loadUploadTasks());
+                    }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
                     }
@@ -1323,10 +1377,14 @@
                     const hasOqActive = this.oqTasks.some(t =>
                         ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                     if (hasOqActive) this.startOQRefresh();
+                    const hasUploadActive = this.uploadTasks.some(t =>
+                        ['pending', 'uploading'].includes(t.status));
+                    if (hasUploadActive) this.startUploadRefresh();
                 } else {
                     this.stopHFRefresh();
                     this.stopMSRefresh();
                     this.stopOQRefresh();
+                    this.stopUploadRefresh();
                     this.stopManagerStatusRefresh();
                 }
                 if (value === 'bench') {
@@ -2258,7 +2316,11 @@
                 if (tab === 'uploader') {
                     if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
-                    this.loadUploadTasks();
+                    this.loadUploadTasks().then(() => {
+                        if (this.mainTab === 'models' && this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
+                            this.startUploadRefresh();
+                        }
+                    });
                 }
                 if (tab === 'downloader' && this.downloaderSource === 'recommended') {
                     this.loadRecommendations();
@@ -2286,13 +2348,6 @@
                 window.omlxCommon.startUpdateCheckTimer(this);
             },
 
-            stopUpdateCheckTimer() {
-                if (this._updateCheckTimer) {
-                    clearInterval(this._updateCheckTimer);
-                    this._updateCheckTimer = null;
-                }
-            },
-
             loadingGlobalSettings: false,
             resettingGlobalSettings: false,
             showGlobalResetNotice: false,
@@ -2318,6 +2373,9 @@
                 }
                 if (group === 'memory' && key === 'memory_guard_custom_ceiling_gb') {
                     return value === '' || value == null || Number.isNaN(value) ? 0 : Number(value);
+                }
+                if (group === 'mcp' && key === 'config_path') {
+                    return typeof value === 'string' ? value.trim() : '';
                 }
                 return value;
             },
@@ -2465,9 +2523,15 @@
                 this.saveSuccess = false;
                 this.saveError = '';
                 try {
-                    const response = await fetch('/admin/api/global-settings/defaults');
-                    if (!response.ok) throw new Error('Failed to load defaults');
-                    const defaults = await response.json();
+                    const res = await this._apiJson('/admin/api/global-settings/defaults', {
+                        fallbackErrorKey: 'settings.global.reset_failed',
+                    });
+                    if (res.redirected) return;
+                    if (!res.ok) {
+                        this.saveError = res.error ? window.t('settings.global.reset_failed') : res.errorMessage;
+                        return;
+                    }
+                    const defaults = res.data;
                     this.globalResetSnapshot = previous;
                     const s = this.globalSettings;
                     for (const section of ['server', 'model', 'memory', 'scheduler', 'cache',
@@ -2475,6 +2539,8 @@
                         'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
+                                'ollama_models_path', 'ollama_models_exists',
+                                'lmstudio_models_path', 'lmstudio_models_exists',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
                                 'api_key', 'api_key_set', 'sub_keys', 'endpoint',
                                 'distributed_inference_active'].includes(key)) continue;
@@ -2512,9 +2578,9 @@
             async loadGlobalSettings() {
                 this.loadingGlobalSettings = true;
                 try {
-                    const response = await fetch('/admin/api/global-settings');
-                    if (response.ok) {
-                        const data = await response.json();
+                    const res = await this._apiJson('/admin/api/global-settings');
+                    if (res.ok) {
+                        const data = res.data;
                         // Deep merge to preserve defaults for missing fields
                         // Handle model_dirs: prefer list, fallback to single model_dir
                         const modelDirs = data.model?.model_dirs?.length
@@ -2585,8 +2651,9 @@
                         );
                         this.snapshotGlobalSettings();
                         this.loadMcpStatus();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
+                    } else if (res.error) {
+                        console.error('Failed to load global settings:', res.error);
+                        window.omlxToast?.('error', window.t('js.error.load_settings_failed'), { dedupeKey: 'load-global-settings' });
                     }
                 } catch (err) {
                     console.error('Failed to load global settings:', err);
@@ -2596,10 +2663,23 @@
                 }
             },
 
+            get mcpConfigPathDirty() {
+                if (!this.globalSettingsSnapshot) return false;
+                const current = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const saved = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path);
+                return current !== saved;
+            },
+
             async loadMcpStatus() {
                 this.mcpLoading = true;
+                this.mcpLoadFailed = false;
+                this.mcpError = '';
                 try {
-                    const res = await this._apiJson('/admin/api/mcp/status');
+                    const res = await this._apiJson('/admin/api/mcp/status', {
+                        errorField: 'mcpError',
+                        fallbackErrorKey: 'settings.mcp.status_load_failed',
+                        formatError: true,
+                    });
                     if (res.ok && res.data) {
                         this.mcpStatus = {
                             configured: Boolean(res.data.configured),
@@ -2615,74 +2695,135 @@
                             tools: Array.isArray(res.data.tools) ? res.data.tools : [],
                         };
                         this.mcpError = this.mcpStatus.last_error || '';
+                        this.mcpLoadFailed = false;
+                    } else if (!res.redirected) {
+                        this.mcpLoadFailed = true;
                     }
                 } finally {
                     this.mcpLoading = false;
                 }
             },
 
+            async _mcpAction(url, { body, fallbackErrorKey, successToastKey, successToastMessage, onSuccess } = {}) {
+                this.mcpError = '';
+                const res = await this._apiJson(url, {
+                    method: 'POST',
+                    ...(body !== undefined ? { body } : {}),
+                    fallbackErrorKey,
+                });
+                if (res.redirected) return false;
+                if (res.ok) {
+                    const data = res.data;
+                    this.mcpStatus = {
+                        ...this.mcpStatus,
+                        ...data,
+                        servers: Array.isArray(data.servers) ? data.servers : [],
+                        tools: Array.isArray(data.tools) ? data.tools : [],
+                    };
+                    this.mcpError = data.last_error || '';
+                    this.mcpLoadFailed = false;
+                    if (onSuccess) onSuccess(data);
+                    if (!data.last_error) {
+                        const toastMsg = successToastMessage
+                            || (successToastKey ? window.t(successToastKey) : '');
+                        if (toastMsg) window.omlxToast?.('success', toastMsg);
+                    }
+                    return true;
+                }
+                if (res.error) console.error(`MCP action failed (${url}):`, res.error);
+                this.mcpError = res.error ? window.t(fallbackErrorKey) : res.errorMessage;
+                return false;
+            },
+
             async reloadMcp() {
                 if (this.mcpReloading) return;
                 this.mcpReloading = true;
-                this.mcpError = '';
+                const currentPath = this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettings.mcp?.config_path);
+                const savedPath = this.globalSettingsSnapshot
+                    ? this._normalizeTrackedSettingValue('mcp', 'config_path', this.globalSettingsSnapshot.mcp?.config_path)
+                    : currentPath;
+                const shouldPersist = Boolean(this.globalSettingsSnapshot) && currentPath !== savedPath;
+                const body = shouldPersist ? { config_path: currentPath, persist: true } : {};
                 try {
-                    const response = await fetch('/admin/api/mcp/reload', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({}),
+                    await this._mcpAction('/admin/api/mcp/reload', {
+                        body,
+                        fallbackErrorKey: 'settings.mcp.reload_failed',
+                        successToastKey: shouldPersist ? 'settings.mcp.save_reload_success' : 'settings.mcp.reload_success',
+                        onSuccess: (data) => {
+                            if (shouldPersist) {
+                                const persistedPath = typeof data.config_path === 'string'
+                                    ? data.config_path.trim()
+                                    : currentPath;
+                                if (this.globalSettings.mcp) {
+                                    this.globalSettings.mcp.config_path = persistedPath;
+                                }
+                                if (this.globalSettingsSnapshot?.mcp) {
+                                    this.globalSettingsSnapshot.mcp.config_path = persistedPath;
+                                }
+                            }
+                        },
                     });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.mcpStatus = {
-                            ...this.mcpStatus,
-                            ...data,
-                            servers: Array.isArray(data.servers) ? data.servers : [],
-                            tools: Array.isArray(data.tools) ? data.tools : [],
-                        };
-                        this.mcpError = data.last_error || '';
-                        window.omlxToast?.('success', window.t('settings.mcp.reload_success'));
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.reload_failed');
-                    }
-                } catch (err) {
-                    console.error('Failed to reload MCP:', err);
-                    this.mcpError = window.t('settings.mcp.reload_failed');
                 } finally {
                     this.mcpReloading = false;
                 }
             },
 
+            announceMcpSuccess(message) {
+                const text = String(message ?? '').trim();
+                if (!text) return;
+                if (typeof window.omlxToast === 'function') {
+                    window.omlxToast('success', text);
+                } else {
+                    window.omlxAnnounce?.(text, 'polite');
+                }
+            },
+
+            mcpToolsToggleLabel(srv) {
+                const count = Number(srv?.tools_count || 0);
+                const name = srv?.name || '';
+                const template = window.t?.('settings.mcp.tools_toggle_label');
+                if (template && template !== 'settings.mcp.tools_toggle_label') {
+                    return template.replace('{count}', count).replace('{server}', name);
+                }
+                return `${count} tools for ${name}`;
+            },
+
+            mcpReconnectButtonLabel(serverName) {
+                const name = serverName || '';
+                if (this.mcpReconnecting[name]) {
+                    const template = window.t?.('settings.mcp.reconnecting_server_label');
+                    if (template && template !== 'settings.mcp.reconnecting_server_label') {
+                        return template.replace('{server}', name);
+                    }
+                    return `Reconnecting ${name}…`;
+                }
+                const template = window.t?.('settings.mcp.reconnect_server_label');
+                if (template && template !== 'settings.mcp.reconnect_server_label') {
+                    return template.replace('{server}', name);
+                }
+                return `Reconnect ${name}`;
+            },
+
             async reconnectMcpServer(serverName) {
                 if (!serverName || this.mcpReconnecting[serverName]) return;
                 this.mcpReconnecting = { ...this.mcpReconnecting, [serverName]: true };
-                this.mcpError = '';
                 try {
-                    const response = await fetch('/admin/api/mcp/reconnect', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ server: serverName }),
+                    const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
+                        body: { server: serverName },
+                        fallbackErrorKey: 'settings.mcp.reconnect_failed',
+                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.mcpStatus = {
-                            ...this.mcpStatus,
-                            ...data,
-                            servers: Array.isArray(data.servers) ? data.servers : [],
-                            tools: Array.isArray(data.tools) ? data.tools : [],
-                        };
-                        this.mcpError = data.last_error || '';
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.reconnect_failed');
+                    if (ok) {
+                        const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
+                        if (!this.mcpError && (!updated || (!updated.error && updated.state !== 'error'))) {
+                            const stateLabel = this.mcpStateLabel(updated?.state || 'connected');
+                            const template = window.t?.('settings.mcp.reconnect_success');
+                            const msg = (template && template !== 'settings.mcp.reconnect_success')
+                                ? template.replace('{server}', serverName).replace('{state}', stateLabel)
+                                : `Reconnected ${serverName} (${stateLabel}).`;
+                            this.announceMcpSuccess(msg);
+                        }
                     }
-                } catch (err) {
-                    console.error('Failed to reconnect MCP server:', err);
-                    this.mcpError = window.t('settings.mcp.reconnect_failed');
                 } finally {
                     const next = { ...this.mcpReconnecting };
                     delete next[serverName];
@@ -2693,30 +2834,19 @@
             async refreshMcpTools() {
                 if (this.mcpRefreshingTools) return;
                 this.mcpRefreshingTools = true;
-                this.mcpError = '';
                 try {
-                    const response = await fetch('/admin/api/mcp/refresh-tools', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                    const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
+                        fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
+                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.mcpStatus = {
-                            ...this.mcpStatus,
-                            ...data,
-                            servers: Array.isArray(data.servers) ? data.servers : [],
-                            tools: Array.isArray(data.tools) ? data.tools : [],
-                        };
-                        this.mcpError = data.last_error || '';
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.mcpError = this.formatApiError(data.detail) || window.t('settings.mcp.refresh_tools_failed');
+                    if (ok && !this.mcpError) {
+                        const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
+                        const template = window.t?.('settings.mcp.refresh_tools_success');
+                        const msg = (template && template !== 'settings.mcp.refresh_tools_success')
+                            ? template.replace('{count}', count)
+                            : `MCP tools refreshed (${count} tools).`;
+                        this.announceMcpSuccess(msg);
                     }
-                } catch (err) {
-                    console.error('Failed to refresh MCP tools:', err);
-                    this.mcpError = window.t('settings.mcp.refresh_tools_failed');
                 } finally {
                     this.mcpRefreshingTools = false;
                 }
@@ -2830,16 +2960,14 @@
                 }
 
                 try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(this.globalSettingsPayload()),
+                    const res = await this._postGlobalSetting(this.globalSettingsPayload(), {
+                        redirectOn401: true,
+                        fallbackErrorKey: 'js.error.save_settings_failed',
                     });
-
-                    if (response.ok) {
-                        const data = await response.json();
+                    if (res.redirected) return;
+                    if (res.ok) {
                         this.saveSuccess = true;
-                        this.saveMessage = data.message || window.t('js.success.settings_saved');
+                        this.saveMessage = res.data.message || window.t('js.success.settings_saved');
                         // Refresh settings, stats and model list (cache changes unload models)
                         await this.loadGlobalSettings();
                         this.snapshotGlobalSettings();
@@ -2850,19 +2978,12 @@
                             this.globalDefaultsPending = false;
                             window.location.reload();
                         }
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        this.saveError = this.formatApiError(data.detail) || window.t('js.error.save_settings_failed');
+                        if (res.error) console.error('Failed to save global settings:', res.error);
+                        this.saveError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                         // Reload settings to revert to server values
                         await this.loadGlobalSettings();
                     }
-                } catch (err) {
-                    console.error('Failed to save global settings:', err);
-                    this.saveError = window.t('js.error.save_settings_failed');
-                    // Reload settings to revert to server values
-                    await this.loadGlobalSettings();
                 } finally {
                     this.saving = false;
                 }
@@ -2887,26 +3008,20 @@
                     this.subKeyError = window.t('js.error.api_key_no_whitespace');
                     return;
                 }
-                try {
-                    const response = await fetch('/admin/api/sub-keys', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ key: this.newSubKeyValue, name: this.newSubKeyName }),
-                    });
-                    if (response.ok) {
-                        this.newSubKeyValue = '';
-                        this.newSubKeyName = '';
-                        this.showNewSubKeyForm = false;
-                        this.showNewSubKey = false;
-                        await this.loadGlobalSettings();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        this.subKeyError = this.formatApiError(data.detail) || window.t('js.error.save_settings_failed');
-                    }
-                } catch (err) {
-                    this.subKeyError = window.t('js.error.save_settings_failed');
+                const res = await this._apiJson('/admin/api/sub-keys', {
+                    method: 'POST',
+                    body: { key: this.newSubKeyValue, name: this.newSubKeyName },
+                    fallbackErrorKey: 'js.error.save_settings_failed',
+                });
+                if (res.redirected) return;
+                if (res.ok) {
+                    this.newSubKeyValue = '';
+                    this.newSubKeyName = '';
+                    this.showNewSubKeyForm = false;
+                    this.showNewSubKey = false;
+                    await this.loadGlobalSettings();
+                } else {
+                    this.subKeyError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                 }
             },
 
@@ -2917,24 +3032,17 @@
                     variant: 'danger',
                 });
                 if (!confirmed) return;
-                try {
-                    const response = await fetch('/admin/api/sub-keys', {
-                        method: 'DELETE',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ key }),
-                    });
-                    if (response.ok) {
-                        await this.loadGlobalSettings();
-                        window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.delete_sub_key_failed'));
-                    }
-                } catch (err) {
-                    console.error('Failed to delete sub key:', err);
-                    window.omlxToast?.('error', window.t('js.error.delete_sub_key_failed'));
+                const res = await this._apiJson('/admin/api/sub-keys', {
+                    method: 'DELETE',
+                    body: { key },
+                    fallbackErrorKey: 'js.error.delete_sub_key_failed',
+                    alertError: true,
+                });
+                if (res.ok) {
+                    await this.loadGlobalSettings();
+                    window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
+                } else if (res.error) {
+                    console.error('Failed to delete sub key:', res.error);
                 }
             },
 
@@ -2947,10 +3055,30 @@
                 return res;
             },
 
+            async refreshManagerStatus() {
+                if (this._managerStatusRefreshing) return;
+                this._managerStatusRefreshing = true;
+                try {
+                    const modelsRes = await this.loadModels();
+                    if (modelsRes?.redirected) return;
+                    if (modelsRes && modelsRes.ok === false) {
+                        this.managerModelsError = modelsRes.errorMessage
+                            || window.t('models.manager.load_error_fallback');
+                        this.managerModelsLoadState = 'error';
+                    } else if (!this._managerModelsInFlight) {
+                        this.managerModelsError = '';
+                        this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
+                    }
+                } finally {
+                    this._managerStatusRefreshing = false;
+                }
+            },
+
             async refreshManagerModels({ silent = false } = {}) {
-                if (this.managerModelsRefreshing) return;
+                if (this.managerModelsRefreshing || (silent && this._managerModelsInFlight)) return;
                 const seq = (this._managerRefreshSeq || 0) + 1;
                 this._managerRefreshSeq = seq;
+                this._managerModelsInFlight = true;
                 if (!silent) {
                     this.managerModelsRefreshing = true;
                     if (this.unifiedManagerModels.length === 0) {
@@ -2976,6 +3104,9 @@
                         this.managerModelsLoadState = this.unifiedManagerModels.length > 0 ? 'ready' : 'empty';
                     }
                 } finally {
+                    if (seq === this._managerRefreshSeq) {
+                        this._managerModelsInFlight = false;
+                    }
                     if (!silent) this.managerModelsRefreshing = false;
                 }
             },
@@ -3361,20 +3492,17 @@
                 if (this.refreshingPresets) return;
                 this.refreshingPresets = true;
                 try {
-                    const r = await fetch('/admin/api/presets/refresh', { method: 'POST' });
-                    if (r.ok) {
-                        const data = await r.json();
-                        this.presets = data.presets || [];
-                        localStorage.setItem('omlx_preset_cache', JSON.stringify(data));
-                    } else if (r.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await r.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.refresh_presets_failed'));
+                    const res = await this._apiJson('/admin/api/presets/refresh', {
+                        method: 'POST',
+                        fallbackErrorKey: 'js.error.refresh_presets_failed',
+                        alertError: true,
+                    });
+                    if (res.ok) {
+                        this.presets = res.data.presets || [];
+                        localStorage.setItem('omlx_preset_cache', JSON.stringify(res.data));
+                    } else if (res.error) {
+                        console.error('Preset refresh failed:', res.error);
                     }
-                } catch (e) {
-                    console.error('Preset refresh failed:', e);
-                    window.omlxToast?.('error', window.t('js.error.refresh_presets_failed'));
                 } finally {
                     this.refreshingPresets = false;
                 }
@@ -3665,6 +3793,7 @@
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+                    skip_vision_encoder: s.skip_vision_encoder === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -3784,11 +3913,9 @@
                 if (url === this.moeOffloadFitUrl) return;
                 this.moeOffloadFitUrl = url;
                 this.moeOffloadFit = null;
-                return fetch(url).then(async resp => {
-                    if (!resp.ok) return;
-                    const fit = await resp.json();
-                    if (this.moeOffloadFitUrl === url) this.moeOffloadFit = fit;
-                }).catch(() => { /* network error */ });
+                return this._apiJson(url).then(({ ok, data }) => {
+                    if (ok && this.moeOffloadFitUrl === url) this.moeOffloadFit = data;
+                });
             },
 
             moeOffloadFitText() {
@@ -3906,18 +4033,26 @@
                     .replace(/[-_]+$/g, '');
                 return slug || 'profile';
             },
-            async _apiJson(url, { method = 'GET', body, errorField, fallbackErrorKey, formatError = false, redirectOn401 = true, alertError = false, ignoreStatuses = [] } = {}) {
-                const init = method === 'GET' ? undefined : {
+            async _apiJson(url, { method = 'GET', body, headers, errorField, fallbackErrorKey, formatError = true, redirectOn401 = true, alertError = false, ignoreStatuses = [] } = {}) {
+                const reqHeaders = {
+                    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+                    ...(headers || {}),
+                };
+                const hasHeaders = Object.keys(reqHeaders).length > 0;
+                const init = method === 'GET' && !hasHeaders ? undefined : {
                     method,
-                    ...(body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+                    ...(hasHeaders ? { headers: reqHeaders } : {}),
+                    ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
                 };
                 try {
                     const r = await fetch(url, init);
                     if (redirectOn401 && r.status === 401) {
                         window.location.href = '/admin';
-                        return { ok: false, redirected: true, data: {} };
+                        return { ok: false, status: 401, redirected: true, data: {} };
                     }
-                    const data = typeof r.json === 'function' ? await r.json().catch(() => ({})) : {};
+                    const data = (r.status === 204 || r.status === 304 || typeof r.json !== 'function')
+                        ? {}
+                        : await r.json().catch(() => ({}));
                     let errorMessage = '';
                     if (!r.ok && !ignoreStatuses.includes(r.status)) {
                         const raw = formatError ? this.formatApiError(data.detail) : data.detail;
@@ -3925,7 +4060,7 @@
                         if (errorField) this[errorField] = errorMessage;
                         if (alertError) window.omlxToast?.('error', errorMessage);
                     }
-                    return { ok: r.ok, status: r.status, data, ...(errorMessage ? { errorMessage } : {}) };
+                    return { ok: r.ok, status: r.status, headers: r.headers, data, ...(errorMessage ? { errorMessage } : {}) };
                 } catch (e) {
                     const detail = e && e.message ? e.message : String(e);
                     const fallback = fallbackErrorKey ? window.t(fallbackErrorKey) : '';
@@ -4369,30 +4504,25 @@
                 this.aneTuning.applying = true;
                 this.aneTuning.error = '';
                 try {
-                    const response = await fetch(
+                    const res = await this._apiJson(
                         `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`,
                         {
                             method: 'PUT',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(patch),
+                            body: patch,
+                            fallbackErrorKey: 'js.error.apply_ane_tuning_result_failed',
                         },
                     );
-                    const data = await response.json().catch(() => ({}));
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
+                    if (res.redirected) return;
+                    if (!res.ok) {
+                        this.aneTuning.error = res.errorMessage;
                         return;
-                    }
-                    if (!response.ok) {
-                        throw new Error(this.formatApiError(data.detail) || window.t('js.error.apply_ane_tuning_result_failed'));
                     }
                     Object.assign(this.modelSettings, patch);
                     const model = this.models.find(item => item.id === this.selectedModel.id);
-                    if (model && data.settings) {
-                        model.settings = { ...data.settings };
+                    if (model && res.data.settings) {
+                        model.settings = { ...res.data.settings };
                     }
                     this.aneTuning.applied = true;
-                } catch (error) {
-                    this.aneTuning.error = error.message || String(error);
                 } finally {
                     this.aneTuning.applying = false;
                 }
@@ -4616,24 +4746,19 @@
                 };
                 this.prefillHelper.busy = true;
                 try {
-                    const resp = await fetch(`/admin/api/models/${encodeURIComponent(model.id)}/settings`, {
+                    const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(model.id)}/settings`, {
                         method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(body),
+                        body,
+                        fallbackErrorKey: 'js.error.save_model_settings_failed',
+                        alertError: true,
                     });
-                    if (resp.ok) {
+                    if (res.ok) {
                         model.settings = { ...(model.settings || {}), ...body };
                         this.prefillHelper.applied = true;
-                    } else if (resp.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await resp.json().catch(() => ({}));
-                        window.omlxToast?.('error', typeof data.detail === 'string' ? data.detail : window.t('js.error.save_model_settings_failed'));
                     }
-                } catch (_) {
-                    window.omlxToast?.('error', window.t('js.error.save_model_settings_failed'));
+                } finally {
+                    this.prefillHelper.busy = false;
                 }
-                this.prefillHelper.busy = false;
             },
 
             // Cancel undoes an applied helper choice; Save keeps it.
@@ -4733,21 +4858,17 @@
                 if (!this.selectedModel || this.importingMtplx) return;
                 this.importingMtplx = true;
                 try {
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/import-mtplx`, {
+                    const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/import-mtplx`, {
                         method: 'POST',
+                        fallbackErrorKey: 'js.error.mtplx_import_failed',
+                        alertError: true,
                     });
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok) {
-                        window.omlxToast?.('error', data.detail || window.t('js.error.mtplx_import_failed'));
-                        return;
-                    }
-                    if (data.message) window.omlxToast?.('success', data.message);
+                    if (!res.ok) return;
+                    if (res.data.message) window.omlxToast?.('success', res.data.message);
                     // Refresh so mtp_compatible flips and the toggle unlocks.
                     await this.loadModels();
                     const model = this.models.find(m => m.id === this.selectedModel.id);
                     if (model) await this.openModelSettings(model);
-                } catch (e) {
-                    window.omlxToast?.('error', window.t('js.error.mtplx_import_failed'));
                 } finally {
                     this.importingMtplx = false;
                 }
@@ -5106,6 +5227,9 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
+                if (this.selectedModel?.skip_vision_encoder_supported) {
+                    payload.skip_vision_encoder = !!ms.skip_vision_encoder;
+                }
                 if (isDiffusion) {
                     Object.assign(payload, {
                         top_p: null,
@@ -5230,31 +5354,25 @@
                             }
                         }
                     }
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`, {
+                    const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`, {
                         method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload),
+                        body: payload,
+                        fallbackErrorKey: 'js.error.save_model_settings_failed',
                     });
-
-                    if (response.ok) {
+                    if (res.redirected) return;
+                    if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
-                        const data = await response.json();
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;
                         this.settingsApply.open = false;
                         this.showModelSettingsModal = false;
-                        this.notifyModelReloadStatus(data, { inModal: false });
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
+                        this.notifyModelReloadStatus(res.data, { inModal: false });
                     } else {
-                        const data = await response.json();
-                        this.modelSettingsSaveError = this.formatApiError(data.detail) || window.t('js.error.save_model_settings_failed');
+                        if (res.error) console.error('Failed to save model settings:', res.error);
+                        this.modelSettingsSaveError = res.error ? window.t('js.error.save_model_settings_failed') : res.errorMessage;
                     }
-                } catch (err) {
-                    console.error('Failed to save model settings:', err);
-                    this.modelSettingsSaveError = window.t('js.error.save_model_settings_failed');
                 } finally {
                     this.savingModelSettings = false;
                 }
@@ -5305,32 +5423,21 @@
             async _settingsActionRequest(method, path, body) {
                 if (!this.selectedModel) return null;
                 const url = `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings/${path}`;
-                const init = { method };
-                if (body !== undefined) {
-                    init.headers = { 'Content-Type': 'application/json' };
-                    init.body = JSON.stringify(body);
-                }
                 this.settingsApply.phase = 'loading';
                 this.settingsApply.error = '';
-                try {
-                    const response = await fetch(url, init);
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return null;
-                    }
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok) {
-                        this.settingsApply.error = this.formatApiError(data.detail) || window.t('js.error.settings_apply_failed');
-                        this.settingsApply.phase = 'error';
-                        return null;
-                    }
-                    return data;
-                } catch (err) {
-                    console.error('Settings snapshot request failed:', err);
-                    this.settingsApply.error = window.t('js.error.settings_apply_failed');
+                const res = await this._apiJson(url, {
+                    method,
+                    ...(body !== undefined ? { body } : {}),
+                    fallbackErrorKey: 'js.error.settings_apply_failed',
+                });
+                if (res.redirected) return null;
+                if (!res.ok) {
+                    if (res.error) console.error('Settings snapshot request failed:', res.error);
+                    this.settingsApply.error = res.error ? window.t('js.error.settings_apply_failed') : res.errorMessage;
                     this.settingsApply.phase = 'error';
                     return null;
                 }
+                return res.data;
             },
 
             async loadOptimalCandidates() {
@@ -5433,9 +5540,16 @@
                 if (!this.selectedModel) return;
                 this.loadingGenDefaults = true;
                 try {
-                    const response = await fetch(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/generation_config`);
-                    if (response.ok) {
-                        const data = await response.json();
+                    const res = await this._apiJson(
+                        `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/generation_config`,
+                        {
+                            fallbackErrorKey: 'js.error.load_generation_config_failed',
+                            ignoreStatuses: [404],
+                            alertError: true,
+                        },
+                    );
+                    if (res.ok) {
+                        const data = res.data;
                         // Set values from config, clear everything else to Default (null)
                         this.modelSettings.max_context_window = data.max_context_window ?? null;
                         this.modelSettings.temperature = data.temperature ?? null;
@@ -5493,17 +5607,11 @@
                         this.modelSettings.mtp_enabled = false;
                         this.modelSettings.mtp_adaptive_max_depth = '';
                         this.modelSettings.trust_remote_code = false;
-                    } else if (response.status === 404) {
+                    } else if (res.status === 404) {
                         window.omlxToast?.('warning', window.t('js.error.no_config_defaults'));
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                    } else {
-                        const data = await response.json();
-                        window.omlxToast?.('error', data.detail || window.t('js.error.load_generation_config_failed'));
+                    } else if (res.error) {
+                        console.error('Failed to load generation config:', res.error);
                     }
-                } catch (err) {
-                    console.error('Failed to load generation config:', err);
-                    window.omlxToast?.('error', window.t('js.error.load_generation_config_failed'));
                 } finally {
                     this.loadingGenDefaults = false;
                 }
@@ -5547,25 +5655,20 @@
             },
 
             async loadServerInfo() {
-                try {
-                    const response = await fetch('/admin/api/server-info');
-                    if (response.ok) {
-                        const data = await response.json();
-                        const aliases = Array.isArray(data.aliases) ? data.aliases : [];
-                        this.serverAliases = aliases;
-                        // Preserve user selection across reloads if still valid;
-                        // otherwise default to the first alias when available.
-                        if (this.selectedAlias && !aliases.includes(this.selectedAlias)) {
-                            this.selectedAlias = '';
-                        }
-                        if (!this.selectedAlias && aliases.length > 0) {
-                            this.selectedAlias = aliases[0];
-                        }
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
+                const res = await this._apiJson('/admin/api/server-info');
+                if (res.ok) {
+                    const aliases = Array.isArray(res.data.aliases) ? res.data.aliases : [];
+                    this.serverAliases = aliases;
+                    // Preserve user selection across reloads if still valid;
+                    // otherwise default to the first alias when available.
+                    if (this.selectedAlias && !aliases.includes(this.selectedAlias)) {
+                        this.selectedAlias = '';
                     }
-                } catch (err) {
-                    console.error('Failed to load server info:', err);
+                    if (!this.selectedAlias && aliases.length > 0) {
+                        this.selectedAlias = aliases[0];
+                    }
+                } else if (res.error) {
+                    console.error('Failed to load server info:', res.error);
                     window.omlxToast?.('warning', window.t('js.error.load_server_info_failed'), { dedupeKey: 'load-server-info' });
                 }
             },
@@ -5590,10 +5693,11 @@
                     message: window.t('settings.server.restart_status_sending'),
                 };
 
-                let response;
-                try {
-                    response = await fetch('/admin/api/server/restart', { method: 'POST' });
-                } catch (err) {
+                const res = await this._apiJson('/admin/api/server/restart', {
+                    method: 'POST',
+                    ignoreStatuses: [503],
+                });
+                if (res.error) {
                     // Network errors mid-restart are expected if the server
                     // dies before sending the 202; fall through to polling.
                     this.restartServer = {
@@ -5603,27 +5707,20 @@
                     this._restartServerPoll();
                     return;
                 }
+                if (res.redirected) return;
 
-                if (response.status === 503) {
-                    let msg = window.t('settings.server.restart_status_unavailable');
-                    try {
-                        const data = await response.json();
-                        if (data && data.detail) msg = data.detail;
-                    } catch (e) { /* ignore */ }
+                if (res.status === 503) {
+                    const msg = this.formatApiError(res.data?.detail)
+                        || window.t('settings.server.restart_status_unavailable');
                     this.restartServer = { status: 'unsupported', message: msg };
                     return;
                 }
 
-                if (response.status === 401) {
-                    window.location.href = '/admin';
-                    return;
-                }
-
-                if (response.status !== 202) {
+                if (res.status !== 202) {
                     this.restartServer = {
                         status: 'error',
                         message: window.t('settings.server.restart_status_unexpected')
-                            .replace('{status}', String(response.status)),
+                            .replace('{status}', String(res.status)),
                     };
                     return;
                 }
@@ -6344,52 +6441,50 @@
             },
 
             async saveIntegrationSettings() {
-                try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            integrations_copilot_model: this.globalSettings.integrations.copilot_model,
-                            integrations_codex_model: this.globalSettings.integrations.codex_model,
-                            integrations_opencode_model: this.globalSettings.integrations.opencode_model,
-                            integrations_openclaw_model: this.globalSettings.integrations.openclaw_model,
-                            integrations_hermes_model: this.globalSettings.integrations.hermes_model,
-                            integrations_pi_model: this.globalSettings.integrations.pi_model,
-                            integrations_vibe_model: this.globalSettings.integrations.vibe_model,
-                            integrations_dsh_model: this.globalSettings.integrations.dsh_model,
-                            integrations_openclaw_tools_profile: this.globalSettings.integrations.openclaw_tools_profile,
-                            markitdown_enabled: this.globalSettings.integrations.markitdown_enabled,
-                            markitdown_expose_model: this.globalSettings.integrations.markitdown_expose_model,
-                            markitdown_max_file_size_mb: this.globalSettings.integrations.markitdown_max_file_size_mb,
-                            markitdown_max_files_per_request: this.globalSettings.integrations.markitdown_max_files_per_request,
-                            markitdown_pdf_processing_engine: this.globalSettings.integrations.markitdown_pdf_processing_engine,
-                            macos_say_enabled: this.globalSettings.integrations.macos_say_enabled,
-                            web_search_provider: this.globalSettings.integrations.web_search_provider,
-                            web_search_brave_api_key: this.globalSettings.integrations.web_search_brave_api_key,
-                            web_search_searxng_url: this.globalSettings.integrations.web_search_searxng_url,
-                            web_search_ddgs_backends: this.globalSettings.integrations.web_search_ddgs_backends,
-                            web_search_max_results: this.globalSettings.integrations.web_search_max_results,
-                            web_search_content_mode: this.globalSettings.integrations.web_search_content_mode,
-                            web_search_content_truncate: this.globalSettings.integrations.web_search_content_truncate,
-                            web_search_content_max_chars: this.globalSettings.integrations.web_search_content_max_chars,
-                            splash_path: this.globalSettings.integrations.splash_path,
-                            splash_kv_format: this.globalSettings.integrations.splash_kv_format,
-                            splash_activations: this.globalSettings.integrations.splash_activations,
-                            splash_max_memory_gb: this.globalSettings.integrations.splash_max_memory_gb,
-                            splash_ssd_cache_gb: this.globalSettings.integrations.splash_ssd_cache_gb,
-                            splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
-                            splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
-                            splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
-                        }),
-                    });
-                    if (!response.ok) {
-                        const data = await response.json().catch(() => ({}));
-                        console.error('Failed to save integration settings');
-                        return data.detail || window.t('settings.integrations.save_failed');
+                const res = await this._postGlobalSetting({
+                    integrations_copilot_model: this.globalSettings.integrations.copilot_model,
+                    integrations_codex_model: this.globalSettings.integrations.codex_model,
+                    integrations_opencode_model: this.globalSettings.integrations.opencode_model,
+                    integrations_openclaw_model: this.globalSettings.integrations.openclaw_model,
+                    integrations_hermes_model: this.globalSettings.integrations.hermes_model,
+                    integrations_pi_model: this.globalSettings.integrations.pi_model,
+                    integrations_vibe_model: this.globalSettings.integrations.vibe_model,
+                    integrations_dsh_model: this.globalSettings.integrations.dsh_model,
+                    integrations_openclaw_tools_profile: this.globalSettings.integrations.openclaw_tools_profile,
+                    markitdown_enabled: this.globalSettings.integrations.markitdown_enabled,
+                    markitdown_expose_model: this.globalSettings.integrations.markitdown_expose_model,
+                    markitdown_max_file_size_mb: this.globalSettings.integrations.markitdown_max_file_size_mb,
+                    markitdown_max_files_per_request: this.globalSettings.integrations.markitdown_max_files_per_request,
+                    markitdown_pdf_processing_engine: this.globalSettings.integrations.markitdown_pdf_processing_engine,
+                    macos_say_enabled: this.globalSettings.integrations.macos_say_enabled,
+                    web_search_provider: this.globalSettings.integrations.web_search_provider,
+                    web_search_brave_api_key: this.globalSettings.integrations.web_search_brave_api_key,
+                    web_search_searxng_url: this.globalSettings.integrations.web_search_searxng_url,
+                    web_search_ddgs_backends: this.globalSettings.integrations.web_search_ddgs_backends,
+                    web_search_max_results: this.globalSettings.integrations.web_search_max_results,
+                    web_search_content_mode: this.globalSettings.integrations.web_search_content_mode,
+                    web_search_content_truncate: this.globalSettings.integrations.web_search_content_truncate,
+                    web_search_content_max_chars: this.globalSettings.integrations.web_search_content_max_chars,
+                    splash_path: this.globalSettings.integrations.splash_path,
+                    splash_kv_format: this.globalSettings.integrations.splash_kv_format,
+                    splash_activations: this.globalSettings.integrations.splash_activations,
+                    splash_max_memory_gb: this.globalSettings.integrations.splash_max_memory_gb,
+                    splash_ssd_cache_gb: this.globalSettings.integrations.splash_ssd_cache_gb,
+                    splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
+                    splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
+                    splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
+                }, {
+                    redirectOn401: true,
+                    fallbackErrorKey: 'settings.integrations.save_failed',
+                });
+                if (res.redirected) return '';
+                if (!res.ok) {
+                    if (res.error) {
+                        console.error('Failed to save integration settings:', res.error);
+                        return String(res.error);
                     }
-                } catch (err) {
-                    console.error('Failed to save integration settings:', err);
-                    return String(err);
+                    console.error('Failed to save integration settings');
+                    return res.errorMessage;
                 }
                 this._integrationsSavedSnapshot = JSON.parse(JSON.stringify(this.globalSettings.integrations || {}));
                 return '';
@@ -6454,23 +6549,19 @@
             async downloadEngineDraft() {
                 const repoId = this.externalEngineDraftRepo();
                 if (!repoId) return;
-                try {
-                    const response = await fetch('/admin/api/hf/download', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_id: repoId }),
-                    });
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok) {
-                        window.omlxToast?.('error', data.detail || window.t('js.error.start_download_failed'));
-                        return;
-                    }
-                    window.omlxToast?.('success', window.t('js.success.download_started').replace('{repo_id}', repoId));
-                    await this.loadHFTasks();
-                    this.startHFRefresh();
-                } catch (err) {
-                    window.omlxToast?.('error', window.t('js.error.hf_connect_failed'));
+                const res = await this._apiJson('/admin/api/hf/download', {
+                    method: 'POST',
+                    body: { repo_id: repoId },
+                    fallbackErrorKey: 'js.error.start_download_failed',
+                });
+                if (res.redirected) return;
+                if (!res.ok) {
+                    window.omlxToast?.('error', res.error ? window.t('js.error.hf_connect_failed') : res.errorMessage);
+                    return;
                 }
+                window.omlxToast?.('success', window.t('js.success.download_started').replace('{repo_id}', repoId));
+                await this.loadHFTasks();
+                this.startHFRefresh();
             },
 
             externalEngineReason() {
@@ -6555,17 +6646,16 @@
 
             async transformersRuntimeRequest(method, path) {
                 this.transformersError = '';
-                try {
-                    const response = await fetch('/admin/api/transformers-runtime' + path, { method });
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok) {
-                        this.transformersError = data.detail || window.t('settings.integrations.save_failed');
-                        return;
-                    }
-                    this.globalSettings.external_engines.transformers = data;
-                } catch (err) {
-                    this.transformersError = String(err);
+                const res = await this._apiJson('/admin/api/transformers-runtime' + path, {
+                    method,
+                    fallbackErrorKey: 'settings.integrations.save_failed',
+                });
+                if (res.redirected) return;
+                if (!res.ok) {
+                    this.transformersError = res.error ? String(res.error) : res.errorMessage;
+                    return;
                 }
+                this.globalSettings.external_engines.transformers = res.data;
             },
 
             get latestTransformers() {
@@ -6589,13 +6679,13 @@
             async loadLatestTransformersPypi() {
                 if (this.latestTransformersPypi) return;
                 this.latestTransformersPypi = { version: '', newer: false, error: '' };
-                try {
-                    const response = await fetch('/admin/api/transformers-runtime/latest/pypi');
-                    const data = await response.json().catch(() => ({}));
-                    this.latestTransformersPypi = response.ok ? data : { version: '', newer: false, error: data.detail || window.t('settings.integrations.save_failed') };
-                } catch (err) {
-                    this.latestTransformersPypi = { version: '', newer: false, error: String(err) };
-                }
+                const res = await this._apiJson('/admin/api/transformers-runtime/latest/pypi', {
+                    fallbackErrorKey: 'settings.integrations.save_failed',
+                });
+                if (res.redirected) return;
+                this.latestTransformersPypi = res.ok
+                    ? res.data
+                    : { version: '', newer: false, error: res.error ? String(res.error) : res.errorMessage };
             },
 
             async removeLatestTransformers() {
@@ -6664,37 +6754,41 @@
             async testWebSearch() {
                 if (this.webSearchTest.running) return;
                 this.webSearchTest = { running: true, ok: null, message: '' };
-                try {
-                    const response = await fetch('/admin/api/web-search/test', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            provider: this.globalSettings.integrations.web_search_provider,
-                            brave_api_key: this.globalSettings.integrations.web_search_brave_api_key || '',
-                            searxng_url: this.globalSettings.integrations.web_search_searxng_url || '',
-                            ddgs_backends: this.globalSettings.integrations.web_search_ddgs_backends || '',
-                            max_results: this.globalSettings.integrations.web_search_max_results,
-                        }),
-                    });
-                    const payload = await response.json();
-                    if (payload.ok) {
-                        this.webSearchTest = {
-                            running: false,
-                            ok: true,
-                            message: window.t('settings.integrations.websearch.test_success')
-                                .replace('{count}', (payload.results || []).length),
-                        };
-                    } else {
-                        const message = payload.error?.message
-                            || window.t('settings.integrations.websearch.test_failed');
-                        this.webSearchTest = { running: false, ok: false, message };
-                    }
-                } catch (err) {
+                const res = await this._apiJson('/admin/api/web-search/test', {
+                    method: 'POST',
+                    body: {
+                        provider: this.globalSettings.integrations.web_search_provider,
+                        brave_api_key: this.globalSettings.integrations.web_search_brave_api_key || '',
+                        searxng_url: this.globalSettings.integrations.web_search_searxng_url || '',
+                        ddgs_backends: this.globalSettings.integrations.web_search_ddgs_backends || '',
+                        max_results: this.globalSettings.integrations.web_search_max_results,
+                    },
+                });
+                if (res.redirected) {
+                    this.webSearchTest = { running: false, ok: null, message: '' };
+                    return;
+                }
+                if (res.error) {
                     this.webSearchTest = {
                         running: false,
                         ok: false,
                         message: window.t('settings.integrations.websearch.test_failed'),
                     };
+                    return;
+                }
+                const payload = res.data || {};
+                if (payload.ok) {
+                    this.webSearchTest = {
+                        running: false,
+                        ok: true,
+                        message: window.t('settings.integrations.websearch.test_success')
+                            .replace('{count}', (payload.results || []).length),
+                    };
+                } else {
+                    const message = payload.error?.message
+                        || this.formatApiError(payload.detail)
+                        || window.t('settings.integrations.websearch.test_failed');
+                    this.webSearchTest = { running: false, ok: false, message };
                 }
             },
 
@@ -6705,44 +6799,37 @@
             },
 
             async loadStats(includeAlltime = true) {
-                try {
-                    const params = new URLSearchParams();
-                    if (this.selectedStatsModel) {
-                        params.set('model', this.selectedStatsModel);
-                    }
-                    const url = '/admin/api/stats' + (params.toString() ? '?' + params : '');
-                    const response = await fetch(url);
-                    if (response.ok) {
-                        const data = await response.json();
-                        this.stats = { ...this.stats, ...data };
-                        this.statsStale = false;
-                        this.statsError = '';
-                        this.recordThroughputSample();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    } else {
-                        this.statsStale = true;
-                        this.statsError = window.t('status.stale_metrics.message');
-                    }
+                const params = new URLSearchParams();
+                if (this.selectedStatsModel) {
+                    params.set('model', this.selectedStatsModel);
+                }
+                const url = '/admin/api/stats' + (params.toString() ? '?' + params : '');
+                const res = await this._apiJson(url);
+                if (res.redirected) return;
+                if (res.ok) {
+                    this.stats = { ...this.stats, ...res.data };
+                    this.statsStale = false;
+                    this.statsError = '';
+                    this.recordThroughputSample();
+                } else {
+                    if (res.error) console.error('Failed to load stats:', res.error);
+                    this.statsStale = true;
+                    this.statsError = window.t('status.stale_metrics.message');
+                    if (res.error) return;
+                }
 
-                    if (!includeAlltime) {
-                        return;
-                    }
+                if (!includeAlltime) return;
 
-                    // Load all-time stats
-                    const alltimeParams = new URLSearchParams({ scope: 'alltime' });
-                    if (this.selectedStatsModel) {
-                        alltimeParams.set('model', this.selectedStatsModel);
-                    }
-                    const alltimeUrl = '/admin/api/stats?' + alltimeParams;
-                    const alltimeResponse = await fetch(alltimeUrl);
-                    if (alltimeResponse.ok) {
-                        const alltimeData = await alltimeResponse.json();
-                        this.alltimeStats = { ...this.alltimeStats, ...alltimeData };
-                    }
-                } catch (err) {
-                    console.error('Failed to load stats:', err);
+                // Load all-time stats
+                const alltimeParams = new URLSearchParams({ scope: 'alltime' });
+                if (this.selectedStatsModel) {
+                    alltimeParams.set('model', this.selectedStatsModel);
+                }
+                const alltimeRes = await this._apiJson('/admin/api/stats?' + alltimeParams);
+                if (alltimeRes.ok) {
+                    this.alltimeStats = { ...this.alltimeStats, ...alltimeRes.data };
+                } else if (alltimeRes.error) {
+                    console.error('Failed to load stats:', alltimeRes.error);
                     this.statsStale = true;
                     this.statsError = window.t('status.stale_metrics.message');
                 }
@@ -6799,10 +6886,59 @@
                 await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
             },
 
+            isTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.isTelemetryPaused === 'function') {
+                    return window.omlxCommon.isTelemetryPaused();
+                }
+                return Boolean(this.telemetryPaused);
+            },
+
+            syncTelemetryPaused(paused) {
+                this.telemetryPaused = Boolean(paused);
+                if (this.telemetryPaused) {
+                    this.stopStatsRefresh();
+                } else if (this.mainTab === 'status' && !document.hidden) {
+                    this.startStatsRefresh();
+                }
+            },
+
+            toggleTelemetryPaused() {
+                if (window.omlxCommon && typeof window.omlxCommon.toggleTelemetryPaused === 'function') {
+                    window.omlxCommon.toggleTelemetryPaused({ source: 'status' });
+                    return;
+                }
+                this.syncTelemetryPaused(!this.telemetryPaused);
+            },
+
+            async refreshStatusTelemetry() {
+                if (this.telemetryRefreshing) return;
+                this.telemetryRefreshing = true;
+                try {
+                    if (window.omlxCommon && typeof window.omlxCommon.requestTelemetryRefresh === 'function') {
+                        window.omlxCommon.requestTelemetryRefresh('status');
+                    }
+                    await this.loadStats(true);
+                    this._statsLoadedOnce = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('live_updates.announced.refreshed'), 'polite');
+                    }
+                } finally {
+                    this.telemetryRefreshing = false;
+                }
+            },
+
             startStatsRefresh() {
                 this.stopStatsRefresh();
+                if (this.isTelemetryPaused()) {
+                    return;
+                }
                 this.loadStats();
+                this._statsLoadedOnce = true;
                 this._statsRefreshTimer = setInterval(() => {
+                    if (this.isTelemetryPaused()) {
+                        this.stopStatsRefresh();
+                        return;
+                    }
                     this.loadStats(false);
                 }, 500);
             },
@@ -7227,6 +7363,8 @@
                 this.benchBatchResults = [];
                 this.benchError = '';
                 this.benchBenchId = null;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchUploadResults = [];
                 this.benchUploadDone = null;
                 this.benchUploading = false;
@@ -7248,21 +7386,30 @@
                 });
                 if (!res.ok) {
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     return;
                 }
                 if (res.data.status === 'queued') {
                     // Another tab started a run first; attach to it.
                     this.benchRunning = false;
+                    this.benchCancelling = false;
+                    this.benchCancelPending = false;
                     this.benchQueue = res.data.queue || [];
                     await this.loadBenchState();
                     if (!this.benchRunning) this._benchFollowQueue();
                     return;
                 }
                 this.benchBenchId = res.data.bench_id;
+                this.connectBenchSSE(res.data.bench_id);
+                if (this.benchCancelPending) {
+                    this.benchCancelPending = false;
+                    await this.cancelBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('bench.progress.starting'), 'polite');
                 }
-                this.connectBenchSSE(res.data.bench_id);
             },
 
             _benchArchive() {
@@ -7390,6 +7537,8 @@
                             this.benchUploadDone = data.data;
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7403,6 +7552,8 @@
                             };
                             this.benchUploading = false;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7413,6 +7564,8 @@
                         } else if (data.type === 'error') {
                             this.benchError = data.message;
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                             close();
                             this.loadModels();
@@ -7423,28 +7576,64 @@
                         if (this.benchRunning) {
                             this.benchError = window.t('js.error.benchmark_connection_lost');
                             this.benchRunning = false;
+                            this.benchCancelling = false;
+                            this.benchCancelPending = false;
                             this.benchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelBenchmark() {
-                if (!this.benchBenchId) return;
-                try {
-                    const response = await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
-                    if (!response.ok) {
-                        const data = await response.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.cancel_benchmark_failed'));
-                        return;
+            async _cancelBenchmarkRun({
+                url,
+                cancellingField,
+                errorField,
+                fallbackErrorKey = 'js.error.cancel_benchmark_failed',
+                onSuccess = null,
+                clearCancellingOnSuccess = false,
+            }) {
+                this[cancellingField] = true;
+                this[errorField] = '';
+                const res = await this._apiJson(url, {
+                    method: 'POST',
+                    errorField,
+                    fallbackErrorKey,
+                    formatError: true,
+                    alertError: true,
+                    redirectOn401: false,
+                });
+                if (!res.ok) {
+                    this[cancellingField] = false;
+                    return false;
+                }
+                if (typeof onSuccess === 'function') {
+                    onSuccess(res);
+                }
+                if (clearCancellingOnSuccess) {
+                    this[cancellingField] = false;
+                }
+                return true;
+            },
+
+            async cancelBenchmark({ fromPending = false } = {}) {
+                if (this.benchCancelling && !fromPending) return;
+                if (!this.benchBenchId) {
+                    if (this.benchRunning) {
+                        this.benchCancelPending = true;
+                        this.benchCancelling = true;
                     }
-                    this.benchQueue = [];
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
-                    }
-                } catch (err) {
-                    console.error('Failed to cancel benchmark:', err);
-                    window.omlxToast?.('error', window.t('js.error.cancel_benchmark_failed'));
+                    return;
+                }
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/${this.benchBenchId}/cancel`,
+                    cancellingField: 'benchCancelling',
+                    errorField: 'benchError',
+                    onSuccess: () => {
+                        this.benchQueue = [];
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when error/done event arrives
             },
@@ -7457,6 +7646,8 @@
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.ctxBenchBenchId = null;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 const res = await this._apiJson('/admin/api/bench/context/start', {
                     method: 'POST',
                     body: { model_id: this.ctxBenchModelId, target_tokens: this.ctxBenchTarget },
@@ -7465,13 +7656,20 @@
                 });
                 if (!res.ok) {
                     this.ctxBenchRunning = false;
+                    this.ctxBenchCancelling = false;
+                    this.ctxBenchCancelPending = false;
                     return;
                 }
                 this.ctxBenchBenchId = res.data.bench_id;
+                this.connectContextBenchSSE(res.data.bench_id);
+                if (this.ctxBenchCancelPending) {
+                    this.ctxBenchCancelPending = false;
+                    await this.cancelContextBenchmark({ fromPending: true });
+                    return;
+                }
                 if (typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.starting'), 'polite');
                 }
-                this.connectContextBenchSSE(res.data.bench_id);
             },
 
             connectContextBenchSSE(benchId) {
@@ -7489,6 +7687,8 @@
                             this.ctxBenchResult = data.data;
                         } else if (data.type === 'done') {
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             if (typeof window.omlxAnnounce === 'function') {
@@ -7499,6 +7699,8 @@
                         } else if (data.type === 'error') {
                             this.ctxBenchError = data.message;
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                             close();
                             this.loadModels();
@@ -7508,16 +7710,29 @@
                         if (this.ctxBenchRunning) {
                             this.ctxBenchError = window.t('js.error.benchmark_connection_lost');
                             this.ctxBenchRunning = false;
+                            this.ctxBenchCancelling = false;
+                            this.ctxBenchCancelPending = false;
                             this.ctxBenchProgress = null;
                         }
                     },
                 );
             },
 
-            async cancelContextBenchmark() {
-                if (!this.ctxBenchBenchId) return;
-                await this._apiJson(`/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`, { method: 'POST', redirectOn401: false });
-                if (typeof window.omlxAnnounce === 'function') {
+            async cancelContextBenchmark({ fromPending = false } = {}) {
+                if (this.ctxBenchCancelling && !fromPending) return;
+                if (!this.ctxBenchBenchId) {
+                    if (this.ctxBenchRunning) {
+                        this.ctxBenchCancelPending = true;
+                        this.ctxBenchCancelling = true;
+                    }
+                    return;
+                }
+                const ok = await this._cancelBenchmarkRun({
+                    url: `/admin/api/bench/context/${this.ctxBenchBenchId}/cancel`,
+                    cancellingField: 'ctxBenchCancelling',
+                    errorField: 'ctxBenchError',
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('ctx_bench.progress.cancelled'), 'polite');
                 }
                 // SSE handler will update state when the error event arrives
@@ -7532,6 +7747,8 @@
                 this.ctxBenchModelId = data.model_id;
                 if (data.target_tokens) this.ctxBenchTarget = data.target_tokens;
                 this.ctxBenchRunning = true;
+                this.ctxBenchCancelling = false;
+                this.ctxBenchCancelPending = false;
                 this.ctxBenchResult = null;
                 this.ctxBenchError = '';
                 this.connectContextBenchSSE(data.bench_id);
@@ -7810,6 +8027,8 @@
                 this.benchBenchId = data.bench_id;
                 this._restoreBenchRunSource(data);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchOtherActive = null;
                 this.connectBenchSSE(data.bench_id);
             },
@@ -7877,6 +8096,8 @@
                 this.benchBenchId = other.bench_id;
                 this._restoreBenchRunSource(other, keepForm);
                 this.benchRunning = true;
+                this.benchCancelling = false;
+                this.benchCancelPending = false;
                 this.benchSingleResults = [];
                 this.benchBatchResults = [];
                 this.benchUploadResults = [];
@@ -8055,58 +8276,54 @@
 
                 this.accError = '';
 
-                try {
-                    const resp = await fetch('/admin/api/bench/accuracy/queue/add', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model_id: this.accExternalEnabled ? this.externalModel.trim() : this.accModelId,
-                            benchmarks: Object.fromEntries(
-                                selected.map(k => [k, this.accSampleSizes[k]])
-                            ),
-                            batch_size: this.accBatchSize,
-                            enable_thinking: this.accExternalEnabled ? false : this.accEnableThinking,
-                            sampling_profile: this.accSamplingProfile,
-                            max_tokens_override: maxTokensOverride,
-                            external: externalRequest,
-                        }),
-                    });
-                    if (!resp.ok) {
-                        const err = await resp.json();
-                        throw new Error(err.detail || window.t('js.error.add_to_queue_failed'));
-                    }
-                    const data = await resp.json();
-                    this.accQueue = data.queue || [];
-                    this.accRunning = data.running || false;
-                    this.accCurrentModel = data.current_model || '';
-                    if (data.last_progress) this.accProgress = data.last_progress;
+                const res = await this._apiJson('/admin/api/bench/accuracy/queue/add', {
+                    method: 'POST',
+                    body: {
+                        model_id: this.accExternalEnabled ? this.externalModel.trim() : this.accModelId,
+                        benchmarks: Object.fromEntries(
+                            selected.map(k => [k, this.accSampleSizes[k]])
+                        ),
+                        batch_size: this.accBatchSize,
+                        enable_thinking: this.accExternalEnabled ? false : this.accEnableThinking,
+                        sampling_profile: this.accSamplingProfile,
+                        max_tokens_override: maxTokensOverride,
+                        external: externalRequest,
+                    },
+                    fallbackErrorKey: 'js.error.add_to_queue_failed',
+                });
+                if (res.redirected) return;
+                if (!res.ok) {
+                    this.accError = res.error ? (res.error.message || String(res.error)) : res.errorMessage;
+                    return;
+                }
+                const data = res.data;
+                this.accQueue = data.queue || [];
+                this.accRunning = data.running || false;
+                this.accCancelling = false;
+                this.accCurrentModel = data.current_model || '';
+                if (data.last_progress) this.accProgress = data.last_progress;
 
-                    // Connect SSE to current run
-                    if (data.current_bench_id) {
-                        this.accCurrentBenchId = data.current_bench_id;
-                        if (typeof window.omlxAnnounce === 'function') {
-                            window.omlxAnnounce(window.t('acc_bench.progress.starting'), 'polite');
-                        }
-                        this.connectAccSSE(data.current_bench_id);
+                // Connect SSE to current run
+                if (data.current_bench_id) {
+                    this.accCurrentBenchId = data.current_bench_id;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(window.t('acc_bench.progress.starting'), 'polite');
                     }
-                } catch (err) {
-                    this.accError = err.message;
+                    this.connectAccSSE(data.current_bench_id);
                 }
             },
 
             async removeFromAccQueue(idx) {
-                try {
-                    const response = await fetch(`/admin/api/bench/accuracy/queue/${idx}`, { method: 'DELETE' });
-                    if (!response.ok) {
-                        const data = await response.json().catch(() => ({}));
-                        window.omlxToast?.('error', this.formatApiError(data.detail) || window.t('js.error.remove_queue_failed'));
-                        return;
-                    }
-                    await this.loadAccQueueStatus();
-                } catch (err) {
-                    console.error('Failed to remove from queue:', err);
-                    window.omlxToast?.('error', window.t('js.error.remove_queue_failed'));
+                const res = await this._apiJson(`/admin/api/bench/accuracy/queue/${idx}`, {
+                    method: 'DELETE',
+                    fallbackErrorKey: 'js.error.remove_queue_failed',
+                    alertError: true,
+                });
+                if (!res.ok) {
+                    if (res.error) console.error('Failed to remove from queue:', res.error);
+                    return;
                 }
+                await this.loadAccQueueStatus();
             },
 
             connectAccSSE(benchId) {
@@ -8152,6 +8369,7 @@
                                 break;
                             case 'done':
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 if (typeof window.omlxAnnounce === 'function') {
                                     window.omlxAnnounce(window.t('acc_bench.progress.completed'), 'polite');
@@ -8162,6 +8380,7 @@
                             case 'error':
                                 this.accError = data.message;
                                 this.accProgress = null;
+                                this.accCancelling = false;
                                 close();
                                 this.loadAccQueueStatus();
                                 break;
@@ -8212,16 +8431,26 @@
             },
 
             async cancelAccuracyBenchmark() {
-                await this._apiJson('/admin/api/bench/accuracy/cancel', { method: 'POST', redirectOn401: false });
-                this.accRunning = false;
-                this.accProgress = null;
-                this.accQueue = [];
-                this.accCurrentModel = '';
-                if (this.accEventSource) {
-                    this.accEventSource.close();
-                    this.accEventSource = null;
-                }
-                if (typeof window.omlxAnnounce === 'function') {
+                if (this.accCancelling) return;
+                const ok = await this._cancelBenchmarkRun({
+                    url: '/admin/api/bench/accuracy/cancel',
+                    cancellingField: 'accCancelling',
+                    errorField: 'accError',
+                    clearCancellingOnSuccess: true,
+                    onSuccess: () => {
+                        this._stopAccPolling();
+                        this.accRunning = false;
+                        this.accProgress = null;
+                        this.accQueue = [];
+                        this.accCurrentModel = '';
+                        this.accCurrentBenchId = null;
+                        if (this.accEventSource) {
+                            this.accEventSource.close();
+                            this.accEventSource = null;
+                        }
+                    },
+                });
+                if (ok && typeof window.omlxAnnounce === 'function') {
                     window.omlxAnnounce(window.t('acc_bench.progress.cancelled'), 'polite');
                 }
             },
@@ -8617,12 +8846,75 @@
                 this.restoreLogAnchor(anchor);
             },
 
+            _getLogDetailFocus() {
+                if (!this._logDetailFocus && typeof window.createDisclosureFocusManager === 'function') {
+                    this._logDetailFocus = window.createDisclosureFocusManager({
+                        resolveTrigger: (key) => {
+                            const viewport = this.$refs?.logViewport;
+                            if (!viewport || typeof viewport.querySelector !== 'function') return null;
+                            const escaped = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                                ? CSS.escape(String(key))
+                                : String(key).replace(/["\\]/g, '\\$&');
+                            return viewport.querySelector(`.log-row__trigger[data-log-key="${escaped}"]`);
+                        },
+                        resolveFallback: () => [
+                            this.$refs?.logViewport,
+                            this.$refs?.logSearchInput || document.getElementById('logs-search-input'),
+                        ],
+                    });
+                }
+                return this._logDetailFocus;
+            },
+
+            logFilterAnnouncementText() {
+                if (this.logShownLineCount === 0) {
+                    return this.logTotalLines > 0
+                        ? window.t('logs.empty_filtered')
+                        : window.t('logs.empty_file');
+                }
+                return (this.logIsFiltered ? window.t('logs.showing_lines_filtered') : window.t('logs.showing_lines'))
+                    .replace('{lines}', this.logShownLineCount)
+                    .replace('{total}', this.logTotalLines);
+            },
+
+            announceLogFilterStatus({ debounceMs = 0 } = {}) {
+                if (this._logAnnounceTimer !== null) {
+                    clearTimeout(this._logAnnounceTimer);
+                    this._logAnnounceTimer = null;
+                }
+                const announce = () => {
+                    if (typeof window.omlxAnnounce !== 'function') return;
+                    const message = this.logFilterAnnouncementText();
+                    if (message) {
+                        window.omlxAnnounce(message, 'polite');
+                    }
+                };
+                if (debounceMs > 0) {
+                    this._logAnnounceTimer = setTimeout(() => {
+                        this._logAnnounceTimer = null;
+                        announce();
+                    }, debounceMs);
+                } else {
+                    announce();
+                }
+            },
+
             rebuildLogRows() {
                 this.logRows = window.OmlxLogs.aggregateLogRows(
                     this._logRecords, this.logMinLevel, this.logRows, this.logSearch
                 );
                 if (this.logSelectedKey && !this.logRows.some(row => row.key === this.logSelectedKey)) {
+                    const panel = this.$refs?.logDetailPanel;
+                    const focusInsidePanel = Boolean(
+                        panel
+                        && typeof panel.contains === 'function'
+                        && document.activeElement
+                        && panel.contains(document.activeElement)
+                    );
                     this.logSelectedKey = '';
+                    if (focusInsidePanel) {
+                        this.$nextTick(() => this._getLogDetailFocus()?.restoreFocus());
+                    }
                 }
             },
 
@@ -8630,11 +8922,21 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus({ debounceMs: 300 });
             },
 
             clearLogSearch() {
                 this.logSearch = '';
-                this.onLogSearchInput();
+                this.logSelectedKey = '';
+                this.rebuildLogRows();
+                this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
+                const searchInput = this.$refs?.logSearchInput || document.getElementById('logs-search-input');
+                if (typeof window.restoreFocusToTarget === 'function') {
+                    window.restoreFocusToTarget(searchInput);
+                } else if (searchInput && typeof searchInput.focus === 'function') {
+                    searchInput.focus();
+                }
             },
 
             _filenameFromDisposition(header, fallback) {
@@ -8643,64 +8945,53 @@
                 return match && match[1] ? match[1] : fallback;
             },
 
-            async downloadLog() {
-                if (this.logDownloading) return;
-                this.logDownloading = true;
-                this.logError = '';
+            async _downloadAdminBlob(url, { busyField, errorField = 'logError', fallbackFilename, fallbackErrorKey } = {}) {
+                if (busyField && this[busyField]) return;
+                if (busyField) this[busyField] = true;
+                if (errorField) this[errorField] = '';
                 try {
-                    const params = new URLSearchParams({ redact: 'true' });
-                    if (this.logFile) params.append('file', this.logFile);
-                    const response = await fetch(`/admin/api/logs/download?${params}`);
+                    const response = await fetch(url);
                     if (response.status === 401) {
                         window.location.href = '/admin';
                         return;
                     }
                     if (!response.ok) {
-                        const data = await response.json().catch(() => ({}));
-                        this.logError = data.detail || window.t('js.error.download_log_failed');
+                        const data = typeof response.json === 'function' ? await response.json().catch(() => ({})) : {};
+                        if (errorField) {
+                            this[errorField] = this.formatApiError(data.detail) || window.t(fallbackErrorKey);
+                        }
                         return;
                     }
                     const blob = await response.blob();
                     const filename = this._filenameFromDisposition(
-                        response.headers.get('Content-Disposition'),
-                        this.logFile || 'server.log'
+                        response.headers?.get?.('Content-Disposition'),
+                        fallbackFilename
                     );
                     window.omlxCommon.downloadBlob(blob, filename);
                 } catch (err) {
-                    console.error('Failed to download log:', err);
-                    this.logError = window.t('js.error.download_log_failed');
+                    console.error(`Failed to download (${url}):`, err);
+                    if (errorField) this[errorField] = window.t(fallbackErrorKey);
                 } finally {
-                    this.logDownloading = false;
+                    if (busyField) this[busyField] = false;
                 }
             },
 
+            async downloadLog() {
+                const params = new URLSearchParams({ redact: 'true' });
+                if (this.logFile) params.append('file', this.logFile);
+                await this._downloadAdminBlob(`/admin/api/logs/download?${params}`, {
+                    busyField: 'logDownloading',
+                    fallbackFilename: this.logFile || 'server.log',
+                    fallbackErrorKey: 'js.error.download_log_failed',
+                });
+            },
+
             async exportDiagnostics() {
-                if (this.logExporting) return;
-                this.logExporting = true;
-                this.logError = '';
-                try {
-                    const response = await fetch('/admin/api/diagnostics/bundle');
-                    if (response.status === 401) {
-                        window.location.href = '/admin';
-                        return;
-                    }
-                    if (!response.ok) {
-                        const data = await response.json().catch(() => ({}));
-                        this.logError = data.detail || window.t('js.error.export_diagnostics_failed');
-                        return;
-                    }
-                    const blob = await response.blob();
-                    const filename = this._filenameFromDisposition(
-                        response.headers.get('Content-Disposition'),
-                        'omlx-diagnostics.zip'
-                    );
-                    window.omlxCommon.downloadBlob(blob, filename);
-                } catch (err) {
-                    console.error('Failed to export diagnostics:', err);
-                    this.logError = window.t('js.error.export_diagnostics_failed');
-                } finally {
-                    this.logExporting = false;
-                }
+                await this._downloadAdminBlob('/admin/api/diagnostics/bundle', {
+                    busyField: 'logExporting',
+                    fallbackFilename: 'omlx-diagnostics.zip',
+                    fallbackErrorKey: 'js.error.export_diagnostics_failed',
+                });
             },
 
             // The row at the top of the window, so a poll that drops lines off the
@@ -8724,6 +9015,7 @@
                 this.logSelectedKey = '';
                 this.rebuildLogRows();
                 this.$nextTick(() => this.scrollLogToEdge());
+                this.announceLogFilterStatus();
             },
 
             setLogView(view) {
@@ -8743,8 +9035,46 @@
                 this.loadLogs();
             },
 
-            selectLogRow(row) {
-                this.logSelectedKey = row && this.logSelectedKey !== row.key ? row.key : '';
+            selectLogRow(row, triggerEl = null) {
+                const focusMgr = this._getLogDetailFocus();
+                const nextKey = row && this.logSelectedKey !== row.key ? row.key : '';
+                if (nextKey) {
+                    focusMgr?.recordOpener(triggerEl || document.activeElement, nextKey);
+                    this.logSelectedKey = nextKey;
+                    this.$nextTick(() => {
+                        const focused = focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                        if (!focused && typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                if (this.logSelectedKey === nextKey) {
+                                    focusMgr?.focusPanel(this.$refs?.logDetailPanel, this.$refs?.logDetailClose);
+                                }
+                            });
+                        }
+                    });
+                    return;
+                }
+                const wasOpen = Boolean(this.logSelectedKey);
+                this.logSelectedKey = '';
+                if (wasOpen) {
+                    this.$nextTick(() => {
+                        focusMgr?.restoreFocus();
+                    });
+                }
+            },
+
+            closeLogDetail() {
+                this.selectLogRow(null);
+            },
+
+            handleLogDetailEscape(event) {
+                const focusMgr = this._getLogDetailFocus();
+                if (focusMgr) {
+                    focusMgr.handleEscape(event, () => this.closeLogDetail());
+                } else if (event && event.key === 'Escape' && !event.defaultPrevented) {
+                    event.preventDefault?.();
+                    event.stopPropagation?.();
+                    this.closeLogDetail();
+                }
             },
 
             measureLogViewport() {
@@ -8799,19 +9129,19 @@
                         params.append('file', this.logFile);
                     }
 
-                    const fetchOptions = this._logEtag
-                        ? { headers: { 'If-None-Match': this._logEtag } }
-                        : undefined;
-                    const response = fetchOptions
-                        ? await fetch(`/admin/api/logs?${params}`, fetchOptions)
-                        : await fetch(`/admin/api/logs?${params}`);
+                    const headers = this._logEtag ? { 'If-None-Match': this._logEtag } : undefined;
+                    const res = await this._apiJson(`/admin/api/logs?${params}`, {
+                        ...(headers ? { headers } : {}),
+                        fallbackErrorKey: 'js.error.load_logs_failed',
+                        ignoreStatuses: [304],
+                    });
 
-                    if (reqSeq !== this._logRequestSeq) {
+                    if (reqSeq !== this._logRequestSeq || res.redirected) {
                         return;
                     }
 
-                    if (response.status === 304) {
-                        const nextEtag = response.headers?.get?.('ETag');
+                    if (res.status === 304) {
+                        const nextEtag = res.headers?.get?.('ETag');
                         if (nextEtag) {
                             this._logEtag = nextEtag;
                             this._logEtagKey = etagKey;
@@ -8820,12 +9150,9 @@
                         return;
                     }
 
-                    if (response.ok) {
-                        const data = await response.json();
-                        if (reqSeq !== this._logRequestSeq) {
-                            return;
-                        }
-                        const nextEtag = response.headers?.get?.('ETag');
+                    if (res.ok) {
+                        const data = res.data;
+                        const nextEtag = res.headers?.get?.('ETag');
                         this._logEtag = nextEtag || null;
                         this._logEtagKey = etagKey;
                         this.logContent = data.logs || '';
@@ -8839,19 +9166,9 @@
                             this.measureLogRowHeight();
                             if (this.logAutoScroll) this.scrollLogToEdge();
                         });
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
                     } else {
-                        const data = await response.json();
-                        if (reqSeq !== this._logRequestSeq) {
-                            return;
-                        }
-                        this.logError = data.detail || window.t('js.error.load_logs_failed');
-                    }
-                } catch (err) {
-                    if (reqSeq === this._logRequestSeq) {
-                        console.error('Failed to load logs:', err);
-                        this.logError = window.t('js.error.load_logs_failed');
+                        if (res.error) console.error('Failed to load logs:', res.error);
+                        this.logError = res.error ? window.t('js.error.load_logs_failed') : res.errorMessage;
                     }
                 } finally {
                     if (reqSeq === this._logRequestSeq) {
@@ -9150,15 +9467,6 @@
                 }
             },
 
-            // Get formatted hot cache size for display
-            getHotCacheDisplay() {
-                if (this.hotCachePercent === 0) return '0GB';
-                const totalBytes = this.globalSettings.system?.total_memory_bytes || 0;
-                const bytes = Math.floor((this.hotCachePercent / 100) * totalBytes);
-                const gb = Math.floor(bytes / (1024 * 1024 * 1024));
-                return `${gb}GB`;
-            },
-
             // ---- Manager (Models > Manager) unified list, filter + sort ----
 
             // Merge /admin/api/hf/models (disk, HF cache, LoRA) with /admin/api/models
@@ -9216,7 +9524,7 @@
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
                     if (this.mainTab === 'models' && this.modelsTab === 'manager' && !document.hidden) {
-                        this.refreshManagerModels({ silent: true });
+                        this.refreshManagerStatus();
                     }
                 }, 5000);
             },
@@ -9578,21 +9886,21 @@
                 this.customThemeError = '';
                 this.customThemeSaved = false;
                 try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ ui_custom_theme: api.isEmpty(theme) ? null : theme }),
-                    });
-                    if (!response.ok) throw new Error(await response.text() || response.statusText);
+                    const res = await this._postGlobalSetting(
+                        { ui_custom_theme: api.isEmpty(theme) ? null : theme },
+                        { redirectOn401: true, fallbackErrorKey: 'settings.theme.save_failed' },
+                    );
+                    if (res.redirected) return false;
+                    if (!res.ok) {
+                        this.customThemeError = res.error ? window.t('settings.theme.save_failed') : res.errorMessage;
+                        console.error('Failed to save custom theme:', res.error || res.errorMessage);
+                        return false;
+                    }
                     const clean = api.apply(theme);
                     this.customThemeStored = clean;
                     window._customTheme = api.isEmpty(clean) ? null : clean;
                     this.fillCustomThemeDraft();
                     return true;
-                } catch (error) {
-                    this.customThemeError = window.t('settings.theme.save_failed');
-                    console.error('Failed to save custom theme:', error);
-                    return false;
                 } finally {
                     this.customThemeSaving = false;
                 }
@@ -9630,23 +9938,22 @@
                 this.customThemeJsonError = '';
                 this.customThemeJsonCopied = false;
                 this.customThemeJsonCopyBlocked = false;
-                try {
-                    await navigator.clipboard.writeText(this.customThemeJson);
-                    this.customThemeJsonCopied = true;
-                    if (typeof window.omlxAnnounce === 'function') {
-                        window.omlxAnnounce(window.t('settings.theme.json.copied'), 'polite');
-                    }
-                    clearTimeout(this._customThemeJsonCopiedTimer);
-                    this._customThemeJsonCopiedTimer = setTimeout(() => { this.customThemeJsonCopied = false; }, 2000);
-                } catch (error) {
-                    // Plain-http LAN access has no clipboard; leave the JSON selected instead.
-                    console.debug('Clipboard unavailable:', error);
-                    this.customThemeJsonCopyBlocked = true;
-                    this.$nextTick(() => {
-                        this.$refs.customThemeJsonField.focus();
-                        this.$refs.customThemeJsonField.select();
-                    });
-                }
+                const copied = await window.omlxCommon.copyText(this.customThemeJson, {
+                    announceKey: 'settings.theme.json.copied',
+                    fallback: () => {
+                        // Plain-http LAN access has no clipboard; leave the JSON selected instead.
+                        this.customThemeJsonCopyBlocked = true;
+                        this.$nextTick(() => {
+                            this.$refs.customThemeJsonField.focus();
+                            this.$refs.customThemeJsonField.select();
+                        });
+                        return false;
+                    },
+                });
+                if (!copied) return;
+                this.customThemeJsonCopied = true;
+                clearTimeout(this._customThemeJsonCopiedTimer);
+                this._customThemeJsonCopiedTimer = setTimeout(() => { this.customThemeJsonCopied = false; }, 2000);
             },
 
             // Fills the fields only; Apply still runs the contrast check.
@@ -10000,6 +10307,18 @@
                 }
             },
 
+            async pauseHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeHFDownload(taskId) {
+                return this._hubTaskAction('hf', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { hf_token: this.hfToken || '' },
+                });
+            },
+
             async cancelHFDownload(taskId) {
                 return this._hubTaskAction('hf', 'POST', `cancel/${taskId}`);
             },
@@ -10107,20 +10426,32 @@
             // =================================================================
 
             async loadOQModels() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/models', { redirectOn401: false });
-                if (ok) {
-                    this.oqModels = data.models || [];
-                    this.oqAllModels = data.all_models || [];
-                    if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
-                        this.symPresets = data.sym_presets;
+                if (this.oqModelsLoading) return;
+                this.oqModelsLoading = true;
+                this.oqModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/oq/models', {
+                        redirectOn401: false,
+                        errorField: 'oqModelsError',
+                        fallbackErrorKey: 'js.error.load_oq_models_failed',
+                    });
+                    if (ok) {
+                        this.oqModelsError = '';
+                        this.oqModels = data.models || [];
+                        this.oqAllModels = data.all_models || [];
+                        if (Array.isArray(data.sym_presets) && data.sym_presets.length > 0) {
+                            this.symPresets = data.sym_presets;
+                        }
+                        this.oqModelsLoaded = true;
                     }
-                    this.oqModelsLoaded = true;
-                }
-                if (this.symPresets.length === 0) {
-                    await this.loadSymPresets();
-                }
-                if (this.symPresets.length === 0) {
-                    this.symPresets = this.symPresetList();
+                    if (this.symPresets.length === 0) {
+                        await this.loadSymPresets();
+                    }
+                    if (this.symPresets.length === 0) {
+                        this.symPresets = this.symPresetList();
+                    }
+                } finally {
+                    this.oqModelsLoading = false;
                 }
             },
 
@@ -10316,8 +10647,13 @@
             },
 
             async loadOQTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/oq/tasks', {
+                    redirectOn401: false,
+                    errorField: 'oqTasksError',
+                    fallbackErrorKey: 'js.error.load_oq_tasks_failed',
+                });
                 if (!ok) return;
+                this.oqTasksError = '';
                 this.oqTasks = data.tasks || [];
                 const hasActive = this.oqTasks.some(t => ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
                 if (!hasActive) {
@@ -10330,18 +10666,52 @@
             },
 
             async cancelOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.cancel_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             async removeOQTask(taskId) {
-                await this._apiJson(`/admin/api/oq/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                await this.loadOQTasks();
+                if (this.oqBusyTasks[taskId]) return;
+                this.oqError = '';
+                this.oqBusyTasks = { ...this.oqBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/oq/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'oqError',
+                        fallbackErrorKey: 'js.error.remove_oq_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadOQTasks();
+                } finally {
+                    const next = { ...this.oqBusyTasks };
+                    delete next[taskId];
+                    this.oqBusyTasks = next;
+                }
             },
 
             startOQRefresh() {
                 this.stopOQRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._oqRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadOQTasks();
                 }, 2000);
             },
@@ -10506,20 +10876,14 @@
                 if (!options.model_path) return;
                 const params = new URLSearchParams(options);
                 this._oqEstimateTimer = setTimeout(async () => {
-                    try {
-                        const resp = await fetch(`/admin/api/oq/estimate?${params}`);
-                        const result = await resp.json();
-                        if (this._oqEstimateRevision !== revision) return;
-                        if (resp.ok) {
-                            this.oqEstimate = result;
-                        } else {
-                            this.oqEstimateError = result.detail || resp.statusText
-                                || window.t('js.error.connection_error');
-                        }
-                    } catch (e) {
-                        if (this._oqEstimateRevision === revision) {
-                            this.oqEstimateError = window.t('js.error.connection_error');
-                        }
+                    const res = await this._apiJson(`/admin/api/oq/estimate?${params}`, {
+                        fallbackErrorKey: 'js.error.connection_error',
+                    });
+                    if (this._oqEstimateRevision !== revision || res.redirected) return;
+                    if (res.ok) {
+                        this.oqEstimate = res.data;
+                    } else {
+                        this.oqEstimateError = res.error ? window.t('js.error.connection_error') : res.errorMessage;
                     }
                 }, 200);
             },
@@ -10530,34 +10894,44 @@
 
             async validateUploadToken() {
                 this.uploadError = '';
-                try {
-                    const response = await fetch('/admin/api/upload/validate-token', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: '{}',
-                    });
-                    const data = await response.json().catch(() => ({}));
-                    if (response.ok) {
-                        this.uploadHfUsername = data.username || '';
-                        this.uploadHfOrgs = data.orgs || [];
-                        this.uploadHfNamespace = this.uploadHfUsername;
-                        this.uploadTokenValidated = true;
-                        this.loadUploadOqModels();
-                    } else {
-                        this.uploadError = data.detail || window.t('models.uploader.invalid_token');
-                        this.uploadTokenValidated = false;
-                    }
-                } catch (err) {
+                const res = await this._apiJson('/admin/api/upload/validate-token', {
+                    method: 'POST',
+                    body: {},
+                    fallbackErrorKey: 'models.uploader.invalid_token',
+                });
+                if (res.redirected) return;
+                if (res.ok) {
+                    this.uploadHfUsername = res.data.username || '';
+                    this.uploadHfOrgs = res.data.orgs || [];
+                    this.uploadHfNamespace = this.uploadHfUsername;
+                    this.uploadTokenValidated = true;
+                    this.loadUploadOqModels();
+                } else if (res.error) {
                     this.uploadError = window.t('js.error.connection_error');
+                } else {
+                    this.uploadError = res.errorMessage;
+                    this.uploadTokenValidated = false;
                 }
             },
 
             async loadUploadOqModels() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', { redirectOn401: false });
-                if (ok) {
-                    this.uploadOqModels = data.oq_models || [];
-                    this.uploadAllModels = data.all_models || [];
-                    this.uploadOqModelsLoaded = true;
+                if (this.uploadModelsLoading) return;
+                this.uploadModelsLoading = true;
+                this.uploadModelsError = '';
+                try {
+                    const { ok, data } = await this._apiJson('/admin/api/upload/oq-models', {
+                        redirectOn401: false,
+                        errorField: 'uploadModelsError',
+                        fallbackErrorKey: 'js.error.load_upload_models_failed',
+                    });
+                    if (ok) {
+                        this.uploadModelsError = '';
+                        this.uploadOqModels = data.oq_models || [];
+                        this.uploadAllModels = data.all_models || [];
+                        this.uploadOqModelsLoaded = true;
+                    }
+                } finally {
+                    this.uploadModelsLoading = false;
                 }
             },
 
@@ -10605,8 +10979,13 @@
             },
 
             async loadUploadTasks() {
-                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', { redirectOn401: false });
+                const { ok, data } = await this._apiJson('/admin/api/upload/tasks', {
+                    redirectOn401: false,
+                    errorField: 'uploadTasksError',
+                    fallbackErrorKey: 'js.error.load_upload_tasks_failed',
+                });
                 if (!ok) return;
+                this.uploadTasksError = '';
                 this.uploadTasks = data.tasks || [];
                 if (!this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                     this.stopUploadRefresh();
@@ -10614,18 +10993,52 @@
             },
 
             async cancelUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, { method: 'POST', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/cancel/${taskId}`, {
+                        method: 'POST',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.cancel_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             async removeUploadTask(taskId) {
-                const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, { method: 'DELETE', redirectOn401: false });
-                if (ok) await this.loadUploadTasks();
+                if (this.uploadBusyTasks[taskId]) return;
+                this.uploadError = '';
+                this.uploadBusyTasks = { ...this.uploadBusyTasks, [taskId]: true };
+                try {
+                    const { ok } = await this._apiJson(`/admin/api/upload/task/${taskId}`, {
+                        method: 'DELETE',
+                        redirectOn401: false,
+                        errorField: 'uploadError',
+                        fallbackErrorKey: 'js.error.remove_upload_task_failed',
+                        alertError: true,
+                    });
+                    if (ok) await this.loadUploadTasks();
+                } finally {
+                    const next = { ...this.uploadBusyTasks };
+                    delete next[taskId];
+                    this.uploadBusyTasks = next;
+                }
             },
 
             startUploadRefresh() {
                 this.stopUploadRefresh();
+                if (typeof document !== 'undefined' && document.hidden) return;
                 this._uploadRefreshTimer = setInterval(() => {
+                    if (typeof document !== 'undefined' && document.hidden) {
+                        return;
+                    }
                     this.loadUploadTasks();
                 }, 2000);
             },
@@ -10761,18 +11174,16 @@
                 this.recommendationsLoading = true;
                 this.recommendationsError = '';
                 try {
-                    const response = await fetch('/admin/api/hf/recommendations');
-                    if (response.ok) {
-                        this.recommendations = await response.json();
-                    } else if (response.status === 401) {
-                        window.location.href = '/admin';
+                    const res = await this._apiJson('/admin/api/hf/recommendations', {
+                        fallbackErrorKey: 'models.recommend.error',
+                    });
+                    if (res.redirected) return;
+                    if (res.ok) {
+                        this.recommendations = res.data;
                     } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.recommendationsError = data.detail || window.t('models.recommend.error');
+                        if (res.error) console.error('Failed to load recommendations:', res.error);
+                        this.recommendationsError = res.error ? window.t('models.recommend.error') : res.errorMessage;
                     }
-                } catch (err) {
-                    this.recommendationsError = window.t('models.recommend.error');
-                    console.error('Failed to load recommendations:', err);
                 } finally {
                     this.recommendationsLoading = false;
                 }
@@ -10959,24 +11370,23 @@
             async recSetAggressive() {
                 this.recommendationsApplying = true;
                 try {
-                    const response = await fetch('/admin/api/global-settings', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ memory_guard_tier: 'aggressive' }),
-                    });
-                    if (response.ok) {
+                    const res = await this._postGlobalSetting(
+                        { memory_guard_tier: 'aggressive' },
+                        { redirectOn401: true, fallbackErrorKey: 'models.recommend.error' },
+                    );
+                    if (res.redirected) return;
+                    if (res.ok) {
                         this.globalSettings.memory.memory_guard_tier = 'aggressive';
                         await this.loadGlobalSettings();
                         await this.loadRecommendations(true);
+                    } else if (res.error) {
+                        console.error('Failed to switch the memory guard tier:', res.error);
+                        const msg = window.t('models.recommend.error');
+                        this.hfError = msg;
+                        window.omlxToast?.('error', msg);
                     } else {
-                        const data = await response.json().catch(() => ({}));
-                        this.hfError = data.detail || window.t('models.recommend.error');
+                        this.hfError = res.errorMessage;
                     }
-                } catch (err) {
-                    console.error('Failed to switch the memory guard tier:', err);
-                    const msg = window.t('models.recommend.error');
-                    this.hfError = msg;
-                    window.omlxToast?.('error', msg);
                 } finally {
                     this.recommendationsApplying = false;
                 }
@@ -11181,14 +11591,6 @@
             immediateSearch() {
                 clearTimeout(this.hfSearchDebounceTimer);
                 this.searchHFModels();
-            },
-
-            formatParamCount(params) {
-                if (!params) return null;
-                if (params >= 1e12) return (params / 1e12).toFixed(1) + 'T';
-                if (params >= 1e9) return (params / 1e9).toFixed(1) + 'B';
-                if (params >= 1e6) return (params / 1e6).toFixed(1) + 'M';
-                return params.toString();
             },
 
             // Search history
@@ -11411,6 +11813,18 @@
             },
 
             async loadMSTasks() { return this._loadHubTasks('ms'); },
+
+            async pauseMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `pause/${taskId}`);
+            },
+
+            async resumeMSDownload(taskId) {
+                return this._hubTaskAction('ms', 'POST', `resume/${taskId}`, {
+                    refresh: true,
+                    retryError: true,
+                    body: { ms_token: this.msToken || '' },
+                });
+            },
 
             async cancelMSDownload(taskId) {
                 return this._hubTaskAction('ms', 'POST', `cancel/${taskId}`);
