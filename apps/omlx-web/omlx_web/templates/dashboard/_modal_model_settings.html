@@ -463,15 +463,19 @@
 
                                 <div x-show="modelSettings.a8_prefill_enabled" x-transition class="space-y-4 pt-1">
                                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div>
-                                            <label for="ms-field-a8-prefill-min-tokens" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_oq_a8_min_tokens') }}</label>
-                                            <input id="ms-field-a8-prefill-min-tokens" type="number"
-                                                   x-model.number="modelSettings.a8_prefill_min_tokens"
-                                                   min="1" step="1" required placeholder="128"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'a8_prefill_min_tokens'", "ms-error-a8-prefill") }}
-                                                   :class="modelSettingsValidation.field === 'a8_prefill_min_tokens' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-black'"
-                                                   class="w-full px-3 py-2 border rounded-lg text-sm focus:ring-2 bg-white">
-                                        </div>
+                                        {{ ui.validated_number_field(
+                                            'ms-field-a8-prefill-min-tokens',
+                                            'modelSettings.a8_prefill_min_tokens',
+                                            "modelSettingsValidation.field === 'a8_prefill_min_tokens'",
+                                            'ms-error-a8-prefill',
+                                            label_key='modal.model_settings.qwen_oq_a8_min_tokens',
+                                            min='1',
+                                            step='1',
+                                            required=True,
+                                            placeholder='128',
+                                            valid_cls='border-neutral-200 focus:ring-black',
+                                            input_cls='w-full px-3 py-2 border rounded-lg text-sm focus:ring-2 bg-white',
+                                        ) }}
                                     </div>
                                 </div>
                                 {% call ui.status_banner("modelSettingsValidation.field === 'a8_prefill_enabled' || modelSettingsValidation.field === 'a8_prefill_min_tokens'", kind='alert', id_attr='ms-error-a8-prefill', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
@@ -765,11 +769,18 @@
                                 ) }}
                             </div>
                             <div x-show="modelSettings.enableGpuPowerLimit" x-transition class="pt-1 flex items-center gap-2">
-                                <input id="ms-field-gpu-power-limit-w" type="number" x-model.number="modelSettings.gpu_power_limit_w" placeholder="2-1000" min="2" max="1000" step="1"
-                                       aria-label="{{ t('modal.model_settings.gpu_power_limit') }}"
-                                       {{ ui.error_attrs("modelSettingsValidation.field === 'gpu_power_limit_w'", "ms-error-gpu-power-limit") }}
-                                       :class="modelSettingsValidation.field === 'gpu_power_limit_w' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                       class="w-32 px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
+                                {{ ui.validated_number_field(
+                                    'ms-field-gpu-power-limit-w',
+                                    'modelSettings.gpu_power_limit_w',
+                                    "modelSettingsValidation.field === 'gpu_power_limit_w'",
+                                    'ms-error-gpu-power-limit',
+                                    aria_label=t('modal.model_settings.gpu_power_limit'),
+                                    min='2',
+                                    max='1000',
+                                    step='1',
+                                    placeholder='2-1000',
+                                    input_cls='w-32 px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white',
+                                ) }}
                                 <span class="text-sm text-neutral-500">W</span>
                             </div>
                             {% call ui.status_banner("modelSettingsValidation.field === 'gpu_power_limit_w'", kind='alert', id_attr='ms-error-gpu-power-limit', cls='rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-medium text-red-700', attrs='x-text="modelSettingsValidation.message"') %}{% endcall %}
@@ -1086,34 +1097,10 @@
 
                                 <div x-show="modelSettings.qwen35_ane_prefill_enabled" x-transition class="space-y-4 pt-1">
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-seq-len" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_prompt_block') }}</label>
-                                            <input id="ms-field-qwen35-ane-seq-len" type="number" x-model.number="modelSettings.qwen35_ane_prefill_sequence_length" min="1024" step="64" required placeholder="2048"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-tail-padding" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_tail_padding') }}</label>
-                                            <input id="ms-field-qwen35-ane-tail-padding" type="number" x-model.number="modelSettings.qwen35_ane_prefill_tail_padding_min_tokens" min="0" step="1" required placeholder="0"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_fraction') }}</label>
-                                            <input id="ms-field-qwen35-ane-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_fraction" min="0.05" max="0.90" step="0.005" required placeholder="0.53"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_fraction'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-max-layers" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_layers') }}</label>
-                                            <input id="ms-field-qwen35-ane-max-layers" type="number" x-model.number="modelSettings.qwen35_ane_prefill_max_layers" min="1" max="256" step="1" placeholder="64"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-seq-len', 'modelSettings.qwen35_ane_prefill_sequence_length', "modelSettingsValidation.field === 'qwen35_ane_prefill_sequence_length'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_prompt_block', min='1024', step='64', required=True, placeholder='2048') }}
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-tail-padding', 'modelSettings.qwen35_ane_prefill_tail_padding_min_tokens', "modelSettingsValidation.field === 'qwen35_ane_prefill_tail_padding_min_tokens'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_tail_padding', min='0', step='1', required=True, placeholder='0') }}
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-fraction', 'modelSettings.qwen35_ane_prefill_fraction', "modelSettingsValidation.field === 'qwen35_ane_prefill_fraction'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_mlp_fraction', min='0.05', max='0.90', step='0.005', required=True, placeholder='0.53') }}
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-max-layers', 'modelSettings.qwen35_ane_prefill_max_layers', "modelSettingsValidation.field === 'qwen35_ane_prefill_max_layers'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_mlp_layers', min='1', max='256', step='1', placeholder='64') }}
                                     </div>
 
                                     <div class="pt-3 border-t border-neutral-200">
@@ -1123,34 +1110,10 @@
                                     <div class="pt-3 border-t border-neutral-200 space-y-3">
                                         {{ ui.modal_switch("modal.model_settings.qwen_ane_cpu", "modal.model_settings.qwen_ane_cpu_hint", "modelSettings.qwen35_ane_prefill_cpu_enabled") }}
                                         <div x-show="modelSettings.qwen35_ane_prefill_cpu_enabled" x-transition class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                            <div>
-                                                <label for="ms-field-qwen35-ane-cpu-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_fraction') }}</label>
-                                                <input id="ms-field-qwen35-ane-cpu-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_fraction" min="0" max="0.25" step="0.005" required placeholder="0.135"
-                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction'", "ms-error-qwen35-ane") }}
-                                                       :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                       class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                            </div>
-                                            <div>
-                                                <label for="ms-field-qwen35-ane-cpu-down-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_down_fraction') }}</label>
-                                                <input id="ms-field-qwen35-ane-cpu-down-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_down_fraction" min="0" max="0.50" step="0.005" required placeholder="0"
-                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction'", "ms-error-qwen35-ane") }}
-                                                       :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                       class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                            </div>
-                                            <div>
-                                                <label for="ms-field-qwen35-ane-cpu-gdn-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_gdn_fraction') }}</label>
-                                                <input id="ms-field-qwen35-ane-cpu-gdn-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_gdn_fraction" min="0" max="0.50" step="0.005" required placeholder="0"
-                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction'", "ms-error-qwen35-ane") }}
-                                                       :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                       class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                            </div>
-                                            <div>
-                                                <label for="ms-field-qwen35-ane-cpu-threads" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_cpu_threads') }}</label>
-                                                <input id="ms-field-qwen35-ane-cpu-threads" type="number" x-model.number="modelSettings.qwen35_ane_prefill_cpu_threads" min="0" max="64" step="1" required placeholder="8"
-                                                       {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads'", "ms-error-qwen35-ane") }}
-                                                       :class="modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                       class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                            </div>
+                                            {{ ui.validated_number_field('ms-field-qwen35-ane-cpu-fraction', 'modelSettings.qwen35_ane_prefill_cpu_fraction', "modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_fraction'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_cpu_fraction', min='0', max='0.25', step='0.005', required=True, placeholder='0.135') }}
+                                            {{ ui.validated_number_field('ms-field-qwen35-ane-cpu-down-fraction', 'modelSettings.qwen35_ane_prefill_cpu_down_fraction', "modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_down_fraction'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_cpu_down_fraction', min='0', max='0.50', step='0.005', required=True, placeholder='0') }}
+                                            {{ ui.validated_number_field('ms-field-qwen35-ane-cpu-gdn-fraction', 'modelSettings.qwen35_ane_prefill_cpu_gdn_fraction', "modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_gdn_fraction'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_cpu_gdn_fraction', min='0', max='0.50', step='0.005', required=True, placeholder='0') }}
+                                            {{ ui.validated_number_field('ms-field-qwen35-ane-cpu-threads', 'modelSettings.qwen35_ane_prefill_cpu_threads', "modelSettingsValidation.field === 'qwen35_ane_prefill_cpu_threads'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_cpu_threads', min='0', max='64', step='1', required=True, placeholder='8') }}
                                         </div>
                                         <div x-show="modelSettings.qwen35_ane_prefill_cpu_enabled" x-transition>
                                             {{ ui.modal_switch("modal.model_settings.qwen_ane_cpu_scheduler", "modal.model_settings.qwen_ane_cpu_scheduler_hint", "modelSettings.qwen35_ane_prefill_cpu_shared_resource") }}
@@ -1162,20 +1125,8 @@
                                     </div>
 
                                     <div x-show="modelSettings.qwen35_ane_prefill_gdn" x-transition class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-gdn-fraction" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_gdn_fraction') }}</label>
-                                            <input id="ms-field-qwen35-ane-gdn-fraction" type="number" x-model.number="modelSettings.qwen35_ane_prefill_gdn_fraction" min="0.05" max="0.90" step="0.005" required placeholder="0.5"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
-                                        <div>
-                                            <label for="ms-field-qwen35-ane-gdn-max-layers" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_gdn_layers') }}</label>
-                                            <input id="ms-field-qwen35-ane-gdn-max-layers" type="number" x-model.number="modelSettings.qwen35_ane_prefill_gdn_max_layers" min="0" max="256" step="1" placeholder="48"
-                                                   {{ ui.error_attrs("modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers'", "ms-error-qwen35-ane") }}
-                                                   :class="modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers' ? 'border-red-500 focus:ring-red-500' : 'border-neutral-200 focus:ring-neutral-900'"
-                                                   class="w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white">
-                                        </div>
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-gdn-fraction', 'modelSettings.qwen35_ane_prefill_gdn_fraction', "modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_fraction'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_gdn_fraction', min='0.05', max='0.90', step='0.005', required=True, placeholder='0.5') }}
+                                        {{ ui.validated_number_field('ms-field-qwen35-ane-gdn-max-layers', 'modelSettings.qwen35_ane_prefill_gdn_max_layers', "modelSettingsValidation.field === 'qwen35_ane_prefill_gdn_max_layers'", 'ms-error-qwen35-ane', label_key='modal.model_settings.qwen_ane_gdn_layers', min='0', max='256', step='1', placeholder='48') }}
                                     </div>
                                 </div>
 

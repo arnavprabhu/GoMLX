@@ -459,7 +459,10 @@ def test_live_bug_06_memory_monitor_estimate_blocks_zero():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not qmm_fast.sym_int_available(), reason="sym_int kernels unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not qmm_fast.sym_int_available(), reason="sym_int kernels unavailable"
+)
 def test_live_bug_q1_sym_dequant_noncontiguous():
     """BUG-Q1 live: sym_dequant on non-contiguous pw[::2] must match contiguous or raise."""
     rng = np.random.default_rng(42)
@@ -657,7 +660,10 @@ def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
         mx.eval(y)
 
 
-@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not lowbit_fast.has_native(), reason="lowbit native extension unavailable"
+)
 def test_live_bug_q4_t5_qmv_bfloat16_ones():
     """BUG-Q4 live: t5_qmv on bfloat16 ones must produce 1.0, not 1.875."""
     # Z3 confirmed 0x3F80 bitcast as FP16 is 1.875
@@ -676,7 +682,10 @@ def test_live_bug_q4_t5_qmv_bfloat16_ones():
     assert abs(got - 1.0) < 1e-2, f"BUG-Q4 unfixed: expected 1.0, got {got}"
 
 
-@pytest.mark.skipif(not lowbit_fast.has_native(), reason="lowbit native extension unavailable")
+@pytest.mark.native_kernel
+@pytest.mark.skipif(
+    not lowbit_fast.has_native(), reason="lowbit native extension unavailable"
+)
 def test_live_bug_q5_t5_qmv_wide_m1():
     """BUG-Q5 live: t5_qmv_wide with M=1 must succeed without RuntimeError nv_1."""
     K, N = 128, 32
@@ -1245,6 +1254,7 @@ def test_live_inv_eng_07_pending_unload_liveness_and_abort_recovery():
     asyncio.run(_run())
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q19_q20_sym_gather_rmsnorm_and_hessian():
     """Live conformance for INV-Q19 (sym_gather_qmv + sym_rmsnorm_fwht_128)."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1303,6 +1313,7 @@ def test_live_inv_q20_hessian_coordinate_descent_monotonicity():
     assert obj1 <= obj0 + 1e-5
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     """Live conformance for INV-Q22 (verify8 + rmsnorm_a8)."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1340,6 +1351,7 @@ def test_live_inv_q21_q22_sym_moe_nax_verify8_and_rmsnorm_a8():
     assert int(mx.max(mx.abs(qa.astype(mx.int32) - qa_ref.astype(mx.int32)))) <= 1
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
     """Live conformance for INV-Q21: sym_moe_tile_scan + sym_gather_qmm_nax on M5 NAX with OOB experts."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -1396,6 +1408,7 @@ def test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax():
     assert rel < 0.02
 
 
+@pytest.mark.native_kernel
 def test_live_v2_packer_bounds_w8s_bijectivity_and_zero_dim_rejection():
     """Live conformance for INV-Q1/Q2: v2 [qmin, qmax] bounds, W8S bijectivity, underflow, and K==0 rejection."""
     from omlx.sym_block_int import _unpack_sym_codes
@@ -3578,6 +3591,7 @@ def test_live_inv_q2_sym_scale_nonneg_zero_guard_and_symmetry():
             assert bool(mx.all(mx.isfinite(dq_l)).item())
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q3_fwht_128_involution_and_orthogonality():
     """Live conformance for INV-Q3: FWHT-128 butterfly is an involution and isometry."""
     def _fwht_128(v: mx.array) -> mx.array:
@@ -4079,6 +4093,7 @@ def test_live_inv_q24_direct_gptaq_foldable_norm_and_yaqa_knapsack():
     assert used <= int(((4.71 - 4.125) * total_elems) / 8.0)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q25_v4_nonuniform_and_vq_kernels_and_monotonic_cd():
     """Live conformance for INV-Q25: W2N/W3N/W4N/W5N/W2V8/W25V4/W3V4 Metal kernels & CD descent."""
     from omlx.custom_kernels.quant_matmul import fast
@@ -8777,6 +8792,178 @@ def test_live_inv_ane_01_async_ring_slot_bounds_and_reuse_order():
         )
 
 
+def test_live_inv_q49_mpp_rows_lane_ownership_bijection_and_bounds():
+    """INV-Q45 live: _rows_lane_ownership and _MPP_ROWS_SOURCE agree and partition matmul2d tiles."""
+    from omlx import affine4
+
+    assert (
+        "int fm = int(((lane >> 2) & 4) | ((lane >> 1) & 3));"
+        in affine4._MPP_ROWS_SOURCE
+    )
+    assert (
+        "int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);"
+        in affine4._MPP_ROWS_SOURCE
+    )
+    for dim in (32, 64, 96, 128):
+        columns = 64 if dim % 64 == 0 else 32
+        seen_s: set[int] = set()
+        seen_o: set[int] = set()
+        pairs: set[tuple[int, int]] = set()
+        for lane in range(32):
+            fm, fn, owned = affine4._rows_lane_ownership(lane, dim)
+            assert 0 <= fm < 8
+            assert fn in (0, 4, 8, 12)
+            pairs.add((fm, fn))
+            seen_s.update(owned[:32])
+            seen_o.update(owned[32:])
+            assert affine4._rows_lane_ownership(lane ^ 1, dim)[0] == fm
+            assert affine4._rows_lane_ownership(lane ^ 8, dim)[0] == fm
+        assert len(pairs) == 32
+        assert len(seen_s) == 16 * 64
+        assert len(seen_o) == 16 * columns
+    assert affine4._use_rows_kernel(256, 16, 1, 1000) is False
+
+
+def test_live_inv_q50_singleton_merge_donor_isolation_and_offset_conservation():
+    """INV-Q46 live: BatchTurboQuantKVCache.merge reuses singleton storage without aliasing donor."""
+    import numpy as np
+
+    from omlx import turboquant_kv
+    from omlx.affine4 import Affine8KVCache
+
+    source = Affine8KVCache(seed=3)
+    k = mx.random.normal((1, 2, 16, 64), key=mx.random.key(3)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 16, 64), key=mx.random.key(4)).astype(mx.float16)
+    source.update_and_fetch(k, v)
+    mx.eval(source.keys, source.values)
+    donor_snapshot = np.asarray(source.keys.indices).copy()
+
+    batch = source.merge([source])
+    assert isinstance(batch, turboquant_kv.BatchTurboQuantKVCache)
+    mx.eval(batch.keys, batch.values)
+    assert np.shares_memory(
+        np.asarray(source.keys.indices), np.asarray(batch.keys.indices)
+    )
+    assert batch._phys_end == 16
+
+    batch.trim(2)
+    step = mx.zeros((1, 2, 3, 64), dtype=mx.float16)
+    batch.update_and_fetch(step, step)
+    mx.eval(batch.keys, batch.values)
+    assert batch.offset.tolist() == [17]
+    assert batch._phys_end == 17
+    np.testing.assert_array_equal(np.asarray(source.keys.indices), donor_snapshot)
+
+
+def test_live_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read(
+    tmp_path,
+):
+    """INV-CAC-13 live: _rotating_snapshots bounds skips and warm_files reads terminal files in full."""
+    import json
+    import threading
+
+    from omlx.cache import paged_ssd_cache
+
+    files = []
+    sizes = []
+    for i in range(3):
+        path = tmp_path / f"blk_{i}.safetensors"
+        size = paged_ssd_cache._write_safetensors_no_mx(
+            str(path),
+            {
+                "layer_0_state_0": (bytes(4096), "U8", [4096]),
+                "layer_1_state_0": (bytes(1024), "U8", [1024]),
+            },
+            {
+                "layer_cache_types": json.dumps(["RotatingKVCache", "KVCache"]),
+            },
+        )
+        with open(path, "rb") as f:
+            skips = paged_ssd_cache.PagedSSDCacheManager._rotating_snapshots(f, size)
+        assert len(skips) == 1
+        assert skips[0][1] - skips[0][0] == 4096
+        assert 8 < skips[0][0] <= skips[0][1] <= size
+        files.append((path, size))
+        sizes.append(size)
+
+    n_files, n_bytes = paged_ssd_cache.PagedSSDCacheManager.warm_files(
+        files, threading.Event(), skip_superseded_rotating=True, chunk_bytes=512
+    )
+    assert n_files == 3
+    assert n_bytes == sum(sizes) - 2 * 4096
+def test_live_inv_qsa_01_quantized_batch_left_padding_and_trim_bounds():
+    """INV-QSA-01 live: BatchQSAQuantizedKVCache merge, trim, and extract enforce non-negative slice bounds."""
+    import importlib
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    qsa = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    s = z3.Solver()
+    l0 = z3.Int("l0")
+    l1 = z3.Int("l1")
+    trim_k = z3.Int("trim_k")
+    s.add(l0 >= 6, l0 <= 12, l1 >= 1, l1 < l0, trim_k >= l1, trim_k < l0)
+    m = assert_sat_counterexample(s, "INV-QSA-01-live-synth")
+    n0, n1, tk = eval_int(m, l0), eval_int(m, l1), eval_int(m, trim_k)
+
+    rows = []
+    for n in (n0, n1):
+        c = qsa.QSAQuantizedKVCache(group_size=64, bits=4)
+        c.update_and_fetch(
+            mx.zeros((1, 2, n, 64), dtype=mx.bfloat16),
+            mx.zeros((1, 2, n, 64), dtype=mx.bfloat16),
+        )
+        c.update_indexer(
+            mx.zeros((1, n, 16), dtype=mx.bfloat16),
+            mx.arange(n, dtype=mx.int32)[None],
+        )
+        rows.append(c)
+
+    merged = qsa.QSAQuantizedKVCache.merge(rows)
+    assert isinstance(merged, qsa.BatchQSAQuantizedKVCache)
+    assert merged.left_padding.tolist() == [0, n0 - n1]
+    assert merged.offset.tolist() == [n0, n1]
+
+    # Trimming past row 1's length must return an empty QSAQuantizedKVCache on extract(1).
+    merged.trim(tk)
+    ext0 = merged.extract(0)
+    ext1 = merged.extract(1)
+    assert isinstance(ext0, qsa.QSAQuantizedKVCache)
+    assert isinstance(ext1, qsa.QSAQuantizedKVCache)
+    assert ext0.offset == n0 - tk
+    assert ext1.offset == 0
+
+
+def test_live_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
+    """INV-QSA-02 live: _select_per_thread partitions nmax at 32768 and batched_block_scores preserves exact block shapes."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    threads = qsa_fast._DECODE_SELECT_THREADS
+    max_pt = qsa_fast._DECODE_SELECT_MAX_PER_THREAD
+    cutoff = threads * max_pt
+
+    s = z3.Solver()
+    n_fast = z3.Int("n_fast")
+    n_long = z3.Int("n_long")
+    s.add(n_fast >= 1, n_fast <= cutoff, n_long > cutoff, n_long <= cutoff * 2)
+    m = assert_sat_counterexample(s, "INV-QSA-02-live-synth")
+    nf, nl = eval_int(m, n_fast), eval_int(m, n_long)
+
+    pt_fast = qsa_fast._select_per_thread(nf)
+    assert pt_fast is not None
+    assert 1 <= pt_fast <= max_pt
+    assert pt_fast * threads >= nf
+    assert qsa_fast._select_per_thread(cutoff) == max_pt
+    assert qsa_fast._select_per_thread(nl) is None
+
+    iq = mx.ones((2, 4, 3, 16), dtype=mx.bfloat16)
+    pooled = mx.ones((2, 10, 16), dtype=mx.bfloat16)
+    scores = qsa_fast.batched_block_scores(iq, pooled, 16)
+    mx.eval(scores)
+    assert scores.shape == (2, 3, 10)
+    assert mx.all(mx.isfinite(scores)).item()
 def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
     from omlx.oqh import targets as oqh_targets

@@ -16,6 +16,15 @@ def _model_settings_template() -> str:
     ).read_text()
 
 
+def _render_model_settings_template() -> str:
+    from jinja2 import Environment, FileSystemLoader
+
+    root = Path(__file__).resolve().parents[1]
+    env = Environment(loader=FileSystemLoader(root / "omlx_web/templates"))
+    env.globals["t"] = lambda key, **kwargs: key
+    return str(env.get_template("dashboard/_modal_model_settings.html").render())
+
+
 def _dashboard_script() -> str:
     root = Path(__file__).resolve().parents[1]
     return (root / "omlx_web/static/js/dashboard.js").read_text()
@@ -260,7 +269,7 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
 
 
 def test_qwen_ane_model_specific_controls_are_fully_wired():
-    html = _model_settings_template()
+    html = _render_model_settings_template()
     script = _dashboard_script()
     fields = {
         "qwen35_ane_prefill_enabled",
@@ -288,7 +297,7 @@ def test_qwen_ane_model_specific_controls_are_fully_wired():
 
 
 def test_qwen_ane_numeric_controls_accept_arbitrary_valid_values():
-    html = _model_settings_template()
+    html = _render_model_settings_template()
     section = _section(
         html,
         "<!-- Qwen 3.5/3.6/3.8 private ANE/GPU prompt processing -->",
@@ -1278,7 +1287,7 @@ def test_model_settings_header_wraps_only_below_sm():
 
 
 def test_gpu_power_limit_row_follows_thinking_budget():
-    html = _model_settings_template()
+    html = _render_model_settings_template()
     after_budget = _section(
         html, "<!-- Thinking Budget -->", "<!-- Limit Tool Result Tokens -->"
     )
@@ -1287,8 +1296,8 @@ def test_gpu_power_limit_row_follows_thinking_budget():
     assert 'min="2"' in row
     # Unsupported GPUs can still turn an existing limit off.
     assert (
-        "disabled_expr='!modelSettings.gpu_power_limit_supported"
-        " && !modelSettings.enableGpuPowerLimit'"
+        ':disabled="!modelSettings.gpu_power_limit_supported'
+        ' && !modelSettings.enableGpuPowerLimit"'
     ) in row
 
     js = _dashboard_script()

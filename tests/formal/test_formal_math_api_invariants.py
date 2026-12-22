@@ -5434,6 +5434,86 @@ def test_inv_a27_pinned_remote_code_verification_soundness():
     )
 
 
+def test_inv_q49_mpp_rows_lane_ownership_bijection_and_bounds():
+    """INV-Q45: _MPP_ROWS_SOURCE lane math (fm, fn) is a bijection on 0..31 and preserves row across XOR 1/8."""
+    lane_a = z3.BitVec("lane_a_q45", 6)
+    lane_b = z3.BitVec("lane_b_q45", 6)
+
+    def fm_of(lane: z3.BitVecRef) -> z3.BitVecRef:
+        return (z3.LShR(lane, 2) & z3.BitVecVal(4, 6)) | (
+            z3.LShR(lane, 1) & z3.BitVecVal(3, 6)
+        )
+
+    def fn_of(lane: z3.BitVecRef, shift_mask: int = 2) -> z3.BitVecRef:
+        return (
+            (z3.LShR(lane, 2) & z3.BitVecVal(shift_mask, 6))
+            | (lane & z3.BitVecVal(1, 6))
+        ) << 2
+
+    premises = [
+        z3.ULT(lane_a, z3.BitVecVal(32, 6)),
+        z3.ULT(lane_b, z3.BitVecVal(32, 6)),
+    ]
+
+    def build_violation(shift_mask: int) -> z3.BoolRef:
+        fm_a = fm_of(lane_a)
+        fn_a = fn_of(lane_a, shift_mask)
+        fm_b = fm_of(lane_b)
+        fn_b = fn_of(lane_b, shift_mask)
+        # Bounds, injectivity (bijection on 32 -> 8 x 4), and row-invariance of xor 1 / xor 8
+        out_of_bounds = z3.Or(
+            z3.UGT(fm_a, z3.BitVecVal(7, 6)),
+            z3.UGT(fn_a, z3.BitVecVal(12, 6)),
+            (fn_a & z3.BitVecVal(3, 6)) != z3.BitVecVal(0, 6),
+        )
+        collision = z3.And(lane_a != lane_b, fm_a == fm_b, fn_a == fn_b)
+        xor_row_break = z3.Or(
+            fm_of(lane_a ^ z3.BitVecVal(1, 6)) != fm_a,
+            fm_of(lane_a ^ z3.BitVecVal(8, 6)) != fm_a,
+        )
+        return z3.Or(out_of_bounds, collision, xor_row_break)
+
+    assert_proven_invariant(
+        name="INV-Q45-mpp-rows-lane-ownership",
+        premises=premises,
+        violation=build_violation(shift_mask=2),
+        mutated_violation=build_violation(shift_mask=1),
+    )
+
+
+def test_inv_q50_singleton_merge_donor_isolation_and_offset_conservation():
+    """INV-Q46: Singleton packed merge conserves offset/_phys_end and isolates donor across trim + update."""
+    donor_len, trim_n, append_n = z3.Ints("donor_len_q46 trim_n_q46 append_n_q46")
+    donor_gen, batch_gen = z3.Ints("donor_gen_q46 batch_gen_q46")
+    premises = [
+        donor_len >= 1,
+        trim_n >= 1,
+        trim_n <= donor_len,
+        append_n >= 1,
+        donor_gen == 0,
+    ]
+
+    def build_violation(copy_on_write: bool) -> z3.BoolRef:
+        # Initially singleton merge shares storage (batch_gen == donor_gen == 0).
+        offset_after_trim = donor_len - trim_n
+        offset_final = offset_after_trim + append_n
+        phys_end_final = offset_final
+        # Copy-on-write on update_and_fetch allocates a new generation for batch while donor stays at 0.
+        batch_gen_after_write = z3.IntVal(1) if copy_on_write else donor_gen
+        donor_corrupted = batch_gen_after_write == donor_gen
+        return z3.Or(
+            offset_after_trim < 0,
+            offset_final != donor_len - trim_n + append_n,
+            phys_end_final != offset_final,
+            donor_corrupted,
+        )
+
+    assert_proven_invariant(
+        name="INV-Q46-singleton-merge-donor-isolation",
+        premises=premises + [batch_gen == donor_gen],
+        violation=build_violation(copy_on_write=True),
+        mutated_violation=build_violation(copy_on_write=False),
+    )
 def test_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
     budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")

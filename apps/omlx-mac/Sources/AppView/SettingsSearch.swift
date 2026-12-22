@@ -167,6 +167,7 @@ enum SettingsSearch {
             ("askai.tools.web_search", "internet"),
             ("askai.tools.read_links", "URL web pages"),
             ("askai.tools.screen", "screenshot vision VLM"),
+            ("askai.tools.mcp", "MCP servers external tools"),
             ("askai.row.system_prompt", "instructions"),
         ])
         add(.askAI, ["askai.section.text", "askai.section.advanced"], page: .textAdvanced, [
@@ -179,6 +180,7 @@ enum SettingsSearch {
             ("askai.tools.web_search", "internet"),
             ("askai.tools.read_links", "URL web pages"),
             ("askai.tools.screen", "screenshot vision VLM"),
+            ("askai.tools.mcp", "MCP servers external tools"),
         ])
         add(.askAI, ["talkai.section"], [
             ("talkai.row.hotkey", "keyboard shortcut"),
@@ -194,6 +196,7 @@ enum SettingsSearch {
             ("askai.tools.web_search", "internet"),
             ("askai.tools.read_links", "URL web pages"),
             ("askai.tools.screen", "screenshot vision VLM"),
+            ("askai.tools.mcp", "MCP servers external tools"),
         ])
         add(.downloads, ["downloads.source.hf"], [("downloads.mirror.label", "mirror endpoint URL HF hub")])
         add(.downloads, ["downloads.source.ms"], [("downloads.mirror.label", "mirror endpoint URL")])

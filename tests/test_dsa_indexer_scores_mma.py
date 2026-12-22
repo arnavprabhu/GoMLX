@@ -14,6 +14,8 @@ import pytest
 
 from omlx.custom_kernels.sparse_index import fast as glm_fast
 
+pytestmark = pytest.mark.native_kernel
+
 _MASK_FOLD_AVAILABLE = (
     glm_fast.is_native_available()
     and glm_fast._EXT_MASK_FOLD
