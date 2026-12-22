@@ -17,6 +17,7 @@ import math
 import os
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -1019,10 +1020,45 @@ def _plan(path, fraction, mtp_resident=False):
     )
 
 
+@dataclass(frozen=True)
+class ExpertSavingsSummary:
+    """Static checkpoint inputs for DeepSeek V4.1 expert offload savings."""
+
+    count: int
+    floor: int
+    full_bytes: int
+    layer_bytes: tuple[int, ...]
+    draft_bytes: int
+
+    def savings(self, fraction: float, *, mtp_resident: bool = False) -> int:
+        """Compute expert offload byte savings in memory for a resident fraction."""
+        if not 0 < fraction <= 1:
+            raise ValueError("MoE resident fraction must be in (0, 1]")
+        capacity = min(self.count, max(self.floor, round(self.count * fraction)))
+        resident = sum(size * capacity // self.count for size in self.layer_bytes)
+        draft = 0 if mtp_resident else self.draft_bytes
+        return self.full_bytes - resident + draft
+
+
+def summarize_expert_savings(path) -> ExpertSavingsSummary:
+    """Inspect a DeepSeek V4.1 checkpoint once and return static savings inputs."""
+    plan = _plan(path, 1.0, mtp_resident=False)
+    return ExpertSavingsSummary(
+        count=plan.count,
+        floor=plan.floor,
+        full_bytes=plan.full_bytes,
+        layer_bytes=tuple(plan.layer_bytes.values()),
+        draft_bytes=plan.draft_bytes,
+    )
+
+
 def estimate_expert_savings(path, fraction, *, mtp_resident=False):
     return _estimate_expert_savings(
         str(path), fraction, checkpoint_signature(path), bool(mtp_resident)
     )
+
+
+_estimate_expert_savings_default = estimate_expert_savings
 
 
 @lru_cache(maxsize=32)

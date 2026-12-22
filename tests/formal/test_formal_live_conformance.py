@@ -4403,6 +4403,11 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     n_rows, n_groups, gs = 8, 2, 32
     in_dim = n_groups * gs
     w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Include a float16 subnormal row that produces -2^-25 candidate scales
+    w_np[-3, : gs // 2] = -(2.0**-24)
+    w_np[-3, gs // 2 : gs] = -8.0 * (2.0**-24)
+    w_np[-3, gs : gs + gs // 2] = -(2.0**-24)
+    w_np[-3, gs + gs // 2 :] = -8.0 * (2.0**-24)
     # Make last two rows constant-value degenerate groups (denom <= 0)
     w_np[-2, :] = 0.0
     w_np[-1, :] = 0.375
@@ -4433,8 +4438,24 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
         assert bool(mx.all(mx.isfinite(s1)).item())
         assert bool(mx.all(mx.isfinite(b1)).item())
+        assert bool(mx.all(mx.isfinite(err1)).item())
         assert float(mx.min(mx.abs(s1)).item()) > 0.0
-        assert bool(mx.all(err1 <= err0 + 1e-6).item())
+        assert bool(
+            mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item()
+        )
+
+    # Direct underflowing initial scale (-2^-25) must stay finite and non-zero
+    sub_grouped = grouped[-3:-2]
+    sub_imp = imp[-3:-2]
+    underflow_s0 = mx.full((1, n_groups, 1), -(2.0**-25), dtype=mx.float32)
+    underflow_b0 = mx.full((1, n_groups, 1), -(2.0**-24), dtype=mx.float32)
+    sub_s1, sub_b1 = oq._weighted_lsq_refit(
+        sub_grouped, sub_imp, underflow_s0, underflow_b0, 4, mx.float16
+    )
+    mx.eval(sub_s1, sub_b1)
+    assert bool(mx.all(mx.isfinite(sub_s1)).item())
+    assert bool(mx.all(mx.isfinite(sub_b1)).item())
+    assert float(mx.min(mx.abs(sub_s1)).item()) > 0.0
 
     # End-to-end _weighted_affine_quantize with non-uniform importance
     packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
@@ -4444,6 +4465,7 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     assert tuple(biases.shape) == (n_rows, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(mx.min(mx.abs(scales)).item()) > 0.0
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
@@ -4674,6 +4696,35 @@ def test_live_inv_q31_v4_batched_expert_scale_refit_and_cd_rollback():
             assert bool(
                 mx.array_equal(pw_fault, pw_base).item()
             ), f"Expected exact rollback for bits={bits}, fault={fault}"
+
+    w_high = mx.full((e_cnt, n_out, k_in), 45000.0, dtype=mx.float32)
+    all_tiers_with_u68 = (4, 6, 8, 2, 3, 5, 14, 22, 23, 25)
+    with (
+        patch.object(oq, "_code_refine_kernel", return_value=_u_stub("noop")),
+        patch.object(sbi, "_nu_code_refine_kernel", return_value=_nu_stub("noop")),
+        patch.object(_sym_vq, "_vq_cd_kernel", return_value=_vq_stub("noop")),
+    ):
+        for bits in all_tiers_with_u68:
+            for mse_clip in (True, False):
+                pw_hi, sc_hi = streaming._pack_batched_experts_v4(
+                    w_high,
+                    bits,
+                    h_qq,
+                    h_qq,
+                    [16],
+                    h_sh,
+                    hadamard=True,
+                    mse_clip=mse_clip,
+                    alpha=0.0,
+                    scale_dtype=mx.float16,
+                    batch_experts=1,
+                )
+                mx.eval(pw_hi, sc_hi)
+                assert sc_hi.dtype == mx.float16
+                assert bool(mx.all(mx.isfinite(sc_hi)).item())
+                sc_hi_f32 = sc_hi.astype(mx.float32)
+                assert bool(mx.all(sc_hi_f32 >= 0.0).item())
+                assert float(mx.max(sc_hi_f32)) <= 65504.0
 
 
 # ---------------------------------------------------------------------------

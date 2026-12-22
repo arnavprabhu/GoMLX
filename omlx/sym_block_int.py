@@ -674,7 +674,13 @@ def _refit_block_scales_full_h(
         s_cand = _cast_sym_scale(sg + ds, scale_dtype)
         eff_ds = s_cand - sg
         d_obj = eff_ds * (eff_ds * den - 2.0 * num)
-        accept = mx.isfinite(s_cand) & mx.isfinite(d_obj) & (d_obj < 0.0)
+        accept = (
+            mx.isfinite(ds)
+            & mx.isfinite(ds * num)
+            & mx.isfinite(s_cand)
+            & mx.isfinite(d_obj)
+            & (d_obj < 0.0)
+        )
         eff_ds = mx.where(accept, eff_ds, 0.0)
         new_s_cols.append(sg + eff_ds)
         grad = grad - mx.matmul(eff_ds[..., None] * qg, H0[..., c0:c1, :])

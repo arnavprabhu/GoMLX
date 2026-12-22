@@ -6,11 +6,11 @@ This module provides configuration classes for models that use different
 cache types across layers (e.g., Qwen3-Next with ArraysCache + KVCache).
 """
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, List
-import logging
 
-from .type_handlers import CacheType, CacheTypeHandler
+from .type_handlers import CacheType
 from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
@@ -31,11 +31,6 @@ class LayerCacheConfig:
     cache_type: CacheType
     supports_block_slicing: bool
     class_name: str = ""
-
-    @property
-    def handler(self) -> CacheTypeHandler:
-        """Get the handler for this layer's cache type."""
-        return CacheTypeRegistry.get_handler(self.cache_type)
 
 
 @dataclass
@@ -81,7 +76,6 @@ class ModelCacheConfig:
         layer_configs = []
         cache_types_seen = set()
         sliceable_count = 0
-        max_window_size = 0
 
         for idx, cache_obj in enumerate(cache_list):
             cache_type = CacheTypeRegistry.detect_cache_type(cache_obj)
@@ -92,22 +86,6 @@ class ModelCacheConfig:
             if handler.supports_block_slicing:
                 sliceable_count += 1
 
-            # Extract window_size from RotatingKVCache layers
-            if cache_type == CacheType.ROTATING_KVCACHE:
-                window_size = getattr(cache_obj, "max_size", 0)
-                if window_size > max_window_size:
-                    max_window_size = window_size
-
-            # Extract window_size from CacheList sub-caches (e.g., RotatingKVCache inside)
-            if cache_type == CacheType.CACHE_LIST:
-                sub_caches = getattr(cache_obj, "caches", ())
-                for sub_c in sub_caches:
-                    sub_type = CacheTypeRegistry.detect_cache_type(sub_c)
-                    if sub_type == CacheType.ROTATING_KVCACHE:
-                        ws = getattr(sub_c, "max_size", 0)
-                        if ws > max_window_size:
-                            max_window_size = ws
-
             layer_configs.append(
                 LayerCacheConfig(
                     layer_idx=idx,
@@ -117,15 +95,13 @@ class ModelCacheConfig:
                 )
             )
 
-        config = cls(
+        return cls(
             model_name=model_name,
             num_layers=len(cache_list),
             layer_configs=layer_configs,
             is_hybrid=len(cache_types_seen) > 1,
             sliceable_layer_count=sliceable_count,
         )
-        config._max_window_size = max_window_size
-        return config
 
     @classmethod
     def from_type_list(
@@ -176,50 +152,6 @@ class ModelCacheConfig:
             sliceable_layer_count=sliceable_count,
         )
 
-    def get_sliceable_layers(self) -> List[int]:
-        """Get indices of layers that support block slicing.
-
-        Returns:
-            List of layer indices
-        """
-        return [cfg.layer_idx for cfg in self.layer_configs if cfg.supports_block_slicing]
-
-    def get_non_sliceable_layers(self) -> List[int]:
-        """Get indices of layers that don't support block slicing.
-
-        Returns:
-            List of layer indices (e.g., ArraysCache, RotatingKVCache layers)
-        """
-        return [
-            cfg.layer_idx for cfg in self.layer_configs if not cfg.supports_block_slicing
-        ]
-
-    def get_layer_type(self, layer_idx: int) -> CacheType:
-        """Get cache type for a specific layer.
-
-        Args:
-            layer_idx: Layer index
-
-        Returns:
-            CacheType enum
-        """
-        if 0 <= layer_idx < len(self.layer_configs):
-            return self.layer_configs[layer_idx].cache_type
-        return CacheType.KVCACHE  # Default
-
-    def get_layer_handler(self, layer_idx: int) -> CacheTypeHandler:
-        """Get handler for a specific layer.
-
-        Args:
-            layer_idx: Layer index
-
-        Returns:
-            CacheTypeHandler instance
-        """
-        if 0 <= layer_idx < len(self.layer_configs):
-            return self.layer_configs[layer_idx].handler
-        return CacheTypeRegistry.get_handler(CacheType.KVCACHE)
-
     def get_type_names(self) -> List[str]:
         """Get list of cache type names for serialization.
 
@@ -227,36 +159,6 @@ class ModelCacheConfig:
             List of class name strings
         """
         return [cfg.class_name for cfg in self.layer_configs]
-
-    def supports_full_block_slicing(self) -> bool:
-        """Check if all layers support block slicing.
-
-        Returns:
-            True if all layers can be block-sliced
-        """
-        return self.sliceable_layer_count == self.num_layers
-
-    def has_rotating_layers(self) -> bool:
-        """Check if model has any RotatingKVCache layers.
-
-        Returns:
-            True if any layer uses RotatingKVCache
-        """
-        return any(
-            cfg.cache_type == CacheType.ROTATING_KVCACHE for cfg in self.layer_configs
-        )
-
-    def get_max_window_size(self) -> int:
-        """Get maximum window size from RotatingKVCache layers.
-
-        The window size is extracted from RotatingKVCache meta_state during
-        from_cache_list() construction, or can be set manually via
-        _max_window_size attribute.
-
-        Returns:
-            Maximum window_size, or 0 if no RotatingKVCache layers
-        """
-        return getattr(self, "_max_window_size", 0)
 
     def __repr__(self) -> str:
         types = [cfg.class_name for cfg in self.layer_configs[:5]]
