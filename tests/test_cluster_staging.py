@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -232,9 +233,10 @@ def test_copies_take_a_verified_fabric_address_with_the_paired_host_key(
         "me@studio.local", ["fe80::1", "10.0.0.9", "169.254.3.2"]
     )
     assert address == "169.254.3.2"
-    assert commands[-1][-2:] == ["me@169.254.3.2", "true"]
+    probe = next(
+        command for command in commands if command[-2:] == ["me@169.254.3.2", "true"]
+    )
     # OpenSSH keeps the first value, so the strict check precedes accept-new.
-    probe = commands[-1]
     assert "HostKeyAlias=studio.local" in probe
     assert probe.index("StrictHostKeyChecking=yes") < probe.index(
         "StrictHostKeyChecking=accept-new"
@@ -1038,3 +1040,89 @@ def test_real_sftp_copies_literal_paths(
         b"previous contents" if missing else content
     )
     assert sorted(p.name for p in destination.iterdir()) == [filename]
+
+
+def test_fabric_transfer_address_probes_candidates_in_parallel_and_preserves_priority(
+    monkeypatch,
+):
+    # Leading unreachable IPv4s and trailing reachable IPv4 must probe concurrently.
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def parallel_probe(command, **_kwargs):
+        barrier.wait()
+        target = command[-2]
+        answered = target == "me@169.254.1.10"
+        return SimpleNamespace(returncode=0 if answered else 255, stderr="", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", parallel_probe)
+    chosen = fabric_transfer_address(
+        "me@studio.local", ["10.0.0.1", "10.0.0.2", "169.254.1.10"]
+    )
+    assert chosen == "169.254.1.10"
+
+    # Higher-priority leading address wins even when a lower-priority probe finishes first.
+    lower_finished = threading.Event()
+
+    def priority_probe(command, **_kwargs):
+        target = command[-2]
+        if target == "me@169.254.1.1":
+            assert lower_finished.wait(timeout=2.0)
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+        if target == "me@10.0.0.2":
+            lower_finished.set()
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+        return SimpleNamespace(returncode=255, stderr="", stdout="")
+
+    monkeypatch.setattr(subprocess, "run", priority_probe)
+    chosen = fabric_transfer_address(
+        "me@studio.local", ["169.254.1.1", "10.0.0.2", "10.0.0.3"]
+    )
+    assert chosen == "169.254.1.1"
+
+
+def test_stage_manifest_probes_remote_peers_in_parallel_preserving_order(
+    tmp_path, monkeypatch
+):
+    root = _model(tmp_path / "m", layers=8, per_file=2)
+    all_files = {shard.name: shard.size_bytes for shard in index_shards(root)} | {
+        path.name: path.stat().st_size
+        for path in root.iterdir()
+        if path.is_file() and not path.name.endswith(".safetensors")
+    }
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def fake_remote_dir(_host, path):
+        barrier.wait()
+        return path
+
+    def fake_remote_sizes(host, _path):
+        return all_files if host == "peer2.local" else {}
+
+    monkeypatch.setattr("omlx.cluster.staging.remote_model_dir", fake_remote_dir)
+    monkeypatch.setattr("omlx.cluster.staging.remote_file_sizes", fake_remote_sizes)
+
+    assignments = [
+        SimpleNamespace(node_id="local", start_layer=0, end_layer=2),
+        SimpleNamespace(node_id="peer-1", start_layer=2, end_layer=4),
+        SimpleNamespace(node_id="peer-2", start_layer=4, end_layer=6),
+        SimpleNamespace(node_id="peer-3", start_layer=6, end_layer=8),
+    ]
+    hosts_by_node = {
+        "local": "127.0.0.1",
+        "peer-1": "peer1.local",
+        "peer-2": "peer2.local",
+        "peer-3": "peer3.local",
+    }
+    manifest = stage_manifest(root, assignments, hosts_by_node)
+
+    assert [node["node_id"] for node in manifest["nodes"]] == [
+        "local",
+        "peer-1",
+        "peer-2",
+        "peer-3",
+    ]
+    assert manifest["nodes"][0]["ready"] is True
+    assert manifest["nodes"][1]["ready"] is False
+    assert manifest["nodes"][2]["ready"] is True
+    assert manifest["nodes"][3]["ready"] is False
+    assert manifest["ready"] is False

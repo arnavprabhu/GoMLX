@@ -478,11 +478,11 @@ def _pack_batched_experts_v4(
 
             rms = mx.sqrt(mx.mean(wf_b * wf_b, axis=-1))
             base_s = rms / cb_rms
-            best_s = mx.maximum(base_s, 0.0).astype(scale_dtype).astype(mx.float32)
+            best_s = sbi._cast_sym_scale(base_s, scale_dtype)
             if mse_clip:
                 best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
                 for f in (0.78, 0.90, 1.00, 1.12, 1.26):
-                    s_c = mx.maximum(base_s * f, 0.0).astype(scale_dtype).astype(mx.float32)
+                    s_c = sbi._cast_sym_scale(base_s * f, scale_dtype)
                     inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                     _, _, qv = _sym_vq._assign_vq_nearest(
                         (wf_b * inv_c[..., None]).reshape(B_e, N, G, n_vecs_per_blk, vdim),
@@ -602,7 +602,7 @@ def _pack_batched_experts_v4(
                 mx.round(sgn_f).astype(mx.uint32).reshape(B_e * N, K // vdim),
                 bits,
             ).reshape(B_e, N, sbi._sym_pack_words(K, bits))
-            sc = cur_s.astype(scale_dtype)
+            sc = sbi._cast_sym_scale(cur_s, scale_dtype).astype(scale_dtype)
             mx.eval(pw, sc)
             pw_chunks.append(pw)
             sc_chunks.append(sc)
@@ -670,9 +670,9 @@ def _pack_batched_experts_v4(
                 amax * (a / lut_max) for a in (0.75, 0.85, 0.95, 1.00)
             ]
             best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
-            best_s = mx.maximum(base_s, 0.0).astype(scale_dtype).astype(mx.float32)
+            best_s = sbi._cast_sym_scale(base_s, scale_dtype)
             for s_raw in cands:
-                s_c = mx.maximum(s_raw, 0.0).astype(scale_dtype).astype(mx.float32)
+                s_c = sbi._cast_sym_scale(s_raw, scale_dtype)
                 inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                 c_val = lut[sbi._nearest_lut_idx(wf_b * inv_c[..., None], lut)]
                 err = mx.sum(((wf_b - c_val * s_c[..., None]) ** 2) * h_diag, axis=-1)
@@ -684,7 +684,10 @@ def _pack_batched_experts_v4(
                 c_val = lut[sbi._nearest_lut_idx(wf_b * inv_c[..., None], lut)]
                 num = mx.sum((wf_b * c_val) * h_diag, axis=-1)
                 den = mx.sum((c_val * c_val) * h_diag, axis=-1)
-                s_c = mx.where(den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s).astype(scale_dtype).astype(mx.float32)
+                s_c = sbi._cast_sym_scale(
+                    mx.where(den > 0, num / mx.maximum(den, 1e-30), best_s),
+                    scale_dtype,
+                )
                 inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                 c_n = lut[sbi._nearest_lut_idx(wf_b * inv_n[..., None], lut)]
                 err_n = mx.sum(((wf_b - c_n * s_c[..., None]) ** 2) * h_diag, axis=-1)
@@ -694,7 +697,9 @@ def _pack_batched_experts_v4(
             inv = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
             u_b = sbi._nearest_lut_idx(wf_b * inv[..., None], lut).astype(mx.float32).reshape(B_e, N, K)
         else:
-            best_s = mx.where(amax > 0, amax / qmax, 0.0).astype(scale_dtype).astype(mx.float32)
+            best_s = sbi._cast_sym_scale(
+                mx.where(amax > 0, amax / qmax, 0.0), scale_dtype
+            )
             if mse_clip and bits < 8:
                 rms_mults = (
                     (0.28, 0.34, 0.40, 0.46, 0.52)
@@ -704,7 +709,7 @@ def _pack_batched_experts_v4(
                 cands = [rms * f for f in rms_mults] + [amax * (a / qmax) for a in (0.85, 0.95, 1.00)]
                 best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
                 for s_raw in cands:
-                    s_c = s_raw.astype(scale_dtype).astype(mx.float32)
+                    s_c = sbi._cast_sym_scale(s_raw, scale_dtype)
                     inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                     q_c = mx.clip(mx.round(wf_b * inv_c[..., None]), qmin, qmax)
                     err = mx.sum(((wf_b - q_c * s_c[..., None]) ** 2) * h_diag, axis=-1)
@@ -714,7 +719,7 @@ def _pack_batched_experts_v4(
             elif mse_clip and bits == 8:
                 best_err = mx.full((B_e, N, G), float("inf"), dtype=mx.float32)
                 for a in (0.96, 0.98, 1.00, 1.005):
-                    s_c = (amax * (a / qmax)).astype(scale_dtype).astype(mx.float32)
+                    s_c = sbi._cast_sym_scale(amax * (a / qmax), scale_dtype)
                     inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
                     q_c = mx.clip(mx.round(wf_b * inv_c[..., None]), qmin, qmax)
                     err = mx.sum(((wf_b - q_c * s_c[..., None]) ** 2) * h_diag, axis=-1)
@@ -826,7 +831,7 @@ def _pack_batched_experts_v4(
             pw = sbi._pack_sym_uint_indices(
                 mx.round(u_b).astype(mx.int32).reshape(B_e * N, K), bits
             ).reshape(B_e, N, sbi._sym_pack_words(K, bits))
-        sc = cur_s.astype(scale_dtype)
+        sc = sbi._cast_sym_scale(cur_s, scale_dtype).astype(scale_dtype)
         mx.eval(pw, sc)
         pw_chunks.append(pw)
         sc_chunks.append(sc)

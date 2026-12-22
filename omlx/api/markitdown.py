@@ -258,15 +258,6 @@ def validate_utf8_text_bytes(data: bytes, *, filename: str = "") -> str:
     return text
 
 
-def is_utf8_text_bytes(data: bytes) -> bool:
-    """Return True if bytes represent valid UTF-8 text without binary markers."""
-    try:
-        validate_utf8_text_bytes(data)
-    except MarkItDownRequestError:
-        return False
-    return True
-
-
 def quiet_pdf_parser_loggers() -> None:
     for logger_name in NOISY_PDF_LOGGERS:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
@@ -503,34 +494,6 @@ def _apply_markitdown_conversions(
     ]
 
 
-def preprocess_markitdown_file_parts(
-    messages: list[Message],
-    *,
-    global_settings: Any | None = None,
-    fail_when_disabled: bool = True,
-    allow_missing_historical_files: bool = False,
-) -> list[Message]:
-    """Replace file content parts with Markdown text parts."""
-    staged, pending, should_run = _plan_markitdown_file_parts(
-        messages,
-        global_settings=global_settings,
-        fail_when_disabled=fail_when_disabled,
-        allow_missing_historical_files=allow_missing_historical_files,
-    )
-    if not should_run:
-        return staged
-    conversions = [
-        (
-            msg_index,
-            part_index,
-            parsed.filename,
-            convert_attachment_to_markdown(parsed, global_settings=global_settings),
-        )
-        for msg_index, part_index, parsed in pending
-    ]
-    return _apply_markitdown_conversions(staged, conversions)
-
-
 async def preprocess_markitdown_file_parts_async(
     messages: list[Message],
     *,
@@ -655,16 +618,6 @@ def _format_missing_attachment(part: dict[str, Any]) -> str:
     file_obj = part.get("file") if isinstance(part.get("file"), dict) else {}
     filename = str(file_obj.get("filename") or "attachment").strip()
     return f"## Attached file unavailable: {filename}"
-
-
-def convert_attachment_to_markdown(
-    file: MarkItDownFile,
-    *,
-    global_settings: Any | None = None,
-) -> str:
-    if _is_plain_text_attachment(file):
-        return decode_plain_text_attachment(file)
-    return convert_file_to_markdown(file, global_settings=global_settings)
 
 
 async def convert_attachment_to_markdown_async(

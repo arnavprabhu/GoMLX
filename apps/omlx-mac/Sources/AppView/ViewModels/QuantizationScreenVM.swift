@@ -271,6 +271,10 @@ final class QuantizationScreenVM {
         models.first(where: { $0.path == selectedModelPath })?.hasMtpHeads ?? false
     }
 
+    var selectedHasBundledDspark: Bool {
+        models.first(where: { $0.path == selectedModelPath })?.hasBundledDspark ?? false
+    }
+
     var selectedHasEngram: Bool {
         models.first(where: { $0.path == selectedModelPath })?.modelType == "deepseek_v41"
     }
@@ -285,7 +289,7 @@ final class QuantizationScreenVM {
                !sensitivityModelPath.isEmpty,
                let sens = allModels.first(where: { $0.path == sensitivityModelPath }) {
                 let bytes = Int64(Double(sens.size) * 1.5) + 5 * 1024 * 1024 * 1024
-                return formatBytes(bytes)
+                return ByteFormat.binary(bytes)
             }
             if let ram = est.ramRequiredFormatted, !ram.isEmpty { return ram }
             if let m = est.memoryStreamingFormatted, !m.isEmpty { return m }

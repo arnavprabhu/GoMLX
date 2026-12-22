@@ -6830,8 +6830,6 @@ class Scheduler:
     def _clear_vlm_transient_model_state(self) -> None:
         if hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
-        if hasattr(self.model, "clear_pending_embeddings"):
-            self.model.clear_pending_embeddings()
 
     def _finalize_request_teardown(
         self,
@@ -9595,6 +9593,8 @@ class Scheduler:
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
                     )
+                    if sampling_params.compiled_grammar is not None:
+                        trailing_ids = None
                     parser_trailing_ids = (
                         self._resolve_output_parser_thinking_trailing_ids()
                     )
@@ -12037,7 +12037,7 @@ class Scheduler:
 
     def _live_prefix_len(self, waiter: Request, producer: Request) -> int:
         if (
-            self.block_aware_cache is None
+            Scheduler._prefix_cache_for(self, waiter) is None
             or waiter.request_id in self._prefix_cache_prepared
             or not Scheduler._abort_keeps_cache(self, producer)
             or _vlm_extra_cache_keys(producer) != _vlm_extra_cache_keys(waiter)
@@ -12146,7 +12146,10 @@ class Scheduler:
         )
 
     def _publish_live_prefix(self, waiter: Request) -> bool:
-        if getattr(self, "block_aware_cache", None) is None:
+        if (
+            getattr(self, "block_aware_cache", None) is None
+            or Scheduler._prefix_cache_for(self, waiter) is None
+        ):
             return False
         executor = getattr(self, "_store_cache_executor", None)
         if executor is None:
@@ -12264,6 +12267,9 @@ class Scheduler:
         on subsequent steps while the waiting head holds admission order.
         """
         if Scheduler._prefix_cache_for(self, request) is None:
+            waits = getattr(self, "_cache_freshness_waits", None)
+            if waits is not None:
+                waits.pop(request.request_id, None)
             return False
 
         now = time.monotonic()

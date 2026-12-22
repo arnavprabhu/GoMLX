@@ -62,7 +62,7 @@ packaging/
 
 Drag `apps/omlx-mac/build/Stage/oMLX.app` to `/Applications`, or `open` it in place. The app shows up in the menu bar. Finish the first-run wizard (storage and API key), then start the server.
 
-The DMGs on the [Releases](https://github.com/arnavprabhu/GoMLX/releases) page are built automatically by [`.github/workflows/build-dmg.yml`](../.github/workflows/build-dmg.yml) on every published GitHub Release (and can be triggered manually via `workflow_dispatch`). The workflow runs `apps/omlx-mac/Scripts/build.sh release --with-custom-kernel` on `macos-26`, packages a versioned `.dmg`, optionally signs and notarizes it when Apple Developer ID secrets are configured (falling back to ad-hoc signing otherwise), generates `SHA256SUMS-dmg`, and attaches a GitHub build provenance attestation.
+The DMGs on the [Releases](https://github.com/arnavprabhu/GoMLX/releases) page are built automatically by [`.github/workflows/build-dmg.yml`](../.github/workflows/build-dmg.yml) on every published GitHub Release (and can be triggered manually via `workflow_dispatch`). The workflow runs `apps/omlx-mac/Scripts/build.sh release --with-custom-kernel` on `macos-26`, packages a versioned `.dmg`, and optionally signs and notarizes it when Apple Developer ID secrets are configured (falling back to ad-hoc signing on non-release runs). Checksum generation (`SHA256SUMS-dmg`), GitHub build provenance attestation, and release attachment run only on published GitHub Releases; manual `workflow_dispatch` runs upload the DMG artifact without minting provenance attestations.
 
 To verify locally that packaging pins stay derived from `pyproject.toml` and that `packaging/venvstacks.toml` renders cleanly:
 

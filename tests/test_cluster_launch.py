@@ -2487,3 +2487,360 @@ def test_supervisor_local_stop_skips_remote_reaping(tmp_path, monkeypatch):
     )
     supervisor.stop(local_only=True)
     assert supervisor.process is None
+
+
+def _multi_node_deployment(remote_count: int = 4) -> ClusterDeployment:
+    hosts = [ClusterHost("local", "127.0.0.1", ("10.0.0.1",))]
+    assignments = [PipelineAssignment("local", 0, 0, 2, 2, 1, 1, 16)]
+    for rank in range(1, remote_count + 1):
+        node_id = f"peer-{rank}"
+        hosts.append(
+            ClusterHost(node_id, f"user@{node_id}.local", (f"10.0.0.{rank + 1}",))
+        )
+        assignments.append(
+            PipelineAssignment(node_id, rank, rank * 2, (rank + 1) * 2, 2, 1, 1, 16)
+        )
+    return ClusterDeployment(
+        deployment_id="cluster-multi",
+        model="org/model",
+        backend="ring",
+        hosts=tuple(hosts),
+        assignments=tuple(assignments),
+        plan_hash="d" * 64,
+    )
+
+
+def test_map_remote_hosts_bypasses_executor_for_zero_or_one_item(monkeypatch):
+    def no_executor(*_args, **_kwargs):
+        pytest.fail("ThreadPoolExecutor must not be created for <= 1 item")
+
+    monkeypatch.setattr(launch, "ThreadPoolExecutor", no_executor)
+
+    assert launch._map_remote_hosts([], lambda item: item) == []
+    assert launch._map_remote_hosts(["only"], lambda item: f"seen:{item}") == [
+        "seen:only"
+    ]
+
+
+def test_map_remote_hosts_bounds_worker_count(monkeypatch):
+    seen_max_workers: list[int] = []
+    real_executor = launch.ThreadPoolExecutor
+
+    def recording_executor(*, max_workers: int):
+        seen_max_workers.append(max_workers)
+        return real_executor(max_workers=max_workers)
+
+    monkeypatch.setattr(launch, "ThreadPoolExecutor", recording_executor)
+
+    assert launch._map_remote_hosts(list(range(4)), lambda item: item * 2) == [
+        0,
+        2,
+        4,
+        6,
+    ]
+    assert launch._map_remote_hosts(list(range(12)), lambda item: item) == list(
+        range(12)
+    )
+    assert seen_max_workers == [4, 8]
+
+
+def test_preflight_remote_hosts_runs_in_parallel_and_preserves_rank_order(monkeypatch):
+    deployment = _multi_node_deployment(remote_count=4)
+    versions = _local_runtime_versions()
+    barrier = threading.Barrier(4, timeout=2.0)
+    higher_ranks_done = threading.Event()
+    finished_higher = 0
+    lock = threading.Lock()
+
+    monkeypatch.setattr(
+        memory_guard, "ceiling_breakdown", lambda tier: {"hard_limit": 1024**4}
+    )
+
+    def runner(argv, **kwargs):
+        nonlocal finished_higher
+        ssh_target = argv[-2]
+        barrier.wait()
+        if ssh_target == "user@peer-1.local":
+            assert higher_ranks_done.wait(timeout=2.0)
+        else:
+            with lock:
+                finished_higher += 1
+                if finished_higher == 3:
+                    higher_ranks_done.set()
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                versions
+                | {
+                    "cluster-protocol": CLUSTER_PROTOCOL_VERSION,
+                    "python": platform.python_version(),
+                    "model-exists": True,
+                    "admission-ceiling-bytes": 1024**4,
+                }
+            ),
+            stderr="",
+        )
+
+    results = preflight_remote_hosts(
+        deployment,
+        python_executable="/opt/omlx/bin/python",
+        runner=runner,
+    )
+
+    assert [item["rank"] for item in results] == [0, 1, 2, 3, 4]
+    assert [item["node_id"] for item in results] == [
+        "local",
+        "peer-1",
+        "peer-2",
+        "peer-3",
+        "peer-4",
+    ]
+
+
+def test_preflight_remote_hosts_raises_first_error_in_rank_order(monkeypatch):
+    deployment = _multi_node_deployment(remote_count=4)
+    versions = _local_runtime_versions()
+    barrier = threading.Barrier(4, timeout=2.0)
+    rank3_failed = threading.Event()
+
+    monkeypatch.setattr(
+        memory_guard, "ceiling_breakdown", lambda tier: {"hard_limit": 1024**4}
+    )
+
+    def runner(argv, **kwargs):
+        ssh_target = argv[-2]
+        barrier.wait()
+        if ssh_target == "user@peer-3.local":
+            rank3_failed.set()
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="peer-3 failed first"
+            )
+        if ssh_target == "user@peer-1.local":
+            assert rank3_failed.wait(timeout=2.0)
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="peer-1 failed later"
+            )
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                versions
+                | {
+                    "cluster-protocol": CLUSTER_PROTOCOL_VERSION,
+                    "python": platform.python_version(),
+                    "model-exists": True,
+                    "admission-ceiling-bytes": 1024**4,
+                }
+            ),
+            stderr="",
+        )
+
+    with pytest.raises(DistributedLaunchError, match="SSH preflight failed for peer-1"):
+        preflight_remote_hosts(
+            deployment,
+            python_executable="/opt/omlx/bin/python",
+            runner=runner,
+        )
+
+
+def test_set_serve_release_runs_in_parallel_and_raises_first_rank_error(tmp_path):
+    deployment = _multi_node_deployment(remote_count=4)
+    payload = {
+        "schema_version": 1,
+        "deployment_id": deployment.deployment_id,
+        "plan_hash": deployment.plan_hash,
+        "world_size": deployment.world_size,
+    }
+
+    for marker_payload in (payload, None):
+        barrier = threading.Barrier(4, timeout=2.0)
+
+        def ok_runner(argv, *, _barrier=barrier, **kwargs):
+            _barrier.wait()
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        _set_serve_release(deployment, tmp_path, marker_payload, runner=ok_runner)
+
+    fail_barrier = threading.Barrier(4, timeout=2.0)
+    rank3_failed = threading.Event()
+
+    def failing_runner(argv, **kwargs):
+        ssh_target = argv[-2]
+        fail_barrier.wait()
+        if ssh_target == "user@peer-3.local":
+            rank3_failed.set()
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="peer-3 gate error"
+            )
+        if ssh_target == "user@peer-1.local":
+            assert rank3_failed.wait(timeout=2.0)
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="peer-1 gate error"
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    with pytest.raises(
+        DistributedLaunchError,
+        match="Could not update serve gate on user@peer-1.local: peer-1 gate error",
+    ):
+        _set_serve_release(deployment, tmp_path, payload, runner=failing_runner)
+
+
+def test_reap_stale_remote_workers_runs_in_parallel_and_orders_errors():
+    deployment = _multi_node_deployment(remote_count=4)
+
+    scan_barrier = threading.Barrier(4, timeout=2.0)
+    kill_barrier = threading.Barrier(4, timeout=2.0)
+
+    def ok_runner(argv, **kwargs):
+        cmd = argv[-1]
+        if "omlx.cluster.inference_worker" in cmd:
+            scan_barrier.wait()
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"returncode": 0, "pids": [4100]}), stderr=""
+            )
+        kill_barrier.wait()
+        return subprocess.CompletedProcess(argv, 0, stdout="gone\n", stderr="")
+
+    launch._reap_stale_remote_workers(deployment, runner=ok_runner)
+
+    scan_fail_barrier = threading.Barrier(4, timeout=2.0)
+    rank3_scan_failed = threading.Event()
+
+    def scan_error_runner(argv, **kwargs):
+        ssh_target = argv[-2]
+        scan_fail_barrier.wait()
+        if ssh_target == "user@peer-3.local":
+            rank3_scan_failed.set()
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="not-json", stderr="peer-3 broken"
+            )
+        if ssh_target == "user@peer-1.local":
+            assert rank3_scan_failed.wait(timeout=2.0)
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="not-json", stderr="peer-1 broken"
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"returncode": 0, "pids": []}), stderr=""
+        )
+
+    with pytest.raises(
+        DistributedLaunchError, match="could not scan peer-1 for stale rank workers"
+    ):
+        launch._reap_stale_remote_workers(deployment, runner=scan_error_runner)
+
+    kill_fail_barrier = threading.Barrier(4, timeout=2.0)
+    rank3_kill_failed = threading.Event()
+
+    def kill_error_runner(argv, **kwargs):
+        ssh_target = argv[-2]
+        cmd = argv[-1]
+        if "omlx.cluster.inference_worker" in cmd:
+            pid = int(ssh_target.split("peer-")[1].split(".")[0]) * 100
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"returncode": 0, "pids": [pid]}), stderr=""
+            )
+        kill_fail_barrier.wait()
+        if ssh_target == "user@peer-3.local":
+            rank3_kill_failed.set()
+            return subprocess.CompletedProcess(argv, 0, stdout="alive\n", stderr="")
+        if ssh_target == "user@peer-1.local":
+            assert rank3_kill_failed.wait(timeout=2.0)
+            return subprocess.CompletedProcess(argv, 0, stdout="alive\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="gone\n", stderr="")
+
+    with pytest.raises(DistributedLaunchError) as exc_info:
+        launch._reap_stale_remote_workers(deployment, runner=kill_error_runner)
+    message = str(exc_info.value)
+    assert "pid 100 on peer-1 survived SIGKILL" in message
+    assert "pid 300 on peer-3 survived SIGKILL" in message
+    assert message.index("peer-1") < message.index("peer-3")
+
+
+def test_sweep_rank_processes_runs_in_parallel_and_preserves_host_order(
+    tmp_path, monkeypatch
+):
+    deployment = _multi_node_deployment(remote_count=4)
+    hosts = [
+        {"rank": rank, "node_id": host.node_id, "ssh": host.ssh}
+        for rank, host in enumerate(deployment.hosts)
+    ]
+    barrier = threading.Barrier(4, timeout=2.0)
+    rank3_failed = threading.Event()
+
+    monkeypatch.setattr(launch, "_read_local_process_table", lambda: ((), ""))
+
+    def fake_read_remote_marker(ssh_target, remote_path):
+        barrier.wait()
+        if ssh_target == "user@peer-3.local":
+            rank3_failed.set()
+            return None, None, None, "peer-3 unreadable"
+        if ssh_target == "user@peer-1.local":
+            assert rank3_failed.wait(timeout=2.0)
+            return None, None, None, "peer-1 unreadable"
+        return None, False, time.time(), ""
+
+    def fake_runner(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="not-json", stderr="scan failed"
+        )
+
+    monkeypatch.setattr(launch, "read_remote_marker", fake_read_remote_marker)
+
+    failures = launch._sweep_rank_processes(
+        deployment.deployment_id,
+        hosts,
+        state_dir=tmp_path,
+        plan_hash=deployment.plan_hash,
+        runner=fake_runner,
+    )
+
+    assert len(failures) == 2
+    assert "rank 1 (peer-1) marker unreadable (peer-1 unreadable)" in failures[0]
+    assert "rank 3 (peer-3) marker unreadable (peer-3 unreadable)" in failures[1]
+
+
+def test_reap_remote_ranks_runs_in_parallel_and_logs_in_rank_order(tmp_path, caplog):
+    deployment = _multi_node_deployment(remote_count=4)
+    supervisor = launch.DistributedJobSupervisor(
+        deployment, state_dir=str(tmp_path), preflight=False
+    )
+    barrier = threading.Barrier(4, timeout=2.0)
+    higher_done = threading.Event()
+    finished_higher = 0
+    lock = threading.Lock()
+
+    def runner(argv, **kwargs):
+        nonlocal finished_higher
+        ssh_target = argv[-2]
+        rank = int(ssh_target.split("peer-")[1].split(".")[0])
+        barrier.wait()
+        if rank == 1:
+            assert higher_done.wait(timeout=2.0)
+        else:
+            with lock:
+                finished_higher += 1
+                if finished_higher == 3:
+                    higher_done.set()
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"rank": rank, "action": "terminated"}) + "\n",
+            stderr="",
+        )
+
+    with caplog.at_level("INFO", logger=launch.logger.name):
+        supervisor._reap_remote_ranks(runner=runner)
+
+    reaped_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "reaped remote rank" in record.getMessage()
+    ]
+    assert reaped_messages == [
+        "reaped remote rank 1 on user@peer-1.local (terminated)",
+        "reaped remote rank 2 on user@peer-2.local (terminated)",
+        "reaped remote rank 3 on user@peer-3.local (terminated)",
+        "reaped remote rank 4 on user@peer-4.local (terminated)",
+    ]

@@ -154,6 +154,26 @@ def test_release_workflows_enforce_version_parity_and_ghcr_guards() -> None:
             "needs: verify-version" in text
         ), f"{name} does not gate build job on verify-version"
 
+    for name, job_name in (
+        ("build-dmg.yml", "attach-dmg-to-release"),
+        ("build-wheels.yml", "attach-to-release"),
+    ):
+        lines = (workflows_dir / name).read_text(encoding="utf-8").splitlines()
+        job_header = f"  {job_name}:"
+        assert job_header in lines, f"{name} missing {job_name} job"
+        start = lines.index(job_header) + 1
+        job_props: list[str] = []
+        for line in lines[start:]:
+            if line == "    steps:" or (
+                line.startswith("  ") and not line.startswith("   ")
+            ):
+                break
+            job_props.append(line)
+        assert "    if: github.event_name == 'release'" in job_props, (
+            f"{name} {job_name} job must declare job-level "
+            "if: github.event_name == 'release'"
+        )
+
     cuda_text = (workflows_dir / "release-cuda-helper.yml").read_text(encoding="utf-8")
     assert "arnavprabhu" not in cuda_text
     assert "${OWNER,,}" in cuda_text
