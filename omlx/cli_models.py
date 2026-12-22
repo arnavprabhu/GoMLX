@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import TypeGuard
@@ -305,7 +305,7 @@ class CLIModelClient:
             raise self._connection_error() from exc
         return data
 
-    def request_json(
+    def request_json_with_headers(
         self,
         method: str,
         path: str,
@@ -314,8 +314,8 @@ class CLIModelClient:
         extra_headers: dict[str, str] | None = None,
         json_body: dict | None = None,
         timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
-    ) -> tuple[int, dict]:
-        """Send an authenticated JSON request and return (status_code, payload)."""
+    ) -> tuple[int, dict, Mapping[str, str]]:
+        """Send an authenticated JSON request and return (status_code, payload, headers)."""
         url = f"{self.base_url}{path}"
         headers = self._headers()
         if extra_headers:
@@ -337,7 +337,28 @@ class CLIModelClient:
             data = resp.json()
         except ValueError:
             data = {}
-        return resp.status_code, data if isinstance(data, dict) else {}
+        return resp.status_code, data if isinstance(data, dict) else {}, resp.headers
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        json_body: dict | None = None,
+        timeout: float | tuple[float, float] = _REQUEST_TIMEOUT,
+    ) -> tuple[int, dict]:
+        """Send an authenticated JSON request and return (status_code, payload)."""
+        status_code, data, _ = self.request_json_with_headers(
+            method,
+            path,
+            params=params,
+            extra_headers=extra_headers,
+            json_body=json_body,
+            timeout=timeout,
+        )
+        return status_code, data
 
     def stream_chat(
         self,
@@ -1611,6 +1632,8 @@ def _match_local_model(
     *,
     preferred_id: str | None = None,
 ) -> dict | None:
+    if not model_id and not preferred_id:
+        return None
     valid_models = [
         m
         for m in models
@@ -1642,9 +1665,7 @@ def _match_local_model(
     return None
 
 
-def _match_local_repo_quant(
-    repo_id: str, quant: str, models: list[dict]
-) -> dict | None:
+def _match_local_repo_quant(repo_id: str, quant: str, models: list[dict]) -> dict | None:
     repo_lower = repo_id.lower()
     needle = quant.strip().lower()
     if not needle:
@@ -1652,7 +1673,7 @@ def _match_local_repo_quant(
     boundary = re.compile(rf"(?:^|[-_./]){re.escape(needle)}(?:[-_./]|$)")
     matches: list[dict] = []
     for m in models:
-        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
             continue
         src = m.get("source_repo_id")
         if not isinstance(src, str) or src.lower() != repo_lower:
@@ -1692,13 +1713,9 @@ def _ensure_model_available(
         if matched is not None:
             return matched, 0
     else:
-        for m in model_list:
-            if (
-                isinstance(m, dict)
-                and isinstance(m.get("id"), str)
-                and m["id"] == model_id
-            ):
-                return m, 0
+        matched = _match_local_model(model_id, model_list)
+        if matched is not None:
+            return matched, 0
         if quant is not None and _is_repo_id(parsed_repo):
             matched = _match_local_repo_quant(parsed_repo, quant, model_list)
             if matched is not None:
@@ -2397,3 +2414,404 @@ def _show_impl(args) -> int:
 def show_command(args) -> int:
     """Show detailed metadata for a local model or remote repository."""
     return _run_with_error_handling(_show_impl, args)
+
+
+_MAX_LOG_LINES = 10000
+
+
+def _format_duration(seconds: object) -> str:
+    if not _is_non_negative_number(seconds):
+        return "-"
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    if hours < 24:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days}d {rem_hours}h" if rem_hours else f"{days}d"
+
+
+def _format_memory_summary(memory: dict | None) -> str:
+    if not isinstance(memory, dict):
+        return "-"
+    used_fmt = memory.get("used_formatted")
+    if not used_fmt:
+        used_bytes = memory.get("used_bytes")
+        used_fmt = (
+            format_bytes(used_bytes, max_unit="PB", space=False, unit_decimals={"B": 2})
+            if _is_non_negative_number(used_bytes) and used_bytes > 0
+            else "0B"
+        )
+    max_fmt = memory.get("max_formatted")
+    if not max_fmt:
+        max_bytes = memory.get("max_bytes")
+        max_fmt = (
+            format_bytes(max_bytes, max_unit="PB", space=False, unit_decimals={"B": 2})
+            if _is_non_negative_number(max_bytes) and max_bytes > 0
+            else "unlimited"
+        )
+    return f"{used_fmt} / {max_fmt}"
+
+
+def _build_status_payload(
+    *,
+    running: bool,
+    status: str,
+    url: str,
+    health_data: dict | None = None,
+    status_data: dict | None = None,
+    auth_error: str | None = None,
+) -> dict[str, object]:
+    if not running:
+        return {
+            "running": False,
+            "status": "stopped",
+            "url": url,
+            "pid": None,
+            "version": None,
+            "uptime_seconds": None,
+            "loaded_models": [],
+            "memory": None,
+            "requests": None,
+        }
+
+    health = health_data or {}
+    pool = health.get("engine_pool")
+    pool_dict = pool if isinstance(pool, dict) else {}
+
+    memory: dict[str, object] | None = None
+    requests_info: dict[str, object] | None = None
+    loaded_models: list[object] = []
+
+    if status_data is not None:
+        raw_loaded = status_data.get("loaded_models")
+        if isinstance(raw_loaded, list):
+            loaded_models = list(raw_loaded)
+        memory = {
+            "used_bytes": status_data.get("model_memory_used", 0),
+            "max_bytes": status_data.get("model_memory_max"),
+            "used_formatted": status_data.get("model_memory_used_formatted"),
+            "max_formatted": status_data.get("model_memory_max_formatted"),
+        }
+        requests_info = {
+            "active": status_data.get("active_requests", 0),
+            "waiting": status_data.get("waiting_requests", 0),
+            "total": status_data.get("total_requests", 0),
+        }
+    elif pool_dict:
+        used = pool_dict.get("current_model_memory", 0) or 0
+        ceiling = pool_dict.get("final_ceiling") or None
+        memory = {
+            "used_bytes": used,
+            "max_bytes": ceiling,
+            "used_formatted": (
+                format_bytes(used, max_unit="PB", space=False, unit_decimals={"B": 2})
+                if _is_non_negative_number(used) and used > 0
+                else "0B"
+            ),
+            "max_formatted": (
+                format_bytes(
+                    ceiling, max_unit="PB", space=False, unit_decimals={"B": 2}
+                )
+                if _is_non_negative_number(ceiling) and ceiling > 0
+                else "unlimited"
+            ),
+        }
+
+    payload: dict[str, object] = {
+        "running": True,
+        "status": status,
+        "url": url,
+        "pid": health.get("pid"),
+        "version": status_data.get("version") if status_data is not None else None,
+        "uptime_seconds": (
+            status_data.get("uptime_seconds") if status_data is not None else None
+        ),
+        "loaded_models": loaded_models,
+        "memory": memory,
+        "requests": requests_info,
+    }
+    if status_data is not None:
+        if "models_discovered" in status_data:
+            payload["models_discovered"] = status_data["models_discovered"]
+        if "models_loaded" in status_data:
+            payload["models_loaded"] = status_data["models_loaded"]
+        if "models_loading" in status_data:
+            payload["models_loading"] = status_data["models_loading"]
+    elif pool_dict:
+        if "model_count" in pool_dict:
+            payload["models_discovered"] = pool_dict["model_count"]
+        if "loaded_count" in pool_dict:
+            payload["models_loaded"] = pool_dict["loaded_count"]
+    if auth_error:
+        payload["auth_error"] = auth_error
+    return payload
+
+
+def _status_impl(args) -> int:
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    client = CLIModelClient.from_args(args)
+
+    try:
+        health_data = client.check_health()
+    except CLIError:
+        if quiet:
+            return 1
+        if as_json:
+            payload = _build_status_payload(
+                running=False, status="stopped", url=client.base_url
+            )
+            print(json.dumps(payload, indent=2))
+            return 1
+        print(f"oMLX server is stopped ({client.base_url}).")
+        return 1
+
+    health_state = "loading" if health_data.get("status") == "loading" else "healthy"
+    if quiet:
+        return 0
+
+    status_data: dict | None = None
+    auth_error: str | None = None
+    try:
+        _, status_data = client.request_json("GET", "/api/status")
+    except CLIError as exc:
+        if exc.message.startswith("Authentication failed (HTTP 401):"):
+            auth_error = exc.message
+        else:
+            raise
+
+    payload = _build_status_payload(
+        running=True,
+        status=health_state,
+        url=client.base_url,
+        health_data=health_data,
+        status_data=status_data,
+        auth_error=auth_error,
+    )
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        if auth_error:
+            print(f"Warning: {auth_error}", file=sys.stderr)
+        return 0
+
+    fields: list[tuple[str, str]] = [
+        ("Status", health_state),
+        ("URL", client.base_url),
+    ]
+    pid = payload.get("pid")
+    if pid is not None:
+        fields.append(("PID", str(pid)))
+    version = payload.get("version")
+    if version:
+        fields.append(("Version", str(version)))
+    uptime = payload.get("uptime_seconds")
+    if _is_non_negative_number(uptime):
+        fields.append(("Uptime", _format_duration(uptime)))
+
+    loaded_models = payload.get("loaded_models")
+    discovered = payload.get("models_discovered")
+    loading_count = payload.get("models_loading")
+    if status_data is not None:
+        if isinstance(loaded_models, list) and loaded_models:
+            models_label = ", ".join(str(m) for m in loaded_models)
+        else:
+            models_label = "none"
+        meta_parts: list[str] = []
+        if isinstance(discovered, int):
+            meta_parts.append(
+                f"{len(loaded_models) if isinstance(loaded_models, list) else 0}/{discovered} discovered"
+            )
+        if isinstance(loading_count, int) and loading_count > 0:
+            meta_parts.append(f"{loading_count} loading")
+        if meta_parts:
+            models_label = f"{models_label} ({', '.join(meta_parts)})"
+        fields.append(("Loaded models", models_label))
+    elif isinstance(payload.get("models_loaded"), int):
+        loaded_count = payload["models_loaded"]
+        if isinstance(discovered, int):
+            fields.append(("Loaded models", f"{loaded_count}/{discovered} discovered"))
+        else:
+            fields.append(("Loaded models", str(loaded_count)))
+
+    memory = payload.get("memory")
+    if isinstance(memory, dict):
+        fields.append(("Memory", _format_memory_summary(memory)))
+
+    req_info = payload.get("requests")
+    if isinstance(req_info, dict):
+        fields.append(
+            (
+                "Requests",
+                f"{req_info.get('active', 0)} active, "
+                f"{req_info.get('waiting', 0)} waiting, "
+                f"{req_info.get('total', 0)} total",
+            )
+        )
+
+    print(tabulate(fields, tablefmt="plain"))
+    if auth_error:
+        print(f"Warning: {auth_error}", file=sys.stderr)
+    return 0
+
+
+def status_command(args) -> int:
+    """Check running oMLX server health, loaded models, memory, and requests."""
+    return _run_with_error_handling(_status_impl, args)
+
+
+def _diff_log_lines(
+    prev_lines: list[str],
+    new_lines: list[str],
+    prev_total_lines: int,
+    new_total_lines: int,
+    *,
+    filtered: bool,
+) -> list[str]:
+    if not new_lines:
+        return []
+    if new_total_lines < prev_total_lines:
+        return new_lines
+    if not filtered and new_total_lines > prev_total_lines:
+        delta = new_total_lines - prev_total_lines
+        if delta >= len(new_lines):
+            return new_lines
+        prefix_len = len(new_lines) - delta
+        if not prev_lines or prev_lines[-prefix_len:] == new_lines[:prefix_len]:
+            return new_lines[-delta:]
+
+    max_overlap = min(len(prev_lines), len(new_lines))
+    for overlap in range(max_overlap, 0, -1):
+        if prev_lines[-overlap:] == new_lines[:overlap]:
+            return new_lines[overlap:]
+    return new_lines
+
+
+def _write_log_text(content: str, *, flush: bool = False) -> None:
+    if not content:
+        return
+    sys.stdout.write(content)
+    if not content.endswith("\n"):
+        sys.stdout.write("\n")
+    if flush:
+        sys.stdout.flush()
+
+
+def _logs_impl(args) -> int:
+    raw_lines = getattr(args, "lines", 100)
+    if isinstance(raw_lines, bool) or not isinstance(raw_lines, int) or raw_lines <= 0:
+        raise CLIError("--lines must be an integer greater than 0")
+    lines = min(raw_lines, _MAX_LOG_LINES)
+
+    interval = getattr(args, "interval", 1.0)
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        raise CLIError("--interval must be a finite number greater than 0")
+
+    log_file = getattr(args, "file", None)
+    list_files = bool(getattr(args, "list_files", False))
+    filter_query = getattr(args, "filter", None)
+    as_json = bool(getattr(args, "json", False))
+    follow = bool(getattr(args, "follow", False))
+
+    if follow and list_files:
+        raise CLIError("--follow cannot be combined with --list-files")
+    if follow and log_file and log_file != "server.log":
+        raise CLIError("--follow cannot be combined with --file on a rotated log file")
+
+    client = CLIModelClient.from_args(args)
+
+    if list_files:
+        _, data, _ = client.request_json_with_headers(
+            "GET", "/admin/api/logs", params={"lines": 1}
+        )
+        available = data.get("available_files", [])
+        if as_json:
+            print(json.dumps({"available_files": available}, indent=2))
+            return 0
+        for name in available:
+            print(name)
+        return 0
+
+    params: dict[str, str | int] = {"lines": lines}
+    if log_file:
+        params["file"] = log_file
+    if filter_query:
+        params["q"] = filter_query
+
+    _, data, headers = client.request_json_with_headers(
+        "GET", "/admin/api/logs", params=params
+    )
+
+    if not follow:
+        if as_json:
+            print(json.dumps(data, indent=2))
+            return 0
+        _write_log_text(str(data.get("logs") or ""))
+        return 0
+
+    etag = headers.get("ETag")
+    content = str(data.get("logs") or "")
+    prev_lines = content.splitlines()
+    raw_total = data.get("total_lines", 0)
+    prev_total_lines = raw_total if isinstance(raw_total, int) else 0
+
+    if as_json:
+        print(json.dumps(data), flush=True)
+    else:
+        _write_log_text(content, flush=True)
+
+    try:
+        while True:
+            time.sleep(interval)
+            extra_headers = {"If-None-Match": etag} if etag else None
+            status_code, poll_data, poll_headers = client.request_json_with_headers(
+                "GET",
+                "/admin/api/logs",
+                params=params,
+                extra_headers=extra_headers,
+            )
+            etag = poll_headers.get("ETag") or etag
+            if status_code == 304:
+                continue
+
+            new_content = str(poll_data.get("logs") or "")
+            new_lines = new_content.splitlines()
+            raw_new_total = poll_data.get("total_lines", 0)
+            new_total_lines = raw_new_total if isinstance(raw_new_total, int) else 0
+
+            added = _diff_log_lines(
+                prev_lines,
+                new_lines,
+                prev_total_lines,
+                new_total_lines,
+                filtered=bool(filter_query),
+            )
+            prev_lines = new_lines
+            prev_total_lines = new_total_lines
+
+            if not added:
+                continue
+
+            added_text = "\n".join(added) + "\n"
+            if as_json:
+                print(json.dumps({**poll_data, "logs": added_text}), flush=True)
+            else:
+                _write_log_text(added_text, flush=True)
+    except KeyboardInterrupt:
+        return 0
+
+
+def logs_command(args) -> int:
+    """Inspect, filter, or follow server logs from the running oMLX server."""
+    return _run_with_error_handling(_logs_impl, args)

@@ -312,18 +312,27 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
     group_size=st.sampled_from((32, 64)),
     degenerate_last_row=st.booleans(),
+    subnormal_fp16_row=st.booleans(),
     seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     bits: int,
     group_size: int,
     degenerate_last_row: bool,
+    subnormal_fp16_row: bool,
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
     out_dim, n_groups = 6, 2
     in_dim = group_size * n_groups
     w_np = (rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32)
+    if subnormal_fp16_row:
+        half_gs = group_size // 2
+        w_np[0, :half_gs] = -(2.0**-24)
+        w_np[0, half_gs:group_size] = -8.0 * (2.0**-24)
+        w_np[0, group_size:] = rng.integers(-16, 17, size=(group_size,)).astype(
+            np.float32
+        ) * (2.0**-24)
     if degenerate_last_row:
         w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
     w = mx.array(w_np, dtype=mx.float16)
@@ -353,8 +362,9 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
+    assert bool(mx.all(mx.isfinite(err1)).item())
     assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
-    assert bool(mx.all(err1 <= err0 + 1e-6).item())
+    assert bool(mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
     mx.eval(packed, scales, biases)
@@ -363,6 +373,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     assert tuple(biases.shape) == (out_dim, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(np.asarray(mx.min(mx.abs(scales)).item()).item()) > 0.0
 
 
 @profile_settings(ci_max_examples=12, deadline=None)

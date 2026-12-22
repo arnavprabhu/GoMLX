@@ -600,3 +600,49 @@ def test_core_batch_and_quantized_wire_states_round_trip(tmp_path):
             assert mx.array_equal(a, b)
         if hasattr(before, "left_padding"):
             assert mx.array_equal(before.left_padding, after.left_padding)
+
+
+def test_negative_max_bytes_clamps_to_zero_without_eviction_crash(tmp_path):
+    store = SSDPromptSnapshotStore(tmp_path, step=2, max_bytes=-1)
+    assert store.max_bytes == 0
+    assert store.put(MODEL, [0, 1], _kv()) is False
+    assert len(store) == 0
+    assert store.nbytes == 0
+    assert list(tmp_path.glob("*")) == []
+
+
+def test_oversized_put_preserves_existing_entries_and_returns_false(tmp_path):
+    probe = SSDPromptSnapshotStore(tmp_path / "probe", step=2)
+    assert probe.put(MODEL, [0, 1], _kv(layers=1)) is True
+    small_size = probe.nbytes
+    assert probe.put(MODEL, [2, 3], _kv(layers=4)) is True
+    large_size = probe.nbytes - small_size
+    assert large_size > small_size
+
+    store = SSDPromptSnapshotStore(tmp_path / "capped", step=2, max_bytes=small_size)
+    assert store.put(MODEL, [0, 1], _kv(layers=1)) is True
+    assert len(store) == 1
+    assert store.nbytes == small_size
+
+    assert store.put(MODEL, [2, 3], _kv(layers=4)) is False
+    assert len(store) == 1
+    assert store.nbytes == small_size
+    assert store.present_boundaries(MODEL, [0, 1]) == (2,)
+    assert len(list((tmp_path / "capped").glob("*.safetensors"))) == 1
+
+
+def test_concurrent_clear_during_put_leaves_no_ghost_entry(tmp_path, monkeypatch):
+    from omlx.cluster import prompt_snapshot_cache as psc
+
+    store = SSDPromptSnapshotStore(tmp_path, step=2)
+    real_save = psc._save_prompt_snapshot
+
+    def _save_then_clear(path, wrapped):
+        real_save(path, wrapped)
+        store.clear()
+
+    monkeypatch.setattr(psc, "_save_prompt_snapshot", _save_then_clear)
+    assert store.put(MODEL, [0, 1], _kv()) is False
+    assert len(store) == 0
+    assert store.nbytes == 0
+    assert list(tmp_path.glob("*")) == []
