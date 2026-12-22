@@ -2528,6 +2528,80 @@ Example directory structure:
     )
     _add_connection_args(show_parser)
 
+    status_parser = subparsers.add_parser(
+        "status",
+        help=f"Check {PRODUCT_NAME} server health, loaded models, and memory usage",
+        description=(
+            f"Report {PRODUCT_NAME} server health, loaded models, memory usage, "
+            "and request counts without starting the server."
+        ),
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    status_parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress output and exit 0 if reachable or 1 if stopped",
+    )
+    _add_connection_args(status_parser)
+
+    logs_parser = subparsers.add_parser(
+        "logs",
+        help=f"Read, filter, or follow {PRODUCT_NAME} server logs",
+        description=(
+            f"Inspect recent {PRODUCT_NAME} server logs, list rotated files, "
+            "or follow new log lines."
+        ),
+    )
+    logs_parser.add_argument(
+        "-n",
+        "--lines",
+        type=_positive_int,
+        default=100,
+        help="Number of log lines to display (1-10000, default: 100)",
+    )
+    logs_parser.add_argument(
+        "--file",
+        type=str,
+        default=None,
+        help="Specific log file name to read (e.g. server.log.2026-12-17)",
+    )
+    logs_parser.add_argument(
+        "--list-files",
+        action="store_true",
+        help="List available log files on the server and exit",
+    )
+    logs_parser.add_argument(
+        "-q",
+        "--filter",
+        dest="filter",
+        type=str,
+        default=None,
+        help="Case-insensitive substring filter applied to log lines",
+    )
+    logs_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit raw JSON response from /admin/api/logs",
+    )
+    logs_parser.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Follow log output as new lines are appended",
+    )
+    logs_parser.add_argument(
+        "--interval",
+        type=_positive_float,
+        default=1.0,
+        help="Polling interval in seconds when using --follow (default: 1.0)",
+    )
+    _add_connection_args(logs_parser)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2576,9 +2650,19 @@ Example directory structure:
             "search",
             "recommended",
             "show",
+            "status",
+            "logs",
         }:
+            if args.command == "logs":
+                if args.follow and args.list_files:
+                    parser.error("--follow cannot be combined with --list-files")
+                if args.follow and args.file and args.file != "server.log":
+                    parser.error(
+                        "--follow cannot be combined with --file on a rotated log file"
+                    )
             from .cli_models import (
                 load_command,
+                logs_command,
                 ls_command,
                 ps_command,
                 pull_command,
@@ -2587,6 +2671,7 @@ Example directory structure:
                 run_command,
                 search_command,
                 show_command,
+                status_command,
                 unload_command,
             )
 
@@ -2601,6 +2686,8 @@ Example directory structure:
                 "search": search_command,
                 "recommended": recommended_command,
                 "show": show_command,
+                "status": status_command,
+                "logs": logs_command,
             }
             sys.exit(handlers[args.command](args))
         elif args.command == "quantize":

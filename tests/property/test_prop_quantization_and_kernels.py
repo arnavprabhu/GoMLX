@@ -315,18 +315,27 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     bits=st.sampled_from((2, 3, 4, 5, 6, 8)),
     group_size=st.sampled_from((32, 64)),
     degenerate_last_row=st.booleans(),
+    subnormal_fp16_row=st.booleans(),
     seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     bits: int,
     group_size: int,
     degenerate_last_row: bool,
+    subnormal_fp16_row: bool,
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
     out_dim, n_groups = 6, 2
     in_dim = group_size * n_groups
     w_np = (rng.standard_normal((out_dim, in_dim)) * 0.25).astype(np.float32)
+    if subnormal_fp16_row:
+        half_gs = group_size // 2
+        w_np[0, :half_gs] = -(2.0**-24)
+        w_np[0, half_gs:group_size] = -8.0 * (2.0**-24)
+        w_np[0, group_size:] = rng.integers(-16, 17, size=(group_size,)).astype(
+            np.float32
+        ) * (2.0**-24)
     if degenerate_last_row:
         w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
     w = mx.array(w_np, dtype=mx.float16)
@@ -356,8 +365,9 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
+    assert bool(mx.all(mx.isfinite(err1)).item())
     assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
-    assert bool(mx.all(err1 <= err0 + 1e-6).item())
+    assert bool(mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
     mx.eval(packed, scales, biases)
@@ -366,6 +376,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     assert tuple(biases.shape) == (out_dim, n_groups)
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
+    assert float(np.asarray(mx.min(mx.abs(scales)).item()).item()) > 0.0
 
 
 @profile_settings(ci_max_examples=12, deadline=None)
@@ -2884,7 +2895,10 @@ def _make_v4_fault_stubs(fault_mode: str):
 
 @given(
     seed=st.integers(min_value=0, max_value=1000),
-    bits=st.sampled_from([4, 2, 3, 5, 14, 22, 23, 25]),
+    bits=st.sampled_from([4, 6, 8, 2, 3, 5, 14, 22, 23, 25]),
+    weight_scale=st.sampled_from([0.05, 45000.0]),
+    hadamard=st.booleans(),
+    mse_clip=st.booleans(),
     extreme_rhs=st.booleans(),
     fault_mode=st.sampled_from(["noop", "worsen", "oob_low", "oob_high", "nan"]),
 )
@@ -2892,6 +2906,9 @@ def _make_v4_fault_stubs(fault_mode: str):
 def test_prop_v4_batched_expert_scale_refit_finiteness(
     seed: int,
     bits: int,
+    weight_scale: float,
+    hadamard: bool,
+    mse_clip: bool,
     extreme_rhs: bool,
     fault_mode: str,
 ) -> None:
@@ -2902,7 +2919,12 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
 
     mx.random.seed(seed)
     e_cnt, n_out, k_in = 1, 2, 128
-    w_all = (mx.random.normal((e_cnt, n_out, k_in)) * 0.05).astype(mx.float32)
+    base_w = mx.random.normal((e_cnt, n_out, k_in)).astype(mx.float32)
+    w_all = (
+        (mx.abs(base_w) + 1.0) * weight_scale
+        if weight_scale > 1.0
+        else base_w * weight_scale
+    )
     h_sh = mx.eye(k_in, dtype=mx.float32)
     h_qq = [mx.eye(k_in, dtype=mx.float32)]
     h_qb = [
@@ -2926,17 +2948,20 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
             h_qb,
             [1],
             h_sh,
-            hadamard=False,
-            mse_clip=True,
+            hadamard=hadamard,
+            mse_clip=mse_clip,
             alpha=1.0 if extreme_rhs else 0.0,
             scale_dtype=mx.float16,
             batch_experts=1,
         )
     mx.eval(pw, sc)
+    assert sc.dtype == mx.float16
     assert bool(mx.all(mx.isfinite(sc)).item())
-    assert bool(mx.all(sc.astype(mx.float32) >= 0.0).item())
-    if extreme_rhs:
-        assert float(mx.max(sc.astype(mx.float32))) < 10.0
+    sc_f32 = sc.astype(mx.float32)
+    assert bool(mx.all(sc_f32 >= 0.0).item())
+    assert float(mx.max(sc_f32)) <= 65504.0
+    if extreme_rhs and weight_scale < 1.0:
+        assert float(mx.max(sc_f32)) < 10.0
 
     if fault_mode != "noop":
         noop_u, noop_nu, noop_vq = _make_v4_fault_stubs("noop")
@@ -2952,8 +2977,8 @@ def test_prop_v4_batched_expert_scale_refit_finiteness(
                 h_qb,
                 [1],
                 h_sh,
-                hadamard=False,
-                mse_clip=True,
+                hadamard=hadamard,
+                mse_clip=mse_clip,
                 alpha=1.0 if extreme_rhs else 0.0,
                 scale_dtype=mx.float16,
                 batch_experts=1,
