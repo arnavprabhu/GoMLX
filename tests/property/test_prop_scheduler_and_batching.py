@@ -1297,6 +1297,11 @@ def test_request_bypass_prefix_cache_enforces_skip_store_and_scheduler_isolation
         assert req.skip_cache_store is skip_store
         assert Scheduler._prefix_cache_for(sched, req) is cache_obj
         assert _can_reuse_drafter_context(req) is (not has_vlm_hash)
+        expected_live = (prompt_len // 4) * 4 if has_cache and prompt_len >= 4 else 0
+        assert Scheduler._live_prefix_len(sched, req, producer) == expected_live
+        assert Scheduler._should_defer_for_live_prefix(sched, req) is (
+            expected_live > 0
+        )
 
 
 @given(
@@ -1369,8 +1374,3 @@ def test_common_key_prefix_len_matches_store_info_and_respects_boundaries(
             expected = pos
             break
     assert got == expected
-        expected_live = (prompt_len // 4) * 4 if has_cache and prompt_len >= 4 else 0
-        assert Scheduler._live_prefix_len(sched, req, producer) == expected_live
-        assert Scheduler._should_defer_for_live_prefix(sched, req) is (
-            expected_live > 0
-        )
