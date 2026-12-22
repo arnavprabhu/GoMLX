@@ -9,9 +9,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2.exceptions import UndefinedError
 
 ROOT = Path(__file__).resolve().parents[1]
 EN_JSON = ROOT / "omlx_web/i18n/en.json"
+TEMPLATES_DIR = ROOT / "omlx_web/templates"
 
 REQUIRED_I18N_KEYS = {
     "settings.save.saves_immediately",
@@ -20,6 +23,11 @@ REQUIRED_I18N_KEYS = {
     "settings.search.clear",
     "settings.search.empty_title",
     "settings.search.empty_hint",
+    "settings.search.status_one",
+    "settings.search.status_many",
+    "settings.search.status_empty",
+    "settings.search.status_switched_tab",
+    "settings.search.status_cleared",
     "settings.preferences.heading",
     "settings.preferences.subtitle",
     "settings.preferences.saved_automatically",
@@ -52,3 +60,30 @@ def test_settings_search_and_preferences_i18n_keys_exist_in_en_catalog():
     translations = json.loads(EN_JSON.read_text(encoding="utf-8"))
     missing = REQUIRED_I18N_KEYS - translations.keys()
     assert not missing, f"en.json is missing {sorted(missing)}"
+
+
+def test_settings_search_ui_macros_render_accessible_markup_and_fail_fast():
+    translations = json.loads(EN_JSON.read_text(encoding="utf-8"))
+    env = Environment(
+        loader=FileSystemLoader(str(TEMPLATES_DIR)),
+        undefined=StrictUndefined,
+    )
+    env.globals["t"] = lambda key: translations.get(key, key)
+
+    rendered = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{{ ui.settings_search_field('test-search', 'q', 'onInput()', 'onClear()', placeholder='Find...', aria_label='Find settings') }}"
+        "{{ ui.settings_search_empty('isEmpty', 'None', 'hintExpr', 'onClear()') }}"
+    ).render()
+    assert 'id="test-search"' in rendered
+    assert 'aria-label="Find settings"' in rendered
+    assert 'class="settings-rail__search"' in rendered
+    assert 'class="settings-rail__search-clear"' in rendered
+    assert 'class="settings-search-empty"' in rendered
+    assert 'aria-hidden="true"' in rendered
+
+    with pytest.raises(UndefinedError):
+        env.from_string(
+            '{% import "components/ui.html" as ui %}'
+            "{{ ui.settings_search_field('test-search', 'q', 'onInput()', 'onClear()') }}"
+        ).render()

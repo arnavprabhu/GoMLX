@@ -354,6 +354,16 @@ final class OMLXClient {
     }
 
     @discardableResult
+    func pauseHFDownload(taskId: String) async throws -> SimpleStatusResponse {
+        try await postEmpty(AdminAPI.hfPause(taskId))
+    }
+
+    @discardableResult
+    func resumeHFDownload(taskId: String) async throws -> StartHFDownloadResponse {
+        try await postEmpty(AdminAPI.hfResume(taskId))
+    }
+
+    @discardableResult
     func cancelHFDownload(taskId: String) async throws -> SimpleStatusResponse {
         try await postEmpty(AdminAPI.hfCancel(taskId))
     }
@@ -431,6 +441,16 @@ final class OMLXClient {
         try await post(AdminAPI.msDownload, body: StartMSDownloadRequest(
             modelId: modelId, msToken: msToken
         ))
+    }
+
+    @discardableResult
+    func pauseMSDownload(taskId: String) async throws -> SimpleStatusResponse {
+        try await postEmpty(AdminAPI.msPause(taskId))
+    }
+
+    @discardableResult
+    func resumeMSDownload(taskId: String) async throws -> StartMSDownloadResponse {
+        try await postEmpty(AdminAPI.msResume(taskId))
     }
 
     @discardableResult

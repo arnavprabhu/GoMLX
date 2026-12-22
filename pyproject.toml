@@ -224,7 +224,7 @@ dev = [
     # Keep minimum >=23.11.0 for black --line-ranges used by scripts/check_static.py.
     "black>=23.11.0,<27",
     "ruff>=0.11.4,<0.18",
-    "mypy>=1.10.0,<2.5",
+    "mypy>=1.10.0,<2.6",
     "pre-commit>=3.7.0",
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
@@ -238,6 +238,7 @@ web-ui = [
     "jinja2>=3.1.6",
     "uvicorn>=0.23.0",
     "playwright",
+    "axe-playwright-python",
 ]
 
 [project.urls]

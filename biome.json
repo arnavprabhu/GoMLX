@@ -1,0 +1,112 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
+  "vcs": {
+    "enabled": false,
+    "clientKind": "git",
+    "useIgnoreFile": false
+  },
+  "files": {
+    "ignoreUnknown": false,
+    "includes": [
+      "apps/omlx-web/**/*.js",
+      "apps/omlx-web/**/*.cjs",
+      ".github/scripts/**/*.js",
+      ".github/scripts/**/*.cjs",
+      "!apps/omlx-web/omlx_web/static/js/*.min.js",
+      "!apps/omlx-web/omlx_web/static/js/*.umd.js",
+      "!apps/omlx-web/omlx_web/static/js/gridstack-all.js"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 4,
+    "lineEnding": "lf",
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "correctness": {
+        "noUndeclaredVariables": "error"
+      }
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "always"
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["apps/omlx-web/omlx_web/static/js/**/*.js"],
+      "javascript": {
+        "globals": [
+          "Alpine",
+          "DOMPurify",
+          "DashboardLayout",
+          "GridStack",
+          "hljs",
+          "katex",
+          "lucide",
+          "marked",
+          "renderMathInElement"
+        ]
+      }
+    },
+    {
+      "includes": ["apps/omlx-web/tests/**/*.cjs"],
+      "javascript": {
+        "globals": [
+          "Buffer",
+          "__dirname",
+          "__filename",
+          "exports",
+          "module",
+          "process",
+          "require"
+        ]
+      }
+    },
+    {
+      "includes": ["apps/omlx-web/tailwind.config.js"],
+      "formatter": {
+        "indentWidth": 2
+      },
+      "javascript": {
+        "globals": [
+          "__dirname",
+          "__filename",
+          "exports",
+          "module",
+          "process",
+          "require"
+        ]
+      }
+    },
+    {
+      "includes": [".github/scripts/triage.js"],
+      "formatter": {
+        "indentWidth": 2
+      },
+      "javascript": {
+        "globals": [
+          "__dirname",
+          "__filename",
+          "context",
+          "core",
+          "exec",
+          "exports",
+          "github",
+          "glob",
+          "io",
+          "module",
+          "process",
+          "require"
+        ]
+      }
+    }
+  ]
+}

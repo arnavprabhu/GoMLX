@@ -70,6 +70,7 @@ def test_fused_routed_experts_match_stock_slot_order(fast_gpu, bits, experts):
     assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("group_size", [64, 128])
 @pytest.mark.parametrize("block", [128, 256])
 @pytest.mark.parametrize("down_bits", [4, 5])

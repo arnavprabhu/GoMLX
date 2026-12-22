@@ -416,3 +416,115 @@ def test_memory_monitor_prefill_peak_and_unfused_sdpa_bounds(
     sdpa_large = estimate_unfused_sdpa_call_bytes(num_kv_heads, 256, 2048, head_dim)
     assert sdpa_small >= 0
     assert sdpa_large >= sdpa_small
+
+
+@given(
+    n_attn=st.integers(min_value=1, max_value=24),
+    n_gdp=st.integers(min_value=0, max_value=48),
+    n_sparse=st.integers(min_value=1, max_value=24),
+    n_kv_heads=st.integers(min_value=1, max_value=8),
+    head_dim=st.sampled_from([64, 128, 256]),
+    v_head_dim=st.sampled_from([64, 128, 256]),
+    index_head_dim=st.sampled_from([32, 64, 128]),
+    kv_bytes=st.sampled_from([1.0, 2.0]),
+)
+def test_mistral_large5_keys_only_indexer_kv_pricing_properties(
+    n_attn: int,
+    n_gdp: int,
+    n_sparse: int,
+    n_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    index_head_dim: int,
+    kv_bytes: float,
+) -> None:
+    from omlx.memory_monitor import estimate_mistral_large5_kv_bytes_per_token
+    from omlx.patches.mistral_large5.config import TextConfig
+
+    sparse_count = min(n_sparse, n_attn)
+    total_layers = n_attn + n_gdp
+    cfg = TextConfig(
+        num_hidden_layers=total_layers,
+        layer_types=["full_attention"] * n_attn + ["linear_attention"] * n_gdp,
+        ffn_layer_types=["dense"] * total_layers,
+        index_topk_pattern=["F"] * sparse_count + ["D"] * (total_layers - sparse_count),
+        num_key_value_heads=n_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        index_head_dim=index_head_dim,
+    )
+    got = estimate_mistral_large5_kv_bytes_per_token(cfg, kv_bytes)
+    kv_width = n_kv_heads * (head_dim + v_head_dim)
+    attn_only = float(n_attn * kv_width * kv_bytes)
+    expected = float((n_attn * kv_width + sparse_count * index_head_dim) * kv_bytes)
+    kv_overcount = float(
+        (n_attn * kv_width + sparse_count * 2 * index_head_dim) * kv_bytes
+    )
+    assert got == expected
+    assert attn_only < got < kv_overcount
+
+    # Adding GDP layers does not change per-token KV cost (fixed recurrent state).
+    more_total = total_layers + 8
+    cfg_more_gdp = TextConfig(
+        num_hidden_layers=more_total,
+        layer_types=["full_attention"] * n_attn + ["linear_attention"] * (n_gdp + 8),
+        ffn_layer_types=["dense"] * more_total,
+        index_topk_pattern=["F"] * sparse_count + ["D"] * (more_total - sparse_count),
+        num_key_value_heads=n_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        index_head_dim=index_head_dim,
+    )
+    assert estimate_mistral_large5_kv_bytes_per_token(cfg_more_gdp, kv_bytes) == got
+
+
+@given(
+    total_ram_gb=st.integers(min_value=24, max_value=256),
+    tier=st.sampled_from(["safe", "balanced", "aggressive", "custom"]),
+    custom_gb=st.integers(min_value=0, max_value=300),
+    cap_gb=st.integers(min_value=8, max_value=300),
+)
+def test_wired_limit_target_and_metal_cap_custom_ceiling_invariants(
+    total_ram_gb: int,
+    tier: str,
+    custom_gb: int,
+    cap_gb: int,
+) -> None:
+    """Property (#6577): wired limit target clamps to positive custom ceilings on custom tier and falls back otherwise."""
+    from unittest.mock import MagicMock
+
+    total_bytes = total_ram_gb * 1024**3
+    custom_bytes = custom_gb * 1024**3
+    cap_bytes = cap_gb * 1024**3
+
+    enforcer = ProcessMemoryEnforcer(
+        engine_pool=MagicMock(),
+        memory_guard_tier=tier,
+        memory_guard_custom_ceiling_gb=float(custom_gb),
+    )
+    with (
+        patch("omlx.settings.get_system_memory", return_value=total_bytes),
+        patch(
+            "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+            return_value=cap_bytes,
+        ),
+        patch(
+            "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+            return_value=cap_bytes,
+        ),
+        patch("omlx.process_memory_enforcer.mx") as mock_mx,
+    ):
+        mock_mx.set_wired_limit.return_value = 0
+        static_ceiling = enforcer._get_static_ceiling()
+        target = enforcer._get_wired_limit_target()
+
+        if tier == "custom" and custom_gb > 0:
+            assert target == min(static_ceiling, custom_bytes)
+        else:
+            assert target == static_ceiling
+
+        applied, _ = pme._apply_metal_wired_limit(target, wired_bytes=static_ceiling)
+        expected_wired = max(target, static_ceiling)
+        expected_applied = min(cap_bytes, expected_wired)
+        assert applied == expected_applied
+        mock_mx.set_wired_limit.assert_called_once_with(expected_applied)

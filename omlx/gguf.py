@@ -76,13 +76,14 @@ _HF_MODEL_TYPES = {
     "qwen4exp": "qwen4_exp",
     "inkling2": "inkling2_loop",
     "inkling2_loop": "inkling2_loop",
+    "muse-glimmer": "muse_glimmer",
 }
 
 # The generated folder's files besides the links to the source files.
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 8
+_FOLDER_LAYOUT = 9
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -114,6 +115,7 @@ _TOKENIZER_PROFILES: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "qwen4": ((_QWEN35_PATTERN,), False, True),
     "flint": (_FLINT_PATTERNS, False, False),
     "inkling2": ((_INKLING2_PATTERN,), False, True),
+    "llama4": ((_INKLING2_PATTERN,), False, False),
 }
 # GGUF token types: control tokens are special added tokens, user-defined
 # ones added tokens that are not special.
@@ -129,6 +131,7 @@ _LAYER_ARRAYS = frozenset(
         "inkling2.attention.head_count_kv",
         "inkling2_loop.attention.head_count",
         "inkling2_loop.attention.head_count_kv",
+        "muse-glimmer.attention.sliding_window_pattern",
     }
 )
 
@@ -165,6 +168,8 @@ def file_kind(name: str) -> str:
         return "mmproj"
     if "imatrix" in base:
         return "imatrix"
+    if base.startswith(("dflash-", "mtp-")):
+        return "draft"
     return "gguf"
 
 
@@ -356,12 +361,21 @@ def is_gguf_folder(folder: Path) -> bool:
 class _Reader:
     def __init__(self, stream: BinaryIO):
         self._stream = stream
+        pos = stream.tell()
+        stream.seek(0, os.SEEK_END)
+        self._size = stream.tell()
+        stream.seek(pos, os.SEEK_SET)
 
     def take(self, size: int) -> bytes:
         data = self._stream.read(size)
         if len(data) != size:
             raise GgufError("truncated GGUF header")
         return data
+
+    def skip(self, size: int) -> None:
+        if size < 0 or size > self._size - self._stream.tell():
+            raise GgufError("truncated GGUF header")
+        self._stream.seek(size, os.SEEK_CUR)
 
     def scalar(self, fmt: str):
         return struct.unpack(fmt, self.take(struct.calcsize(fmt)))[0]
@@ -377,7 +391,7 @@ class _Reader:
 
     def skip_strings(self, count: int) -> None:
         # A 250K-entry vocabulary spends its time in per-string method calls.
-        read, seek = self._stream.read, self._stream.seek
+        read, skip = self._stream.read, self.skip
         unpack = struct.Struct("<Q").unpack
         for _ in range(count):
             data = read(8)
@@ -386,7 +400,7 @@ class _Reader:
             (size,) = unpack(data)
             if size > _MAX_STRING:
                 raise GgufError("GGUF header length out of range")
-            seek(size, os.SEEK_CUR)
+            skip(size)
 
     def value(self, kind: int, keep: bool):
         if kind in _SCALARS:
@@ -402,10 +416,18 @@ class _Reader:
         if item == _STRING:
             self.skip_strings(count)
         elif item in _SCALARS:
-            self._stream.seek(struct.calcsize(_SCALARS[item]) * count, os.SEEK_CUR)
+            self.skip(struct.calcsize(_SCALARS[item]) * count)
         else:
             raise GgufError(f"unsupported GGUF array of type {item}")
         return ArrayInfo(count)
+
+
+def _check_header(reader: _Reader, path: Path) -> None:
+    if reader.take(4) != GGUF_MAGIC:
+        raise GgufError(f"{path.name} is not a GGUF file")
+    version = reader.scalar("<I")
+    if version < 2:
+        raise GgufError(f"{path.name} uses GGUF version {version}")
 
 
 def read_metadata(
@@ -418,11 +440,7 @@ def read_metadata(
     """
     with open(path, "rb") as stream:
         reader = _Reader(stream)
-        if reader.take(4) != GGUF_MAGIC:
-            raise GgufError(f"{path.name} is not a GGUF file")
-        version = reader.scalar("<I")
-        if version < 2:
-            raise GgufError(f"{path.name} uses GGUF version {version}")
+        _check_header(reader, path)
         reader.scalar("<Q")  # tensor count
         count = reader.length(_MAX_KEYS)
         metadata: dict[str, Any] = {}
@@ -437,24 +455,37 @@ def tensor_bytes(path: Path, name: str) -> int:
     """Bytes a GGUF stores for tensor ``name`` with its padding, or 0."""
     with open(path, "rb") as stream:
         reader = _Reader(stream)
-        reader.take(8)
+        _check_header(reader, path)
         count = reader.length(_MAX_TENSORS)
         alignment = 32
         for _ in range(reader.length(_MAX_KEYS)):
             key = reader.string()
             value = reader.value(reader.scalar("<I"), keep=False)
             if key == "general.alignment":
-                alignment = value
+                aligned = _int(value)
+                if aligned is None or aligned < 1:
+                    raise GgufError(f"{path.name} has invalid GGUF alignment {value!r}")
+                alignment = aligned
         start = None
         offsets = []
         for _ in range(count):
             tensor = reader.string()
-            stream.seek(8 * reader.scalar("<I") + 4, os.SEEK_CUR)
+            reader.skip(8 * reader.scalar("<I") + 4)
             offsets.append(reader.scalar("<Q"))
             if tensor == name:
                 start = offsets[-1]
+        if not offsets:
+            return 0
         header = stream.tell()
-        data = os.fstat(stream.fileno()).st_size - header - -header % alignment
+        padded_header = header + (-header % alignment)
+        data = reader._size - padded_header
+        if data < 0:
+            raise GgufError(f"{path.name} has truncated GGUF tensor data")
+        for offset in offsets:
+            if offset < 0 or offset > data:
+                raise GgufError(
+                    f"{path.name} has out-of-bounds GGUF tensor offset {offset}"
+                )
     if start is None:
         return 0
     return min((offset for offset in offsets if offset > start), default=data) - start
@@ -483,6 +514,7 @@ def derive_config(
         layers -= field("nextn_predict_layers") or 0
     hf_type = _HF_MODEL_TYPES.get(arch)
     inkling = hf_type == "inkling2_loop"
+    muse = hf_type == "muse_glimmer"
     if arch == "inkling2" and layers is not None:
         start = field("loop.core_start")
         end = field("loop.core_end")
@@ -517,6 +549,8 @@ def derive_config(
     }
     if inkling:
         sizes["n_routed_experts"] = sizes.pop("num_experts")
+    if muse:
+        sizes["intermediate_size"] = field("feed_forward_length")
     text: dict[str, Any] = {
         key: value for key, value in sizes.items() if value is not None
     }
@@ -556,7 +590,10 @@ def _tokenizer_profile(
     """The tokenizer profile oMLX derives a tokenizer for, or None."""
     if metadata.get("tokenizer.ggml.model") != "gpt2":
         return None
-    return _TOKENIZER_PROFILES.get(str(metadata.get("tokenizer.ggml.pre")))
+    pre = str(metadata.get("tokenizer.ggml.pre"))
+    if pre == "llama4" and metadata.get("general.architecture") != "muse-glimmer":
+        return None
+    return _TOKENIZER_PROFILES.get(pre)
 
 
 def tokenizer_files(metadata: dict[str, Any]) -> dict[str, str]:
@@ -678,6 +715,33 @@ def model_size(model: GgufModel) -> int:
     return size
 
 
+def _part_link_names(model: GgufModel) -> list[str]:
+    names: list[str] = []
+    total = len(model.parts)
+    for index, part in enumerate(model.parts, start=1):
+        if part.name.lower().endswith(".gguf"):
+            base = part.name
+        elif total > 1:
+            base = f"{model.model_id}-{index:05d}-of-{total:05d}.gguf"
+        else:
+            base = f"{model.model_id}.gguf"
+        names.append(f"{SPLIT_VARIANT}/{base}" if total > 1 else base)
+    return names
+
+
+def _projector_link_names(model: GgufModel) -> list[str]:
+    names: list[str] = []
+    total = len(model.projectors)
+    for index, path in enumerate(model.projectors, start=1):
+        if path.name.lower().endswith(".gguf"):
+            names.append(path.name)
+        elif total > 1:
+            names.append(f"{model.model_id}-mmproj-{index}.gguf")
+        else:
+            names.append(f"{model.model_id}-mmproj.gguf")
+    return names
+
+
 def prepare_model_folder(model: GgufModel, root: Path) -> Path:
     """The generated folder for ``model``, built on first use."""
     folder = root / _folder_name(model)
@@ -692,13 +756,12 @@ def prepare_model_folder(model: GgufModel, root: Path) -> Path:
         tokenizer = tokenizer_files(metadata)
     projector = read_metadata(model.projectors[0]) if model.projectors else None
     config = derive_config(metadata, projector)
+    part_names = _part_link_names(model)
+    projector_names = _projector_link_names(model)
     config["omlx_gguf"] = {
         "source": str(model.path),
-        "parts": [
-            f"{SPLIT_VARIANT}/{part.name}" if len(model.parts) > 1 else part.name
-            for part in model.parts
-        ],
-        "projectors": [path.name for path in model.projectors],
+        "parts": part_names,
+        "projectors": projector_names,
     }
     config["omlx_gguf"]["directory"] = str(model.source_folder)
     config["omlx_gguf"]["source_parts"] = [
@@ -707,12 +770,12 @@ def prepare_model_folder(model: GgufModel, root: Path) -> Path:
     partial = root / f".{folder.name}.partial"
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
-    for part, name in zip(model.parts, config["omlx_gguf"]["parts"], strict=True):
+    for part, name in zip(model.parts, part_names, strict=True):
         link = partial / name
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(part.resolve())
-    for path in model.projectors:
-        (partial / path.name).symlink_to(path.resolve())
+    for path, name in zip(model.projectors, projector_names, strict=True):
+        (partial / name).symlink_to(path.resolve())
     (partial / CONFIG_FILE).write_text(json.dumps(config, indent=2))
     template = metadata.get("tokenizer.chat_template")
     if isinstance(template, str) and template.strip():

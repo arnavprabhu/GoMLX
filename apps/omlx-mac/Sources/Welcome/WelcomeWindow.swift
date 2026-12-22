@@ -140,6 +140,12 @@ final class WelcomeViewModel {
     var step: WelcomeStep = .intro
     var basePath: String
     var modelDir: String
+    var ollamaStorePath: String? = nil
+    var ollamaModelCount: Int = 0
+    var ollamaModelsEnabled: Bool = false
+    var lmstudioStorePath: String? = nil
+    var lmstudioModelCount: Int = 0
+    var lmstudioModelsEnabled: Bool = false
     var portText: String
     var apiKey: String = ""
     var keylessLocalMode: Bool = false
@@ -179,6 +185,18 @@ final class WelcomeViewModel {
         self.portText = String(cfg.port)
         let existingKey = cfg.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.apiKey = existingKey.isEmpty ? APIKeyGenerator.random() : existingKey
+        let ollamaDir = AppConfig.defaultOllamaModelsDir()
+        if let count = AppConfig.detectedOllamaModelCount(at: ollamaDir) {
+            self.ollamaStorePath = ollamaDir
+            self.ollamaModelCount = count
+            self.ollamaModelsEnabled = cfg.ollamaModelsEnabled
+        }
+        let lmstudioDir = AppConfig.defaultLMStudioModelsDir()
+        if let count = AppConfig.detectedLMStudioModelCount(at: lmstudioDir) {
+            self.lmstudioStorePath = lmstudioDir
+            self.lmstudioModelCount = count
+            self.lmstudioModelsEnabled = cfg.lmstudioModelsEnabled
+        }
     }
 
     /// Non-empty API key configured for this server, or `nil` in keyless mode.
@@ -498,6 +516,8 @@ final class WelcomeViewModel {
             ? AppConfig.defaultModelDir(forBasePath: resolvedBase)
             : trimmedDir
         config.setModelDirs([resolvedModelDir])
+        config.ollamaModelsEnabled = ollamaStorePath != nil && ollamaModelsEnabled
+        config.lmstudioModelsEnabled = lmstudioStorePath != nil && lmstudioModelsEnabled
         // hf_endpoint is set later from Downloads → "HF Mirror" — we don't
         // touch the existing value here so a returning user's mirror choice
         // survives a re-entry into the wizard.
@@ -922,6 +942,44 @@ private struct WelcomeSetupBody: View {
                         }
                     }
 
+                    if let ollamaPath = vm.ollamaStorePath {
+                        WelcomeDivider()
+
+                        SettingRow(
+                            icon: "externaldrive",
+                            title: String(localized: "welcome.storage.ollama.label",
+                                          defaultValue: "Use Ollama model store (\(vm.ollamaModelCount) detected)",
+                                          comment: "Opt-in toggle for detected Ollama model store in Welcome wizard"),
+                            subtitle: String(localized: "welcome.storage.ollama.sub",
+                                             defaultValue: "Read-only discovery from \(ollamaPath) without copying weights.",
+                                             comment: "Sublabel showing resolved Ollama model store path")
+                        ) {
+                            Toggle("", isOn: $vm.ollamaModelsEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .disabled(vm.isStarting)
+                        }
+                    }
+
+                    if let lmstudioPath = vm.lmstudioStorePath {
+                        WelcomeDivider()
+
+                        SettingRow(
+                            icon: "externaldrive",
+                            title: String(localized: "welcome.storage.lmstudio.label",
+                                          defaultValue: "Use LM Studio model store (\(vm.lmstudioModelCount) detected)",
+                                          comment: "Opt-in toggle for detected LM Studio model store in Welcome wizard"),
+                            subtitle: String(localized: "welcome.storage.lmstudio.sub",
+                                             defaultValue: "Read-only discovery from \(lmstudioPath) without copying weights.",
+                                             comment: "Sublabel showing resolved LM Studio model store path")
+                        ) {
+                            Toggle("", isOn: $vm.lmstudioModelsEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .disabled(vm.isStarting)
+                        }
+                    }
+
                     WelcomeDivider()
 
                     SettingRow(
@@ -1042,7 +1100,7 @@ private struct WelcomeStarterModelBody: View {
 
     private var hardwareSubtitle: String {
         if let rec = vm.starterRecommendations {
-            let usable = formatBytes(rec.memory.scenarios.now.usableBytes)
+            let usable = ByteFormat.binary(rec.memory.scenarios.now.usableBytes)
             return String(
                 localized: "welcome.starter.subtitle_matched",
                 defaultValue: "Matched to your \(rec.device.chip) (\(usable) usable memory)",
@@ -1241,7 +1299,7 @@ private struct StarterModelCard: View {
         } else {
             contextLabel = item.displayQuantLabel
         }
-        return "\(formatBytes(sizeBytes)) · \(contextLabel)"
+        return "\(ByteFormat.binary(sizeBytes)) · \(contextLabel)"
     }
 
     var body: some View {

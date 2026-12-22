@@ -1122,3 +1122,357 @@ def test_utf8_text_sniffer_accepts_printable_utf8_and_fences_safely(
     assert lines[-1].startswith("```")
     assert len(lines[-1]) == len(lines[0]) - len(lines[0].lstrip("`"))
     assert text.strip("\r\n") in rendered
+
+
+@given(
+    tool_image_counts=st.lists(
+        st.integers(min_value=0, max_value=2), min_size=1, max_size=4
+    ),
+    follow_up_text=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+            min_size=1,
+            max_size=32,
+        ).filter(lambda s: bool(s.strip())),
+    ),
+)
+def test_extract_multimodal_tool_result_media_flushed_after_tool_run(
+    tool_image_counts: list[int],
+    follow_up_text: str | None,
+) -> None:
+    from omlx.api.openai_models import Message
+    from omlx.api.utils import extract_multimodal_content, extract_text_content
+
+    class NativeToolTokenizer:
+        has_tool_calling = True
+
+    calls = [
+        {"id": f"c{idx}", "function": {"name": "shot", "arguments": "{}"}}
+        for idx in range(len(tool_image_counts))
+    ]
+    expected_images: list[dict[str, object]] = []
+    messages: list[Message] = [Message(role="assistant", content="", tool_calls=calls)]
+    for idx, count in enumerate(tool_image_counts):
+        parts: list[dict[str, object]] = [{"type": "text", "text": f"out-{idx}"}]
+        for img_idx in range(count):
+            img: dict[str, object] = {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,t{idx}i{img_idx}"},
+            }
+            parts.append(img)
+            expected_images.append(img)
+        messages.append(Message(role="tool", tool_call_id=f"c{idx}", content=parts))
+    if follow_up_text is not None:
+        messages.append(Message(role="user", content=follow_up_text))
+
+    mm = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+    n_tools = len(tool_image_counts)
+    assert [m["role"] for m in mm[: 1 + n_tools]] == [
+        "assistant",
+        *(["tool"] * n_tools),
+    ]
+    assert [m["content"] for m in mm[1 : 1 + n_tools]] == [
+        f"out-{idx}" for idx in range(n_tools)
+    ]
+    if expected_images:
+        assert len(mm) == 2 + n_tools
+        assert mm[-1]["role"] == "user"
+        expected_content = list(expected_images)
+        if follow_up_text is not None:
+            expected_content.append({"type": "text", "text": follow_up_text})
+        assert mm[-1]["content"] == expected_content
+    elif follow_up_text is not None:
+        assert len(mm) == 2 + n_tools
+        assert mm[-1] == {"role": "user", "content": follow_up_text}
+    else:
+        assert len(mm) == 1 + n_tools
+
+    text_only = extract_text_content(messages, tokenizer=NativeToolTokenizer())
+    assert len(text_only) == (
+        2 + n_tools if follow_up_text is not None else 1 + n_tools
+    )
+
+
+@given(
+    part_type=st.sampled_from(["video", "video_url", "input_video"]),
+    payload=st.from_regex(r"[A-Za-z0-9+/]{4,24}", fullmatch=True),
+    caption=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=32, max_codepoint=126),
+            min_size=1,
+            max_size=24,
+        ).filter(lambda s: bool(s.strip())),
+    ),
+)
+def test_embedding_video_input_normalization_and_validation(
+    part_type: str,
+    payload: str,
+    caption: str | None,
+) -> None:
+    import pytest
+
+    from omlx.api.embedding_models import EmbeddingInputItem
+    from omlx.api.embedding_utils import normalize_input
+    from omlx.exceptions import InvalidRequestError
+
+    uri = f"data:video/mp4;base64,{payload}"
+    item = EmbeddingInputItem(video=uri, text=caption)
+    assert item.video == uri
+
+    part: dict[str, object] = (
+        {"type": part_type, "video_url": {"url": uri}}
+        if part_type == "video_url"
+        else {"type": part_type, part_type: uri}
+    )
+    parts: list[dict[str, object]] = []
+    if caption is not None:
+        parts.append({"type": "text", "text": caption})
+    parts.append(part)
+
+    expected: dict[str, str] = {"video": uri}
+    if caption is not None:
+        expected["text"] = caption
+    assert normalize_input(parts) == [expected]
+
+    with pytest.raises(InvalidRequestError, match="at most one video"):
+        normalize_input([part, part])
+
+
+@given(
+    tool_use_id=st.text(
+        alphabet=st.characters(
+            whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters="_-"
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+    mode=st.sampled_from(["omitted", "none", "text"]),
+    payload=st.text(alphabet=st.characters(codec="utf-8"), max_size=40),
+)
+def test_anthropic_tool_result_missing_or_none_content_roundtrips_empty(
+    tool_use_id: str,
+    mode: str,
+    payload: str,
+) -> None:
+    """Property (#6595): tool_result blocks with omitted or None content convert to empty text."""
+    block: dict[str, object] = {"type": "tool_result", "tool_use_id": tool_use_id}
+    if mode == "none":
+        block["content"] = None
+    elif mode == "text":
+        block["content"] = payload
+
+    request = MessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tool_use_id,
+                            "name": "f",
+                            "input": {},
+                        }
+                    ],
+                },
+                {"role": "user", "content": [block]},
+            ],
+        }
+    )
+    converted = convert_anthropic_to_internal(request)[-1]["content"]
+    expected_body = payload if mode == "text" else ""
+    assert converted == f"[Tool Result ({tool_use_id})]: {expected_body}"
+
+
+@given(
+    ws_chunks=st.lists(
+        st.text(alphabet=" \t\n\r", min_size=1, max_size=4),
+        min_size=0,
+        max_size=4,
+    ),
+    body=st.one_of(
+        st.just(""),
+        st.text(
+            alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd")),
+            min_size=1,
+            max_size=16,
+        ),
+    ),
+    with_tool_call=st.booleans(),
+)
+def test_responses_tool_only_omits_empty_message_and_flushes_leading_whitespace(
+    ws_chunks: list[str],
+    body: str,
+    with_tool_call: bool,
+) -> None:
+    """Property (#6700): streamed Responses omit empty messages on tool-only turns and flush leading whitespace."""
+    from types import SimpleNamespace
+
+    from omlx import server as srv
+    from omlx.api.responses_models import ResponsesRequest
+
+    chunks = list(ws_chunks)
+    if body:
+        chunks.append(body)
+
+    tool_calls = (
+        [{"id": "call_1", "name": "lookup", "arguments": '{"k": "v"}'}]
+        if with_tool_call
+        else None
+    )
+
+    class _FakeEngine:
+        model_name = "test-model"
+        model_config: dict[str, object] = {}
+        tokenizer = SimpleNamespace(
+            think_start="<think>",
+            think_end="</think>",
+            name_or_path="test-model",
+        )
+
+        async def stream_chat(self, **_kwargs):
+            if not chunks:
+                yield SimpleNamespace(
+                    new_text="",
+                    tool_calls=tool_calls,
+                    finished=True,
+                    finish_reason="tool_calls" if with_tool_call else "stop",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    cached_tokens=0,
+                    first_token_at=None,
+                    generated_at=None,
+                )
+                return
+            for idx, part in enumerate(chunks):
+                is_last = idx == len(chunks) - 1
+                yield SimpleNamespace(
+                    new_text=part,
+                    tool_calls=tool_calls if is_last else None,
+                    finished=is_last,
+                    finish_reason=(
+                        ("tool_calls" if with_tool_call else "stop")
+                        if is_last
+                        else None
+                    ),
+                    prompt_tokens=1,
+                    completion_tokens=idx + 1,
+                    cached_tokens=0,
+                    first_token_at=None,
+                    generated_at=None,
+                )
+
+    async def _collect() -> list[tuple[str, dict]]:
+        from typing import Any
+
+        req = ResponsesRequest(model="test-model", input="hi", store=False, stream=True)
+        extra_kwargs: dict[str, Any] = {}
+        if with_tool_call:
+            extra_kwargs["tools"] = [
+                {
+                    "type": "function",
+                    "function": {"name": "lookup", "parameters": {"type": "object"}},
+                }
+            ]
+        raw_events: list[tuple[str, dict]] = []
+        async for raw in srv.stream_responses_api(
+            _FakeEngine(),
+            [{"role": "user", "content": "hi"}],
+            req,
+            store_response=False,
+            **extra_kwargs,
+        ):
+            event_type = ""
+            payload: dict = {}
+            for line in raw.splitlines():
+                if line.startswith("event: "):
+                    event_type = line[7:].strip()
+                elif line.startswith("data: "):
+                    payload = json.loads(line[6:])
+            if event_type:
+                raw_events.append((event_type, payload))
+        return raw_events
+
+    events = asyncio.run(_collect())
+    event_types = [et for et, _ in events]
+    completed = [p for et, p in events if et == "response.completed"]
+    assert len(completed) == 1
+    output_items = completed[0]["response"]["output"]
+    item_types = [item["type"] for item in output_items]
+
+    if with_tool_call and not body:
+        assert "response.output_text.delta" not in event_types
+        assert "response.output_text.done" not in event_types
+        assert "message" not in item_types
+        assert item_types == ["function_call"]
+    elif body:
+        assert "message" in item_types
+        deltas = [p["delta"] for et, p in events if et == "response.output_text.delta"]
+        assert "".join(deltas) == "".join(ws_chunks) + body
+        msg_item = next(item for item in output_items if item["type"] == "message")
+        assert msg_item["content"][0]["text"] == "".join(ws_chunks) + body
+    else:
+        assert "message" in item_types
+
+
+@given(
+    top_k=st.integers(min_value=0, max_value=200),
+    repetition_penalty=st.floats(
+        min_value=0.5, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+    min_p=st.floats(
+        min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    presence_penalty=st.floats(
+        min_value=-2.0, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+    frequency_penalty=st.floats(
+        min_value=-2.0, max_value=2.0, allow_nan=False, allow_infinity=False
+    ),
+    xtc_probability=st.floats(
+        min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    xtc_threshold=st.floats(
+        min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_responses_sampling_params_forwarded_to_generation_kwargs(
+    top_k: int,
+    repetition_penalty: float,
+    min_p: float,
+    presence_penalty: float,
+    frequency_penalty: float,
+    xtc_probability: float,
+    xtc_threshold: float,
+) -> None:
+    """Property (#6732): ResponsesRequest forwards extended sampling params into generation kwargs."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from omlx import server as srv
+    from omlx.api.responses_models import ResponsesRequest
+
+    sampling = {
+        "top_k": top_k,
+        "repetition_penalty": repetition_penalty,
+        "min_p": min_p,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": frequency_penalty,
+        "xtc_probability": xtc_probability,
+        "xtc_threshold": xtc_threshold,
+    }
+    req = ResponsesRequest.model_validate(
+        {"model": "test-model", "input": "Hi", **sampling}
+    )
+    fake_engine = SimpleNamespace(tokenizer=None, model_config={})
+    with patch.object(srv, "get_model_settings_for_request", return_value=None):
+        gen_kwargs, _, _, _ = srv._build_sampling_generation_kwargs(
+            req, fake_engine, "test-model"
+        )
+    for key, expected in sampling.items():
+        assert gen_kwargs[key] == expected

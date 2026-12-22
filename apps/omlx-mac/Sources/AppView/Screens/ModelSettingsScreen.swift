@@ -148,7 +148,7 @@ private struct Header: View {
                     }
                 }
                 if let m = model {
-                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize)]
+                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? ByteFormat.binary(m.estimatedSize)]
                         .compactMap { $0 }
                         .joined(separator: " · "))
                         .font(.omlxText(DesignTokens.FontSize.subheadline))
@@ -1652,7 +1652,7 @@ private struct PrefillAcceleratorGroup: View {
         guard !vm.prefillHelperNodeID.isEmpty, let status = vm.prefillHelperStatus else { return nil }
         let name = status.name ?? ""
         let size = { (bytes: Int64?) in
-            ByteCountFormatter.string(fromByteCount: bytes ?? 0, countStyle: .file)
+            ByteFormat.fileSize(bytes ?? 0)
         }
         switch status.state {
         case "connecting":
@@ -1812,6 +1812,18 @@ private struct MemorySavingSection: View {
                         Task { await vm.save(.ssdNgramOffload, client: client) }
                     }))
                     .disabled(vm.ssdNgramOffloadForced)
+                }
+            }
+            if vm.skipVisionEncoderSupported {
+                Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
+                                  defaultValue: "Skip Vision Encoder",
+                                  comment: "Row label for the toggle that loads a vision model without its vision encoder"),
+                    sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
+                                     defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.model?.visionEncoderBytes ?? 0)).",
+                                     comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees")) {
+                    RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
+                        Task { await vm.save(.skipVisionEncoder, client: client) }
+                    }))
                 }
             }
             if vm.moeExpertOffloadSupported {
@@ -2308,7 +2320,7 @@ private struct AccelerationSection: View {
                     Popup(
                         selection: vm.bindProfile($vm.dflashDraftModel),
                         width: .controlWide,
-                        options: vm.draftModelOptions()
+                        options: vm.dflashDraftModelOptions()
                     )
                 }
                 Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",

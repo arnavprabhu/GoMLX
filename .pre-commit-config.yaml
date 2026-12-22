@@ -1,6 +1,6 @@
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
       - id: check-yaml
       - id: check-json
@@ -12,10 +12,15 @@ repos:
       - id: check-added-large-files
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: b6230f5861248507c2f7d7fc002ce66bd8dfa742  # frozen: 0.32.1
+    rev: 5cd68003238a7d47422b94d96a5fa492667cc92c  # frozen: 0.40.0
     hooks:
       - id: check-github-workflows
         files: ^\.github/workflows/.*\.ya?ml$
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda  # frozen: v0.12.0.1
+    hooks:
+      - id: shellcheck
 
   - repo: local
     hooks:
@@ -26,6 +31,14 @@ repos:
         pass_filenames: false
         types: [python]
         exclude: ^omlx/patches/[^/]+/vendor/
+
+      - id: gomlx-js-static-checks
+        name: Staged JS syntax and diff-scoped Biome checks
+        entry: python3 scripts/check_js.py --check all --staged
+        language: system
+        pass_filenames: false
+        files: ^(apps/omlx-web/.*|\.github/scripts/.*)\.(js|cjs)$
+        exclude: ^apps/omlx-web/omlx_web/static/js/(.*\.(min|umd)\.js|gridstack-all\.js)$
 
       - id: gomlx-governance-guardrails
         name: Staged governance guardrails

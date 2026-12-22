@@ -164,3 +164,49 @@ test('custom dark themes mix fg-800 and fg-900 toward white for AA contrast', ()
         }
     }
 });
+
+test('custom light themes keep warning-fg-400 and success-fg-500 above 3:1 on surfaces', () => {
+    const light = stockColors('light');
+    const dark = stockColors('dark');
+    const customCss = theme.css({
+        light: {success: '#22c55e', warning: '#f59e0b'},
+        dark: {success: '#22c55e', warning: '#f59e0b'},
+    });
+    assert.match(customCss, /:root\[data-theme="light"\][\s\S]*--warning-fg-400: var\(--warning-text\);/);
+    assert.match(customCss, /:root\[data-theme="light"\][\s\S]*--success-fg-500: var\(--success-text\);/);
+    assert.match(
+        customCss,
+        /:root\[data-theme="light"\][\s\S]*--success-fg-400: color-mix\(in srgb, var\(--success-text\), #22c55e 70%\);/,
+    );
+    assert.match(
+        customCss,
+        /:root\[data-theme="dark"\][\s\S]*--warning-fg-400: color-mix\(in srgb, var\(--warning-text\), #f59e0b 70%\);/,
+    );
+    assert.match(
+        customCss,
+        /:root\[data-theme="dark"\][\s\S]*--success-fg-500: color-mix\(in srgb, var\(--success-text\), #22c55e 45%\);/,
+    );
+
+    const surfaces = ['bg-primary', 'bg-secondary', 'bg-tertiary'];
+    for (const status of ['success', 'warning']) {
+        const badge = theme.badgeColors('light', light[status], light['bg-primary']);
+        for (const surface of surfaces) {
+            const ratio = theme.contrast(badge.text, light[surface]);
+            assert.ok(ratio >= 3, `${status} light fg on ${surface} = ${ratio.toFixed(2)}:1`);
+        }
+    }
+
+    const mix = (hex1, hex2, weight2) => {
+        const a = [0, 2, 4].map(i => parseInt(hex1.slice(1 + i, 3 + i), 16));
+        const b = [0, 2, 4].map(i => parseInt(hex2.slice(1 + i, 3 + i), 16));
+        return '#' + a.map((c, i) => Math.round(c * (1 - weight2) + b[i] * weight2).toString(16).padStart(2, '0')).join('');
+    };
+    for (const [status, weight] of [['warning', 0.7], ['success', 0.45]]) {
+        const badge = theme.badgeColors('dark', dark[status], dark['bg-primary']);
+        const fg = mix(badge.text, dark[status], weight);
+        for (const surface of surfaces) {
+            const ratio = theme.contrast(fg, dark[surface]);
+            assert.ok(ratio >= 3, `${status} dark fg (${weight}) on ${surface} = ${ratio.toFixed(2)}:1`);
+        }
+    }
+});

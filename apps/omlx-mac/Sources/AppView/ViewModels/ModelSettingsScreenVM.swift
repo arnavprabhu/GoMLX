@@ -38,7 +38,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
-        case enableThinking, ssdNgramOffload
+        case enableThinking, ssdNgramOffload, skipVisionEncoder
         case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
@@ -229,6 +229,9 @@ final class ModelSettingsScreenVM: SettingsBindable {
     static let vlmMtpDrafterConfigModelTypes: Set<String> = [
         "gemma4_assistant", "gemma4_unified_assistant", "qwen3_5_mtp",
     ]
+    static let dflashDrafterConfigModelTypes: Set<String> = [
+        "muse_glimmer_assistant",
+    ]
     static let diffusionUnsupportedCtKwargKeys: Set<String> = [
         "enable_thinking", "reasoning_effort", "preserve_thinking",
     ]
@@ -265,6 +268,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
     var prefillHelperSupported: Bool = false
@@ -581,6 +585,8 @@ final class ModelSettingsScreenVM: SettingsBindable {
         }
     }
 
+    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
     /// Wire fraction for the resident share, or nil when an edited value is
@@ -614,7 +620,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         switch field {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
-        case .enableThinking, .ssdNgramOffload,
+        case .enableThinking, .ssdNgramOffload, .skipVisionEncoder,
              .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
@@ -866,6 +872,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
@@ -1037,6 +1044,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
+        case .skipVisionEncoder:       patch.skipVisionEncoder = skipVisionEncoder
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
@@ -1414,18 +1422,44 @@ final class ModelSettingsScreenVM: SettingsBindable {
         refreshProfileDirty()
     }
 
-    /// Options for SpecPrefill / DFlash draft-model dropdowns. Filters
-    /// out the current model so it can't pick itself as its own draft.
+    /// Options for the SpecPrefill draft-model dropdown. Filters out the
+    /// current model so it can't pick itself as its own draft.
     func draftModelOptions() -> [(String, String)] {
-        var out: [(String, String)] = [
-            ("", String(localized: "settings.draft_model.placeholder",
-                        defaultValue: "Select draft model…",
-                        comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker")),
-        ]
+        var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
             out.append((m.modelPath ?? m.id, m.id))
         }
         return out
+    }
+
+    private static var draftModelPlaceholder: (String, String) {
+        ("", String(localized: "settings.draft_model.placeholder",
+                    defaultValue: "Select draft model…",
+                    comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker"))
+    }
+
+    func dflashDraftModelOptions() -> [(String, String)] {
+        let base = allModels.filter { m in
+            m.id != modelID && m.virtual != true
+                && (m.modelType == nil || m.modelType == "llm" || m.modelType == "vlm")
+        }
+        let drafters = base.filter(Self.isDflashDraftModel)
+        return [Self.draftModelPlaceholder]
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.id) }
+    }
+
+    static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
+        if let type = model.configModelType?.lowercased(),
+           dflashDrafterConfigModelTypes.contains(type) {
+            return true
+        }
+        let searchText = [model.id, model.modelPath, model.sourceRepoId, model.configModelType]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        return searchText.range(
+            of: #"(^|[-_/\s])dflash[0-9]*($|[-_/\s])"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     /// Draft-model options for VLM MTP. mlx-vlm's MTP loop takes an
@@ -1790,6 +1824,11 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",
                                     comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
+            }
+            if skipVisionEncoderSupported && skipVisionEncoder {
+                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
+                                    defaultValue: "Skip Vision Encoder",
+                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
             }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)

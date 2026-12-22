@@ -35,7 +35,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <button type="button" @click="kernelWarningDismissed = true"
+                                <button type="button" @click="kernelWarningDismissed = true; window.omlxRestoreFocus?.(['#main-content'], { nextTick: $nextTick })"
                                         data-testid="kernel-warning-dismiss"
                                         class="px-3 py-1.5 text-sm font-medium rounded-full text-amber-800 hover:bg-amber-100 transition-colors shrink-0">
                                     {{ t('status.kernels.banner.dismiss') }}
@@ -61,7 +61,7 @@
                                         class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
                                     {{ t('status.onboarding.first.cta') }}
                                 </button>
-                                <button type="button" @click="onboardingDismissed = true"
+                                <button type="button" @click="onboardingDismissed = true; window.omlxRestoreFocus?.(['#main-content'], { nextTick: $nextTick })"
                                         class="px-3 py-2 text-sm font-medium rounded-full text-neutral-600 hover:bg-neutral-100 transition-colors">
                                     {{ t('status.onboarding.first.dismiss') }}
                                 </button>
@@ -101,7 +101,7 @@
                                    class="px-4 py-2 text-sm font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors">
                                     {{ t('status.onboarding.ready.cta') }}
                                 </a>
-                                <button type="button" @click="onboardingReadyDismissed = true"
+                                <button type="button" @click="onboardingReadyDismissed = true; window.omlxRestoreFocus?.(['#main-content'], { nextTick: $nextTick })"
                                         class="px-3 py-2 text-sm font-medium rounded-full text-green-700 hover:bg-green-50 transition-colors">
                                     {{ t('status.onboarding.ready.dismiss') }}
                                 </button>
@@ -151,6 +151,7 @@
                                 </div>
                             </div>
                             <div class="flex flex-wrap items-center gap-2">
+                                {{ ui.live_updates_control('telemetryPaused', 'toggleTelemetryPaused()', 'refreshStatusTelemetry()', id_prefix='status', refreshing_expr='telemetryRefreshing') }}
                                 <button type="button" @click="restartServerStart()"
                                         :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                         class="flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border border-neutral-200 text-neutral-700 hover:bg-neutral-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
