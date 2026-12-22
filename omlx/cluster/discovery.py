@@ -12,7 +12,10 @@ import subprocess
 import time
 import urllib.error
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
+
+from ._net_helpers import build_no_redirect_opener, parse_ip_address, strip_ip_scope
 
 _DNS_SD = "/usr/bin/dns-sd"
 
@@ -443,7 +446,9 @@ class DiscoveryConfig:
     hello_interval: float = 1.0
     heartbeat_interval: float = 2.0
     probe_interval: float = 10.0
+    max_probe_backoff: float = 300.0
     probe_timeout: float = 3.0
+    probe_max_workers: int = 8
     suspect_after: float = 6.0
     dead_after: float = 30.0
     multicast_window: float = 5.0
@@ -575,30 +580,10 @@ def local_addr_dicts() -> list[dict[str, str]]:
     return addrs
 
 
-class _NoProbeRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        # Discovery probes must only contact the announced peer address.
-        return None
-
-
 def _parse_probe_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP literal (stripping any %scope suffix); ``None`` if invalid."""
 
-    if not isinstance(ip, str):
-        return None
-    raw = ip.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(raw)
-    except ValueError:
-        return None
+    return parse_ip_address(ip)
 
 
 def _is_valid_port(port: Any) -> bool:
@@ -642,7 +627,7 @@ def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | 
     host = f"[{normalized_ip}]" if parsed_ip.version == 6 else normalized_ip
     url = f"http://{host}:{port}/api/cluster/node_id"
     _probe_diagnostics.value = {"transport": "direct", "error": ""}
-    opener = urllib.request.build_opener(_NoProbeRedirects())
+    opener = build_no_redirect_opener()
     try:
         with opener.open(url, timeout=timeout) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
@@ -905,6 +890,8 @@ class DiscoveryService:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._probe_executor: ThreadPoolExecutor | None = None
+        self._in_flight_probes: set[tuple[str, int]] = set()
         self._socket: Any | None = None
         self._joined: dict[str, int] = {}  # ifname -> ifindex
         self._tx_fail_logged_at: dict[int, float] = {}  # ifindex -> monotonic
@@ -986,6 +973,7 @@ class DiscoveryService:
         with self._lock:
             threads = {t.name: t.is_alive() for t in self._threads}
             joined = sorted(self._joined)
+            in_flight_probes = len(self._in_flight_probes)
             candidate_states = [
                 {
                     "ip": ip,
@@ -1010,6 +998,7 @@ class DiscoveryService:
             "local_network_blocked_suspected": (self._local_network_blocked_suspected),
             "candidates": len(self._candidates),
             "candidate_states": candidate_states,
+            "in_flight_probes": in_flight_probes,
             "peers": len(self._peers),
         }
 
@@ -1045,7 +1034,13 @@ class DiscoveryService:
     def add_manual(self, ip: str, port: int) -> None:
         """Manually added peer candidate; verified via the same probe path."""
 
-        self._add_candidate(str(ip), int(port), node_id=None, if_type="manual")
+        self._add_candidate(
+            str(ip),
+            int(port),
+            node_id=None,
+            if_type="manual",
+            reset_backoff=True,
+        )
         # Probe on the next maintenance tick; tests may call probe_now().
 
     def _rehydrate_paired_candidates(self) -> None:
@@ -1084,14 +1079,11 @@ class DiscoveryService:
             ):
                 continue
             for raw_ip in record.get("last_addrs") or ():
-                if not isinstance(raw_ip, str):
-                    continue
-                try:
-                    # Scope identifiers are process/interface-local and cannot
-                    # safely survive a reboot. Retain the address itself; a
-                    # routable/manual IPv4 remains the deterministic path.
-                    parsed = ipaddress.ip_address(raw_ip.split("%", 1)[0])
-                except ValueError:
+                # Scope identifiers are process/interface-local and cannot
+                # safely survive a reboot. Retain the address itself; a
+                # routable/manual IPv4 remains the deterministic path.
+                parsed = parse_ip_address(raw_ip)
+                if parsed is None:
                     continue
                 # A persisted IPv6 scope identifier cannot be trusted after
                 # interface renumbering, and link-local IPv6 without a scope is
@@ -1112,6 +1104,11 @@ class DiscoveryService:
             if self._threads:
                 return
             self._stop.clear()
+            max_workers = max(1, int(self.config.probe_max_workers))
+            self._probe_executor = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="omlx-discovery-probe",
+            )
             if self.config.enable_multicast:
                 self._spawn(self._multicast_loop, "omlx-discovery-mcast")
             self._spawn(self._maintenance_loop, "omlx-discovery-maint")
@@ -1127,6 +1124,12 @@ class DiscoveryService:
         for thread in list(self._threads):
             thread.join(timeout=2.0)
         self._threads = []
+        with self._lock:
+            executor, self._probe_executor = self._probe_executor, None
+            self._in_flight_probes.clear()
+        if executor is not None:
+            with suppress(Exception):
+                executor.shutdown(wait=False, cancel_futures=True)
         with suppress(Exception):
             if self._socket is not None:
                 self._socket.close()
@@ -1469,9 +1472,7 @@ class DiscoveryService:
         node_id = payload["node_id"]
         if node_id == self.identity.node_id:
             return
-        peer_ip = addr[0] if isinstance(addr, tuple) else str(addr)
-        if "%" in peer_ip:
-            peer_ip = peer_ip.split("%", 1)[0]
+        peer_ip = strip_ip_scope(addr[0] if isinstance(addr, tuple) else str(addr))
         now = self._clock()
         with self._lock:
             peer = self._peers.get(node_id)
@@ -1489,7 +1490,11 @@ class DiscoveryService:
                 peer.addrs = peer.addrs[-8:]
         self._merge_registry(peer)
         self._add_candidate(
-            peer_ip, payload["http_port"], node_id=node_id, if_type="unknown"
+            peer_ip,
+            payload["http_port"],
+            node_id=node_id,
+            if_type="unknown",
+            reset_backoff=True,
         )
         if is_new:
             self._fire_change(peer)
@@ -1497,17 +1502,23 @@ class DiscoveryService:
         # probes immediately; the lower node's next periodic probe sweep
         # verifies its own candidate entry.
         if self.identity.node_id > node_id:
-            self._probe_candidate(peer_ip, payload["http_port"])
+            self._dispatch_probe(peer_ip, payload["http_port"], fallback_sync=True)
 
     def _add_candidate(
-        self, ip: str, port: int, *, node_id: str | None, if_type: str
+        self,
+        ip: str,
+        port: int,
+        *,
+        node_id: str | None,
+        if_type: str,
+        reset_backoff: bool = False,
     ) -> None:
         with self._lock:
-            if len(self._candidates) >= _MAX_CANDIDATES:
-                return
             key = (ip, port)
             candidate = self._candidates.get(key)
             if candidate is None:
+                if len(self._candidates) >= _MAX_CANDIDATES:
+                    return
                 candidate = {
                     "node_id": node_id,
                     "if_type": if_type,
@@ -1517,6 +1528,7 @@ class DiscoveryService:
                     "last_probe": float("-inf"),
                     "rtt": None,
                     "verified": False,
+                    "consecutive_failures": 0,
                 }
                 self._candidates[key] = candidate
             else:
@@ -1524,19 +1536,65 @@ class DiscoveryService:
                     candidate["node_id"] = node_id
                 if if_type != "unknown":
                     candidate["if_type"] = if_type
+                if reset_backoff:
+                    candidate["consecutive_failures"] = 0
 
-    def _probe_sweep(self) -> None:
+    def _candidate_probe_interval(self, candidate: dict[str, Any]) -> float:
+        if candidate.get("verified"):
+            return self.config.heartbeat_interval
+        failures = int(candidate.get("consecutive_failures", 0))
+        exponent = min(max(0, failures - 1), 30)
+        return min(
+            self.config.probe_interval * float(1 << exponent),
+            self.config.max_probe_backoff,
+        )
+
+    def _dispatch_probe(
+        self, ip: str, port: int, *, fallback_sync: bool = False
+    ) -> bool:
+        key = (ip, port)
+        with self._lock:
+            executor = self._probe_executor
+            if executor is None or self._stop.is_set():
+                executor = None
+            elif key in self._in_flight_probes:
+                return False
+            else:
+                self._in_flight_probes.add(key)
+        if executor is None:
+            if not fallback_sync:
+                return False
+            self._probe_candidate(ip, port)
+            return True
+
+        def _run_probe() -> None:
+            try:
+                self._probe_candidate(ip, port)
+            except Exception:
+                logger.exception("discovery probe failed for %s:%d", ip, port)
+            finally:
+                with self._lock:
+                    if self._probe_executor is executor:
+                        self._in_flight_probes.discard(key)
+
+        try:
+            executor.submit(_run_probe)
+        except RuntimeError:
+            with self._lock:
+                if self._probe_executor is executor:
+                    self._in_flight_probes.discard(key)
+            return False
+        return True
+
+    def _probe_sweep(self, *, async_dispatch: bool = False) -> None:
         now = self._clock()
         with self._lock:
             due = [
                 (ip, port)
                 for (ip, port), candidate in self._candidates.items()
-                if now - candidate["last_probe"]
-                >= (
-                    self.config.heartbeat_interval
-                    if candidate.get("verified")
-                    else self.config.probe_interval
-                )
+                if (not async_dispatch or (ip, port) not in self._in_flight_probes)
+                and now - candidate["last_probe"]
+                >= self._candidate_probe_interval(candidate)
             ]
             due.sort(
                 key=lambda key: (
@@ -1545,8 +1603,12 @@ class DiscoveryService:
                     self._candidates[key].get("if_type") != "paired",
                 )
             )
+            use_async = async_dispatch and self._probe_executor is not None
         for ip, port in due:
-            self._probe_candidate(ip, port)
+            if use_async:
+                self._dispatch_probe(ip, port, fallback_sync=False)
+            else:
+                self._probe_candidate(ip, port)
 
     def _probe_candidate(self, ip: str, port: int) -> None:
         with self._lock:
@@ -1687,7 +1749,7 @@ class DiscoveryService:
         while not self._stop.is_set():
             now = self._clock()
             if now - last_probe >= sweep_interval:
-                self._probe_sweep()
+                self._probe_sweep(async_dispatch=True)
                 last_probe = now
             self._liveness_sweep()
             if (
@@ -1808,7 +1870,7 @@ class DiscoveryService:
                     "fe80::1"  # skip loopback-ish
                 ):
                     packed.append(
-                        socket.inet_pton(family, sockaddr[0].split("%", 1)[0])
+                        socket.inet_pton(family, strip_ip_scope(str(sockaddr[0])))
                     )
         return packed[:8]
 
@@ -1850,7 +1912,7 @@ class DiscoveryService:
             parsed = getattr(info, "parsed_addresses", None)
             if callable(parsed):
                 addresses = [
-                    a.split("%", 1)[0]
+                    strip_ip_scope(a)
                     for a in parsed()
                     if isinstance(a, str) and _is_allowed_mdns_address(a)
                 ]

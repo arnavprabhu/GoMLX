@@ -1,6 +1,6 @@
 // The Status screen's System block surfaces three derived values that
 // each have a single point of failure: the thermal-state → severity
-// mapping, the GPU-utilization clamp, and the bytes → GB formatter used
+// mapping, the GPU-utilization display, and the bytes → GB formatter used
 // in both row labels. These tests pin those mappings so an SDK roll or
 // a stray locale tweak can't change what the UI prints.
 
@@ -53,40 +53,18 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertEqual(SystemMetricsPoller.label(for: .critical), Self.localized("metrics.thermal.critical", "Critical"))
     }
 
-    // MARK: - GPU utilization clamp
+    // MARK: - GPU utilization
 
     @MainActor
-    func testGpuUtilizationClampedTo100WhenActiveExceedsMax() {
+    func testStatusGPUUtilizationDisplaysHardwareReading() {
         let vm = StatusScreenVM()
-        vm.maxConcurrent = 8
-        vm.stats = makeStats(active: 20)
-        XCTAssertEqual(vm.gpuUtilizationPercent, 100.0, accuracy: 0.001)
-    }
+        vm.metrics.gpuUsage = 0.976
 
-    @MainActor
-    func testGpuUtilizationZeroWhenActiveZero() {
-        let vm = StatusScreenVM()
-        vm.maxConcurrent = 8
-        vm.stats = makeStats(active: 0)
-        XCTAssertEqual(vm.gpuUtilizationPercent, 0.0, accuracy: 0.001)
-    }
+        XCTAssertEqual(vm.gpuUtilizationText, "98%")
 
-    @MainActor
-    func testGpuUtilizationLinearInRange() {
-        let vm = StatusScreenVM()
-        vm.maxConcurrent = 8
-        vm.stats = makeStats(active: 4)
-        XCTAssertEqual(vm.gpuUtilizationPercent, 50.0, accuracy: 0.001)
-    }
+        vm.metrics.gpuUsage = nil
 
-    @MainActor
-    func testGpuUtilizationHandlesZeroMaxByFloorOfOne() {
-        // The VM's max is 0 only transiently (between init and the
-        // settings load). The divisor floor of 1 prevents NaN.
-        let vm = StatusScreenVM()
-        vm.maxConcurrent = 0
-        vm.stats = makeStats(active: 0)
-        XCTAssertEqual(vm.gpuUtilizationPercent, 0.0, accuracy: 0.001)
+        XCTAssertEqual(vm.gpuUtilizationText, "0%")
     }
 
     // MARK: - Byte formatters
@@ -94,16 +72,28 @@ final class SystemMetricsTests: XCTestCase {
     func testFormatBytesAsGbRoundsToOneDecimal() {
         // 34.6 GB in decimal bytes = 34_600_000_000.
         let bytes: UInt64 = 34_600_000_000
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGB(bytes), "34.6")
+        XCTAssertEqual(
+            ByteFormat.decimal(bytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "34.6"
+        )
     }
 
     func testFormatBytesAsGbZero() {
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGB(0), "0.0")
+        XCTAssertEqual(
+            ByteFormat.decimal(UInt64(0), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "0.0"
+        )
     }
 
     func testFormatBytesAsGibUsesBinaryUnits() {
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(51_539_607_552), "48.0")
-        XCTAssertEqual(SystemMetricsPoller.formatBytesAsGiB(2_684_354_560), "2.5")
+        XCTAssertEqual(
+            ByteFormat.binary(UInt64(51_539_607_552), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "48.0"
+        )
+        XCTAssertEqual(
+            ByteFormat.binary(UInt64(2_684_354_560), units: .gb ... .gb, precision: .fixed(1), includeUnit: false),
+            "2.5"
+        )
     }
 
     func testFormatBytesAsGbRoundsHalfUp() {
@@ -111,36 +101,41 @@ final class SystemMetricsTests: XCTestCase {
         // Darwin rounds half to even at the binary level — pin whichever
         // string we actually produce so a future libc swap is visible.
         let bytes: UInt64 = 12_550_000_000
-        let out = SystemMetricsPoller.formatBytesAsGB(bytes)
+        let out = ByteFormat.decimal(bytes, units: .gb ... .gb, precision: .fixed(1), includeUnit: false)
         XCTAssertTrue(out == "12.5" || out == "12.6",
                       "Unexpected rounding output: \(out)")
     }
 
-    // MARK: - Helpers
+    // MARK: - Memory sample math
 
-    private func makeStats(active: Int) -> StatsDTO {
-        StatsDTO(
-            totalTokensServed: 0,
-            totalCachedTokens: 0,
-            cacheEfficiency: 0,
-            totalPromptTokens: 0,
-            totalCompletionTokens: 0,
-            totalRequests: 0,
-            avgPrefillTps: 0,
-            avgGenerationTps: 0,
-            uptimeSeconds: 0,
-            host: nil,
-            port: nil,
-            apiKeySet: nil,
-            cliPrefix: nil,
-            activeModels: StatsDTO.ActiveModelsDTO(
-                models: [],
-                modelMemoryUsed: nil,
-                modelMemoryMax: nil,
-                totalActiveRequests: active,
-                totalWaitingRequests: 0
-            ),
-            runtimeCache: nil
+    func testMemorySampleFromPagesComputesBreakdownAndUsedBytes() {
+        let sample = SystemMetricsPoller.MemorySample.fromPages(
+            wired: 100,
+            active: 250,
+            compressed: 50,
+            pageSize: 16_384
         )
+        XCTAssertEqual(sample.wiredBytes, 1_638_400)
+        XCTAssertEqual(sample.activeBytes, 4_096_000)
+        XCTAssertEqual(sample.compressedBytes, 819_200)
+        XCTAssertEqual(sample.usedBytes, 6_553_600)
+    }
+
+    func testMemorySampleFromPagesHandlesZeroCounts() {
+        let sample = SystemMetricsPoller.MemorySample.fromPages(
+            wired: 0,
+            active: 0,
+            compressed: 0,
+            pageSize: 16_384
+        )
+        XCTAssertEqual(
+            sample,
+            SystemMetricsPoller.MemorySample(
+                wiredBytes: 0,
+                activeBytes: 0,
+                compressedBytes: 0
+            )
+        )
+        XCTAssertEqual(sample.usedBytes, 0)
     }
 }

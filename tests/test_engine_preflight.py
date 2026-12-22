@@ -1322,3 +1322,71 @@ class TestRejectionMessageNamesBindingCeiling:
         assert "memory_guard_tier" in rej.message
         assert "iogpu.wired_limit_mb" not in rej.message
         assert "custom_ceiling_bytes" not in rej.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_cls_name", ["BatchedEngine", "VLMBatchedEngine"])
+async def test_preflight_completion_reuses_prompt_token_ids_without_reencoding(
+    monkeypatch, engine_cls_name
+):
+    if engine_cls_name == "BatchedEngine":
+        from omlx.engine.batched import BatchedEngine
+
+        engine_cls: type = BatchedEngine
+    else:
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine_cls = VLMBatchedEngine
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(engine_cls, scheduler)
+    engine._tokenizer.encode = MagicMock(
+        side_effect=AssertionError("tokenizer.encode should not be called")
+    )
+
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        scheduler, "preflight_or_raise", lambda **kwargs: recorded.append(kwargs)
+    )
+
+    await engine.preflight_completion(
+        prompt="hello world",
+        request_id="req-123",
+        prompt_token_ids=[10, 20, 30, 40],
+    )
+
+    engine._tokenizer.encode.assert_not_called()
+    assert len(recorded) == 1
+    assert recorded[0]["num_prompt_tokens"] == 4
+    assert recorded[0]["request_id"] == "req-123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_cls_name", ["BatchedEngine", "VLMBatchedEngine"])
+async def test_preflight_completion_falls_back_to_tokenizer_encode_when_omitted(
+    monkeypatch, engine_cls_name
+):
+    if engine_cls_name == "BatchedEngine":
+        from omlx.engine.batched import BatchedEngine
+
+        engine_cls: type = BatchedEngine
+    else:
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine_cls = VLMBatchedEngine
+
+    scheduler = _make_scheduler()
+    engine = _build_engine_with_stub_scheduler(engine_cls, scheduler)
+    engine._tokenizer.encode = MagicMock(return_value=[1, 2, 3, 4, 5])
+
+    recorded: list[dict] = []
+    monkeypatch.setattr(
+        scheduler, "preflight_or_raise", lambda **kwargs: recorded.append(kwargs)
+    )
+
+    await engine.preflight_completion(prompt="hello world", request_id="req-456")
+
+    engine._tokenizer.encode.assert_called_once_with("hello world")
+    assert len(recorded) == 1
+    assert recorded[0]["num_prompt_tokens"] == 5
+    assert recorded[0]["request_id"] == "req-456"
