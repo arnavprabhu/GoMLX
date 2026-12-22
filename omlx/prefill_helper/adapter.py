@@ -10,16 +10,20 @@ back and then :meth:`StageAdapter.apply_state`. Arrays cross the link as flat
 from __future__ import annotations
 
 import json
+import logging
 import re
 import struct
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 Arrays = dict[str, mx.array]
 # Host arrays as they cross the link: (data, dtype name).
@@ -31,6 +35,12 @@ def language_tensor(tensor: str) -> bool:
     """Whether a checkpoint tensor belongs to the language model, in MLX
     (``language_model.``) or Hugging Face (``model.language_model.``) layout."""
     return tensor.removeprefix("model.").startswith("language_model.")
+
+
+def resident_language_tensor(tensor: str) -> bool:
+    """Whether a checkpoint tensor belongs to the language model and is not an
+    MTP draft-head tensor."""
+    return language_tensor(tensor) and ".mtp." not in tensor
 
 
 @contextmanager
@@ -50,6 +60,90 @@ def expanded_vlm_load_config():
         yield vlm_utils
     finally:
         vlm_utils.load_config = load_config
+
+
+def raise_for_missing_parameters(missing: Sequence[str]) -> None:
+    """Raise ``ValueError`` when a non-strict helper load left parameters unloaded."""
+    if missing:
+        raise ValueError(
+            f"{len(missing)} parameters of the helper's layers are not in "
+            f"the checkpoint, such as {missing[0]}"
+        )
+
+
+def load_vlm_first(
+    adapter: StageAdapter,
+    path: str,
+    k: int,
+    *,
+    extra_contexts: Iterable[
+        AbstractContextManager[Any] | Callable[[], AbstractContextManager[Any]]
+    ] = (),
+    before_eval: Callable[[Any, Any], Any] | None = None,
+    after_eval: Callable[[Any, Any], Any] | None = None,
+) -> Any:
+    """Load layers ``[0, k)`` of a VLM checkpoint with pre-load patches and
+    expanded quant config, keeping ``mlx_vlm`` imports lazy."""
+    from ..utils.model_loading import maybe_apply_pre_load_patches
+
+    maybe_apply_pre_load_patches(path, None, for_vlm=True)
+    with ExitStack() as stack:
+        vlm_utils = stack.enter_context(expanded_vlm_load_config())
+        for ctx in extra_contexts:
+            stack.enter_context(
+                ctx if isinstance(ctx, AbstractContextManager) else ctx()
+            )
+        model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
+    lm = model.language_model
+    adapter.keep_first(lm, k)
+    if before_eval is not None:
+        before_eval(model, lm)
+    mx.eval(lm.parameters())
+    if after_eval is not None:
+        after_eval(model, lm)
+    return lm
+
+
+def collect_prefix_state(
+    items: Iterable[Any],
+    k: int,
+    layer_state: Callable[[int, Any], Arrays],
+    *,
+    drop_none: bool = False,
+) -> Arrays:
+    """Collect and evaluate per-layer prefix state for layers ``[0, k)``."""
+    state: Arrays = {}
+    for i, item in enumerate(islice(items, k)):
+        held = layer_state(i, item)
+        if drop_none:
+            state.update({n: v for n, v in held.items() if v is not None})
+        else:
+            state.update(held)
+    mx.eval(list(state.values()))
+    return state
+
+
+def capture_mtp_prompt_priming(
+    lm: Any,
+    tokens: mx.array,
+    hidden: Any,
+    cache: list,
+    *,
+    ignore_errors: bool = False,
+) -> None:
+    """Forward a chunk's output to Lightning MTP prompt priming."""
+    if hidden is None:
+        return
+    from ..patches.mlx_lm_mtp import prompt_priming
+
+    if not ignore_errors:
+        prompt_priming.maybe_capture(lm, tokens, hidden, cache)
+        return
+    try:
+        prompt_priming.maybe_capture(lm, tokens, hidden, cache)
+    except Exception:
+        # As in a local prefill: the head then starts unprimed.
+        logger.debug("MTP prompt-priming capture failed", exc_info=True)
 
 
 def _tensors(model_path: Path) -> dict[str, tuple[str, int]]:
@@ -113,7 +207,7 @@ class StageAdapter:
         return True
 
     def layer_count(self, lm: Any) -> int:
-        raise NotImplementedError
+        return len(lm.model.layers)
 
     def split_limit(self, n_layers: int) -> int:
         """Largest ``k`` this family supports; the helper holds ``[0, k)``."""
@@ -121,7 +215,7 @@ class StageAdapter:
 
     def keep_first(self, lm: Any, k: int) -> None:
         """Drop layers ``[k, n)`` before the helper loads weights."""
-        raise NotImplementedError
+        lm.model.layers = lm.model.layers[:k]
 
     @contextmanager
     def use_first(self, lm: Any, k: int):

@@ -13,7 +13,6 @@ them on with the hidden state.
 from __future__ import annotations
 
 import json
-import logging
 import struct
 import sys
 from collections.abc import Callable
@@ -21,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
-import mlx_vlm.utils as vlm_utils
 import numpy as np
 from mlx.utils import tree_flatten
 from mlx_vlm.models.cache import ArraysCache
@@ -37,18 +35,18 @@ from ...patches.qwen35_q4_mlp import (
     apply_qwen35_q4_prefill_linear_patch,
 )
 from ...patches.sdpa256_attention import apply_sdpa256_attention_patch
-from ...utils.model_loading import maybe_apply_pre_load_patches
 from .. import wire
 from ..adapter import (
     Arrays,
     Capture,
     HostArrays,
     StageAdapter,
-    expanded_vlm_load_config,
-    language_tensor,
+    capture_mtp_prompt_priming,
+    collect_prefix_state,
+    load_vlm_first,
+    raise_for_missing_parameters,
+    resident_language_tensor,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def apply_qwen35_prefill_patches(
@@ -63,10 +61,6 @@ def apply_qwen35_prefill_patches(
     apply_qwen35_q4_prefill_linear_patch(model)
     if a8_min_tokens is not None:
         apply_qwen35_oq_a8_patch(model, min_tokens=a8_min_tokens)
-
-
-def _layers(lm: Any) -> list:
-    return lm.model.layers
 
 
 def _language(lm: Any) -> Any:
@@ -182,20 +176,15 @@ class Qwen35Adapter(StageAdapter):
         # load_first does not follow the server's own loaders.
         return engine_type == "vlm" and not _custom_loader(model_path)
 
-    def layer_count(self, lm: Any) -> int:
-        return len(_layers(lm))
-
     def resident(self, tensor: str) -> bool:
         # The embedding and the layers; the head, the final norm, the draft
         # head and vision stay on this Mac.
-        return (
-            language_tensor(tensor)
-            and ".mtp." not in tensor
-            and (".layers." in tensor or ".embed_tokens." in tensor)
+        return resident_language_tensor(tensor) and (
+            ".layers." in tensor or ".embed_tokens." in tensor
         )
 
     def keep_first(self, lm: Any, k: int) -> None:
-        lm.model.layers = _layers(lm)[:k]
+        super().keep_first(lm, k)
         for name in ("lm_head", "mtp"):
             if name in lm:
                 del lm[name]
@@ -206,28 +195,18 @@ class Qwen35Adapter(StageAdapter):
                 "this checkpoint needs the server's own loader (ParoQuant or "
                 "ModelOpt mixed), which a prefill helper does not have"
             )
-        maybe_apply_pre_load_patches(path, None, for_vlm=True)
-        with expanded_vlm_load_config():
-            # Modules without weight files here are dropped before anything
-            # is evaluated.
-            model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        lm = model.language_model
-        self.keep_first(lm, k)
-        missing = _missing(lm, path, self.resident)
-        if missing:
-            raise ValueError(
-                f"{len(missing)} parameters of the helper's layers are not in "
-                f"the checkpoint, such as {missing[0]}"
-            )
-        # The server's engine start installs these prefill kernels.
-        apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
-        mx.eval(lm.parameters())
-        return lm
+
+        def before_eval(model: Any, lm: Any) -> None:
+            raise_for_missing_parameters(_missing(lm, path, self.resident))
+            # The server's engine start installs these prefill kernels.
+            apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
+
+        return load_vlm_first(self, path, k, before_eval=before_eval)
 
     def job_feed(
         self, lm: Any, cache: list | None, tokens: np.ndarray, grid: list[int], k: int
     ) -> Callable[[int], HostArrays] | None:
-        attention = next((x for x in _layers(lm)[:k] if not x.is_linear), None)
+        attention = next((x for x in lm.model.layers[:k] if not x.is_linear), None)
         if attention is None:
             return None
         if _yarn(lm):
@@ -257,7 +236,7 @@ class Qwen35Adapter(StageAdapter):
         h = _run_layers(
             lm,
             lm.model.embed_tokens(tokens),
-            _layers(lm),
+            lm.model.layers,
             cache,
             capture=capture,
             frequencies=frequencies,
@@ -281,7 +260,7 @@ class Qwen35Adapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        h = _run_layers(lm, boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
         if not prompt_priming.capture_eligible(lm, cache):
             return None
         # Lightning MTP primes its head from the normed hidden of every chunk.
@@ -299,17 +278,7 @@ class Qwen35Adapter(StageAdapter):
                 item.update_and_fetch(state[f"{i}.k"], state[f"{i}.v"])
 
     def finish_chunk(self, lm: Any, tokens: mx.array, output: Any, cache: list) -> None:
-        if output is None:
-            return
-        try:
-            prompt_priming.maybe_capture(lm, tokens, output, cache)
-        except Exception:
-            # As in a local prefill: the head then starts unprimed.
-            logger.debug("MTP prompt-priming capture failed", exc_info=True)
+        capture_mtp_prompt_priming(lm, tokens, output, cache, ignore_errors=True)
 
     def prefix_state(self, cache: list, k: int) -> Arrays:
-        state: Arrays = {}
-        for i in range(k):
-            state.update(_cache_state(i, cache[i], 0))
-        mx.eval(list(state.values()))
-        return state
+        return collect_prefix_state(cache, k, lambda i, item: _cache_state(i, item, 0))

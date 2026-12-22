@@ -14,26 +14,21 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
-import mlx_vlm.utils as vlm_utils
 from mlx_vlm.models.base import create_attention_mask
 
 from ...patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
-from ...utils.model_loading import maybe_apply_pre_load_patches
 from ..adapter import (
     Arrays,
     Capture,
     HostArrays,
     StageAdapter,
-    expanded_vlm_load_config,
-    language_tensor,
+    collect_prefix_state,
+    load_vlm_first,
+    resident_language_tensor,
 )
 
 # Calls this short keep explicit positions, as the language model does.
 _EXPLICIT_POSITIONS_MAX = 16
-
-
-def _layers(lm: Any) -> list:
-    return lm.model.layers
 
 
 def _run_layers(
@@ -73,32 +68,28 @@ class MiniMaxM3Adapter(StageAdapter):
     contract = 1
     captures_layers = True
 
-    def layer_count(self, lm: Any) -> int:
-        return len(_layers(lm))
-
     def resident(self, tensor: str) -> bool:
         # Vision and the draft head never load on the helper.
-        return language_tensor(tensor) and ".mtp." not in tensor
-
-    def keep_first(self, lm: Any, k: int) -> None:
-        lm.model.layers = _layers(lm)[:k]
+        return resident_language_tensor(tensor)
 
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
-        maybe_apply_pre_load_patches(path, None, for_vlm=True)
         # The server's MiniMax MoE sanitize wrapper, so packed and unpacked
         # shared experts load as they do there.
-        engine = importlib.import_module("omlx.engine.vlm")
-        with (
-            expanded_vlm_load_config(),
-            engine._force_minimax_m3_moe_sanitize_on_load(Path(path)),
-        ):
-            model = vlm_utils.load_model(Path(path), lazy=True, strict=False)
-        lm = model.language_model
-        self.keep_first(lm, k)
-        mx.eval(lm.parameters())
-        if a8_min_tokens is not None:
-            minimax_a8.tag(lm, a8_min_tokens)
-        return lm
+        return load_vlm_first(
+            self,
+            path,
+            k,
+            extra_contexts=(
+                lambda: importlib.import_module(
+                    "omlx.engine.vlm"
+                )._force_minimax_m3_moe_sanitize_on_load(Path(path)),
+            ),
+            after_eval=(
+                (lambda _model, lm: minimax_a8.tag(lm, a8_min_tokens))
+                if a8_min_tokens is not None
+                else None
+            ),
+        )
 
     def run_first(
         self,
@@ -111,7 +102,7 @@ class MiniMaxM3Adapter(StageAdapter):
     ) -> tuple[Arrays, Arrays]:
         before = [c.offset for c in cache]
         h = _run_layers(
-            lm.model.embed_tokens(tokens), _layers(lm), cache, capture=capture
+            lm.model.embed_tokens(tokens), lm.model.layers, cache, capture=capture
         )
         state: Arrays = {}
         for i, c in enumerate(cache):
@@ -128,7 +119,7 @@ class MiniMaxM3Adapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        return _run_layers(boundary["h"], _layers(lm)[k:], cache[k:], k, capture)
+        return _run_layers(boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
 
     def apply_state(self, cache: list, k: int, state: Arrays) -> None:
         for i in range(k):
@@ -140,8 +131,4 @@ class MiniMaxM3Adapter(StageAdapter):
                 item.update_index_and_fetch(state[f"{i}.ik"])
 
     def prefix_state(self, cache: list, k: int) -> Arrays:
-        state: Arrays = {}
-        for i in range(k):
-            state.update(_cache_state(i, cache[i], 0))
-        mx.eval(list(state.values()))
-        return state
+        return collect_prefix_state(cache, k, lambda i, item: _cache_state(i, item, 0))
