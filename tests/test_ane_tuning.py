@@ -1393,3 +1393,480 @@ def test_cleanup_old_runs_evicts_stale_finished_and_keeps_active_and_recent():
         assert ane_tuning.get_active_run() is stale_running
     finally:
         ane_tuning._runs.clear()
+
+
+def test_timed_attr_swap_restores_attrs_on_success_and_error(monkeypatch):
+    import mlx.core as mx
+
+    clock = [1.0]
+    monkeypatch.setattr(ane_tuning.time, "perf_counter", lambda: clock[0])
+
+    target = SimpleNamespace(existing="orig")
+    observed: list[tuple[str, object]] = []
+
+    def ok_fn():
+        observed.append((target.existing, target.temporary))
+        clock[0] += 0.0025
+        return mx.zeros((1,))
+
+    repeated_ms = ane_tuning._timed_attr_swap(
+        target,
+        {"existing": "swapped", "temporary": 123},
+        ok_fn,
+        repeats=2,
+    )
+    assert repeated_ms == pytest.approx(2.5)
+    assert observed == [("swapped", 123)] * 3
+    assert target.existing == "orig"
+    assert not hasattr(target, "temporary")
+
+    single_ms = ane_tuning._timed_attr_swap(
+        target,
+        {"existing": "once", "temporary": 456},
+        ok_fn,
+        error_msg="single failed",
+    )
+    assert single_ms == pytest.approx(2.5)
+    assert target.existing == "orig"
+    assert not hasattr(target, "temporary")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        ane_tuning._timed_attr_swap(
+            target,
+            {"existing": "err", "temporary": 789},
+            lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            repeats=1,
+        )
+    assert target.existing == "orig"
+    assert not hasattr(target, "temporary")
+
+    with pytest.raises(RuntimeError, match="custom dispatch failed"):
+        ane_tuning._timed_attr_swap(
+            target,
+            {"existing": "none", "temporary": 999},
+            lambda: None,
+            error_msg="custom dispatch failed",
+        )
+    assert target.existing == "orig"
+    assert not hasattr(target, "temporary")
+
+
+@pytest.mark.parametrize(
+    ("kind", "backend_name", "cfg_attr", "state_attr", "failed_attr"),
+    [
+        (
+            "mlp",
+            "_backend",
+            "_omlx_ane_prefill_config",
+            "_omlx_ane_prefill_state",
+            "_omlx_ane_prefill_failed",
+        ),
+        (
+            "fused_mlp",
+            "_backend",
+            "_omlx_ane_prefill_config",
+            "_omlx_ane_fused_down_state",
+            "_omlx_ane_prefill_failed",
+        ),
+        (
+            "gdn",
+            "_gdn_backend",
+            "_omlx_ane_gdn_config",
+            "_omlx_ane_gdn_state",
+            "_omlx_ane_gdn_failed",
+        ),
+    ],
+)
+def test_time_module_state_swaps_and_restores_expected_attrs(
+    monkeypatch, kind, backend_name, cfg_attr, state_attr, failed_attr
+):
+    import mlx.core as mx
+
+    clock = [0.0]
+    monkeypatch.setattr(ane_tuning.time, "perf_counter", lambda: clock[0])
+
+    seen: list[tuple[object, object, object]] = []
+    module = SimpleNamespace(**{failed_attr: True})
+    cfg = object()
+    state = object()
+
+    def backend(mod, x):
+        seen.append(
+            (
+                getattr(mod, cfg_attr),
+                getattr(mod, state_attr),
+                getattr(mod, failed_attr),
+            )
+        )
+        clock[0] += 0.001
+        return mx.zeros((1,))
+
+    patch = SimpleNamespace(**{backend_name: backend})
+    ms = ane_tuning._time_module_state(kind, patch, module, mx.zeros((1,)), cfg, state)
+    assert ms == pytest.approx(1.0)
+    assert seen == [(cfg, state, False)]
+    assert getattr(module, failed_attr) is True
+    assert not hasattr(module, cfg_attr)
+    assert not hasattr(module, state_attr)
+
+
+def test_probe_gdn_and_shared_cpu_checks_qkv_dtype_and_flags():
+    import mlx.core as mx
+
+    gdn_fp16 = SimpleNamespace(
+        in_proj_qkv=SimpleNamespace(scales=SimpleNamespace(dtype=mx.float16))
+    )
+    gdn_bf16 = SimpleNamespace(
+        in_proj_qkv=SimpleNamespace(scales=SimpleNamespace(dtype=mx.bfloat16))
+    )
+    seen_dual: list[bool] = []
+    patch = SimpleNamespace(
+        _cpu_gdn_kernel_symbol=lambda *, dual: (
+            seen_dual.append(dual) or f"sym_{int(dual)}"
+        )
+    )
+    fast_ok = SimpleNamespace(
+        has_symbol=lambda sym: sym in {"sym_0", "sym_1"},
+        cpu_shared_resource_available=lambda: True,
+    )
+    run = ane_tuning.create_run(ane_tuning.ANETuningRequest(model_id="qwen"))
+    settings = ModelSettings(qwen35_ane_prefill_cpu_shared_resource=True)
+
+    gdn_ok, shared, fracs = ane_tuning._probe_gdn_and_shared_cpu(
+        run, settings, gdn_fp16, fast_ok, patch, dual_ane=False, mlp_cpu=False
+    )
+    assert gdn_ok is True
+    assert shared is True
+    assert fracs == ane_tuning._cpu_gdn_fraction_grid()
+    assert seen_dual == [False]
+
+    gdn_ok, shared, fracs = ane_tuning._probe_gdn_and_shared_cpu(
+        run, settings, gdn_bf16, fast_ok, patch, dual_ane=True, mlp_cpu=False
+    )
+    assert gdn_ok is False
+    assert shared is False
+    assert fracs == [0.0]
+
+    settings_no_shared = ModelSettings(qwen35_ane_prefill_cpu_shared_resource=False)
+    gdn_ok, shared, fracs = ane_tuning._probe_gdn_and_shared_cpu(
+        run, settings_no_shared, gdn_fp16, fast_ok, patch, dual_ane=True, mlp_cpu=True
+    )
+    assert gdn_ok is True
+    assert shared is False
+    assert fracs == ane_tuning._cpu_gdn_fraction_grid()
+
+
+def _make_fake_linear(out_dim: int, in_packed: int, bits: int, group_size: int, dtype):
+    return SimpleNamespace(
+        weight=SimpleNamespace(shape=(out_dim, in_packed)),
+        scales=SimpleNamespace(dtype=dtype),
+        bits=bits,
+        group_size=group_size,
+    )
+
+
+def _make_fake_calibration_env(
+    monkeypatch,
+    *,
+    mlp_bits: int,
+    mlp_group_size: int,
+    mlp_dtype,
+    gdn_dtype,
+    dual_ane: bool,
+    mlp_latency_fn,
+    gdn_latency_fn,
+):
+    import mlx.core as mx
+
+    from omlx.patches import qwen35_ane_prefill as real_patch
+
+    clock = [0.0]
+    monkeypatch.setattr(ane_tuning.time, "perf_counter", lambda: clock[0])
+
+    mlp = SimpleNamespace(
+        kind="mlp",
+        gate_proj=_make_fake_linear(256, 8, mlp_bits, mlp_group_size, mlp_dtype),
+        up_proj=_make_fake_linear(256, 8, mlp_bits, mlp_group_size, mlp_dtype),
+        down_proj=_make_fake_linear(64, 32, mlp_bits, mlp_group_size, mlp_dtype),
+    )
+    gdn = SimpleNamespace(
+        kind="gdn",
+        in_proj_qkv=_make_fake_linear(256, 8, 4, 128, gdn_dtype),
+        in_proj_z=_make_fake_linear(128, 8, 4, 128, gdn_dtype),
+        in_proj_b=_make_fake_linear(64, 8, 4, 128, gdn_dtype),
+        in_proj_a=_make_fake_linear(64, 8, 4, 128, gdn_dtype),
+    )
+    model = SimpleNamespace(modules=lambda: [mlp, gdn])
+    engine = SimpleNamespace(_model=model)
+
+    def _ane_prefill_config(
+        seq_len,
+        fraction,
+        variant,
+        dual,
+        *,
+        cpu_fraction=0.0,
+        cpu_down_fraction=0.0,
+        cpu_threads=8,
+        cpu_shared_resource=False,
+        ane_down_fraction=0.0,
+        fused_down=False,
+    ):
+        return SimpleNamespace(
+            sequence_length=seq_len,
+            fraction=fraction,
+            variant=variant,
+            dual_ane=dual,
+            cpu_fraction=cpu_fraction,
+            cpu_down_fraction=cpu_down_fraction,
+            cpu_threads=cpu_threads,
+            cpu_shared_resource=cpu_shared_resource,
+            ane_down_fraction=ane_down_fraction,
+            fused_down=fused_down,
+        )
+
+    def _ane_gdn_config(
+        seq_len,
+        fraction,
+        variant,
+        dual,
+        *,
+        cpu_fraction=0.0,
+        cpu_threads=8,
+        cpu_shared_resource=False,
+    ):
+        return SimpleNamespace(
+            sequence_length=seq_len,
+            fraction=fraction,
+            variant=variant,
+            dual_ane=dual,
+            cpu_fraction=cpu_fraction,
+            cpu_threads=cpu_threads,
+            cpu_shared_resource=cpu_shared_resource,
+        )
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _FakeState:
+        model: object = None
+        model1: object = None
+
+    def _backend(mod, x):
+        clock[0] += mlp_latency_fn(mod._omlx_ane_prefill_config) / 1000.0
+        return mx.zeros((1,))
+
+    def _gdn_backend(mod, x):
+        clock[0] += gdn_latency_fn(mod._omlx_ane_gdn_config) / 1000.0
+        return mx.zeros((1,))
+
+    monkeypatch.setattr(fast, "ane_swiglu_down_available", lambda: True)
+    monkeypatch.setattr(fast, "has_symbol", lambda sym: True)
+    monkeypatch.setattr(fast, "cpu_shared_resource_available", lambda: True)
+    monkeypatch.setattr(
+        fast,
+        "ane_compile_swiglu_down_bank",
+        lambda g, u, d, seq, idx: [f"m{idx}_{i}" for i in range(len(g))],
+    )
+
+    monkeypatch.setattr(
+        real_patch, "_eligible_pair", lambda m: getattr(m, "kind", "") == "mlp"
+    )
+    monkeypatch.setattr(
+        real_patch, "_eligible_gdn", lambda m: getattr(m, "kind", "") == "gdn"
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_gdn_linears",
+        lambda m: (m.in_proj_qkv, m.in_proj_z, m.in_proj_b, m.in_proj_a),
+    )
+    monkeypatch.setattr(real_patch, "_AnePrefillConfig", _ane_prefill_config)
+    monkeypatch.setattr(real_patch, "_AneGDNConfig", _ane_gdn_config)
+    monkeypatch.setattr(
+        real_patch,
+        "_prepare_pair_for_bank",
+        lambda m, cfg: (
+            _FakeState(),
+            mx.zeros((1,)),
+            mx.zeros((1,)) if dual_ane else None,
+        ),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_prepare_fused_down_for_bank",
+        lambda m, cfg: (_FakeState(), tuple(mx.zeros((1,)) for _ in range(6))),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_prepare_gdn_for_bank",
+        lambda m, cfg: (
+            _FakeState(),
+            mx.zeros((1,)),
+            mx.zeros((1,)) if dual_ane else None,
+        ),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_compile_dual_banks",
+        lambda d0, d1, seq: (
+            [f"d0_{i}" for i in range(len(d0))],
+            [f"d1_{i}" for i in range(len(d1))],
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_compile_single_banks",
+        lambda d0, seq: ([f"s0_{i}" for i in range(len(d0))], None),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_prepare_pair_runtime_state",
+        lambda m, cfg, m0, m1: _FakeState(m0, m1),
+    )
+    monkeypatch.setattr(
+        real_patch,
+        "_prepare_gdn_runtime_state",
+        lambda m, cfg, m0, m1: _FakeState(m0, m1),
+    )
+    monkeypatch.setattr(real_patch, "_backend", _backend)
+    monkeypatch.setattr(real_patch, "_gdn_backend", _gdn_backend)
+    return engine
+
+
+@pytest.mark.parametrize("allow_ane_gdn", [True, False])
+def test_calibrate_components_sync_standard_path_and_gdn_capability(
+    monkeypatch, allow_ane_gdn
+):
+    import mlx.core as mx
+
+    monkeypatch.setattr(ane_tuning, "_COARSE_SAMPLES", 1)
+    monkeypatch.setattr(ane_tuning, "_cpu_gdn_fraction_grid", lambda: [0.0, 0.15])
+    monkeypatch.setattr(ane_tuning, "_min_viable_gdn_fraction", lambda p, g, a: 0.40)
+
+    def mlp_ms(cfg):
+        base = 5.0 if cfg.fraction == 0.45 else 9.0
+        return base + (0.0 if cfg.cpu_down_fraction == 0.0 else 2.0)
+
+    def gdn_ms(cfg):
+        return 3.0 if cfg.cpu_fraction == 0.15 else 7.0
+
+    # Gate scales are bfloat16 while GDN qkv scales are float16: GDN CPU
+    # probing must still succeed because it checks qkv.scales.dtype.
+    engine = _make_fake_calibration_env(
+        monkeypatch,
+        mlp_bits=8,
+        mlp_group_size=64,
+        mlp_dtype=mx.bfloat16,
+        gdn_dtype=mx.float16,
+        dual_ane=False,
+        mlp_latency_fn=mlp_ms,
+        gdn_latency_fn=gdn_ms,
+    )
+    run = ane_tuning.create_run(
+        ane_tuning.ANETuningRequest(
+            model_id="qwen",
+            allow_ane_gdn=allow_ane_gdn,
+            allow_causal_pipeline=False,
+        )
+    )
+    run.fractions = [0.35, 0.45]
+    settings = ModelSettings(qwen35_ane_prefill_dual_ane=False)
+
+    choice = ane_tuning._calibrate_components_sync(run, engine, settings)
+
+    assert choice.fused_down is False
+    assert choice.mlp_fraction == 0.45
+    assert choice.cpu_fraction == 0.0
+    assert choice.cpu_down_fraction == 0.0
+    assert run.results[ane_tuning._GATE_SLOT]["state"] == "completed"
+    assert run.results[ane_tuning._DOWN_SLOT]["state"] == "completed"
+    gdn_slot = run.results[ane_tuning._GDN_SLOT]
+    assert gdn_slot["state"] == "completed"
+    assert gdn_slot["fused_down"] is False
+    if allow_ane_gdn:
+        assert choice.gdn_enabled is True
+        assert choice.gdn_fraction == 0.40
+        assert choice.cpu_gdn_fraction == 0.15
+        assert choice.cpu_enabled is True
+        assert choice.cpu_shared_resource is True
+        assert gdn_slot["gdn_enabled"] is True
+        assert gdn_slot["gdn_fraction"] == 0.40
+        assert gdn_slot["cpu_gdn_fraction"] == 0.15
+    else:
+        assert choice.gdn_enabled is False
+        assert choice.gdn_fraction is None
+        assert choice.cpu_gdn_fraction == 0.0
+        assert choice.cpu_enabled is False
+        assert gdn_slot["gdn_enabled"] is False
+        assert gdn_slot["detail"] == "Disabled by tuner override"
+
+
+@pytest.mark.parametrize("allow_ane_gdn", [True, False])
+def test_calibrate_components_sync_fused_path_and_gdn_completion(
+    monkeypatch, allow_ane_gdn
+):
+    import mlx.core as mx
+
+    monkeypatch.setattr(ane_tuning, "_COARSE_SAMPLES", 1)
+    monkeypatch.setattr(ane_tuning, "_FINALIST_SAMPLES", 2)
+    monkeypatch.setattr(ane_tuning, "_fused_fraction_grid", lambda: [0.16, 0.22])
+    monkeypatch.setattr(ane_tuning, "_fused_cpu_fraction_grid", lambda: [0.0, 0.14])
+    monkeypatch.setattr(ane_tuning, "_cpu_thread_grid", lambda: [8, 12])
+    monkeypatch.setattr(ane_tuning, "_cpu_gdn_fraction_grid", lambda: [0.0, 0.10])
+    monkeypatch.setattr(ane_tuning, "_min_viable_gdn_fraction", lambda p, g, a: 0.45)
+
+    def mlp_ms(cfg):
+        if cfg.fraction == 0.22 and cfg.cpu_fraction == 0.14:
+            return 4.0 if cfg.cpu_threads == 12 else 5.5
+        return 8.0
+
+    def gdn_ms(cfg):
+        return 2.5 if cfg.cpu_fraction == 0.10 else 4.0
+
+    engine = _make_fake_calibration_env(
+        monkeypatch,
+        mlp_bits=4,
+        mlp_group_size=128,
+        mlp_dtype=mx.float16,
+        gdn_dtype=mx.float16,
+        dual_ane=True,
+        mlp_latency_fn=mlp_ms,
+        gdn_latency_fn=gdn_ms,
+    )
+    run = ane_tuning.create_run(
+        ane_tuning.ANETuningRequest(
+            model_id="qwen",
+            allow_ane_gdn=allow_ane_gdn,
+            allow_causal_pipeline=False,
+        )
+    )
+    settings = ModelSettings(qwen35_ane_prefill_dual_ane=True)
+
+    choice = ane_tuning._calibrate_components_sync(run, engine, settings)
+
+    assert choice.fused_down is True
+    assert choice.mlp_fraction == 0.22
+    assert choice.cpu_fraction == 0.14
+    assert choice.cpu_down_fraction == 0.0
+    assert choice.cpu_threads == 12
+    assert choice.cpu_enabled is True
+    assert choice.cpu_shared_resource is True
+    assert choice.alternate_reason == "CPU worker count"
+    assert choice.alternate_cpu_threads == 8
+    gdn_slot = run.results[ane_tuning._GDN_SLOT]
+    assert gdn_slot["state"] == "completed"
+    assert gdn_slot["fused_down"] is True
+    if allow_ane_gdn:
+        assert choice.gdn_enabled is True
+        assert choice.gdn_fraction == 0.45
+        assert choice.cpu_gdn_fraction == 0.10
+        assert gdn_slot["gdn_enabled"] is True
+        assert gdn_slot["gdn_fraction"] == 0.45
+        assert gdn_slot["cpu_gdn_fraction"] == 0.10
+    else:
+        assert choice.gdn_enabled is False
+        assert choice.gdn_fraction is None
+        assert choice.cpu_gdn_fraction == 0.0
+        assert gdn_slot["gdn_enabled"] is False
+        assert gdn_slot["detail"] == "Disabled by tuner override"
