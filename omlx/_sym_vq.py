@@ -802,165 +802,114 @@ def pack_vq_weights(
     refit_fn: Any = None,
 ) -> tuple[mx.array, mx.array]:
     """Quantize already-rotated ``wf [N, G, 128]`` float32 weights with W2V8/W25V4 + GPU Block-VQ CD."""
-    from .sym_block_int import _cast_sym_scale
+    from .sym_block_int import _cast_sym_scale, _search_wls_scales
 
-    N, G, B = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
-    K = G * B
+    n_rows, n_groups, blk_size = int(wf.shape[0]), int(wf.shape[1]), int(wf.shape[2])
+    k_dim = n_groups * blk_size
     cb, cb_norm2, vdim = get_vq_codebook(bits)
     n_code = int(cb.shape[0])
     cb_rms = float(mx.sqrt(mx.mean(cb * cb)).item())
-    n_vecs_per_blk = B // vdim
+    n_vecs_per_blk = blk_size // vdim
 
     rms = mx.sqrt(mx.mean(wf * wf, axis=-1))
     base_s = rms / cb_rms
     scales_f = _cast_sym_scale(base_s, scale_dtype)
 
     if mse_clip:
-        best_s = scales_f
-        best_err = mx.full((N, G), float("inf"), dtype=mx.float32)
-        for f in (0.76, 0.86, 0.94, 1.00, 1.08, 1.18, 1.30):
-            s_c = _cast_sym_scale(base_s * f, scale_dtype)
-            inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-            v_in = (wf * inv_c[..., None]).reshape(N, G, n_vecs_per_blk, vdim)
-            _, _, qv = _assign_vq_nearest(v_in, cb, cb_norm2, vdim)
-            sq_err = (wf - qv.reshape(N, G, B) * s_c[..., None]) ** 2
-            err = (
-                mx.sum(sq_err * chan_weights, axis=-1)
-                if chan_weights is not None
-                else mx.mean(sq_err, axis=-1)
-            )
-            take = err < best_err
-            best_err = mx.where(take, err, best_err)
-            best_s = mx.where(take, s_c, best_s)
-        for _ in range(2):
-            inv_c = mx.where(best_s > 0, 1.0 / mx.maximum(best_s, 1e-30), 0.0)
-            v_in = (wf * inv_c[..., None]).reshape(N, G, n_vecs_per_blk, vdim)
-            _, _, qv = _assign_vq_nearest(v_in, cb, cb_norm2, vdim)
-            qv_b = qv.reshape(N, G, B)
-            if chan_weights is not None:
-                num = mx.sum((wf * qv_b) * chan_weights, axis=-1)
-                den = mx.sum((qv_b * qv_b) * chan_weights, axis=-1)
-            else:
-                num = mx.sum(wf * qv_b, axis=-1)
-                den = mx.sum(qv_b * qv_b, axis=-1)
-            s_c = _cast_sym_scale(
-                mx.where(den > 0, num / mx.maximum(den, 1e-30), best_s),
-                scale_dtype,
-            )
-            inv_n = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
-            _, _, qn = _assign_vq_nearest(
-                (wf * inv_n[..., None]).reshape(N, G, n_vecs_per_blk, vdim), cb, cb_norm2, vdim
-            )
-            sq_err = (wf - qn.reshape(N, G, B) * s_c[..., None]) ** 2
-            err_n = (
-                mx.sum(sq_err * chan_weights, axis=-1)
-                if chan_weights is not None
-                else mx.mean(sq_err, axis=-1)
-            )
-            take = err_n < best_err
-            best_err = mx.where(take, err_n, best_err)
-            best_s = mx.where(take, s_c, best_s)
-        scales_f = best_s
+        scales_f = _search_wls_scales(
+            wf,
+            scales_f,
+            [base_s * f for f in (0.76, 0.86, 0.94, 1.00, 1.08, 1.18, 1.30)],
+            scale_dtype,
+            lambda scaled: _assign_vq_nearest(
+                scaled.reshape(n_rows, n_groups, n_vecs_per_blk, vdim),
+                cb,
+                cb_norm2,
+                vdim,
+            )[2].reshape(n_rows, n_groups, blk_size),
+            chan_weights=chan_weights,
+            refit_iters=2,
+        )
 
     inv = mx.where(scales_f > 0, 1.0 / mx.maximum(scales_f, 1e-30), 0.0)
     idx_v, sgn_v, q_v = _assign_vq_nearest(
-        (wf * inv[..., None]).reshape(N, G * n_vecs_per_blk, vdim), cb, cb_norm2, vdim
+        (wf * inv[..., None]).reshape(n_rows, n_groups * n_vecs_per_blk, vdim),
+        cb,
+        cb_norm2,
+        vdim,
     )
     cur_s = scales_f
 
     if hessian is not None and is_full_gram:
-        from .sym_block_int import _validate_cd_sweep_step
+        from .sym_block_int import _run_gpu_cd_refinement
 
-        H = hessian.astype(mx.float32)
-        if H.ndim == 2:
-            H = H[None]
-        H0 = H[0]
-        w2 = wf.reshape(N, K)
-        q2 = q_v.reshape(N, K)
-        idx_f = idx_v.astype(mx.float32).reshape(N, K // vdim)
-        sgn_f = sgn_v.astype(mx.float32).reshape(N, K // vdim)
-        rhs = asym_rhs.astype(mx.float32).reshape(N, K) if asym_rhs is not None else None
+        h_mat = hessian.astype(mx.float32)
+        if h_mat.ndim == 2:
+            h_mat = h_mat[None]
+        h0 = h_mat[0]
+        w2 = wf.reshape(n_rows, k_dim)
+        q3 = q_v.reshape(1, n_rows, k_dim)
+        idx_f = idx_v.astype(mx.float32).reshape(1, n_rows, k_dim // vdim)
+        sgn_f = sgn_v.astype(mx.float32).reshape(1, n_rows, k_dim // vdim)
+        rhs = (
+            asym_rhs.astype(mx.float32).reshape(n_rows, k_dim)
+            if asym_rhs is not None
+            else None
+        )
+        rhs3 = rhs[None] if rhs is not None else None
         kernel = _vq_cd_kernel()
-        gs_cd = 64
-        nvec_cd = gs_cd // vdim
-        n_cd_groups = K // gs_cd
-        n_rounds = 1 if (bits in (22, 23) and K >= 4096) else 2
-        sweeps_r0 = 1 if (bits in (22, 23) or K >= 8192) else 2
+        n_rounds = 1 if (bits in (22, 23) and k_dim >= 4096) else 2
+        sweeps_r0 = 1 if (bits in (22, 23) or k_dim >= 8192) else 2
         passes_k = 1 if bits in (22, 23) else 2
+        nvec_cd = 64 // vdim
+        tpl = [
+            ("T", n_rows),
+            ("GS", 64),
+            ("ROWS", n_rows),
+            ("VDIM", vdim),
+            ("NCODE", n_code),
+            ("PASSES", passes_k),
+        ]
+        out_shapes = [(n_rows, 64), (n_rows, 64), (n_rows, nvec_cd), (n_rows, nvec_cd)]
+        out_dtypes = [mx.float32] * 4
 
-        for r_idx in range(n_rounds):
-            s64 = mx.repeat(cur_s, 2, axis=-1)
-            s_full = mx.repeat(cur_s, B, axis=-1)
-            err = s_full * q2 - w2
-            r = err @ H0 - rhs if rhs is not None else err @ H0
-            before = last = float(mx.sum(err * (r - rhs if rhs is not None else r)))
-            base_scale = max(abs(before), float(mx.sum(err * err)), 1e-12)
-            n_sw = 1 if (K >= 8192 and r_idx > 0) else sweeps_r0
-            for _ in range(n_sw):
-                q_blks: list[mx.array] = []
-                i_blks: list[mx.array] = []
-                s_blks: list[mx.array] = []
-                for g in range(n_cd_groups):
-                    c0, c1 = g * gs_cd, (g + 1) * gs_cd
-                    v0, v1 = g * nvec_cd, (g + 1) * nvec_cd
-                    nq, delta, ni, ns = kernel(
-                        inputs=[
-                            q2[:, c0:c1],
-                            idx_f[:, v0:v1],
-                            sgn_f[:, v0:v1],
-                            s64[:, g],
-                            r[:, c0:c1],
-                            H[:, c0:c1, c0:c1],
-                            cb,
-                            cb_norm2,
-                        ],
-                        template=[
-                            ("T", N),
-                            ("GS", gs_cd),
-                            ("ROWS", N),
-                            ("VDIM", vdim),
-                            ("NCODE", n_code),
-                            ("PASSES", passes_k),
-                        ],
-                        grid=(N, 1, 1),
-                        threadgroup=(min(256, N), 1, 1),
-                        output_shapes=[(N, gs_cd), (N, gs_cd), (N, nvec_cd), (N, nvec_cd)],
-                        output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
-                    )
-                    r = r + delta @ H0[c0:c1, :]
-                    q_blks.append(nq)
-                    i_blks.append(ni)
-                    s_blks.append(ns)
-                    if g % 16 == 15:
-                        mx.eval(r, q_blks, i_blks, s_blks)
-                q2_cand = mx.concatenate(q_blks, axis=-1)
-                idx_cand = mx.concatenate(i_blks, axis=-1)
-                sgn_cand = mx.concatenate(s_blks, axis=-1)
-                accepted, should_stop, last = _validate_cd_sweep_step(
-                    q2_cand,
-                    s_full,
-                    w2,
-                    r,
-                    last,
-                    base_scale,
-                    rhs=rhs,
-                    vq_idx_cand=idx_cand,
-                    vq_sgn_cand=sgn_cand,
-                    max_vq_idx=n_code - 1,
-                    max_vq_sgn=(1 << vdim) - 1,
+        _, cur_s_b, idx_out, sgn_out = _run_gpu_cd_refinement(
+            w2[None],
+            q3,
+            cur_s[None],
+            h_mat,
+            rounds=n_rounds,
+            sweeps_for_round=lambda r_idx: (
+                1 if (k_dim >= 8192 and r_idx > 0) else sweeps_r0
+            ),
+            eval_every=16,
+            group_step=lambda c_g, s_g, r_g, h_gg, vi_g, vs_g: kernel(
+                inputs=[c_g, vi_g, vs_g, s_g, r_g, h_gg, cb, cb_norm2],
+                template=tpl,
+                grid=(n_rows, 1, 1),
+                threadgroup=(min(256, n_rows), 1, 1),
+                output_shapes=out_shapes,
+                output_dtypes=out_dtypes,
+            ),
+            rhs=rhs3,
+            vq_idx=idx_f,
+            vq_sgn=sgn_f,
+            max_vq_idx=n_code - 1,
+            max_vq_sgn=(1 << vdim) - 1,
+            refit_scales_fn=(
+                (
+                    lambda q_cur, s_cur: refit_fn(
+                        w2, q_cur[0], s_cur[0], h0, scale_dtype, rhs=rhs
+                    )[None]
                 )
-                if not accepted:
-                    break
-                q2 = q2_cand
-                idx_f = idx_cand
-                sgn_f = sgn_cand
-                if should_stop:
-                    break
-            mx.eval(q2, idx_f, sgn_f)
-            if mse_clip and refit_fn is not None:
-                cur_s = refit_fn(w2, q2, cur_s, H0, scale_dtype, rhs=rhs)
-        idx_v = mx.round(idx_f).astype(mx.int32)
-        sgn_v = mx.round(sgn_f).astype(mx.uint32)
+                if (mse_clip and refit_fn is not None)
+                else None
+            ),
+        )
+        assert idx_out is not None and sgn_out is not None
+        cur_s = cur_s_b[0]
+        idx_v = mx.round(idx_out[0]).astype(mx.int32)
+        sgn_v = mx.round(sgn_out[0]).astype(mx.uint32)
 
     packed = pack_vq_words(idx_v, sgn_v, bits)
     scales = _cast_sym_scale(cur_s, scale_dtype).astype(scale_dtype)

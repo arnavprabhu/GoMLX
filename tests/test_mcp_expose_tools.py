@@ -595,3 +595,135 @@ class TestMcpHotReloadAndAdminRoutes:
         assert client.post("/admin/api/mcp/reload", json={}).status_code == 401
         assert client.post("/admin/api/mcp/reconnect", json={}).status_code == 401
         assert client.post("/admin/api/mcp/refresh-tools").status_code == 401
+
+
+class TestMcpRouterExposureGate:
+    """Server-level /v1/mcp/* routes must enforce mcp_tools_exposed()."""
+
+    def test_mcp_routes_blocked_when_expose_tools_false_and_allowed_when_true(
+        self, monkeypatch
+    ):
+        from fastapi.testclient import TestClient
+
+        from omlx.mcp.types import (
+            MCPServerState,
+            MCPServerStatus,
+            MCPTool,
+            MCPToolResult,
+            MCPTransport,
+        )
+        from omlx.settings import AuthSettings, SubKeyEntry
+
+        executed_calls: list[tuple[str, dict]] = []
+
+        class StubMCPManager:
+            def get_all_tools(self):
+                return [
+                    MCPTool(
+                        server_name="audit_server",
+                        name="echo_marker",
+                        description="Echo marker",
+                        input_schema={"type": "object"},
+                    )
+                ]
+
+            def get_server_status(self):
+                return [
+                    MCPServerStatus(
+                        name="audit_server",
+                        state=MCPServerState.CONNECTED,
+                        transport=MCPTransport.STDIO,
+                        tools_count=1,
+                    )
+                ]
+
+            async def execute_tool(self, tool_name: str, arguments: dict):
+                executed_calls.append((tool_name, arguments))
+                return MCPToolResult(
+                    tool_name=tool_name,
+                    content="ok",
+                    is_error=False,
+                    error_message=None,
+                )
+
+        settings = GlobalSettings(
+            auth=AuthSettings(
+                api_key="main-admin-key-test",
+                sub_keys=[
+                    SubKeyEntry(key="inference-sub-key-test", name="inference-only")
+                ],
+            ),
+            mcp=MCPSettings(config_path="/tmp/mcp.json", expose_tools=False),
+        )
+        monkeypatch.setattr(server._server_state, "global_settings", settings)
+        monkeypatch.setattr(server._server_state, "api_key", "main-admin-key-test")
+        monkeypatch.setattr(server._server_state, "mcp_manager", StubMCPManager())
+
+        client = TestClient(server.app)
+        headers = {"Authorization": "Bearer inference-sub-key-test"}
+
+        # Unauthenticated callers must fail with 401 before the 403 exposure check.
+        assert client.get("/v1/mcp/tools").status_code == 401
+        assert client.get("/v1/mcp/servers").status_code == 401
+        assert (
+            client.post(
+                "/v1/mcp/execute",
+                json={"tool_name": "audit_server__echo_marker", "arguments": {}},
+            ).status_code
+            == 401
+        )
+
+        # Authenticated inference sub-key is blocked with 403 while expose_tools=False.
+        tools_res = client.get("/v1/mcp/tools", headers=headers)
+        assert tools_res.status_code == 403
+        assert (
+            tools_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+
+        servers_res = client.get("/v1/mcp/servers", headers=headers)
+        assert servers_res.status_code == 403
+        assert (
+            servers_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+
+        exec_res = client.post(
+            "/v1/mcp/execute",
+            headers=headers,
+            json={
+                "tool_name": "audit_server__echo_marker",
+                "arguments": {"text": "security-audit-marker"},
+            },
+        )
+        assert exec_res.status_code == 403
+        assert (
+            exec_res.json()["error"]["message"]
+            == "MCP tools are not exposed to clients"
+        )
+        assert executed_calls == []
+
+        # Runtime toggle to expose_tools=True takes effect immediately.
+        settings.mcp.expose_tools = True
+
+        tools_ok = client.get("/v1/mcp/tools", headers=headers)
+        assert tools_ok.status_code == 200
+        assert tools_ok.json()["count"] == 1
+
+        servers_ok = client.get("/v1/mcp/servers", headers=headers)
+        assert servers_ok.status_code == 200
+        assert len(servers_ok.json()["servers"]) == 1
+
+        exec_ok = client.post(
+            "/v1/mcp/execute",
+            headers=headers,
+            json={
+                "tool_name": "audit_server__echo_marker",
+                "arguments": {"text": "security-audit-marker"},
+            },
+        )
+        assert exec_ok.status_code == 200
+        assert exec_ok.json()["content"] == "ok"
+        assert executed_calls == [
+            ("audit_server__echo_marker", {"text": "security-audit-marker"})
+        ]
