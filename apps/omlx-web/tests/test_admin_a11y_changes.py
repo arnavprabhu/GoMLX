@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dashboard zoom and optional Chrome keyboard regression tests."""
 
+import importlib
 import json
 import mimetypes
 import re
@@ -829,7 +830,7 @@ def test_dashboard_controls_meet_minimum_target_size(keyboard_page, theme):
     acc_categories = bench_panel.locator(
         'button[\\@click="r._showCategories = !r._showCategories"]'
     ).first
-    acc_download = bench_panel.locator('button[\\@click="dlOpen = !dlOpen"]').first
+    acc_download = bench_panel.locator('button[id^="acc-download-trigger-"]').first
     for ctrl in (acc_advanced, acc_queue_remove, acc_categories, acc_download):
         expect(ctrl).to_be_visible()
         _assert_min_target_size(ctrl)
@@ -2145,6 +2146,21 @@ def test_chat_unified_menus_and_composer_popovers_keyboard(chat_page):
     expect(settings_popover).to_be_visible()
     expect(settings_popover).to_have_attribute("role", "dialog")
     expect(settings_trigger).to_have_attribute("aria-expanded", "true")
+    edit_profile_btn = settings_popover.get_by_role("button", name="Edit")
+    all_settings_btn = settings_popover.get_by_role("button", name="All settings")
+    _assert_min_target_size(edit_profile_btn)
+    _assert_min_target_size(all_settings_btn)
+    try:
+        axe_mod = importlib.import_module("axe_playwright_python.sync_playwright")
+    except ImportError:
+        axe_mod = None
+    if axe_mod is not None:
+        axe_results = axe_mod.Axe().run(
+            page,
+            context="#chat-settings-popover",
+            options={"runOnly": {"type": "rule", "values": ["target-size"]}},
+        )
+        assert not axe_results.response.get("violations", [])
     profile_select = settings_popover.locator("#chat-active-profile-select")
     profile_select.focus()
     page.keyboard.press("ArrowDown")
@@ -2291,6 +2307,7 @@ def test_mcp_settings_a11y_markup_macro_and_announcements():
     from jinja2 import Environment, FileSystemLoader
 
     env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=True)
+    env.globals["t"] = lambda k: k
     # Verify ui.disclosure_button supports both static controls and dynamic controls_expr.
     macro_tpl = env.from_string(
         '{% import "components/ui.html" as ui %}'
@@ -2301,6 +2318,16 @@ def test_mcp_settings_a11y_markup_macro_and_announcements():
     assert 'aria-controls="static-panel"' in rendered_macro
     assert ":aria-controls=\"window.omlxCommon.domId('p', srv.name)\"" in rendered_macro
 
+    # Verify ui.setting_row emits id on hint paragraph when hint_id is provided.
+    row_tpl = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call(input_id, label_id) ui.setting_row('lbl', 'hint', input_id='cfg', hint_id='cfg-hint') %}"
+        '<input id="{{ input_id }}">'
+        "{% endcall %}"
+    )
+    rendered_row = html.unescape(row_tpl.render(t=lambda k: k))
+    assert 'id="cfg-hint"' in rendered_row
+
     settings_html = (TEMPLATES / "dashboard" / "_settings.html").read_text(
         encoding="utf-8"
     )
@@ -2308,9 +2335,9 @@ def test_mcp_settings_a11y_markup_macro_and_announcements():
     end = settings_html.index('id="settings-usage"', start)
     mcp_section = settings_html[start:end]
 
+    assert "ui.setting_row('settings.mcp.config_path'" in mcp_section
     assert "ui.error_attrs('', 'settings-mcp-env-override'" in mcp_section
-    assert "hint_id='settings-mcp-config-path-hint'" in mcp_section
-    assert 'id="settings-mcp-config-path-hint"' in mcp_section
+    assert mcp_section.count("hint_id='settings-mcp-config-path-hint'") >= 2
     assert 'id="settings-mcp-env-override"' in mcp_section
     assert 'id="settings-mcp-servers-heading"' in mcp_section
     assert 'role="status"' in mcp_section

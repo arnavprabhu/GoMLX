@@ -88,6 +88,20 @@
 </button>
 {%- endmacro %}
 
+{% macro pill_switch(expr, click_expr, label_key='', label='', aria_label='', aria_label_expr='', active_class='bg-neutral-900 text-white border-neutral-900', inactive_class='switch-off', cls='min-h-[36px] px-3 rounded-full border text-xs font-medium transition-all', click_stop=False, disabled_expr='', attrs='') -%}
+<button type="button"
+        @click{% if click_stop %}.stop{% endif %}="{{ click_expr }}"
+        role="switch"
+        :aria-checked="{{ expr }} ? 'true' : 'false'"
+        {% if aria_label %}aria-label="{{ aria_label }}"{% endif %}
+        {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
+        {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
+        :class="{{ expr }} ? '{{ active_class }}' : '{{ inactive_class }}'"
+        class="{{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    {%- if caller is defined %}{{ caller() }}{% elif label_key %}{{ t(label_key) }}{% else %}{{ label }}{% endif -%}
+</button>
+{%- endmacro %}
+
 {#- Inline button row with a decorative .composer-switch track. Exposes
     role="switch" and :aria-checked on the interactive button. -#}
 {% macro inline_switch(expr, click_expr, cls='', disabled_expr='', show_expr='', title='', title_expr='', aria_label='', aria_label_expr='', style='', attrs='', role='switch', track_cls='composer-switch', knob_cls='') -%}
@@ -239,20 +253,21 @@
 </button>
 {%- endmacro %}
 
-{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
+{% macro setting_row(label_key, hint_key='', row_cls='px-4 sm:px-6 py-4', gap='gap-3', input_id='', link_label=True, attrs='', label_cls='text-sm text-neutral-700', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', badge_attrs='', label_wrap_cls='', hint_id='') -%}
 {% set ctrl_id = input_id or ('setting-' ~ label_key|replace('.', '-')) -%}
 {% set lbl_id = ctrl_id ~ '-label' -%}
 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between {{ gap }} {{ row_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
-    <div>
+    <div{% if label_wrap_cls %} class="{{ label_wrap_cls }}"{% endif %}>
         {% if badge_key -%}
         <div class="flex items-center gap-2">
             <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
-            <span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>
+            <span class="badge {{ badge_cls }}"{% if badge_attrs %} {{ badge_attrs | safe }}{% endif %}>{{ t(badge_key) }}</span>
         </div>
         {%- else -%}
         <label id="{{ lbl_id }}"{% if link_label %} for="{{ ctrl_id }}"{% endif %} class="{{ label_cls }}">{{ t(label_key) }}</label>
         {%- endif %}
-        {% if hint_key %}<p class="text-xs text-neutral-400 mt-0.5">{{ t(hint_key) }}</p>{% endif %}
+        {% if hint_key %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ t(hint_key) }}</p>{% elif hint_text %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}">{{ hint_text }}</p>{% elif hint_expr %}<p{% if hint_id %} id="{{ hint_id }}"{% endif %} class="{{ hint_cls }}" x-text="{{ hint_expr }}"></p>{% endif %}
+        {% if hint_html %}{{ hint_html | safe }}{% endif %}
     </div>
     {% if caller.arguments %}{{ caller(ctrl_id, lbl_id) }}{% else %}{{ caller() }}{% endif %}
 </div>
@@ -274,21 +289,23 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='') -%}
-<div class="flex items-center justify-between {{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
-    <div class="flex items-center gap-3">
+{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex items-center justify-between', title_wrap_cls='flex items-center gap-3', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
+{%- set inner_tag = 'span' if tag == 'summary' else 'div' -%}
+<{{ tag }} class="{% if layout_cls %}{{ layout_cls }} {% endif %}{{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+    <{{ inner_tag }} class="{{ title_wrap_cls }}">
         {% if icon %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}"></i>{% endif %}
-        <span class="text-xs font-bold uppercase tracking-wider text-neutral-600"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
+        <span class="{{ title_cls }}"{% if label_expr %} x-text="{{ label_expr }}"{% endif %}>{% if label_key %}{{ t(label_key) }}{% endif %}</span>
+        {% if title_extra %}{{ title_extra | safe }}{% endif %}
         {% if copy_id %}{{ section_copy(copy_id) }}{% endif %}
-    </div>
+    </{{ inner_tag }}>
     {% if badge_key %}<span class="badge {{ badge_cls }}">{{ t(badge_key) }}</span>{% endif %}
     {% if caller is defined %}{{ caller() }}{% endif %}
-</div>
+</{{ tag }}>
 {%- endmacro %}
 
-{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200') -%}
-{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id, badge_key=badge_key, badge_cls=badge_cls) %}
-    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
+{% macro setting_switch(label_key, expr, hint_key='', click_expr='', row_cls='px-4 sm:px-6 py-4', gap='gap-2', extra_cls='', disabled_expr='', input_id='', badge_key='', badge_cls='bg-amber-50 text-amber-700 border-amber-200', attrs='', label_cls='text-sm text-neutral-700', hint_cls='text-xs text-neutral-400 mt-0.5', hint_text='', hint_expr='', hint_html='', active_class='bg-black', focus_ring='') -%}
+{% call(ctrl_id, lbl_id) setting_row(label_key, hint_key, row_cls=row_cls, gap=gap, input_id=input_id, attrs=attrs, label_cls=label_cls, badge_key=badge_key, badge_cls=badge_cls, hint_cls=hint_cls, hint_text=hint_text, hint_expr=hint_expr, hint_html=hint_html) %}
+    {{ switch(expr, click_expr or (expr ~ ' = !' ~ expr), disabled_expr=disabled_expr, active_class=active_class, focus_ring=focus_ring, extra_cls=extra_cls, id_attr=ctrl_id, aria_labelledby=lbl_id) }}
 {% endcall %}
 {%- endmacro %}
 
@@ -368,6 +385,19 @@
 {%- elif hint_id -%}
 {% if invalid_expr %} {% endif %}aria-describedby="{{ hint_id }}"
 {%- endif -%}
+{%- endmacro %}
+
+{#- Validated numeric input with optional <label> wrapper, ARIA error bindings, and conditional error ring classes. -#}
+{% macro validated_number_field(id, model_expr, invalid_expr, error_id, label_key='', aria_label='', min='', max='', step='', placeholder='', required=False, input_cls='w-full px-4 py-2.5 border rounded-lg text-sm focus:ring-2 focus:border-transparent transition-all bg-white', label_cls='block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2', valid_cls='border-neutral-200 focus:ring-neutral-900', error_cls='border-red-500 focus:ring-red-500', attrs='') -%}
+{%- if label_key %}<div>
+    <label for="{{ id }}" class="{{ label_cls }}">{{ t(label_key) }}</label>
+{%- endif %}
+    <input id="{{ id }}" type="number" x-model.number="{{ model_expr }}"{% if min != '' %} min="{{ min }}"{% endif %}{% if max != '' %} max="{{ max }}"{% endif %}{% if step != '' %} step="{{ step }}"{% endif %}{% if required %} required{% endif %}{% if placeholder != '' %} placeholder="{{ placeholder }}"{% endif %}{% if aria_label %} aria-label="{{ aria_label }}"{% endif %}
+           {{ error_attrs(invalid_expr, error_id) }}
+           :class="{{ invalid_expr }} ? '{{ error_cls }}' : '{{ valid_cls }}'"
+           class="{{ input_cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
+{%- if label_key %}
+</div>{% endif -%}
 {%- endmacro %}
 
 {#- Accessible credential password input with autocomplete, aria-invalid, and aria-describedby bindings. -#}

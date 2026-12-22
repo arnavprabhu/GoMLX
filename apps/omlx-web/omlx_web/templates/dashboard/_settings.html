@@ -190,22 +190,12 @@
                                         </button>
                                     </div>
                                 {% endcall %}
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-auth-skip-verification-label" for="settings-auth-skip-verification" class="text-sm text-neutral-700">{{ t('settings.auth.skip_verification') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.auth.skip_verification_hint') }}</p>
-                                        <p class="text-xs text-red-500 mt-0.5"
-                                           x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
-                                    </div>
-                                    {{ ui.switch('isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification', 'if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification', disabled_expr='!isLoopbackBindHost(globalSettings.server.host)', active_class='bg-red-600', focus_ring='focus:ring-red-500', id_attr='settings-auth-skip-verification', aria_labelledby='settings-auth-skip-verification-label') }}
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-auth-keyless-inference-label" for="settings-auth-keyless-inference" class="text-sm font-medium text-red-700">{{ t('settings.auth.keyless_inference') }}</label>
-                                        <p class="text-xs text-red-600 mt-0.5">{{ t('settings.auth.keyless_inference_hint') }}</p>
-                                    </div>
-                                    {{ ui.switch('globalSettings.auth.allow_unauthenticated_inference', 'toggleUnauthenticatedInference()', active_class='bg-red-600', focus_ring='focus:ring-red-500', id_attr='settings-auth-keyless-inference', aria_labelledby='settings-auth-keyless-inference-label') }}
-                                </div>
+                                {% set skip_verification_warning %}
+                                    <p class="text-xs text-red-500 mt-0.5"
+                                       x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.auth.skip_verification', 'isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification', 'settings.auth.skip_verification_hint', click_expr='if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification', disabled_expr='!isLoopbackBindHost(globalSettings.server.host)', active_class='bg-red-600', focus_ring='focus:ring-red-500', input_id='settings-auth-skip-verification', hint_html=skip_verification_warning) }}
+                                {{ ui.setting_switch('settings.auth.keyless_inference', 'globalSettings.auth.allow_unauthenticated_inference', 'settings.auth.keyless_inference_hint', click_expr='toggleUnauthenticatedInference()', label_cls='text-sm font-medium text-red-700', hint_cls='text-xs text-red-600 mt-0.5', active_class='bg-red-600', focus_ring='focus:ring-red-500', input_id='settings-auth-keyless-inference') }}
                                 <!-- Sub Keys Section -->
                                 <div class="px-6 py-4">
                                     <div class="flex items-center justify-between mb-3">
@@ -346,14 +336,10 @@
                                            class="text-xs text-neutral-400">{{ t('settings.server.host_multi_hint') }}</p>
                                     </div>
                                 </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div class="flex items-center gap-2">
-                                        <label for="settings-server-port" class="text-sm text-neutral-700">{{ t('settings.server.port') }}</label>
-                                        <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.global.restart_badge') }}</span>
-                                    </div>
-                                    <input id="settings-server-port" type="number" x-model.number="globalSettings.server.port"
+                                {% call(input_id, label_id) ui.setting_row('settings.server.port', gap='gap-2', input_id='settings-server-port', badge_key='settings.global.restart_badge') %}
+                                    <input id="{{ input_id }}" type="number" x-model.number="globalSettings.server.port"
                                            class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                </div>
+                                {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.server.log_level', gap='gap-2') %}
                                     <select id="{{ input_id }}" x-model="globalSettings.server.log_level"
                                             class="w-full sm:w-48 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
@@ -422,16 +408,12 @@
                                         </template>
                                     </div>
                                 </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-model-hf-cache-label" for="settings-model-hf-cache" class="text-sm text-neutral-700">{{ t('settings.model.hf_cache') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.hf_cache_desc') }}</p>
-                                        <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
-                                           x-show="globalSettings.huggingface.hf_cache_path"
-                                           x-text="globalSettings.huggingface.hf_cache_path"></p>
-                                    </div>
-                                    {{ ui.switch('globalSettings.huggingface.hf_cache_enabled', 'globalSettings.huggingface.hf_cache_enabled = !globalSettings.huggingface.hf_cache_enabled', id_attr='settings-model-hf-cache', aria_labelledby='settings-model-hf-cache-label') }}
-                                </div>
+                                {% set hf_cache_path_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1 font-mono break-all"
+                                       x-show="globalSettings.huggingface.hf_cache_path"
+                                       x-text="globalSettings.huggingface.hf_cache_path"></p>
+                                {% endset %}
+                                {{ ui.setting_switch('settings.model.hf_cache', 'globalSettings.huggingface.hf_cache_enabled', 'settings.model.hf_cache_desc', input_id='settings-model-hf-cache', hint_html=hf_cache_path_hint) }}
                                 {% call ui.setting_row('settings.model.hf_token', 'settings.model.hf_token_hint', input_id='settings-model-hf-token', badge_key='settings.save.saves_immediately', badge_cls='settings-inline-immediate') %}
                                     <div class="flex items-center gap-2">
                                         <input id="settings-model-hf-token" type="password"
@@ -456,37 +438,32 @@
                             {{ ui.section_head('gauge', 'settings.resource.section_label', copy_id='settings-resource', badge_key='settings.resource.live_badge') }}
                             <div class="divide-y divide-neutral-100">
                                 <!-- Memory Guard + Tier -->
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <div class="flex items-center gap-2">
-                                            <label id="settings-prefill-memory-guard-label" for="settings-prefill-memory-guard" class="text-sm text-neutral-700">{{ t('settings.resource.prefill_memory_guard') }}</label>
-                                            <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.resource.restart_badge') }}</span>
-                                        </div>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.prefill_memory_guard_description') }}</p>
-                                        <p class="text-xs text-neutral-500 mt-1"
-                                           x-show="globalSettings.memory.prefill_memory_guard"
-                                           x-text="memoryGuardTierDescription"></p>
-                                        <template x-if="globalSettings.memory.prefill_memory_guard && memoryGuardShowWiredLimitWarning">
-                                            <div class="mt-1">
-                                                <p class="text-xs font-bold text-red-600"
-                                                   x-html="DOMPurify.sanitize(memoryGuardWiredLimitWarningHTML)"></p>
-                                                <div class="flex items-center justify-between gap-2 mt-1 px-3 py-2 bg-code rounded-md">
-                                                    <code class="text-xs font-mono text-fg break-all" x-text="memoryGuardWiredLimitCommand"></code>
-                                                    <button type="button"
-                                                            @click="copyWiredLimitCommand()"
-                                                            :class="wiredLimitCopied ? 'text-green-500' : 'text-fg-tertiary hover:text-fg'"
-                                                            class="transition-colors flex-shrink-0"
-                                                            :title="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')"
-                                                            :aria-label="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')">
-                                                        <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-                                                    </button>
-                                                </div>
+                                {% set prefill_guard_hint %}
+                                    <p class="text-xs text-neutral-500 mt-1"
+                                       x-show="globalSettings.memory.prefill_memory_guard"
+                                       x-text="memoryGuardTierDescription"></p>
+                                    <template x-if="globalSettings.memory.prefill_memory_guard && memoryGuardShowWiredLimitWarning">
+                                        <div class="mt-1">
+                                            <p class="text-xs font-bold text-red-600"
+                                               x-html="DOMPurify.sanitize(memoryGuardWiredLimitWarningHTML)"></p>
+                                            <div class="flex items-center justify-between gap-2 mt-1 px-3 py-2 bg-code rounded-md">
+                                                <code class="text-xs font-mono text-fg break-all" x-text="memoryGuardWiredLimitCommand"></code>
+                                                <button type="button"
+                                                        @click="copyWiredLimitCommand()"
+                                                        :class="wiredLimitCopied ? 'text-green-500' : 'text-fg-tertiary hover:text-fg'"
+                                                        class="transition-colors flex-shrink-0"
+                                                        :title="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')"
+                                                        :aria-label="wiredLimitCopied ? window.t('models.recommend.unlock.copied') : window.t('models.recommend.unlock.copy')">
+                                                    <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                                                </button>
                                             </div>
-                                        </template>
-                                        <p class="text-xs text-neutral-400 mt-1"
-                                           x-show="globalSettings.memory.prefill_memory_guard"
-                                           x-html="DOMPurify.sanitize(memoryGuardBreakdownHTML)"></p>
-                                    </div>
+                                        </div>
+                                    </template>
+                                    <p class="text-xs text-neutral-400 mt-1"
+                                       x-show="globalSettings.memory.prefill_memory_guard"
+                                       x-html="DOMPurify.sanitize(memoryGuardBreakdownHTML)"></p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.prefill_memory_guard', 'settings.resource.prefill_memory_guard_description', gap='gap-2', input_id='settings-prefill-memory-guard', badge_key='settings.resource.restart_badge', hint_html=prefill_guard_hint) %}
                                     <div class="flex items-center gap-3">
                                         <select x-model="globalSettings.memory.memory_guard_tier"
                                                 x-show="globalSettings.memory.prefill_memory_guard"
@@ -508,21 +485,20 @@
                                                    class="w-20 px-2 py-1 text-xs border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white">
                                             <span class="text-xs text-neutral-500">GB</span>
                                         </div>
-                                        {{ ui.switch('globalSettings.memory.prefill_memory_guard', 'globalSettings.memory.prefill_memory_guard = !globalSettings.memory.prefill_memory_guard', id_attr='settings-prefill-memory-guard', aria_labelledby='settings-prefill-memory-guard-label') }}
+                                        {{ ui.switch('globalSettings.memory.prefill_memory_guard', 'globalSettings.memory.prefill_memory_guard = !globalSettings.memory.prefill_memory_guard', id_attr=input_id, aria_labelledby=label_id) }}
                                     </div>
-                                </div>
+                                {% endcall %}
                                 <!-- Memory Limit (In-Memory Hot Cache) -->
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-hot-cache-limit-label" for="settings-hot-cache-slider" class="text-sm text-neutral-700">{{ t('settings.resource.hot_cache_limit') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">
-                                            {{ t('settings.resource.hot_cache_description') }}
-                                            <br>
-                                            {{ t('settings.resource.hot_cache_zero_note') }} <strong>{{ t('settings.resource.hot_cache_disabled') }}</strong> {{ t('settings.resource.hot_cache_disabled_label') }}
-                                        </p>
-                                    </div>
+                                {% set hot_cache_hint %}
+                                    <p class="text-xs text-neutral-400 mt-0.5">
+                                        {{ t('settings.resource.hot_cache_description') }}
+                                        <br>
+                                        {{ t('settings.resource.hot_cache_zero_note') }} <strong>{{ t('settings.resource.hot_cache_disabled') }}</strong> {{ t('settings.resource.hot_cache_disabled_label') }}
+                                    </p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.hot_cache_limit', gap='gap-2', input_id='settings-hot-cache-slider', hint_html=hot_cache_hint) %}
                                     <div class="flex flex-wrap items-center gap-2 sm:gap-3">
-                                        <input id="settings-hot-cache-slider" type="range" min="0" max="50" step="1"
+                                        <input id="{{ input_id }}" type="range" min="0" max="50" step="1"
                                                x-model.number="hotCachePercent"
                                                @input="updateHotCacheFromSlider()"
                                                class="w-32 h-1.5 bg-neutral-200 rounded-full appearance-none cursor-pointer
@@ -532,7 +508,7 @@
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-text="hotCachePercent === 0 ? window.t('settings.resource.off') : hotCachePercent + '%'"></span>
                                             <span class="text-neutral-400 ml-1">(</span><button type="button" x-ref="hotCacheBtn" x-show="!editingHotCache" @click="editingHotCache = true; $nextTick(() => { $refs.hotCacheInput?.focus(); $refs.hotCacheInput?.select(); })" :aria-label="window.t('settings.resource.hot_cache_limit') + ': ' + hotCacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="hotCacheSizeGB"></button><input x-show="editingHotCache" x-ref="hotCacheInput"
-                                                   aria-labelledby="settings-hot-cache-limit-label"
+                                                   aria-labelledby="{{ label_id }}"
                                                    type="number"
                                                    :value="hotCacheSizeGB"
                                                    @change="updateHotCacheFromInput($event.target.value); editingHotCache = false"
@@ -544,18 +520,17 @@
                                                    step="1"><span class="text-neutral-400 ml-1">GB)</span>
                                         </span>
                                     </div>
-                                </div>
+                                {% endcall %}
                                 <!-- SSD Cache Limit (Cold Cache) -->
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-cold-cache-limit-label" for="settings-cold-cache-slider" class="text-sm text-neutral-700">{{ t('settings.resource.cold_cache_limit') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">
-                                            {{ t('settings.resource.cold_cache_description') }}
-                                            <span x-show="globalSettings.cache.ssd_cache_max_size === 'auto'">{{ t('settings.resource.cold_cache_auto_description') }}</span>
-                                        </p>
-                                    </div>
+                                {% set cold_cache_hint %}
+                                    <p class="text-xs text-neutral-400 mt-0.5">
+                                        {{ t('settings.resource.cold_cache_description') }}
+                                        <span x-show="globalSettings.cache.ssd_cache_max_size === 'auto'">{{ t('settings.resource.cold_cache_auto_description') }}</span>
+                                    </p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.cold_cache_limit', gap='gap-2', input_id='settings-cold-cache-slider', hint_html=cold_cache_hint) %}
                                     <div class="flex flex-wrap sm:flex-nowrap sm:flex-shrink-0 items-center gap-2 sm:gap-3">
-                                        {% call ui.segmented_group(aria_labelledby='settings-cold-cache-limit-label', size='sm', extra_cls='flex-shrink-0') %}
+                                        {% call ui.segmented_group(aria_labelledby=label_id, size='sm', extra_cls='flex-shrink-0') %}
                                             <button type="button" @click="globalSettings.cache.ssd_cache_max_size = 'auto'"
                                                     :class="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'segmented__item--active' : ''"
                                                     :aria-pressed="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'true' : 'false'"
@@ -566,7 +541,7 @@
                                                     :aria-pressed="globalSettings.cache.ssd_cache_max_size !== 'auto' ? 'true' : 'false'"
                                                     class="segmented__item">{{ t('settings.resource.cold_cache_fixed') }}</button>
                                         {% endcall %}
-                                        <input id="settings-cold-cache-slider" type="range" min="1" max="100" step="1"
+                                        <input id="{{ input_id }}" type="range" min="1" max="100" step="1"
                                                x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'"
                                                x-model.number="cachePercent"
                                                @input="updateCacheFromSlider()"
@@ -577,7 +552,7 @@
                                         <span class="text-sm text-neutral-600 w-28 text-right inline-flex items-center justify-end gap-0">
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" x-text="cachePercent + '%'"></span>
                                             <span x-show="globalSettings.cache.ssd_cache_max_size !== 'auto'" class="text-neutral-400 ml-1">(</span><button type="button" x-ref="coldCacheBtn" x-show="!editingCache" @click="editingCache = true; $nextTick(() => { $refs.coldCacheInput?.focus(); $refs.coldCacheInput?.select(); })" :aria-label="window.t('settings.resource.cold_cache_limit') + ': ' + cacheSizeGB + ' GB'" class="min-w-6 min-h-6 inline-flex items-center justify-center bg-transparent border-0 px-1 py-0 text-sm text-neutral-600 cursor-pointer hover:text-neutral-900 rounded" x-text="cacheSizeGB"></button><input x-show="editingCache" x-ref="coldCacheInput"
-                                                   aria-labelledby="settings-cold-cache-limit-label"
+                                                   aria-labelledby="{{ label_id }}"
                                                    type="number"
                                                    :value="cacheSizeGB"
                                                    @change="updateCacheFromInput($event.target.value); editingCache = false"
@@ -589,24 +564,14 @@
                                                    step="1"><span class="text-neutral-400 ml-1" x-text="globalSettings.cache.ssd_cache_max_size === 'auto' ? 'GB' : 'GB)'"></span>
                                         </span>
                                     </div>
-                                </div>
+                                {% endcall %}
                                 <!-- Max Concurrent Requests -->
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <div class="flex items-center gap-2">
-                                            <label for="settings-max-concurrent-requests" class="text-sm text-neutral-700">{{ t('settings.resource.max_concurrent_requests') }}</label>
-                                            <!-- Applied live, except to distributed (cluster) engines -->
-                                            <span x-show="globalSettings.server.distributed_inference_active" x-cloak
-                                                  class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                {{ t('settings.resource.restart_badge') }}
-                                            </span>
-                                        </div>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.max_concurrent_requests_hint') }}</p>
-                                    </div>
-                                    <input id="settings-max-concurrent-requests" type="number" x-model.number="globalSettings.scheduler.max_concurrent_requests"
+                                <!-- Applied live, except to distributed (cluster) engines -->
+                                {% call(input_id, label_id) ui.setting_row('settings.resource.max_concurrent_requests', 'settings.resource.max_concurrent_requests_hint', gap='gap-2', input_id='settings-max-concurrent-requests', badge_key='settings.resource.restart_badge', badge_attrs='x-show="globalSettings.server.distributed_inference_active" x-cloak') %}
+                                    <input id="{{ input_id }}" type="number" x-model.number="globalSettings.scheduler.max_concurrent_requests"
                                            min="1"
                                            class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                </div>
+                                {% endcall %}
                                 <!-- Embedding Batch Size -->
                                 {% call(input_id, label_id) ui.setting_row('settings.resource.embedding_batch_size', 'settings.resource.embedding_batch_size_hint', gap='gap-2') %}
                                     <input id="{{ input_id }}" type="number" x-model.number="globalSettings.scheduler.embedding_batch_size" min="1"
@@ -649,26 +614,14 @@
                             {{ ui.section_head('hard-drive', 'settings.cache.section_label', copy_id='settings-cache') }}
                             <div class="divide-y divide-neutral-100">
                                 {{ ui.setting_switch('settings.cache.enabled', 'globalSettings.cache.enabled') }}
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <div class="flex items-center gap-2">
-                                            <label id="settings-hot-cache-only-label" for="settings-hot-cache-only" class="text-sm text-neutral-700">{{ t('settings.cache.hot_cache_only') }}</label>
-                                            <span class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                {{ t('settings.global.restart_badge') }}
-                                            </span>
-                                        </div>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.cache.hot_cache_only_hint') }}</p>
-                                    </div>
-                                    {{ ui.switch('globalSettings.cache.hot_cache_only', 'globalSettings.cache.hot_cache_only = !globalSettings.cache.hot_cache_only', id_attr='settings-hot-cache-only', aria_labelledby='settings-hot-cache-only-label') }}
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-ssd-cache-dir" class="text-sm text-neutral-700">{{ t('settings.cache.ssd_directory') }}</label>
-                                        <p x-show="globalSettings.cache.ssd_cache_unavailable" x-cloak class="text-xs text-amber-700 mt-1">{{ t('settings.cache.ssd_directory_unavailable') }}</p>
-                                    </div>
-                                    <input id="settings-ssd-cache-dir" type="text" x-model="globalSettings.cache.ssd_cache_dir"
+                                {{ ui.setting_switch('settings.cache.hot_cache_only', 'globalSettings.cache.hot_cache_only', 'settings.cache.hot_cache_only_hint', badge_key='settings.global.restart_badge', input_id='settings-hot-cache-only') }}
+                                {% set ssd_cache_dir_hint %}
+                                    <p x-show="globalSettings.cache.ssd_cache_unavailable" x-cloak class="text-xs text-amber-700 mt-1">{{ t('settings.cache.ssd_directory_unavailable') }}</p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.cache.ssd_directory', gap='gap-2', input_id='settings-ssd-cache-dir', hint_html=ssd_cache_dir_hint) %}
+                                    <input id="{{ input_id }}" type="text" x-model="globalSettings.cache.ssd_cache_dir"
                                            class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
 
@@ -730,15 +683,11 @@
                             {% endcall %}
                             <div class="divide-y divide-neutral-100">
                                 <div class="px-4 sm:px-6 py-4">
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                                        <div>
-                                            <label for="settings-mcp-config-path" class="text-sm text-neutral-700">{{ t('settings.mcp.config_path') }}</label>
-                                            <p id="settings-mcp-config-path-hint" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.mcp.config_path_hint') }}</p>
-                                        </div>
-                                        <input id="settings-mcp-config-path" type="text" x-model="globalSettings.mcp.config_path" placeholder="{{ t('settings.mcp.config_placeholder') }}"
+                                    {% call(input_id, label_id) ui.setting_row('settings.mcp.config_path', 'settings.mcp.config_path_hint', row_cls='', gap='gap-2', input_id='settings-mcp-config-path', hint_id='settings-mcp-config-path-hint') %}
+                                        <input id="{{ input_id }}" type="text" x-model="globalSettings.mcp.config_path" placeholder="{{ t('settings.mcp.config_placeholder') }}"
                                                {{ ui.error_attrs('', 'settings-mcp-env-override', error_expr='mcpStatus.env_override', hint_id='settings-mcp-config-path-hint') }}
                                                class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                    </div>
+                                    {% endcall %}
                                     <p id="settings-mcp-env-override" x-show="mcpStatus.env_override" x-cloak class="mt-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                                         <span x-text="window.t('settings.mcp.env_override_note').replace('{path}', mcpStatus.env_override || '')"></span>
                                     </p>
@@ -847,14 +796,10 @@
                             {{ ui.section_head('network', 'settings.network.section_label', copy_id='settings-network', badge_key='settings.resource.live_badge') }}
                             <div class="divide-y divide-neutral-100">
                                 {% for net_key, net_field in [('http_proxy', 'http_proxy'), ('https_proxy', 'https_proxy')] %}
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-network-{{ net_field }}" class="text-sm text-neutral-700">{{ t('settings.network.' ~ net_key) }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.network.proxy_example')|replace('{url}', 'http://proxy.company.com:8080') }}</p>
-                                    </div>
-                                    <input id="settings-network-{{ net_field }}" type="text" x-model="globalSettings.network.{{ net_field }}"
+                                {% call(input_id, label_id) ui.setting_row('settings.network.' ~ net_key, gap='gap-2', input_id='settings-network-' ~ net_field, hint_text=t('settings.network.proxy_example')|replace('{url}', 'http://proxy.company.com:8080')) %}
+                                    <input id="{{ input_id }}" type="text" x-model="globalSettings.network.{{ net_field }}"
                                            class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                </div>
+                                {% endcall %}
                                 {% endfor %}
                                 {% for net_key, hint_key, net_field in [('no_proxy', 'no_proxy_hint', 'no_proxy'), ('ca_bundle', 'ca_bundle_hint', 'ca_bundle')] %}
                                 {% call(input_id, label_id) ui.setting_row('settings.network.' ~ net_key, 'settings.network.' ~ hint_key, gap='gap-2') %}
@@ -979,18 +924,16 @@
                                                        placeholder="512MB"
                                                        class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs disabled:opacity-50 disabled:cursor-not-allowed">
                                             {% endcall %}
-                                            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                                <div class="flex-1">
-                                                    <label for="settings-gdn-sidecar-precision" class="text-sm text-neutral-700">{{ t('settings.advanced.gdn_sidecar_state_precision') }}</label>
-                                                    <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gdn_sidecar_state_precision_hint') }}</p>
-                                                    <p x-show="globalSettings.cache.gdn_sidecar_precision !== 'fp32'"
-                                                       x-cloak
-                                                       class="mt-2 flex items-start gap-1.5 text-xs font-medium text-red-600">
-                                                        <i data-lucide="triangle-alert" class="mt-0.5 h-3.5 w-3.5 shrink-0"></i>
-                                                        <span>{{ t('settings.advanced.gdn_sidecar_state_precision_warning') }}</span>
-                                                    </p>
-                                                </div>
-                                                <select id="settings-gdn-sidecar-precision" x-model="globalSettings.cache.gdn_sidecar_precision"
+                                            {% set gdn_precision_warning %}
+                                                <p x-show="globalSettings.cache.gdn_sidecar_precision !== 'fp32'"
+                                                   x-cloak
+                                                   class="mt-2 flex items-start gap-1.5 text-xs font-medium text-red-600">
+                                                    <i data-lucide="triangle-alert" class="mt-0.5 h-3.5 w-3.5 shrink-0"></i>
+                                                    <span>{{ t('settings.advanced.gdn_sidecar_state_precision_warning') }}</span>
+                                                </p>
+                                            {% endset %}
+                                            {% call(input_id, label_id) ui.setting_row('settings.advanced.gdn_sidecar_state_precision', 'settings.advanced.gdn_sidecar_state_precision_hint', gap='gap-2', input_id='settings-gdn-sidecar-precision', label_wrap_cls='flex-1', hint_html=gdn_precision_warning) %}
+                                                <select id="{{ input_id }}" x-model="globalSettings.cache.gdn_sidecar_precision"
                                                         :disabled="globalSettings.cache.gdn_snapshot_storage === 'embedded' || globalSettings.cache.hot_cache_only || !globalSettings.cache.enabled"
                                                         class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all disabled:opacity-50 disabled:cursor-not-allowed">
                                                     <option value="fp32">{{ t('settings.advanced.gdn_sidecar_state_precision_fp32') }}</option>
@@ -999,7 +942,7 @@
                                                     <option value="int8">{{ t('settings.advanced.gdn_sidecar_state_precision_int8') }}</option>
                                                     <option value="rht_int8">{{ t('settings.advanced.gdn_sidecar_state_precision_rht_int8') }}</option>
                                                 </select>
-                                            </div>
+                                            {% endcall %}
                                         </div>
                                     </div>
 
@@ -1251,21 +1194,19 @@
                                         <span class="text-sm text-neutral-400">GB</span>
                                     </div>
                                 {% endcall %}
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-splash-ssd-cache" class="text-sm text-neutral-700">{{ t('settings.integrations.splash.ssd_cache') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.splash.ssd_cache_hint') }}</p>
-                                        <p class="text-xs text-amber-700 mt-1">{{ t('settings.integrations.splash.ssd_cache_warning') }}</p>
-                                    </div>
+                                {% set splash_ssd_cache_warning %}
+                                    <p class="text-xs text-amber-700 mt-1">{{ t('settings.integrations.splash.ssd_cache_warning') }}</p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.ssd_cache', 'settings.integrations.splash.ssd_cache_hint', input_id='settings-splash-ssd-cache', hint_html=splash_ssd_cache_warning) %}
                                     <div class="flex items-center gap-2">
-                                        <input id="settings-splash-ssd-cache" type="number" min="0" step="1"
+                                        <input id="{{ input_id }}" type="number" min="0" step="1"
                                                :value="globalSettings.integrations.splash_ssd_cache_gb ?? ''"
                                                @change="saveSplashSize('splash_ssd_cache_gb', $event.target, 0)"
                                                placeholder="{{ t('settings.integrations.splash.auto') }}"
                                                class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         <span class="text-sm text-neutral-400">GB</span>
                                     </div>
-                                </div>
+                                {% endcall %}
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.sparse_kv_memory', 'settings.integrations.splash.sparse_kv_memory_hint') %}
                                     <div class="flex items-center gap-2">
                                         <input id="{{ input_id }}" type="number" min="1" step="1"
@@ -1310,14 +1251,12 @@
                                         </div>
                                         <p class="text-xs text-neutral-500 mt-1">{{ t('settings.integrations.transformers.description') }}</p>
                                     </div>
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                        <div class="min-w-0">
-                                            <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.runtime') }}</label>
-                                            <p class="text-xs text-neutral-400 mt-0.5" x-text="torchRuntimeText()"></p>
-                                            {{ ui.progress_bar('transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : 0', aria_label=t('settings.integrations.transformers.runtime'), valuenow_expr='transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="transformersStatus.runtime.state === 'installing'") }}
-                                            {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
-                                            <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
-                                        </div>
+                                    {% set transformers_runtime_hint %}
+                                        {{ ui.progress_bar('transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : 0', aria_label=t('settings.integrations.transformers.runtime'), valuenow_expr='transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="transformersStatus.runtime.state === 'installing'") }}
+                                        {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
+                                        <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
+                                    {% endset %}
+                                    {% call ui.setting_row('settings.integrations.transformers.runtime', link_label=False, label_wrap_cls='min-w-0', hint_expr='torchRuntimeText()', hint_html=transformers_runtime_hint) %}
                                         <div class="flex items-center gap-2 flex-shrink-0">
                                             <button type="button" x-show="(transformersStatus.runtime.state === 'not_installed' || transformersStatus.runtime.state === 'error') && !transformersStatus.torch_version"
                                                     @click="transformersRuntimeRequest('POST', '/download')"
@@ -1329,29 +1268,16 @@
                                                     :disabled="transformersStatus.runtime.active"
                                                     class="px-4 py-2 text-sm font-medium border border-neutral-200 rounded-full hover:bg-neutral-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0">{{ t('settings.integrations.transformers.remove') }}</button>
                                         </div>
-                                    </div>
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                        <div>
-                                            <label id="settings-transformers-enabled-label" for="settings-transformers-enabled" class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.enabled') }}</label>
-                                            <p class="text-xs text-neutral-400 mt-0.5"
-                                               x-text="globalSettings.integrations.transformers_engine_enabled || transformersStatus.runtime.state === 'installed' || transformersStatus.torch_version ? window.t('settings.integrations.transformers.enabled_hint') : window.t('settings.integrations.transformers.needs_runtime')"></p>
-                                        </div>
-                                        {{ ui.switch('globalSettings.integrations.transformers_engine_enabled', "toggleTransformersSetting('transformers_engine_enabled')", "!globalSettings.integrations.transformers_engine_enabled && transformersStatus.runtime.state !== 'installed' && !transformersStatus.torch_version", id_attr='settings-transformers-enabled', aria_labelledby='settings-transformers-enabled-label') }}
-                                    </div>
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4"
-                                         x-effect="mainTab === 'settings' && activeTab === 'integrations' && loadLatestTransformersPypi()">
-                                        <div class="min-w-0">
-                                            <div class="flex items-center gap-2">
-                                                <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.latest') }}</label>
-                                                <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.integrations.transformers.experimental') }}</span>
-                                            </div>
-                                            <p class="text-xs text-neutral-400 mt-0.5" x-text="latestTransformersText()"></p>
-                                            <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
-                                            {{ ui.progress_bar('latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : 0', aria_label=t('settings.integrations.transformers.latest'), valuenow_expr='latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="latestTransformers.state === 'installing'") }}
-                                            {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
-                                            {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
-                                            <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
-                                        </div>
+                                    {% endcall %}
+                                    {{ ui.setting_switch('settings.integrations.transformers.enabled', 'globalSettings.integrations.transformers_engine_enabled', click_expr="toggleTransformersSetting('transformers_engine_enabled')", gap='gap-3', disabled_expr="!globalSettings.integrations.transformers_engine_enabled && transformersStatus.runtime.state !== 'installed' && !transformersStatus.torch_version", input_id='settings-transformers-enabled', hint_expr="globalSettings.integrations.transformers_engine_enabled || transformersStatus.runtime.state === 'installed' || transformersStatus.torch_version ? window.t('settings.integrations.transformers.enabled_hint') : window.t('settings.integrations.transformers.needs_runtime')") }}
+                                    {% set transformers_latest_hint %}
+                                        <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
+                                        {{ ui.progress_bar('latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : 0', aria_label=t('settings.integrations.transformers.latest'), valuenow_expr='latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="latestTransformers.state === 'installing'") }}
+                                        {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
+                                        {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
+                                        <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
+                                    {% endset %}
+                                    {% call ui.setting_row('settings.integrations.transformers.latest', link_label=False, label_wrap_cls='min-w-0', badge_key='settings.integrations.transformers.experimental', hint_expr='latestTransformersText()', hint_html=transformers_latest_hint, attrs='x-effect="mainTab === \'settings\' && activeTab === \'integrations\' && loadLatestTransformersPypi()"') %}
                                         <div class="flex items-center gap-2 flex-shrink-0">
                                             <button type="button" x-show="latestTransformers.state !== 'installing' && latestTransformersPypi?.newer && latestTransformersPypi.version !== latestTransformers.version"
                                                     @click="transformersRuntimeRequest('POST', '/latest/download')"
@@ -1363,15 +1289,12 @@
                                                     :disabled="latestTransformers.version === latestTransformers.active_version"
                                                     class="px-4 py-2 text-sm font-medium border border-neutral-200 rounded-full hover:bg-neutral-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0">{{ t('settings.integrations.transformers.remove') }}</button>
                                         </div>
-                                    </div>
-                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                        <div>
-                                            <label id="settings-transformers-latest-enabled-label" for="settings-transformers-latest-enabled" class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.latest_enabled') }}</label>
-                                            <p x-show="globalSettings.integrations.latest_transformers_enabled || latestTransformers.state === 'installed'" class="text-xs text-amber-700 mt-0.5">{{ t('settings.integrations.transformers.latest_warning') }}</p>
-                                            <p x-show="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_needs_download') }}</p>
-                                        </div>
-                                        {{ ui.switch('globalSettings.integrations.latest_transformers_enabled', "toggleTransformersSetting('latest_transformers_enabled')", "!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'", id_attr='settings-transformers-latest-enabled', aria_labelledby='settings-transformers-latest-enabled-label') }}
-                                    </div>
+                                    {% endcall %}
+                                    {% set transformers_latest_enabled_hint %}
+                                        <p x-show="globalSettings.integrations.latest_transformers_enabled || latestTransformers.state === 'installed'" class="text-xs text-amber-700 mt-0.5">{{ t('settings.integrations.transformers.latest_warning') }}</p>
+                                        <p x-show="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_needs_download') }}</p>
+                                    {% endset %}
+                                    {{ ui.setting_switch('settings.integrations.transformers.latest_enabled', 'globalSettings.integrations.latest_transformers_enabled', click_expr="toggleTransformersSetting('latest_transformers_enabled')", gap='gap-3', disabled_expr="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'", input_id='settings-transformers-latest-enabled', hint_html=transformers_latest_enabled_hint) }}
                                     <div x-show="transformersStatus.restart_required || latestTransformers.restart_required" x-cloak class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4 bg-amber-50">
                                         <div>
                                             <p class="text-sm text-amber-800">{{ t('settings.integrations.transformers.restart_notice') }}</p>
@@ -1411,20 +1334,18 @@
                                            @change="updateIntegrationSetting('markitdown_max_files_per_request', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                            class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                 {% endcall %}
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-markitdown-pdf-engine" class="text-sm text-neutral-700">{{ t('settings.integrations.markitdown.pdf_processing_engine') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.markitdown.pdf_processing_engine_hint') }}</p>
-                                        <p x-show="markitdownOcrModelMissing"
-                                           class="text-xs text-amber-700 mt-1">
-                                            {{ t('settings.integrations.markitdown.pdf_processing_missing_model') }}
-                                        </p>
-                                        <p x-show="globalSettings.integrations.markitdown_pdf_processing_engine === 'markitdown' || markitdownOcrModelMissing"
-                                           class="text-xs text-amber-700 mt-1">
-                                            {{ t('settings.integrations.markitdown.pdf_processing_markitdown_warning') }}
-                                        </p>
-                                    </div>
-                                    <select id="settings-markitdown-pdf-engine" :value="globalSettings.integrations.markitdown_pdf_processing_engine"
+                                {% set markitdown_pdf_warnings %}
+                                    <p x-show="markitdownOcrModelMissing"
+                                       class="text-xs text-amber-700 mt-1">
+                                        {{ t('settings.integrations.markitdown.pdf_processing_missing_model') }}
+                                    </p>
+                                    <p x-show="globalSettings.integrations.markitdown_pdf_processing_engine === 'markitdown' || markitdownOcrModelMissing"
+                                       class="text-xs text-amber-700 mt-1">
+                                        {{ t('settings.integrations.markitdown.pdf_processing_markitdown_warning') }}
+                                    </p>
+                                {% endset %}
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.markitdown.pdf_processing_engine', 'settings.integrations.markitdown.pdf_processing_engine_hint', input_id='settings-markitdown-pdf-engine', hint_html=markitdown_pdf_warnings) %}
+                                    <select id="{{ input_id }}" :value="globalSettings.integrations.markitdown_pdf_processing_engine"
                                             @change="updateIntegrationSetting('markitdown_pdf_processing_engine', $event.target.value, { targetEl: $event.target })"
                                             class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="markitdown">{{ t('settings.integrations.markitdown.section_label') }}</option>
@@ -1436,7 +1357,7 @@
                                             <option :value="model.id" x-text="model.id"></option>
                                         </template>
                                     </select>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
                         <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
@@ -1477,30 +1398,20 @@
                                         </div>
                                     {% endcall %}
                                 </div>
-                                <div x-show="globalSettings.integrations.web_search_provider === 'brave'"
-                                     class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-websearch-brave-api-key" class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.brave_api_key') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.brave_api_key_hint') }}</p>
-                                    </div>
-                                    <input id="settings-websearch-brave-api-key" type="password"
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.websearch.brave_api_key', 'settings.integrations.websearch.brave_api_key_hint', input_id='settings-websearch-brave-api-key', attrs='x-show="globalSettings.integrations.web_search_provider === \'brave\'"') %}
+                                    <input id="{{ input_id }}" type="password"
                                            :value="globalSettings.integrations.web_search_brave_api_key ?? ''"
                                            @change="updateIntegrationSetting('web_search_brave_api_key', $event.target.value, { targetEl: $event.target })"
                                            autocomplete="off"
                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                </div>
-                                <div x-show="globalSettings.integrations.web_search_provider === 'searxng'"
-                                     class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-websearch-searxng-url" class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.searxng_url') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.searxng_url_hint') }}</p>
-                                    </div>
-                                    <input id="settings-websearch-searxng-url" type="url"
+                                {% endcall %}
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.websearch.searxng_url', 'settings.integrations.websearch.searxng_url_hint', input_id='settings-websearch-searxng-url', attrs='x-show="globalSettings.integrations.web_search_provider === \'searxng\'"') %}
+                                    <input id="{{ input_id }}" type="url"
                                            :value="globalSettings.integrations.web_search_searxng_url ?? ''"
                                            @change="updateIntegrationSetting('web_search_searxng_url', $event.target.value, { targetEl: $event.target })"
                                            placeholder="http://localhost:8888"
                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
-                                </div>
+                                {% endcall %}
                                 {% call ui.setting_row('settings.integrations.websearch.max_results', 'settings.integrations.websearch.max_results_hint', input_id='settings-websearch-max-results') %}
                                     <input id="settings-websearch-max-results" type="number"
                                            min="1" max="10"
@@ -1516,34 +1427,21 @@
                                         <option value="full">{{ t('settings.integrations.websearch.content_mode_full') }}</option>
                                     </select>
                                 {% endcall %}
-                                <div x-show="globalSettings.integrations.web_search_content_mode === 'full'"
-                                     class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label id="settings-websearch-content-truncate-label" for="settings-websearch-content-truncate" class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.content_truncate') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.content_truncate_hint') }}</p>
-                                    </div>
-                                    {{ ui.switch('globalSettings.integrations.web_search_content_truncate', "updateIntegrationSetting('web_search_content_truncate', !globalSettings.integrations.web_search_content_truncate)", id_attr='settings-websearch-content-truncate', aria_labelledby='settings-websearch-content-truncate-label') }}
-                                </div>
-                                <div x-show="globalSettings.integrations.web_search_content_mode === 'full' && globalSettings.integrations.web_search_content_truncate"
-                                     class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div>
-                                        <label for="settings-websearch-content-max-chars" class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.content_max_chars') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.websearch.content_max_chars_hint') }}</p>
-                                    </div>
+                                {{ ui.setting_switch('settings.integrations.websearch.content_truncate', 'globalSettings.integrations.web_search_content_truncate', 'settings.integrations.websearch.content_truncate_hint', click_expr="updateIntegrationSetting('web_search_content_truncate', !globalSettings.integrations.web_search_content_truncate)", gap='gap-3', input_id='settings-websearch-content-truncate', attrs='x-show="globalSettings.integrations.web_search_content_mode === \'full\'"') }}
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.websearch.content_max_chars', 'settings.integrations.websearch.content_max_chars_hint', input_id='settings-websearch-content-max-chars', attrs='x-show="globalSettings.integrations.web_search_content_mode === \'full\' && globalSettings.integrations.web_search_content_truncate"') %}
                                     <div class="flex items-center gap-2">
-                                        <input id="settings-websearch-content-max-chars" type="number"
+                                        <input id="{{ input_id }}" type="number"
                                                min="1000" step="1000"
                                                :value="globalSettings.integrations.web_search_content_max_chars ?? ''"
                                                @change="updateIntegrationSetting('web_search_content_max_chars', parseIntegrationNumber($event.target.value), { targetEl: $event.target })"
                                                class="w-28 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         <span class="text-sm text-neutral-400">{{ t('settings.integrations.websearch.chars_suffix') }}</span>
                                     </div>
-                                </div>
-                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
-                                    <div class="min-w-0">
-                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.test_label') }}</label>
-                                        {% call ui.status_banner('webSearchTest.message', kind='status', cls='text-xs mt-0.5 break-words', attrs=":class=\"webSearchTest.ok ? 'text-emerald-600' : 'text-red-500'\" x-text=\"webSearchTest.message\"") %}{% endcall %}
-                                    </div>
+                                {% endcall %}
+                                {% set websearch_test_banner %}
+                                    {% call ui.status_banner('webSearchTest.message', kind='status', cls='text-xs mt-0.5 break-words', attrs=":class=\"webSearchTest.ok ? 'text-emerald-600' : 'text-red-500'\" x-text=\"webSearchTest.message\"") %}{% endcall %}
+                                {% endset %}
+                                {% call ui.setting_row('settings.integrations.websearch.test_label', link_label=False, label_wrap_cls='min-w-0', hint_html=websearch_test_banner) %}
                                     <button type="button"
                                             @click="testWebSearch()"
                                             :disabled="webSearchTest.running"
@@ -1551,7 +1449,7 @@
                                         <span x-show="!webSearchTest.running">{{ t('settings.integrations.websearch.test_button') }}</span>
                                         <span x-show="webSearchTest.running">{{ t('settings.integrations.websearch.testing') }}</span>
                                     </button>
-                                </div>
+                                {% endcall %}
                             </div>
                         </div>
                     </div>
@@ -1575,22 +1473,22 @@
                         <!-- Live preview -->
                         <div class="theme-editor__aside">
                             <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                                <div class="flex items-center gap-3 px-6 py-4 bg-neutral-100 border-b border-neutral-200">
-                                    <i data-lucide="eye" class="w-4 h-4 text-neutral-500"></i>
-                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.preview') }}</span>
+                                {% call ui.section_head('eye', 'settings.theme.preview', cls='gap-3') %}
                                     <a href="#theme-token-list" class="sr-only focus:not-sr-only focus:inline-flex focus:items-center focus:px-2.5 focus:py-1 focus:rounded-full focus:bg-white focus:border focus:border-neutral-300 focus:text-xs focus:font-semibold focus:text-neutral-700">{{ t('settings.theme.heading') }}</a>
-                                    <label title="{{ t('settings.theme.load_image_hint') }}"
-                                           class="ml-auto -my-2 inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 focus-within:ring-2 focus-within:ring-neutral-900">
-                                        <i data-lucide="image-up" class="w-3.5 h-3.5"></i>{{ t('settings.theme.load_image') }}
-                                        <input type="file" accept="image/png" class="sr-only" @change="loadThemeImage($event)">
-                                    </label>
-                                    <button type="button" @click="saveThemePreviewImage({{ version | tojson | forceescape }})"
-                                            :disabled="themeImageBusy"
-                                            title="{{ t('settings.theme.image_hint') }}"
-                                            class="-my-2 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 disabled:cursor-not-allowed">
-                                        <i data-lucide="image-down" class="w-3.5 h-3.5"></i>{{ t('settings.theme.save_image') }}
-                                    </button>
-                                </div>
+                                    <div class="flex items-center gap-3 ml-auto">
+                                        <label title="{{ t('settings.theme.load_image_hint') }}"
+                                               class="-my-2 inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 focus-within:ring-2 focus-within:ring-neutral-900">
+                                            <i data-lucide="image-up" class="w-3.5 h-3.5"></i>{{ t('settings.theme.load_image') }}
+                                            <input type="file" accept="image/png" class="sr-only" @change="loadThemeImage($event)">
+                                        </label>
+                                        <button type="button" @click="saveThemePreviewImage({{ version | tojson | forceescape }})"
+                                                :disabled="themeImageBusy"
+                                                title="{{ t('settings.theme.image_hint') }}"
+                                                class="-my-2 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 disabled:cursor-not-allowed">
+                                            <i data-lucide="image-down" class="w-3.5 h-3.5"></i>{{ t('settings.theme.save_image') }}
+                                        </button>
+                                    </div>
+                                {% endcall %}
                                 {% call ui.status_banner('themeImageError', kind='alert', cls='px-4 pt-3 text-xs text-red-600', attrs='x-text="themeImageError"') %}{% endcall %}
                                 <div class="p-4 space-y-3">
                                     <div class="theme-previews">
@@ -1620,7 +1518,7 @@
 
                             <!-- Theme JSON -->
                             <details class="mt-4 bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                                <summary class="cursor-pointer px-6 py-4 bg-neutral-100 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.json.summary') }}</summary>
+                                {{ ui.section_head('', 'settings.theme.json.summary', tag='summary', layout_cls='', title_wrap_cls='inline-flex items-center gap-3', cls='cursor-pointer') }}
                                 <div class="px-6 py-4">
                                     <p class="text-xs text-neutral-500">{{ t('settings.theme.json.hint') }}</p>
                                     <textarea x-model="customThemeJson" x-ref="customThemeJsonField" rows="5" spellcheck="false"
