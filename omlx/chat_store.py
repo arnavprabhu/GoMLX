@@ -25,7 +25,18 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ATTACHMENT_URL_RE = re.compile(
     r"^/admin/api/chats/attachments/([0-9a-f]{64})(?:[/?#].*)?$"
 )
+_ATTACHMENT_URL_INLINE_RE = re.compile(
+    r"/admin/api/chats/attachments/[0-9a-f]{64}(?:[/?#][^\s)\"']*)?"
+)
 _DATA_URL_RE = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$", re.DOTALL)
+_DATA_URL_INLINE_RE = re.compile(
+    r"data:[^;\s]+(?:;[^,\s]*)?;base64,[A-Za-z0-9+/=\s]+"
+)
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_MAX_FTS_QUERY_TOKENS = 32
+_MAX_SNIPPET_CHARS = 160
+_DEFAULT_SEARCH_LIMIT = 50
+_MAX_SEARCH_LIMIT = 200
 _MIME_TYPE_RE = re.compile(
     r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$"
 )
@@ -322,6 +333,92 @@ def _safe_json_loads(raw: str | None, default):
         return default
 
 
+def _sanitize_searchable_fragment(text: str) -> str:
+    """Strip inline data URLs and attachment URLs from a text fragment."""
+    cleaned = _DATA_URL_INLINE_RE.sub(" ", text)
+    cleaned = _ATTACHMENT_URL_INLINE_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _extract_searchable_text(messages: object) -> str:
+    """Extract plain searchable text from a messages list or JSON string.
+
+    Collects string ``content`` values and ``text`` fields from content arrays
+    while excluding attachment URLs, base64 payloads, and JSON structural keys.
+    """
+    if isinstance(messages, str):
+        messages = _safe_json_loads(messages, [])
+    if not isinstance(messages, list):
+        return ""
+    chunks: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            fragment = _sanitize_searchable_fragment(content)
+            if fragment:
+                chunks.append(fragment)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str):
+                    fragment = _sanitize_searchable_fragment(text)
+                    if fragment:
+                        chunks.append(fragment)
+    return "\n".join(chunks)
+
+
+def _build_fts5_query(raw_query: str) -> str:
+    """Escape raw user search text into a safe FTS5 prefix query."""
+    if not isinstance(raw_query, str):
+        return ""
+    tokens = _FTS_TOKEN_RE.findall(raw_query)[:_MAX_FTS_QUERY_TOKENS]
+    if not tokens:
+        return ""
+    return " ".join(f'"{token}"*' for token in tokens)
+
+
+def _format_match_snippet(raw_snippet: object, title: str) -> str:
+    """Normalize whitespace and cap snippet length for safe UI display."""
+    if not isinstance(raw_snippet, str):
+        return ""
+    collapsed = " ".join(raw_snippet.split())
+    if not collapsed:
+        return ""
+    normalized_title = " ".join((title or "").split())
+    if normalized_title and collapsed.casefold() == normalized_title.casefold():
+        return ""
+    if len(collapsed) > _MAX_SNIPPET_CHARS:
+        return collapsed[: _MAX_SNIPPET_CHARS - 1].rstrip() + "…"
+    return collapsed
+
+
+def _create_fts_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(
+            chat_id UNINDEXED,
+            title,
+            body,
+            tokenize='unicode61'
+        )
+        """
+    )
+
+
+def _upsert_fts_row(
+    connection: sqlite3.Connection, chat_id: str, title: str, body: str
+) -> None:
+    connection.execute("DELETE FROM chats_fts WHERE chat_id = ?", (chat_id,))
+    connection.execute(
+        "INSERT INTO chats_fts (chat_id, title, body) VALUES (?, ?, ?)",
+        (chat_id, title, body),
+    )
+
+
 class ChatStore:
     """SQLite and content-addressed file storage for Web Chat conversations.
 
@@ -375,60 +472,81 @@ class ChatStore:
         connection.row_factory = sqlite3.Row
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise ValueError("Unsupported chat store schema version")
             if version == 0:
                 connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA foreign_keys=ON")
-            if version == 0:
+            if version in (0, 1):
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("""
-                        CREATE TABLE chats (
-                            id TEXT PRIMARY KEY,
-                            title TEXT NOT NULL DEFAULT '',
-                            manual_title INTEGER NOT NULL DEFAULT 0,
-                            pinned INTEGER NOT NULL DEFAULT 0,
-                            model TEXT,
-                            system_prompt TEXT NOT NULL DEFAULT '',
-                            active_profile TEXT,
-                            model_settings_json TEXT,
-                            speculative_engine TEXT,
-                            speculative_draft_model TEXT,
-                            model_settings_by_model_json TEXT NOT NULL DEFAULT '{}',
-                            context_tokens INTEGER NOT NULL DEFAULT 0,
-                            messages_json TEXT NOT NULL DEFAULT '[]',
-                            updated_at TEXT NOT NULL
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE TABLE attachments (
-                            id TEXT PRIMARY KEY,
-                            mime_type TEXT NOT NULL,
-                            filename TEXT NOT NULL DEFAULT '',
-                            size_bytes INTEGER NOT NULL,
-                            kind TEXT NOT NULL DEFAULT 'image',
-                            created_at TEXT NOT NULL
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE TABLE chat_attachments (
-                            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-                            attachment_id TEXT NOT NULL REFERENCES attachments(id),
-                            PRIMARY KEY (chat_id, attachment_id)
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE INDEX idx_chats_pinned_updated
-                        ON chats(pinned DESC, updated_at DESC)
-                        """)
-                    connection.execute("""
-                        CREATE INDEX idx_chat_attachments_attachment_id
-                        ON chat_attachments(attachment_id)
-                        """)
-                    connection.execute("PRAGMA user_version=1")
+                    current_version = connection.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
+                    if current_version == 0:
+                        connection.execute("""
+                            CREATE TABLE chats (
+                                id TEXT PRIMARY KEY,
+                                title TEXT NOT NULL DEFAULT '',
+                                manual_title INTEGER NOT NULL DEFAULT 0,
+                                pinned INTEGER NOT NULL DEFAULT 0,
+                                model TEXT,
+                                system_prompt TEXT NOT NULL DEFAULT '',
+                                active_profile TEXT,
+                                model_settings_json TEXT,
+                                speculative_engine TEXT,
+                                speculative_draft_model TEXT,
+                                model_settings_by_model_json TEXT NOT NULL DEFAULT '{}',
+                                context_tokens INTEGER NOT NULL DEFAULT 0,
+                                messages_json TEXT NOT NULL DEFAULT '[]',
+                                updated_at TEXT NOT NULL
+                            )
+                            """)
+                        connection.execute("""
+                            CREATE TABLE attachments (
+                                id TEXT PRIMARY KEY,
+                                mime_type TEXT NOT NULL,
+                                filename TEXT NOT NULL DEFAULT '',
+                                size_bytes INTEGER NOT NULL,
+                                kind TEXT NOT NULL DEFAULT 'image',
+                                created_at TEXT NOT NULL
+                            )
+                            """)
+                        connection.execute("""
+                            CREATE TABLE chat_attachments (
+                                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                                attachment_id TEXT NOT NULL REFERENCES attachments(id),
+                                PRIMARY KEY (chat_id, attachment_id)
+                            )
+                            """)
+                        connection.execute("""
+                            CREATE INDEX idx_chats_pinned_updated
+                            ON chats(pinned DESC, updated_at DESC)
+                            """)
+                        connection.execute("""
+                            CREATE INDEX idx_chat_attachments_attachment_id
+                            ON chat_attachments(attachment_id)
+                            """)
+                        _create_fts_table(connection)
+                        connection.execute("PRAGMA user_version=2")
+                    elif current_version == 1:
+                        _create_fts_table(connection)
+                        connection.execute("DELETE FROM chats_fts")
+                        existing_rows = connection.execute(
+                            "SELECT id, title, messages_json FROM chats"
+                        ).fetchall()
+                        for row in existing_rows:
+                            connection.execute(
+                                "INSERT INTO chats_fts (chat_id, title, body) VALUES (?, ?, ?)",
+                                (
+                                    row["id"],
+                                    row["title"] or "",
+                                    _extract_searchable_text(row["messages_json"]),
+                                ),
+                            )
+                        connection.execute("PRAGMA user_version=2")
             return connection
         except Exception:
             connection.close()
@@ -823,6 +941,49 @@ class ChatStore:
             connection.close()
         return [self._row_to_metadata(row) for row in rows]
 
+    def search_chats(
+        self, query: str, *, limit: int = _DEFAULT_SEARCH_LIMIT
+    ) -> list[dict[str, object]]:
+        """Full-text search across chat titles and message bodies using SQLite FTS5."""
+        fts_query = _build_fts5_query(query)
+        if not fts_query:
+            return []
+        bounded_limit = max(1, min(int(limit), _MAX_SEARCH_LIMIT))
+        cols = ", ".join(f"c.{col}" for col in _METADATA_COLUMNS)
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"""
+                SELECT
+                    {cols},
+                    snippet(chats_fts, -1, '', '', '…', 18) AS best_snippet,
+                    snippet(chats_fts, 2, '', '', '…', 18) AS body_snippet,
+                    bm25(chats_fts, 0.0, 2.0, 1.0) AS rank
+                FROM chats_fts
+                JOIN chats c ON c.id = chats_fts.chat_id
+                WHERE chats_fts MATCH ?
+                ORDER BY c.pinned DESC, rank ASC, c.updated_at DESC
+                LIMIT ?
+                """,
+                (fts_query, bounded_limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            logger.debug("Ignoring malformed FTS5 search query", exc_info=True)
+            return []
+        finally:
+            connection.close()
+
+        results: list[dict[str, object]] = []
+        for row in rows:
+            meta = self._row_to_metadata(row)
+            title = str(meta.get("title") or "")
+            snippet_text = _format_match_snippet(row["best_snippet"], title)
+            if not snippet_text:
+                snippet_text = _format_match_snippet(row["body_snippet"], title)
+            meta["matchSnippet"] = snippet_text
+            results.append(meta)
+        return results
+
     def get_chat(self, chat_id: str) -> dict[str, object] | None:
         """Return full chat object including messages, or ``None`` if not found."""
         cols = ", ".join((*_METADATA_COLUMNS, "messages_json"))
@@ -865,6 +1026,8 @@ class ChatStore:
             )
             referenced_ids = _collect_referenced_attachment_ids(normalized_messages)
             updated_at = str(chat_data.get("updatedAt") or _now_iso())
+            title_str = str(chat_data.get("title") or "")
+            searchable_body = _extract_searchable_text(normalized_messages)
 
             with self._lock:
                 connection = self._connect()
@@ -903,7 +1066,7 @@ class ChatStore:
                             """,
                             (
                                 chat_id,
-                                str(chat_data.get("title") or ""),
+                                title_str,
                                 1 if chat_data.get("manualTitle") else 0,
                                 1 if chat_data.get("pinned") else 0,
                                 chat_data.get("model"),
@@ -922,6 +1085,7 @@ class ChatStore:
                                 updated_at,
                             ),
                         )
+                        _upsert_fts_row(connection, chat_id, title_str, searchable_body)
 
                         connection.execute(
                             "DELETE FROM chat_attachments WHERE chat_id = ?", (chat_id,)
@@ -1020,6 +1184,23 @@ class ChatStore:
                     )
                     if cursor.rowcount == 0:
                         return None
+                    if "title" in updates:
+                        new_title = str(updates["title"] or "")
+                        fts_cursor = connection.execute(
+                            "UPDATE chats_fts SET title = ? WHERE chat_id = ?",
+                            (new_title, chat_id),
+                        )
+                        if fts_cursor.rowcount == 0:
+                            msg_row = connection.execute(
+                                "SELECT messages_json FROM chats WHERE id = ?",
+                                (chat_id,),
+                            ).fetchone()
+                            body = (
+                                _extract_searchable_text(msg_row["messages_json"])
+                                if msg_row is not None
+                                else ""
+                            )
+                            _upsert_fts_row(connection, chat_id, new_title, body)
                     row = connection.execute(
                         f"SELECT {cols} FROM chats WHERE id = ?", (chat_id,)
                     ).fetchone()
@@ -1046,6 +1227,10 @@ class ChatStore:
                         "DELETE FROM chats WHERE id = ?", (chat_id,)
                     )
                     deleted_chat = cursor.rowcount > 0
+                    if deleted_chat:
+                        connection.execute(
+                            "DELETE FROM chats_fts WHERE chat_id = ?", (chat_id,)
+                        )
                     if deleted_chat and linked_ids:
                         orphan_ids = _delete_unreferenced_attachment_rows(
                             connection, linked_ids
@@ -1069,6 +1254,7 @@ class ChatStore:
                     rows = connection.execute("SELECT id FROM attachments").fetchall()
                     att_ids = [row["id"] for row in rows]
                     connection.execute("DELETE FROM chat_attachments")
+                    connection.execute("DELETE FROM chats_fts")
                     connection.execute("DELETE FROM chats")
                     connection.execute("DELETE FROM attachments")
             finally:

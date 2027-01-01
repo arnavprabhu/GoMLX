@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import requests
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -11241,6 +11241,25 @@ def list_chats(is_admin: AdminDep):
     """List persisted chat metadata without message arrays. Sync route keeps SQLite off the event loop."""
     try:
         return {"chats": _get_chat_store().list_chats()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/chats/search")
+def search_chats(
+    is_admin: AdminDep,
+    q: str = Query(default="", max_length=500),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    """Search persisted chats across titles and message bodies using SQLite FTS5."""
+    trimmed = q.strip()
+    if not trimmed:
+        return {"chats": [], "query": ""}
+    try:
+        return {
+            "chats": _get_chat_store().search_chats(trimmed, limit=limit),
+            "query": trimmed,
+        }
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
 

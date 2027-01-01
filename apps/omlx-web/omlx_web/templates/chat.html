@@ -1615,7 +1615,13 @@
                     </div>
                 </div>
             {% endcall %}
-            {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
+            {% call ui.status_banner('chatSearchQuery.trim() && chatSearchError', kind='status', cls='mb-2 px-3 py-1.5 rounded-lg border text-xs', attrs='style="background: var(--bg-secondary); border-color: var(--border-normal); color: var(--text-secondary);"') %}
+                <span x-text="chatSearchError"></span>
+            {% endcall %}
+            {% call ui.status_banner('chatSearchQuery.trim() && chatSearchLoading', kind='status', cls='px-3 py-2 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
+                <span x-text="window.t('chat.searching_chats')"></span>
+            {% endcall %}
+            {% call ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
             {% endcall %}
@@ -1656,12 +1662,19 @@
                         <div class="flex items-center gap-1 flex-1 min-w-0">
                             <button type="button" @click="loadChat(chat.id)"
                                 :aria-current="currentChatId === chat.id ? 'page' : null"
-                                class="flex items-center gap-0 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
-                                <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
-                                    style="color: var(--timeline-accent);"></i>
-                                <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
-                                    :title="displayChatTitle(chat)"
-                                    x-text="displayChatTitle(chat)"></span>
+                                class="flex flex-col flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
+                                <span class="flex items-center gap-0 min-w-0 w-full">
+                                    <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
+                                        style="color: var(--timeline-accent);"></i>
+                                    <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
+                                        :title="displayChatTitle(chat)"
+                                        x-text="displayChatTitle(chat)"></span>
+                                </span>
+                                <span x-show="chatSearchQuery.trim() && chat.matchSnippet"
+                                    class="text-xs truncate w-full mt-0.5"
+                                    style="color: var(--text-tertiary);"
+                                    :title="chat.matchSnippet || ''"
+                                    x-text="chat.matchSnippet || ''"></span>
                             </button>
                             <button type="button" @click.stop="togglePinChat(chat.id)"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
@@ -3654,6 +3667,13 @@
                 }
             })(),
             chatSearchQuery: '',
+            chatSearchResults: null,
+            chatSearchLoading: false,
+            chatSearchError: '',
+            _chatSearchTimer: null,
+            _chatSearchAbortController: null,
+            _chatSearchRequestId: 0,
+            _chatSearchLastQuery: '',
             showShortcutsHelp: false,
             activeTheme: 'light', // Will be updated by applyTheme
             systemThemeListener: null,
@@ -5620,6 +5640,7 @@
         this.resetProfileParamsDraft();
         this.$watch('activePromptProfile', () => this.resetProfileParamsDraft());
         this.$watch('apiKeySet', (v) => { if (!v) this.apiKeyDismissed = false; });
+        this.$watch('chatSearchQuery', (val) => this.handleChatSearchInput(val));
 
                 const serverApiKey = {{ api_key | tojson }};
         const apiKeyConfigured = {{ api_key_configured | default(false) | tojson }};
@@ -10002,6 +10023,9 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
+        if (Array.isArray(this.chatSearchResults)) {
+            this.chatSearchResults = this.chatSearchResults.filter(c => c.id !== chatId);
+        }
 
         if (!wasCurrent) return true;
 
@@ -10075,6 +10099,10 @@
 
         this.stopAllStreams();
         this.chatHistory = [];
+        this.chatSearchResults = null;
+        this.chatSearchLoading = false;
+        this.chatSearchError = '';
+        this._chatSearchLastQuery = '';
         this.chatSessions = {};
         this.streamSessions = {};
         await this.startNewChat();
@@ -10767,23 +10795,161 @@
         return Math.min(100, Math.round((used / win) * 100));
     },
 
-    filteredChatHistory() {
-        const q = (this.chatSearchQuery || '').trim().toLowerCase();
-        let list = this.chatHistory;
-        if (q) {
-            list = list.filter(chat => {
-                if ((chat.title || '').toLowerCase().includes(q)) return true;
-                const session = this.getChatSession(chat.id, false);
-                const msgs = (session?.messages) || chat.messages || [];
-                return msgs.some(msg => {
-                    const c = msg?.content;
-                    if (typeof c === 'string') return c.toLowerCase().includes(q);
-                    if (Array.isArray(c)) return c.some(p => (p?.text || '').toLowerCase().includes(q));
-                    return false;
-                });
-            });
+    handleChatSearchInput(rawValue = this.chatSearchQuery) {
+        clearTimeout(this._chatSearchTimer);
+        this._chatSearchTimer = null;
+        if (this._chatSearchAbortController) {
+            this._chatSearchAbortController.abort();
+            this._chatSearchAbortController = null;
         }
-        return list;
+        const requestId = ++this._chatSearchRequestId;
+        const query = String(rawValue ?? '').trim();
+        if (!query) {
+            this.chatSearchResults = null;
+            this.chatSearchLoading = false;
+            this.chatSearchError = '';
+            this._chatSearchLastQuery = '';
+            return;
+        }
+        if (typeof fetch !== 'function') {
+            this.chatSearchResults = null;
+            this.chatSearchLoading = false;
+            this.chatSearchError = '';
+            return;
+        }
+        this.chatSearchLoading = true;
+        this.chatSearchError = '';
+        this._chatSearchTimer = setTimeout(() => {
+            this._chatSearchTimer = null;
+            this.performServerChatSearch(query, requestId);
+        }, 200);
+    },
+
+    async performServerChatSearch(query, requestId) {
+        if (requestId !== this._chatSearchRequestId) return;
+        if ((this.chatSearchQuery || '').trim() !== query) return;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._chatSearchAbortController = controller;
+        const fallbackNotice = typeof window !== 'undefined'
+            ? window.t('chat.search_fallback_notice')
+            : 'Server search unavailable; showing local matches.';
+        try {
+            const resp = await fetch(`/admin/api/chats/search?q=${encodeURIComponent(query)}&limit=50`, {
+                credentials: 'same-origin',
+                headers: this.authHeaders(),
+                signal: controller ? controller.signal : undefined,
+            });
+            if (requestId !== this._chatSearchRequestId) return;
+            if (!resp.ok) {
+                this.chatSearchResults = null;
+                this._chatSearchLastQuery = '';
+                this.chatSearchError = fallbackNotice;
+                return;
+            }
+            const payload = await resp.json();
+            if (requestId !== this._chatSearchRequestId) return;
+            this.chatSearchResults = Array.isArray(payload?.chats) ? payload.chats : [];
+            this._chatSearchLastQuery = query;
+            this.chatSearchError = '';
+        } catch (err) {
+            if (err?.name === 'AbortError' || requestId !== this._chatSearchRequestId) return;
+            this.chatSearchResults = null;
+            this._chatSearchLastQuery = '';
+            this.chatSearchError = fallbackNotice;
+        } finally {
+            if (requestId === this._chatSearchRequestId) {
+                if (this._chatSearchAbortController === controller) {
+                    this._chatSearchAbortController = null;
+                }
+                this.chatSearchLoading = false;
+            }
+        }
+    },
+
+    _extractLocalMatchSnippet(chat, qLower) {
+        const session = this.getChatSession(chat.id, false);
+        const msgs = (session?.messages) || chat.messages || [];
+        for (const msg of msgs) {
+            const c = msg?.content;
+            if (typeof c === 'string') {
+                const idx = c.toLowerCase().indexOf(qLower);
+                if (idx !== -1) {
+                    const start = Math.max(0, idx - 32);
+                    const raw = c.slice(start, start + 140).replace(/\s+/g, ' ').trim();
+                    const prefix = start > 0 ? '…' : '';
+                    const suffix = start + 140 < c.length ? '…' : '';
+                    return `${prefix}${raw}${suffix}`;
+                }
+            } else if (Array.isArray(c)) {
+                for (const part of c) {
+                    const text = typeof part?.text === 'string' ? part.text : '';
+                    if (!text) continue;
+                    const idx = text.toLowerCase().indexOf(qLower);
+                    if (idx !== -1) {
+                        const start = Math.max(0, idx - 32);
+                        const raw = text.slice(start, start + 140).replace(/\s+/g, ' ').trim();
+                        const prefix = start > 0 ? '…' : '';
+                        const suffix = start + 140 < text.length ? '…' : '';
+                        return `${prefix}${raw}${suffix}`;
+                    }
+                }
+            }
+        }
+        return '';
+    },
+
+    _localChatMatches(qLower) {
+        const matches = [];
+        for (const chat of this.chatHistory) {
+            const titleHit = (chat.title || '').toLowerCase().includes(qLower);
+            const snippet = this._extractLocalMatchSnippet(chat, qLower);
+            if (titleHit || snippet) {
+                matches.push(snippet ? { ...chat, matchSnippet: snippet } : chat);
+            }
+        }
+        return matches;
+    },
+
+    filteredChatHistory() {
+        const rawQuery = (this.chatSearchQuery || '').trim();
+        if (!rawQuery) {
+            return this.chatHistory;
+        }
+        const qLower = rawQuery.toLowerCase();
+        const localMatches = this._localChatMatches(qLower);
+        if (!Array.isArray(this.chatSearchResults) || this._chatSearchLastQuery !== rawQuery) {
+            return localMatches;
+        }
+
+        const historyById = new Map(this.chatHistory.map(c => [c.id, c]));
+        const merged = [];
+        const seen = new Set();
+
+        for (const serverChat of this.chatSearchResults) {
+            if (!serverChat?.id || seen.has(serverChat.id)) continue;
+            seen.add(serverChat.id);
+            const localMeta = historyById.get(serverChat.id);
+            const base = localMeta ? { ...localMeta } : { ...serverChat };
+            base.matchSnippet = serverChat.matchSnippet || '';
+            merged.push(base);
+        }
+
+        for (const localChat of localMatches) {
+            if (!localChat?.id || seen.has(localChat.id)) continue;
+            seen.add(localChat.id);
+            merged.push(localChat);
+        }
+
+        const pinned = [];
+        const unpinned = [];
+        for (const item of merged) {
+            if (item.pinned) {
+                pinned.push(item);
+            } else {
+                unpinned.push(item);
+            }
+        }
+        return [...pinned, ...unpinned];
     },
 
     refreshCodeBlockButtons() {
