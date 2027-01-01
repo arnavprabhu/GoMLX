@@ -4998,7 +4998,7 @@
                 if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
                     gen.reasoning_effort = s.reasoning_effort;
                 }
-                const responseFormat = this.buildResponseFormat();
+                const responseFormat = this.buildResponseFormat?.();
                 if (responseFormat) {
                     gen.response_format = responseFormat;
                 }
