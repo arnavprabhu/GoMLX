@@ -41,6 +41,28 @@ enum AskAIStrings {
         String(localized: "askai.regenerate", defaultValue: "Regenerate",
                comment: "Tooltip and accessibility label on the button that regenerates an Ask AI answer")
     }
+    static var editPrompt: String {
+        String(localized: "askai.edit.prompt", defaultValue: "Edit prompt",
+               comment: "Tooltip and accessibility label on the button that edits an Ask AI user prompt")
+    }
+    static var save: String {
+        String(localized: "common.save", defaultValue: "Save",
+               comment: "Button label to save an edited Ask AI prompt")
+    }
+    static var cancel: String {
+        String(localized: "common.cancel", defaultValue: "Cancel",
+               comment: "Button label to cancel editing an Ask AI prompt")
+    }
+    static func editTruncateWarning(count: Int) -> String {
+        if count == 1 {
+            return String(localized: "askai.edit.truncate_warning.one",
+                          defaultValue: "Saving will discard 1 later turn.",
+                          comment: "Warning inside the inline prompt editor when saving discards one later turn")
+        }
+        return String(localized: "askai.edit.truncate_warning.many",
+                      defaultValue: "Saving will discard \(count) later turns.",
+                      comment: "Warning inside the inline prompt editor when saving discards multiple later turns")
+    }
     static var attachFiles: String {
         String(localized: "askai.attach.help", defaultValue: "Attach files",
                comment: "Tooltip on the paperclip button that attaches images or documents")
@@ -288,11 +310,20 @@ struct AskAIPanelView: View {
     private var transcript: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                ForEach(conversation.turns) { turn in
+                let canModify = !conversation.isStreaming && !controller.isSubmitting
+                ForEach(Array(conversation.turns.enumerated()), id: \.element.id) { index, turn in
                     TurnView(
                         turn: turn,
+                        laterTurnsCount: conversation.turns.count - index - 1,
                         autoCopied: conversation.autoCopiedTurnID == turn.id,
-                        canRetry: !conversation.isStreaming,
+                        canModify: canModify,
+                        isEditing: controller.editingTurnID == turn.id,
+                        editingText: $controller.editingText,
+                        sendOnEnter: controller.store.prefs.sendOnEnter,
+                        editFocus: controller.editInputFocus,
+                        onBeginEdit: { controller.beginEditingTurn(turn.id) },
+                        onSaveEdit: { controller.submitEdit() },
+                        onCancelEdit: { controller.cancelEditing() },
                         onRetry: { controller.retryTurn(turn.id) },
                         onRegenerate: { controller.regenerateTurn(turn.id) }
                     )
@@ -638,33 +669,62 @@ private struct SuggestionList: View {
 
 private struct TurnView: View {
     let turn: AskAIConversation.Turn
+    let laterTurnsCount: Int
     let autoCopied: Bool
-    let canRetry: Bool
+    let canModify: Bool
+    let isEditing: Bool
+    let editingText: Binding<String>
+    let sendOnEnter: Bool
+    let editFocus: AskAIInputFocus
+    let onBeginEdit: () -> Void
+    let onSaveEdit: () -> Void
+    let onCancelEdit: () -> Void
     let onRetry: () -> Void
     let onRegenerate: () -> Void
 
     @Environment(\.omlxTheme) private var theme
+    @State private var editorHeight: CGFloat = 22
+
+    private var canSaveEdit: Bool {
+        canModify
+            && (!editingText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !turn.images.isEmpty
+                || !turn.files.isEmpty)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !turn.images.isEmpty || !turn.files.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(turn.images) { image in
-                            ImageThumbnail(image: image, size: 40)
+                HStack(alignment: .center, spacing: 6) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(turn.images) { image in
+                                ImageThumbnail(image: image, size: 40)
+                            }
+                            ForEach(turn.files) { file in
+                                FileAttachmentChip(file: file)
+                            }
                         }
-                        ForEach(turn.files) { file in
-                            FileAttachmentChip(file: file)
-                        }
+                    }
+                    if turn.question.isEmpty && !isEditing && !turn.isStreaming {
+                        editButton
                     }
                 }
             }
-            if !turn.question.isEmpty {
-                Text(turn.question)
-                    .font(.omlxText(DesignTokens.FontSize.body))
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(4)
-                    .textSelection(.enabled)
+            if isEditing {
+                inlineEditor
+            } else if !turn.question.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(turn.question)
+                        .font(.omlxText(DesignTokens.FontSize.body))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !turn.isStreaming {
+                        editButton
+                    }
+                }
             }
 
             if !turn.activities.isEmpty {
@@ -692,7 +752,7 @@ private struct TurnView: View {
             if let error = turn.error {
                 TurnErrorView(
                     error: error,
-                    canRetry: canRetry,
+                    canRetry: canModify,
                     onRetry: onRetry
                 )
             }
@@ -723,13 +783,85 @@ private struct TurnView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canRetry)
+                    .disabled(!canModify)
                     .help(AskAIStrings.regenerate)
                     .accessibilityLabel(Text(AskAIStrings.regenerate))
                 }
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
             }
         }
+    }
+
+    private var editButton: some View {
+        Button(action: onBeginEdit) {
+            Image(systemName: "pencil")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canModify)
+        .help(AskAIStrings.editPrompt)
+        .accessibilityLabel(Text(AskAIStrings.editPrompt))
+    }
+
+    private var inlineEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AskAIInputView(
+                text: editingText,
+                height: $editorHeight,
+                suggestionsVisible: false,
+                sendOnEnter: sendOnEnter,
+                focus: editFocus,
+                onCommand: { command in
+                    switch command {
+                    case .submit:
+                        if canSaveEdit { onSaveEdit() }
+                    case .escape:
+                        onCancelEdit()
+                    default:
+                        break
+                    }
+                },
+                onPasteAttachments: { _ in false },
+                fontSize: DesignTokens.FontSize.body
+            )
+            .frame(height: editorHeight)
+            .onAppear {
+                DispatchQueue.main.async {
+                    editFocus.focus()
+                }
+            }
+
+            if laterTurnsCount > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.warningText)
+                    Text(AskAIStrings.editTruncateWarning(count: laterTurnsCount))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                Button(AskAIStrings.cancel, action: onCancelEdit)
+                    .buttonStyle(.omlx(.normal, size: .small))
+                Button(AskAIStrings.save, action: onSaveEdit)
+                    .buttonStyle(.omlx(.primary, size: .small))
+                    .disabled(!canSaveEdit)
+            }
+        }
+        .padding(10)
+        .background(theme.inputBg)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.inputBorder, lineWidth: 0.5)
+        )
     }
 }
 

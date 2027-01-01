@@ -36,9 +36,13 @@ final class AskAIController {
     private(set) var fileAttachments: [AskAIFile] = []
     var showsHistory = false
     private(set) var isPickingFiles = false
+    private(set) var isSubmitting = false
+    private(set) var editingTurnID: UUID?
+    var editingText = ""
     private(set) var notice: Notice?
     private(set) var hotKeyError: String?
     var showsCopied: Bool { copyFeedback.isCopied }
+    var isEditingTurn: Bool { editingTurnID != nil }
     /// Panel size limits for the current screen and position, set by the
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
@@ -49,6 +53,7 @@ final class AskAIController {
     var hasAttachments: Bool { !attachments.isEmpty || !fileAttachments.isEmpty }
 
     @ObservationIgnored let inputFocus = AskAIInputFocus()
+    @ObservationIgnored let editInputFocus = AskAIInputFocus()
     @ObservationIgnored private let hotKey = GlobalHotKey()
     @ObservationIgnored private var panel: AskAIPanelController?
     @ObservationIgnored private weak var services: AppServices?
@@ -61,7 +66,6 @@ final class AskAIController {
     /// Discovered MCP tools from `/v1/mcp/tools`, cached per endpoint.
     @ObservationIgnored private(set) var mcpTools: [ChatTool] = []
     @ObservationIgnored private var mcpToolsSource: AskAIEndpoint?
-    @ObservationIgnored private var isSubmitting = false
     @ObservationIgnored private var lastClosedAt = Date.distantPast
     /// The app in front when the panel opened, for the `{app}` placeholder.
     @ObservationIgnored private var sourceApp: String?
@@ -185,6 +189,7 @@ final class AskAIController {
         if now.timeIntervalSince(lastUse) > idleTimeout {
             historyRestoreGeneration += 1
             archiveCurrentConversation()
+            clearEditingState()
             sessionModelOverride = nil
             conversation.reset()
         }
@@ -245,6 +250,7 @@ final class AskAIController {
         }
         notice = nil
         showsHistory = false
+        clearEditingState()
         inputFocus.focus()
 
         if let immediate = historyStore.immediateHydratedThread(for: id) {
@@ -271,6 +277,7 @@ final class AskAIController {
         }
         notice = nil
         showsHistory = false
+        clearEditingState()
         inputFocus.focus()
         await applyHydratedRestore(id, generation: restoreGen, onlyIfConversationEmpty: false)
     }
@@ -293,6 +300,7 @@ final class AskAIController {
         historyRestoreGeneration += 1
         historyStore.delete(id)
         if conversation.id == id, !conversation.isStreaming {
+            clearEditingState()
             sessionModelOverride = nil
             conversation.reset()
         }
@@ -346,7 +354,11 @@ final class AskAIController {
     func switchToVisionModel(_ modelID: String) {
         selectSessionModel(modelID)
         notice = nil
-        inputFocus.focus()
+        if editingTurnID != nil {
+            editInputFocus.focus()
+        } else {
+            inputFocus.focus()
+        }
     }
 
     func modelDisplayTitle(for id: String) -> String {
@@ -409,6 +421,7 @@ final class AskAIController {
         case .newConversation:
             historyRestoreGeneration += 1
             archiveCurrentConversation()
+            clearEditingState()
             sessionModelOverride = nil
             conversation.reset()
             notice = nil
@@ -441,6 +454,7 @@ final class AskAIController {
         let files = fileAttachments
         let submittedDraft = draft
         guard let pending = resolveSend(hasAttachments: !images.isEmpty || !files.isEmpty) else { return }
+        clearEditingState()
         let model = pending.profile.model
         let endpoint = currentEndpoint()
         // Screen capture is offered only to models known to read images.
@@ -603,6 +617,7 @@ final class AskAIController {
             return
         }
         notice = nil
+        clearEditingState()
         dropModelTypesIfServerChanged()
         let latestProfile = currentProfile(command: conversation.command, fallback: profile)
         let performRetry: @MainActor () -> Void = {
@@ -631,11 +646,72 @@ final class AskAIController {
         }
     }
 
+    func beginEditingTurn(_ turnID: UUID) {
+        guard !conversation.isStreaming, !isSubmitting,
+              let turn = conversation.turns.first(where: { $0.id == turnID && !$0.isStreaming })
+        else { return }
+        notice = nil
+        editingTurnID = turn.id
+        editingText = turn.question
+    }
+
+    func cancelEditing() {
+        guard editingTurnID != nil else { return }
+        clearEditingState()
+        inputFocus.focus()
+    }
+
+    func submitEdit() {
+        guard let turnID = editingTurnID else { return }
+        editTurn(turnID, question: editingText)
+    }
+
+    func editTurn(_ turnID: UUID, question: String) {
+        guard !conversation.isStreaming, !isSubmitting,
+              let profile = conversation.profile,
+              let turn = conversation.turns.first(where: { $0.id == turnID && !$0.isStreaming })
+        else { return }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !turn.images.isEmpty || !turn.files.isEmpty else { return }
+        runTurnPreflight(for: turn, profile: profile) { latestProfile, url, endpoint, tools, runner in
+            self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
+            if self.conversation.edit(
+                turnID,
+                question: trimmed,
+                gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
+                tools: tools,
+                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                runner: runner
+            ) {
+                self.clearEditingState()
+                self.inputFocus.focus()
+            }
+        }
+    }
+
     func regenerateTurn(_ turnID: UUID) {
         guard !conversation.isStreaming, !isSubmitting,
               let profile = conversation.profile,
               let turn = conversation.turns.first(where: { $0.id == turnID && !$0.isStreaming && $0.error == nil })
         else { return }
+        clearEditingState()
+        runTurnPreflight(for: turn, profile: profile) { latestProfile, url, endpoint, tools, runner in
+            self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
+            self.conversation.regenerate(
+                turnID,
+                gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
+                tools: tools,
+                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                runner: runner
+            )
+        }
+    }
+
+    private func runTurnPreflight(
+        for turn: AskAIConversation.Turn,
+        profile: AskAIProfile,
+        action: @escaping @MainActor (AskAIProfile, URL, AskAIEndpoint, [ChatTool], (any AskAIToolRunning)?) -> Void
+    ) {
         guard let endpoint = currentEndpoint(),
               let url = endpoint.httpURL(path: "/v1/chat/completions")
         else {
@@ -650,20 +726,13 @@ final class AskAIController {
             && modelTypes[model] == nil
         let needsMCPTools = latestProfile.tools.enabled && latestProfile.tools.mcpTools
             && mcpToolsSource != endpoint
-        let performRegenerate: @MainActor () -> Void = {
-            self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
+        let performAction: @MainActor () -> Void = {
             let (tools, mcpToolNames) = self.resolvedTools(for: latestProfile)
             let runner = tools.isEmpty ? nil : AskAIToolRunner(endpoint: endpoint, mcpToolNames: mcpToolNames)
-            self.conversation.regenerate(
-                turnID,
-                gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
-                tools: tools,
-                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
-                runner: runner
-            )
+            action(latestProfile, url, endpoint, tools, runner)
         }
         guard !turn.images.isEmpty || needsModelType || needsMCPTools else {
-            performRegenerate()
+            performAction()
             return
         }
         isSubmitting = true
@@ -679,8 +748,13 @@ final class AskAIController {
             if needsMCPTools {
                 await refreshMCPTools()
             }
-            performRegenerate()
+            performAction()
         }
+    }
+
+    private func clearEditingState() {
+        editingTurnID = nil
+        editingText = ""
     }
 
     /// Nil for a vision model, otherwise the notice that explains why images
@@ -927,6 +1001,8 @@ final class AskAIController {
     private func escape() {
         if showsHistory {
             showsHistory = false
+        } else if editingTurnID != nil {
+            cancelEditing()
         } else if !visibleSuggestions.isEmpty {
             suggestionsDismissed = true
         } else if conversation.isStreaming {

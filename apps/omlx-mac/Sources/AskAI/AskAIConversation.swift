@@ -10,7 +10,7 @@ import Observation
 final class AskAIConversation {
     struct Turn: Identifiable, Equatable {
         let id: UUID
-        let question: String
+        var question: String
         var images: [AskAIImage]
         var files: [AskAIFile]
         /// Everything the model wrote, across tool rounds.
@@ -278,6 +278,7 @@ final class AskAIConversation {
 
     /// Replaces a completed or stopped turn's answer with a fresh streamed reply
     /// using the conversation's current profile/model and the turn's attachments.
+    /// Truncates any turns after `turnID` before streaming.
     @discardableResult
     func regenerate(
         _ turnID: UUID,
@@ -291,10 +292,66 @@ final class AskAIConversation {
               !turns[index].isStreaming,
               turns[index].error == nil
         else { return false }
+        rerunTurn(
+            at: index,
+            question: turns[index].question,
+            profile: profile,
+            gpuPowerLimitW: gpuPowerLimitW,
+            tools: tools,
+            using: client,
+            runner: runner
+        )
+        return true
+    }
+
+    /// Updates a non-streaming turn's question, truncates any turns after it,
+    /// and streams a fresh reply while preserving the turn's images and files.
+    @discardableResult
+    func edit(
+        _ turnID: UUID,
+        question: String,
+        gpuPowerLimitW: Int? = nil,
+        tools: [ChatTool] = [],
+        using client: some ChatStreaming,
+        runner: (any AskAIToolRunning)? = nil
+    ) -> Bool {
+        guard let profile, !isStreaming,
+              let index = turns.firstIndex(where: { $0.id == turnID }),
+              !turns[index].isStreaming
+        else { return false }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !turns[index].images.isEmpty || !turns[index].files.isEmpty else {
+            return false
+        }
+        rerunTurn(
+            at: index,
+            question: trimmed,
+            profile: profile,
+            gpuPowerLimitW: gpuPowerLimitW,
+            tools: tools,
+            using: client,
+            runner: runner
+        )
+        return true
+    }
+
+    private func rerunTurn(
+        at index: Int,
+        question: String,
+        profile: AskAIProfile,
+        gpuPowerLimitW: Int?,
+        tools: [ChatTool],
+        using client: some ChatStreaming,
+        runner: (any AskAIToolRunning)?
+    ) {
+        if index + 1 < turns.count {
+            turns.removeSubrange((index + 1)...)
+        }
         let target = turns[index]
         let priorTurns = Array(turns[..<index])
-        let base = Self.messages(profile: profile, history: priorTurns, question: target.question,
+        let base = Self.messages(profile: profile, history: priorTurns, question: question,
                                  images: target.images, files: target.files)
+        turns[index].question = question
         turns[index].answer = ""
         turns[index].reasoning = ""
         turns[index].error = nil
@@ -309,7 +366,6 @@ final class AskAIConversation {
                        gpuPowerLimitW: gpuPowerLimitW, tools: tools,
                        using: client, runner: runner)
         onChange?()
-        return true
     }
 
     private func startStreaming(
