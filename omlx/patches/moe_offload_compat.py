@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ..oqh.format import is_oqh_config
+from .mistral_large5.config import TextConfig
 
 _INSPECT_CACHE_MAXSIZE = 128
 _INSPECT_CACHE_LOCK = threading.Lock()
@@ -34,6 +35,7 @@ _SUPPORTED_TYPES = frozenset(
         "glm5_next",
         "minicpmv4_7",
         "inkling2_loop",
+        "mistral_large5",
         "bailing_hybrid",
     }
 )
@@ -99,6 +101,13 @@ def _inspect(path, raw):
         return False, "The checkpoint has no offloadable routed experts."
 
     from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
+
+    if kind == "mistral_large5":
+        try:
+            mistral_expert_layout(raw, CheckpointExpertStore(path))
+        except (KeyError, ValueError) as error:
+            return False, f"Could not read the expert layout: {error}"
+        return True, ""
 
     text = raw.get("text_config", raw)
     if kind == "bailing_hybrid":
@@ -251,3 +260,97 @@ def _inspect(path, raw):
                             f"Unsupported expert tensor shape or dtype: {name}",
                         )
     return True, ""
+
+
+def mistral_expert_layout(raw, store):
+    """Return the routed trunk layers and their bytes per expert."""
+    text = TextConfig.from_dict(raw["text_config"])
+    count = text.n_routed_experts
+    hidden = text.moe_latent_size
+    intermediate = text.moe_intermediate_size
+    if (
+        min(count, hidden, intermediate) <= 0
+        or not 1 <= text.num_experts_per_tok <= count
+        or len(text.ffn_layer_types) != text.num_hidden_layers
+    ):
+        raise ValueError("Invalid Mistral MoE geometry")
+    paths = [
+        f"language_model.model.layers.{i}.mlp.switch_mlp"
+        for i, kind in enumerate(text.ffn_layer_types)
+        if kind == "moe"
+    ]
+    if not paths:
+        raise ValueError("No routed Mistral expert layers")
+    return count, _mistral_quantized_sizes(
+        store, raw, count, hidden, intermediate, paths
+    )
+
+
+def _mistral_quantized_sizes(store, raw, count, hidden, intermediate, paths):
+    quant = raw.get("quantization") or raw.get("quantization_config")
+    if not isinstance(quant, dict):
+        raise ValueError("Expert offload requires an MLX quantized checkpoint.")
+    sizes = {}
+    projs = (("w1", intermediate, hidden), ("w2", hidden, intermediate))
+    for prefix in paths:
+        if not store.has(f"{prefix}.{projs[0][0]}.weight"):
+            raise ValueError(
+                f"Checkpoint is missing expert tensor: {prefix}.{projs[0][0]}.weight"
+            )
+        total = 0
+        for proj, output, width in projs:
+            key = f"{prefix}.{proj}"
+            spec = quant.get(key, quant)
+            if not isinstance(spec, dict):
+                raise ValueError(f"Unsupported expert quantization: {key}")
+            bits = spec.get("bits", 4)
+            group = spec.get("group_size", 64)
+            mode = spec.get("mode", "affine")
+            if mode not in ("affine", "mxfp4", "mxfp8") or bits not in (
+                2,
+                3,
+                4,
+                5,
+                6,
+                8,
+            ):
+                raise ValueError(f"Unsupported expert quantization: {key}")
+            if (
+                not isinstance(group, int)
+                or group <= 0
+                or width % group
+                or width * bits % 32
+            ):
+                raise ValueError(f"Unsupported expert packing: {key}")
+            fields = (
+                ("weight", "scales", "biases")
+                if mode == "affine"
+                else ("weight", "scales")
+            )
+            if store.has(f"{key}.bias"):
+                raise ValueError("Per-expert linear bias is not supported.")
+            for field in fields:
+                name = f"{key}.{field}"
+                shape = (
+                    count,
+                    output,
+                    width * bits // 32 if field == "weight" else width // group,
+                )
+                dtypes = (
+                    {"U32"}
+                    if field == "weight"
+                    else ({"F16", "BF16", "F32"} if mode == "affine" else {"U8"})
+                )
+                if not store.has(name):
+                    raise ValueError(f"Checkpoint is missing expert tensor: {name}")
+                actual_shape, dtype = store.spec(name)
+                if actual_shape != shape or dtype not in dtypes:
+                    raise ValueError(
+                        f"Unsupported expert tensor shape or dtype: {name}"
+                    )
+                item_bytes = (
+                    4 if dtype in ("U32", "F32") else (1 if dtype == "U8" else 2)
+                )
+                total += shape[1] * shape[2] * item_bytes
+        sizes[prefix] = total
+    return sizes

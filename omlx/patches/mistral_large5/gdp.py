@@ -8,9 +8,10 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...custom_kernels.nax_skinny_qmm import gpu_cores
+from .. import qwen35_verify_qmm
 from .._shared_metal import get_or_compile_kernel
-from .config import TextConfig
-from .kernels import rms_norm_gated_64
+from .config import MAX_VERIFY_ROWS, TextConfig
+from .kernels import decode_exact_linear, rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
     // 8 lanes per value row -> 4 rows in parallel per simdgroup (32 threads/tg).
@@ -543,7 +544,10 @@ def gdp_recurrence(
         state_in = mx.zeros((batch, n_heads, head_v, head_k), dtype=mx.float32)
     else:
         state_in = state.astype(mx.float32)
-    if _use_wy(batch, seq_len, n_heads, head_k, head_v):
+    if (
+        _use_wy(batch, seq_len, n_heads, head_k, head_v)
+        and not qwen35_verify_qmm.is_row_exact_armed()
+    ):
         wy_y, wy_state = _gdp_wy(q, k, v, g, beta, state_in, mask, return_all_states)
         return wy_y, wy_state
 
@@ -628,6 +632,8 @@ class RMSNormGated(nn.Module):
 class MistralGDPAttention(nn.Module):
     """Mistral Large 5 Gated DeltaProduct linear-attention mixer."""
 
+    offloaded_prefill = False
+
     def __init__(self, config: TextConfig) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -680,7 +686,7 @@ class MistralGDPAttention(nn.Module):
         mixed_qkv = qkv_gate[..., : self.conv_dim]
         gate = qkv_gate[..., self.conv_dim :]
 
-        decay_beta = self.w_decay_beta(x)
+        decay_beta = decode_exact_linear(self.w_decay_beta, x)
         decay = decay_beta[..., : self.num_v_heads]
         beta_logits = decay_beta[..., self.num_v_heads :].reshape(
             batch, seq_len, self.num_v_heads, self.num_householder
@@ -722,7 +728,7 @@ class MistralGDPAttention(nn.Module):
         )
 
         state = cache[1] if cache is not None else None
-        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8
+        capture_snapshot = gdn_sink is not None and 1 < seq_len <= MAX_VERIFY_ROWS
         out, state_out = gdp_recurrence(
             q,
             k,
@@ -748,4 +754,7 @@ class MistralGDPAttention(nn.Module):
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)
-        return self.o_proj(out)
+        out = self.o_proj(out)
+        if self.offloaded_prefill and cache is not None and seq_len > 8:
+            mx.async_eval(out, cache[0])
+        return out
