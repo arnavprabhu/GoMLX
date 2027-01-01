@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression contract for browser-to-inference stream cancellation."""
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 CHAT_TEMPLATE = (
     Path(__file__).parents[1] / "omlx_web" / "templates" / "chat.html"
@@ -64,3 +69,61 @@ def test_stream_error_still_reports_when_nothing_was_streamed():
     assert "_error: this.extractStructuredError(error)" in branch
     assert "content: partialContent" in branch
     assert "Error: ${error.message}" not in branch
+
+
+def test_mid_stream_sse_error_surfaces_in_chat():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for chat stream behavior tests")
+    source = CHAT_TEMPLATE.read_text(encoding="utf-8")
+    start = source.index("async streamResponse(streamContext = null, depth = 0)")
+    method = source[start : source.index("stopStreaming()", start)]
+    script = (
+        "const methods = {"
+        + method
+        + "};\n"
+        + """
+const session = {messages: [{role: 'user', content: 'hi'}], model: 'm'};
+const stream = {thinkingState: {}, statusLog: [], targetMessageId: null};
+const state = {
+    ...methods,
+    currentChatId: 'chat',
+    currentModel: 'm',
+    availableModels: [],
+    recentStats: {},
+    getChatSession: () => session,
+    getStreamSession: () => stream,
+    resolveGatewayModelId: id => id,
+    newMessageId: () => 'reply',
+    buildStreamRecentStats: () => ({}),
+    createStructuredError: (payload, status) => {
+        const msg = payload?.error?.message || String(payload);
+        const err = new Error(msg);
+        err._structured = {message: msg, type: payload?.error?.type || 'server_error', status};
+        return err;
+    },
+    extractStructuredError: err => err._structured || {message: err.message},
+    _pushAssistantMessage: (_ctx, chatSession, _model, _stream, msg) => {
+        chatSession.messages.push(msg);
+    },
+};
+const app = new Proxy(state, {
+    get: (target, key) => key in target ? target[key] : () => undefined,
+});
+globalThis.window = {t: key => key};
+console.log = console.error = () => {};
+const events = [
+    {choices: [{delta: {content: 'partial'}}]},
+    {error: {message: 'memory limit', type: 'server_error'}},
+];
+globalThis.fetch = async () => new Response(
+    events.map(e => `data: ${JSON.stringify(e)}\\n\\n`).join('') + 'data: [DONE]\\n\\n');
+app.streamResponse().then(() => process.stdout.write(
+    JSON.stringify(session.messages.slice(1).map(m => ({content: m.content, error: m._error})))));
+"""
+    )
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+
+    assert len(result) == 1
+    assert result[0]["content"] == "partial"
+    assert result[0]["error"]["message"] == "memory limit"
