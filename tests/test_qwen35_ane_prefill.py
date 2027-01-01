@@ -3940,9 +3940,7 @@ def test_mil_builders_share_unified_header_constants_and_op_annotations(ane_mm):
 
 def test_ane_compile_paths_check_private_classes_before_objc_msgsend(ane_mm):
     """Every _ANEInMemoryModel compilation path guards nil classes before objc_msgSend."""
-    compile_helper = ane_mm.split(
-        "CompiledAneModel compile_ane_in_memory_model(", 1
-    )[1]
+    compile_helper = ane_mm.split("CompiledAneModel compile_ane_in_memory_model(", 1)[1]
     compile_helper = compile_helper.split("NSData *make_blob(", 1)[0]
     assert compile_helper.index("if (!descriptor_class || !model_class)") < (
         compile_helper.index("objc_msgSend")
@@ -3950,9 +3948,7 @@ def test_ane_compile_paths_check_private_classes_before_objc_msgsend(ane_mm):
     assert "std::runtime_error" in compile_helper
 
     init_standalone = ane_mm.split("void init_standalone_model(", 1)[1]
-    init_standalone = init_standalone.split(
-        "AneLinearModel::AneLinearModel(", 1
-    )[0]
+    init_standalone = init_standalone.split("AneLinearModel::AneLinearModel(", 1)[0]
     assert "if (!request_class || !surface_class)" in init_standalone
     assert "compile_ane_in_memory_model(" in init_standalone
     assert "execution_options_" in init_standalone
@@ -4068,11 +4064,25 @@ def test_ane_cpu_hybrid_entrypoints_reject_bad_scale_rank():
         bad_biases = mx.zeros_like(bad_scales)
         with pytest.raises(ValueError):
             fast.ane_cpu_fp16_affine_qmm_t(
-                x, cpu_weight, gpu_weight, bad_scales, bad_biases, model, 4, group_size=128
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                4,
+                group_size=128,
             )
         with pytest.raises(ValueError):
             fast.ane_cpu_fp16_swiglu_t(
-                x, cpu_weight, gpu_weight, bad_scales, bad_biases, model, 4, group_size=128
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                4,
+                group_size=128,
             )
         with pytest.raises(ValueError):
             fast.ane_dual_cpu_fp16_affine_qmm_t(
