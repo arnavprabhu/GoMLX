@@ -2340,6 +2340,14 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+def _reject_unsupported_fields(request, engine: BaseEngine) -> None:
+    for name in getattr(engine, "unsupported_request_fields", ()):
+        if getattr(request, name, None):
+            raise InvalidRequestError(
+                f"{name} is not supported for this model.", field=name
+            )
+
+
 _MAX_LOGIT_BIAS_ENTRIES = 300
 
 
@@ -5793,6 +5801,7 @@ async def _prepare_chat_generation_request(
     reasoning_parser: str | None = None,
     native_response_format: dict | None = None,
     tools: object | None = None,
+    uncallable_tools: object | None = None,
     chat_template_kwargs: dict | None = None,
     is_partial: bool | None = None,
     include_seed: bool = False,
@@ -5825,6 +5834,8 @@ async def _prepare_chat_generation_request(
 
     if tools:
         chat_kwargs["tools"] = tools
+    elif uncallable_tools:
+        chat_kwargs["uncallable_tools"] = uncallable_tools
 
     if chat_template_kwargs:
         chat_kwargs["chat_template_kwargs"] = chat_template_kwargs
@@ -6180,6 +6191,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
         await _apply_request_residency(
@@ -6488,6 +6500,10 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
+def _keeps_uncallable_tools(engine: BaseEngine, tools: list | None) -> bool:
+    return bool(tools) and getattr(engine, "handles_tool_choice", False)
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -6497,7 +6513,8 @@ def _resolve_template_tools(
     return _resolve_tools_for_template(
         engine,
         request.tools,
-        tools_disabled=request.tool_choice == "none",
+        tools_disabled=request.tool_choice == "none"
+        and not _keeps_uncallable_tools(engine, request.tools),
         resolved_model=resolved_model,
     )
 
@@ -6613,6 +6630,7 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        _reject_unsupported_fields(request, engine)
         tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         response_format = request.response_format
         (
@@ -6643,6 +6661,11 @@ async def create_chat_completion(
             model=request.model,
         )
 
+        uncallable_tools = None
+        if tools_for_template and request.tool_choice == "none":
+            uncallable_tools = tools_for_template
+            tools_for_template = None
+
         prepared = await _prepare_chat_generation_request(
             request,
             engine,
@@ -6659,6 +6682,7 @@ async def create_chat_completion(
             reasoning_parser=reasoning_parser,
             native_response_format=native_response_format,
             tools=tools_for_template,
+            uncallable_tools=uncallable_tools,
             chat_template_kwargs=merged_ct_kwargs,
             is_partial=is_partial,
             include_seed=True,
@@ -8639,8 +8663,8 @@ async def stream_anthropic_messages(
             elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
                 # Build the prompt using chat template
                 template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-                if kwargs.get("tools"):
-                    template_kwargs["tools"] = kwargs["tools"]
+                if tools := kwargs.get("tools") or kwargs.get("uncallable_tools"):
+                    template_kwargs["tools"] = tools
                 if kwargs.get("chat_template_kwargs"):
                     from .model_settings import sanitize_chat_template_kwargs
 
@@ -8987,7 +9011,9 @@ async def _prepare_anthropic_prompt(
 
     # Merge MCP tools with user-provided Anthropic tools unless
     # tool_choice is {"type": "none"}, same as /v1/chat/completions.
-    tools_disabled = getattr(request.tool_choice, "type", None) == "none"
+    tools_disabled = getattr(
+        request.tool_choice, "type", None
+    ) == "none" and not _keeps_uncallable_tools(engine, request.tools)
     user_internal = (
         None if tools_disabled else convert_anthropic_tools_to_internal(request.tools)
     )
@@ -9106,6 +9132,11 @@ async def create_anthropic_message(
             # names. Bound reasoning to its deadline, but do not turn it on.
             thinking_budget = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
+        uncallable_tools = None
+        if internal_tools and getattr(request.tool_choice, "type", None) == "none":
+            uncallable_tools = internal_tools
+            internal_tools = None
+
         # Pre-flight prefill memory guard -- must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
         prepared = await _prepare_chat_generation_request(
@@ -9121,6 +9152,7 @@ async def create_anthropic_message(
             native_reasoning=prompt.native_reasoning,
             prepared_prompt=prepared_prompt,
             tools=internal_tools,
+            uncallable_tools=uncallable_tools,
             chat_template_kwargs=merged_ct_kwargs,
             is_partial=prompt.is_partial,
             stop=request.stop_sequences,
@@ -9566,6 +9598,7 @@ async def create_response(
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         resolved_model = _serving_model_id(lease, request.model)
@@ -9643,7 +9676,8 @@ async def create_response(
         tools_for_template = _resolve_tools_for_template(
             engine,
             openai_tools,
-            tools_disabled=request.tool_choice == "none",
+            tools_disabled=request.tool_choice == "none"
+            and not _keeps_uncallable_tools(engine, openai_tools),
             resolved_model=resolved_model,
         )
 
@@ -9697,6 +9731,11 @@ async def create_response(
             model=request.model,
         )
 
+        uncallable_tools = None
+        if tools_for_template and request.tool_choice == "none":
+            uncallable_tools = tools_for_template
+            tools_for_template = None
+
         # Pre-flight prefill memory guard -- must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
         prepared = await _prepare_chat_generation_request(
@@ -9717,6 +9756,7 @@ async def create_response(
             reasoning_parser=reasoning_parser,
             native_response_format=native_response_format,
             tools=tools_for_template,
+            uncallable_tools=uncallable_tools,
             chat_template_kwargs=merged_ct_kwargs,
             include_seed=True,
         )

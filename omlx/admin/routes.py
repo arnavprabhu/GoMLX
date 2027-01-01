@@ -1026,6 +1026,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    splash_exact_cached_states: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -2965,7 +2966,7 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
-    if model_type == "mistral_large5":
+    if model_type in ("mistral_large5", "nemochonk"):
         return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
@@ -5771,6 +5772,7 @@ def _global_settings_response(global_settings):
                     "splash_sparse_kv_memory_gb",
                     "splash_ane_prefill",
                     "splash_max_concurrent_requests",
+                    "splash_exact_cached_states",
                     "transformers_engine_enabled",
                     "latest_transformers_enabled",
                 ),
@@ -5942,6 +5944,7 @@ _GLOBAL_INTEGRATION_PASSTHROUGH: tuple[tuple[str, str], ...] = (
 
 _GLOBAL_INTEGRATION_BOOLS: tuple[tuple[str, str], ...] = (
     ("splash_ane_prefill", "splash_ane_prefill"),
+    ("splash_exact_cached_states", "splash_exact_cached_states"),
     ("markitdown_enabled", "markitdown_enabled"),
     ("macos_say_enabled", "macos_say_enabled"),
     ("markitdown_expose_model", "markitdown_expose_model"),

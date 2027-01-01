@@ -113,6 +113,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'dflash_batched_supported': ('.utils.model_loading', 'dflash_batched_supported'),
     'dflash_draft_for': ('.utils.model_loading', 'dflash_draft_for'),
     'ernie5_5_draft_head_bytes': ('.patches.ernie5_5.loading', 'draft_head_bytes'),
+    'EXPERT_STREAM_FAMILIES': ('.engine.splash', 'EXPERT_STREAM_FAMILIES'),
     'find_splash_binary': ('.engine.splash', 'find_splash_binary'),
     'lightning_mtp_supported': ('.utils.model_loading', 'lightning_mtp_supported'),
     'load_dflash_drafter': ('.speculative.dflash', 'load_dflash_drafter'),
@@ -2729,12 +2730,21 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < _lazy_import("splash_memory_estimate")(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in _lazy_import("EXPERT_STREAM_FAMILIES")
+            and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < _lazy_import("splash_memory_estimate")(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2779,6 +2789,7 @@ class EnginePool:
                 sparse_kv_memory_bytes=int(
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
+                exact_cached_states=integrations.splash_exact_cached_states,
             ),
         )
 
