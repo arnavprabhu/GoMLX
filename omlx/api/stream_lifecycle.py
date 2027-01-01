@@ -11,7 +11,9 @@ from enum import StrEnum
 import anyio
 from fastapi import HTTPException
 
+from ..distribution_identity import PRODUCT_NAME
 from ..exceptions import (
+    DecodeMemoryExceededError,
     InvalidRequestError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
@@ -272,10 +274,40 @@ def prefill_memory_error_body(
     return content
 
 
+def decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
+    """Return the user-facing error detail for a decode Metal allocation refusal."""
+    return (
+        f"{PRODUCT_NAME} failed this request because Metal refused an allocation "
+        f"during decode: {exc} "
+        "Retry shortly; if it recurs, free system memory or reduce "
+        "concurrent requests / context length."
+    )
+
+
+def decode_memory_error_body(
+    exc: DecodeMemoryExceededError,
+    *,
+    anthropic: bool = False,
+) -> dict:
+    """Build the structured JSON error body for a decode Metal allocation refusal."""
+    content = openai_error_body(
+        decode_memory_error_detail(exc),
+        503,
+        code="decode_memory_exceeded",
+    )
+    content["type"] = "error"
+    content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
+    return content
+
+
 def format_openai_sse_error_body(exc: Exception) -> dict:
     """Format an exception as an OpenAI SSE error payload."""
     if isinstance(exc, PrefillMemoryExceededError):
         return prefill_memory_error_body(exc)
+    if isinstance(exc, DecodeMemoryExceededError):
+        return decode_memory_error_body(exc)
     if isinstance(exc, InvalidRequestError):
         return openai_error_body(str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
@@ -297,6 +329,10 @@ def format_json_error_body(
     resolved = resolve_stream_protocol(protocol)
     if isinstance(exc, PrefillMemoryExceededError):
         return prefill_memory_error_body(exc)
+    if isinstance(exc, DecodeMemoryExceededError):
+        return decode_memory_error_body(
+            exc, anthropic=(resolved is StreamProtocol.ANTHROPIC)
+        )
     if isinstance(exc, InvalidRequestError):
         return error_body_for_protocol(resolved, str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
@@ -335,6 +371,9 @@ def format_sse_error_frames(
         if isinstance(exc, PrefillMemoryExceededError):
             error_type = "invalid_request_error"
             message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, DecodeMemoryExceededError):
+            error_type = "api_error"
+            message = decode_memory_error_detail(exc)
         elif isinstance(exc, InvalidRequestError):
             error_type = status_to_anthropic_error_type(400)
             message = str(exc)
@@ -365,6 +404,11 @@ def format_sse_error_frames(
             failure_error = {
                 "code": prefill_memory_error_code(exc),
                 "message": prefill_memory_error_detail(exc),
+            }
+        elif isinstance(exc, DecodeMemoryExceededError):
+            failure_error = {
+                "code": "decode_memory_exceeded",
+                "message": decode_memory_error_detail(exc),
             }
         elif isinstance(exc, InvalidRequestError):
             failure_error = {

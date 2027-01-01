@@ -919,6 +919,11 @@ class TestExceptionHandlers:
                 503,
                 "overloaded_error",
             ),
+            (
+                srv.DecodeMemoryExceededError("refused"),
+                503,
+                "api_error",
+            ),
             (RuntimeError("boom"), 500, "api_error"),
             (
                 srv._ToolCallGenerationError({"message": "m", "code": "bad"}),
@@ -1276,6 +1281,21 @@ class TestGetMaxContextWindow:
         self._mount_pool({"llama-3": self._entry("llama-3", None)})
         self._mount_settings({"llama-3": ModelSettings(max_context_window=8192)})
         assert get_max_context_window("llama-3") == 8192
+
+    def test_unknown_name_uses_fallback_model_window(self):
+        self._mount_pool(
+            {
+                "default-model": self._entry("default-model", 1048576),
+                "other-model": self._entry("other-model", 4096),
+            }
+        )
+        self._state.default_model = "default-model"
+        self._state.global_settings = GlobalSettings()
+        self._state.global_settings.model.model_fallback = True
+        assert get_max_context_window("unknown-model") == 1048576
+        assert get_max_context_window("other-model") == 4096
+        self._state.global_settings.model.model_fallback = False
+        assert get_max_context_window("unknown-model") == 32768
 
     def test_no_model_id_returns_global_default(self):
         """A bare /v1/messages-style call with no model id falls to the default."""

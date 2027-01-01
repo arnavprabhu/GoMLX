@@ -204,6 +204,9 @@ from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterato
 from .api.stream_lifecycle import anthropic_error_body as _anthropic_error_body
 from .api.stream_lifecycle import openai_error_body as _openai_error_body
 from .api.stream_lifecycle import (
+    decode_memory_error_body as _decode_memory_openai_error_body,
+)
+from .api.stream_lifecycle import (
     prefill_memory_error_body as _prefill_memory_openai_error_body,
 )
 from .api.stream_lifecycle import (
@@ -250,6 +253,7 @@ from .engine_pool import (
     build_claude_tier_aliases,
 )
 from .exceptions import (
+    DecodeMemoryExceededError,
     DistributedInferenceError,
     EnginePoolError,
     InsufficientMemoryError,
@@ -538,6 +542,16 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+async def verify_tool_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    """Require an API key for cross-site browser origins on tool routes."""
+    if is_other_site_page(request):
+        return await verify_api_key(request, credentials)
+    return await verify_inference_api_key(request, credentials)
 
 
 ApiKeyDep = Annotated[bool, Depends(verify_api_key)]
@@ -917,7 +931,7 @@ set_mcp_tools_exposed_getter(mcp_tools_exposed)
 app.include_router(
     mcp_router,
     dependencies=[
-        Depends(verify_inference_api_key),
+        Depends(verify_tool_api_key),
         Depends(require_mcp_tools_exposed),
     ],
 )
@@ -927,7 +941,7 @@ from .api.websearch_routes import router as websearch_router
 from .api.websearch_routes import set_global_settings_getter as _set_websearch_settings
 
 _set_websearch_settings(lambda: _server_state.global_settings)
-app.include_router(websearch_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(websearch_router, dependencies=[Depends(verify_tool_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -948,6 +962,7 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
+    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -1336,6 +1351,8 @@ async def distributed_unavailable_handler(
 def _log_stream_exception(e: Exception, context: str) -> None:
     if isinstance(e, PrefillMemoryExceededError):
         logger.warning(f"{context} prefill rejected: {e}")
+    elif isinstance(e, DecodeMemoryExceededError):
+        logger.warning(f"{context} decode memory exceeded: {e}")
     elif isinstance(
         e,
         (
@@ -1375,6 +1392,19 @@ def _streaming_error_payload(e: Exception, context: str) -> dict:
     """Error body for a failure inside an OpenAI SSE generator."""
     _log_stream_exception(e, context)
     return format_openai_sse_error_body(e)
+
+
+@app.exception_handler(DecodeMemoryExceededError)
+async def decode_memory_exceeded_handler(
+    request: FastAPIRequest, exc: DecodeMemoryExceededError
+):
+    """Map a Metal allocation refusal during decode to HTTP 503."""
+    _record_http_error(request, 503)
+    logger.warning("%s %s -> 503: %s", request.method, request.url.path, exc)
+    content = _decode_memory_openai_error_body(
+        exc, anthropic=_is_anthropic_route(request)
+    )
+    return JSONResponse(status_code=503, content=content)
 
 
 @app.exception_handler(PrefillMemoryExceededError)
@@ -2679,8 +2709,17 @@ def get_max_context_window(model_id: str | None = None) -> int | None:
     its memory budget, and a longer prompt should get the standard context
     overflow error here rather than a failure inside Splash.
     """
-    limit = _configured_max_context_window(model_id)
     pool = _server_state.engine_pool
+    settings = _server_state.global_settings
+    if (
+        model_id
+        and pool is not None
+        and settings is not None
+        and settings.model.model_fallback
+        and pool.get_entry(resolve_model_id(model_id)) is None
+    ):
+        model_id = _server_state.default_model or model_id
+    limit = _configured_max_context_window(model_id)
     if not model_id or pool is None:
         return limit
     entry = pool.get_entry(resolve_model_id(model_id))
@@ -3761,6 +3800,14 @@ async def _with_json_keepalive(
                 logger.warning(f"JSON keepalive prefill rejected: {e}")
                 yield json.dumps(format_json_error_body(resolved_protocol, e))
                 return
+            except DecodeMemoryExceededError as e:
+                _record_stream_exception(e, route_group=tracker.route_group)
+                tracker.error_recorded = True
+                if http_request is not None:
+                    _record_http_error(http_request, 503)
+                logger.warning(f"JSON keepalive decode memory exceeded: {e}")
+                yield json.dumps(format_json_error_body(resolved_protocol, e))
+                return
             except RequestAbortedError as e:
                 _record_stream_exception(e, route_group=tracker.route_group)
                 tracker.error_recorded = True
@@ -3890,6 +3937,14 @@ async def _json_response_or_keepalive(
             logger.warning(f"JSON keepalive prefill rejected (fast path): {e}")
             return JSONResponse(
                 status_code=400,
+                content=format_json_error_body(resolved_protocol, e),
+                headers=headers,
+            )
+        except DecodeMemoryExceededError as e:
+            _record_http_error(http_request, 503)
+            logger.warning(f"JSON keepalive decode memory exceeded (fast path): {e}")
+            return JSONResponse(
+                status_code=503,
                 content=format_json_error_body(resolved_protocol, e),
                 headers=headers,
             )
@@ -8747,7 +8802,7 @@ async def stream_anthropic_messages(
                         ):
                             yield ev
 
-                if output.finished:
+                if output.finished and output.finish_reason != "error":
                     break
         finally:
             await _aclose_async_iterator(engine_stream)

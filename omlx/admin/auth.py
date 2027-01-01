@@ -640,6 +640,11 @@ def is_local_origin(conn: HTTPConnection) -> bool:
     return origin is None or urlsplit(origin).netloc == url.netloc
 
 
+def is_other_site_page(conn: HTTPConnection) -> bool:
+    """Return whether a request carries a cross-site Origin header."""
+    return "origin" in conn.headers and not is_local_origin(conn)
+
+
 def _active_bind_host(gs) -> str:
     from ..server import _server_state
 
