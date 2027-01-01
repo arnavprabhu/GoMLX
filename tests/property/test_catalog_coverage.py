@@ -35,6 +35,7 @@ _SYM_BLOCK_INT_NATIVE_ALLOWLIST = frozenset({"INV-Q25"})
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
 _PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
+_PR_MERGE_RE = re.compile(r"^Merge pull request #([1-9][0-9]*)\b")
 _GITHUB_PR_REF_RE = re.compile(r"^refs/pull/([1-9][0-9]*)/merge$")
 _FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?[:\s]", re.IGNORECASE)
 _HARDCODED_SETTING_KWARGS = frozenset({"max_examples", "stateful_step_count"})
@@ -95,6 +96,11 @@ def _extract_pr_number(subject: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
+def _extract_merge_pr_number(subject: str) -> str | None:
+    match = _PR_MERGE_RE.match(subject)
+    return match.group(1) if match is not None else None
+
+
 def _active_pr_number() -> str | None:
     match = _GITHUB_PR_REF_RE.match(os.environ.get("GITHUB_REF", ""))
     return match.group(1) if match is not None else None
@@ -115,6 +121,51 @@ def _pr_commit_shas() -> set[str]:
     return set()
 
 
+def _merged_pr_commit_shas(
+    pull_requests: dict[str, object],
+) -> tuple[set[str], set[str]]:
+    """Resolve first-parent merge commits matching mapped PR numbers.
+
+    Returns ``(matched_pr_numbers, merged_commit_shas)`` where
+    ``merged_commit_shas`` contains every commit in ``merge^1..merge^2`` for
+    each first-parent merge commit on ``HEAD`` whose subject matches
+    ``Merge pull request #<N>`` and whose ``<N>`` is in ``pull_requests``.
+    """
+    if not pull_requests:
+        return set(), set()
+
+    log_output = _git_stdout(
+        "log", "--first-parent", "--merges", "--format=%H %s", "HEAD"
+    )
+    matched_prs: set[str] = set()
+    merged_shas: set[str] = set()
+    for line in log_output.splitlines():
+        if not line:
+            continue
+        merge_sha, _, subject = line.partition(" ")
+        pr_number = _extract_merge_pr_number(subject)
+        if pr_number is not None and pr_number in pull_requests:
+            matched_prs.add(pr_number)
+            branch_shas = _git_stdout(
+                "rev-list", f"{merge_sha}^1..{merge_sha}^2"
+            ).splitlines()
+            merged_shas.update(sha for sha in branch_shas if sha)
+    return matched_prs, merged_shas
+
+
+def _find_unmatched_pull_requests(
+    pull_requests: dict[str, object],
+    suffix_pr_numbers: set[str],
+    merged_pr_numbers: set[str],
+    active_pr: str | None,
+) -> list[str]:
+    """Return sorted PR keys with no matching suffix, first-parent merge, or active PR."""
+    resolved = suffix_pr_numbers | merged_pr_numbers
+    if active_pr is not None:
+        resolved.add(active_pr)
+    return sorted((pr for pr in pull_requests if pr not in resolved), key=int)
+
+
 def _is_commit_mapped(
     sha: str,
     subject: str,
@@ -122,8 +173,11 @@ def _is_commit_mapped(
     pull_requests: dict[str, object],
     active_pr: str | None,
     pr_shas: set[str],
+    merged_pr_shas: set[str] | None = None,
 ) -> bool:
     if sha in commits:
+        return True
+    if merged_pr_shas and sha in merged_pr_shas:
         return True
     pr_number = _extract_pr_number(subject)
     if pr_number is not None and pr_number in pull_requests:
@@ -131,17 +185,24 @@ def _is_commit_mapped(
     return active_pr is not None and active_pr in pull_requests and sha in pr_shas
 
 
-def _fix_commits_in_head() -> list[tuple[str, str]]:
+def _head_commits() -> list[tuple[str, str]]:
     _assert_not_shallow_repo()
     log_output = _git_stdout("log", "--format=%H %s", "HEAD")
-    fix_commits: list[tuple[str, str]] = []
+    head_commits: list[tuple[str, str]] = []
     for line in log_output.splitlines():
         if not line:
             continue
         sha, _, subject = line.partition(" ")
-        if _FIX_SUBJECT_RE.match(subject):
-            fix_commits.append((sha, subject))
-    return fix_commits
+        head_commits.append((sha, subject))
+    return head_commits
+
+
+def _fix_commits_in_head() -> list[tuple[str, str]]:
+    return [
+        (sha, subject)
+        for sha, subject in _head_commits()
+        if _FIX_SUBJECT_RE.match(subject)
+    ]
 
 
 def _parse_node_id(
@@ -629,13 +690,31 @@ def verify_bug_catalog_manifest(*, ast_only: bool = False) -> None:
 
     _validate_pull_requests(pull_requests, families, seen_families, referenced_node_ids)
 
+    head_commits = _head_commits()
+    suffix_pr_numbers = {
+        pr_num
+        for _, subject in head_commits
+        if (pr_num := _extract_pr_number(subject)) is not None
+    }
+    merged_pr_numbers, merged_pr_shas = _merged_pr_commit_shas(pull_requests)
     active_pr = _active_pr_number()
     pr_shas = _pr_commit_shas() if active_pr is not None else set()
+
+    unmatched_prs = _find_unmatched_pull_requests(
+        pull_requests, suffix_pr_numbers, merged_pr_numbers, active_pr
+    )
+    assert not unmatched_prs, (
+        f"Found {len(unmatched_prs)} unmatched pull_requests key(s) in manifest "
+        "(no matching (#N) suffix, first-parent merge commit, or active PR ref): "
+        + ", ".join(f"#{pr}" for pr in unmatched_prs)
+    )
+
     unmapped = [
         (sha, subject)
-        for sha, subject in _fix_commits_in_head()
-        if not _is_commit_mapped(
-            sha, subject, commits, pull_requests, active_pr, pr_shas
+        for sha, subject in head_commits
+        if _FIX_SUBJECT_RE.match(subject)
+        and not _is_commit_mapped(
+            sha, subject, commits, pull_requests, active_pr, pr_shas, merged_pr_shas
         )
     ]
     assert (
@@ -1321,6 +1400,205 @@ def test_validate_pull_requests_rejects_invalid_keys_and_entries() -> None:
     assert referenced_node_ids == {
         "tests/property/test_prop_quantization_and_kernels.py::test_oqh_quantize_dequantize_and_pack_sym_weights_invariants"
     }
+
+
+def test_extract_merge_pr_number_matches_github_merge_subjects() -> None:
+    assert (
+        _extract_merge_pr_number(
+            "Merge pull request #408 from arnavprabhu/stitch/fix-models"
+        )
+        == "408"
+    )
+    assert _extract_merge_pr_number("Merge pull request #12") == "12"
+    assert _extract_merge_pr_number("Merge pull request #0 from foo/bar") is None
+    assert _extract_merge_pr_number("Merge branch 'main' into feature") is None
+    assert _extract_merge_pr_number("fix: handle error (#408)") is None
+
+
+def test_merge_commit_ancestry_maps_multi_commit_pr_and_rejects_direct_or_spoofed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Author",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test Author",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def run_git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    run_git("init", "-b", "main")
+    (tmp_path / "app.txt").write_text("base\n", encoding="utf-8")
+    run_git("add", "app.txt")
+    run_git("commit", "-m", "chore: initial commit")
+
+    # Multi-commit PR #408 merged via standard GitHub merge commit (no (#408) suffix).
+    run_git("checkout", "-b", "pr-408")
+    (tmp_path / "app.txt").write_text("fix 1\n", encoding="utf-8")
+    run_git("commit", "-am", "fix: first branch fix without suffix")
+    pr408_fix1 = run_git("rev-parse", "HEAD")
+    (tmp_path / "app.txt").write_text("fix 2\n", encoding="utf-8")
+    run_git("commit", "-am", "fix(ui): second branch fix without suffix")
+    pr408_fix2 = run_git("rev-parse", "HEAD")
+    run_git("checkout", "main")
+    run_git(
+        "merge",
+        "--no-ff",
+        "pr-408",
+        "-m",
+        "Merge pull request #408 from arnavprabhu/pr-408",
+    )
+
+    # Direct unmapped fix commit pushed straight to main.
+    (tmp_path / "direct.txt").write_text("direct\n", encoding="utf-8")
+    run_git("add", "direct.txt")
+    run_git("commit", "-m", "fix: unmapped direct commit on main")
+    direct_fix = run_git("rev-parse", "HEAD")
+
+    # Side branch containing a spoofed "Merge pull request #999" merge commit
+    # merged into main under an unmapped PR #777.
+    run_git("checkout", "-b", "spoof-outer")
+    run_git("checkout", "-b", "spoof-inner")
+    (tmp_path / "spoof.txt").write_text("spoof\n", encoding="utf-8")
+    run_git("add", "spoof.txt")
+    run_git("commit", "-m", "fix: spoofed side-branch fix")
+    spoof_fix = run_git("rev-parse", "HEAD")
+    run_git("checkout", "spoof-outer")
+    run_git(
+        "merge",
+        "--no-ff",
+        "spoof-inner",
+        "-m",
+        "Merge pull request #999 from evil/spoof",
+    )
+    run_git("checkout", "main")
+    run_git(
+        "merge",
+        "--no-ff",
+        "spoof-outer",
+        "-m",
+        "Merge pull request #777 from evil/outer",
+    )
+
+    monkeypatch.setattr(sys.modules[__name__], "_REPO_ROOT", tmp_path)
+    pull_requests: dict[str, object] = {
+        "408": ["13.1", "UI, Apps & Packaging", 0],
+        "999": ["13.1", "UI, Apps & Packaging", 0],
+    }
+
+    matched_prs, merged_shas = _merged_pr_commit_shas(pull_requests)
+    assert matched_prs == {"408"}
+    assert pr408_fix1 in merged_shas
+    assert pr408_fix2 in merged_shas
+    assert direct_fix not in merged_shas
+    assert spoof_fix not in merged_shas
+
+    assert _is_commit_mapped(
+        pr408_fix1,
+        "fix: first branch fix without suffix",
+        {},
+        pull_requests,
+        None,
+        set(),
+        merged_shas,
+    )
+    assert _is_commit_mapped(
+        pr408_fix2,
+        "fix(ui): second branch fix without suffix",
+        {},
+        pull_requests,
+        None,
+        set(),
+        merged_shas,
+    )
+    assert not _is_commit_mapped(
+        direct_fix,
+        "fix: unmapped direct commit on main",
+        {},
+        pull_requests,
+        None,
+        set(),
+        merged_shas,
+    )
+    assert not _is_commit_mapped(
+        spoof_fix,
+        "fix: spoofed side-branch fix",
+        {},
+        pull_requests,
+        None,
+        set(),
+        merged_shas,
+    )
+
+
+def test_find_unmatched_pull_requests_flags_orphan_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pull_requests: dict[str, object] = {
+        "55": ["8.1", "Quantization & Custom Kernels", 0],
+        "408": ["13.1", "UI, Apps & Packaging", 0],
+        "500": ["13.1", "UI, Apps & Packaging", 0],
+        "6015": ["2.4", "Prefix & Paged SSD Cache", 3],
+        "6527": ["11.3", "Model Patches & Runtime Compat", 4],
+    }
+    assert _find_unmatched_pull_requests(
+        pull_requests,
+        suffix_pr_numbers={"55"},
+        merged_pr_numbers={"408"},
+        active_pr="500",
+    ) == ["6015", "6527"]
+
+    # End-to-end check: verify_bug_catalog_manifest fails naming orphan keys.
+    manifest_path = tmp_path / "bug_catalog_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_commits": 1,
+                    "total_pull_requests": 2,
+                    "total_families": 1,
+                    "total_subsystems": 1,
+                },
+                "families": {
+                    "13.1": {
+                        "subsystem": "UI, Apps & Packaging",
+                        "node_ids": ["tests/property/test_prop_sample.py::test_ok"],
+                    }
+                },
+                "commits": {
+                    "a" * 40: ["13.1", "UI, Apps & Packaging", 0],
+                },
+                "pull_requests": {
+                    "408": ["13.1", "UI, Apps & Packaging", 0],
+                    "6015": ["13.1", "UI, Apps & Packaging", 0],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_MANIFEST_PATH", manifest_path)
+    monkeypatch.setattr(sys.modules[__name__], "_head_commits", lambda: [])
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_merged_pr_commit_shas",
+        lambda _prs: ({"408"}, set()),
+    )
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+
+    with pytest.raises(AssertionError, match=r"unmatched pull_requests.*#6015"):
+        verify_bug_catalog_manifest(ast_only=True)
 
 
 def main(argv: list[str] | None = None) -> int:
