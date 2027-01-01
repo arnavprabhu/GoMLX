@@ -35,6 +35,7 @@ _SYM_BLOCK_INT_NATIVE_ALLOWLIST = frozenset({"INV-Q25"})
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
 _PR_SUFFIX_RE = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
+_MERGE_PR_SUBJECT_RE = re.compile(r"^Merge pull request #([1-9][0-9]*)\b")
 _GITHUB_PR_REF_RE = re.compile(r"^refs/pull/([1-9][0-9]*)/merge$")
 _FIX_SUBJECT_RE = re.compile(r"^fix(\([^)]*\))?[:\s]", re.IGNORECASE)
 _HARDCODED_SETTING_KWARGS = frozenset({"max_examples", "stateful_step_count"})
@@ -115,6 +116,28 @@ def _pr_commit_shas() -> set[str]:
     return set()
 
 
+def _merged_pr_commit_shas(pull_requests: dict[str, object]) -> set[str]:
+    if not pull_requests:
+        return set()
+    merged_shas: set[str] = set()
+    log_output = _git_stdout("log", "--merges", "--format=%H %P\t%s", "HEAD")
+    for line in log_output.splitlines():
+        if not line:
+            continue
+        left, _, subject = line.partition("\t")
+        match = _MERGE_PR_SUBJECT_RE.match(subject)
+        if match is None or match.group(1) not in pull_requests:
+            continue
+        parts = left.split()
+        if len(parts) < 3:
+            continue
+        merge_sha, first_parent = parts[0], parts[1]
+        for sha in _git_stdout("rev-list", f"{first_parent}..{merge_sha}").splitlines():
+            if sha:
+                merged_shas.add(sha)
+    return merged_shas
+
+
 def _is_commit_mapped(
     sha: str,
     subject: str,
@@ -122,8 +145,11 @@ def _is_commit_mapped(
     pull_requests: dict[str, object],
     active_pr: str | None,
     pr_shas: set[str],
+    merged_pr_shas: set[str] | None = None,
 ) -> bool:
     if sha in commits:
+        return True
+    if merged_pr_shas and sha in merged_pr_shas:
         return True
     pr_number = _extract_pr_number(subject)
     if pr_number is not None and pr_number in pull_requests:
@@ -631,11 +657,18 @@ def verify_bug_catalog_manifest(*, ast_only: bool = False) -> None:
 
     active_pr = _active_pr_number()
     pr_shas = _pr_commit_shas() if active_pr is not None else set()
+    merged_pr_shas = _merged_pr_commit_shas(pull_requests)
     unmapped = [
         (sha, subject)
         for sha, subject in _fix_commits_in_head()
         if not _is_commit_mapped(
-            sha, subject, commits, pull_requests, active_pr, pr_shas
+            sha,
+            subject,
+            commits,
+            pull_requests,
+            active_pr,
+            pr_shas,
+            merged_pr_shas,
         )
     ]
     assert (
@@ -1272,6 +1305,100 @@ def test_pr_commit_shas_reads_merge_commit_and_base_ref(
     )
     monkeypatch.setenv("GITHUB_BASE_REF", "main")
     assert _pr_commit_shas() == {pr_sha}
+
+
+def test_merged_pr_commit_shas_maps_registered_prs_and_excludes_base_commits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_sha = "1" * 40
+    registered_merge_sha = "2" * 40
+    registered_pr_fix_sha = "3" * 40
+    unregistered_merge_sha = "4" * 40
+    unregistered_pr_fix_sha = "5" * 40
+    pull_requests: dict[str, object] = {
+        "408": ["13.1", "Web UI & Frontend", 0],
+    }
+
+    def fake_git(*args: str) -> str:
+        if args == ("log", "--merges", "--format=%H %P\t%s", "HEAD"):
+            return (
+                f"{registered_merge_sha} {base_sha} {registered_pr_fix_sha}\t"
+                "Merge pull request #408 from arnavprabhu/fix-models\n"
+                f"{unregistered_merge_sha} {registered_merge_sha} {unregistered_pr_fix_sha}\t"
+                "Merge pull request #999 from arnavprabhu/unregistered-pr\n"
+            )
+        if args == ("rev-list", f"{base_sha}..{registered_merge_sha}"):
+            return f"{registered_merge_sha}\n{registered_pr_fix_sha}\n"
+        raise AssertionError(f"Unexpected git args: {args}")
+
+    monkeypatch.setattr(sys.modules[__name__], "_git_stdout", fake_git)
+
+    merged_pr_shas = _merged_pr_commit_shas(pull_requests)
+    assert merged_pr_shas == {registered_merge_sha, registered_pr_fix_sha}
+    assert base_sha not in merged_pr_shas
+    assert unregistered_pr_fix_sha not in merged_pr_shas
+
+    commits: dict[str, object] = {}
+    assert _is_commit_mapped(
+        registered_pr_fix_sha,
+        "fix: keep models manager search id",
+        commits,
+        pull_requests,
+        None,
+        set(),
+        merged_pr_shas,
+    )
+    assert not _is_commit_mapped(
+        unregistered_pr_fix_sha,
+        "fix: unregistered merge PR commit",
+        commits,
+        pull_requests,
+        None,
+        set(),
+        merged_pr_shas,
+    )
+    assert not _is_commit_mapped(
+        base_sha,
+        "fix: unrelated commit on main",
+        commits,
+        pull_requests,
+        None,
+        set(),
+        merged_pr_shas,
+    )
+    assert _merged_pr_commit_shas({}) == set()
+
+
+def test_validate_manifest_entry_rejects_four_element_entries() -> None:
+    families: dict[str, dict[str, object]] = {
+        "4.1": {
+            "subsystem": "Tool Calling, Thinking & Parsers",
+            "node_ids": [
+                "tests/property/test_prop_tool_calling_and_thinking.py::test_a",
+                "tests/property/test_prop_tool_calling_and_thinking.py::test_b",
+                "tests/property/test_prop_tool_calling_and_thinking.py::test_c",
+                "tests/property/test_prop_tool_calling_and_thinking.py::test_d",
+                "tests/property/test_prop_tool_calling_and_thinking.py::test_e",
+            ],
+        }
+    }
+
+    with pytest.raises(AssertionError, match="Bad entry for"):
+        _validate_manifest_entry(
+            "1f4e5655134152974ac82e335f2b7cd0b6f6cfc1",
+            ["4.1", "Tool Calling, Thinking & Parsers", 4, 3],
+            families,
+            set(),
+            set(),
+        )
+
+    with pytest.raises(AssertionError, match="Bad entry for PR #408"):
+        _validate_pull_requests(
+            {"408": ["4.1", "Tool Calling, Thinking & Parsers", 3, 4]},
+            families,
+            set(),
+            set(),
+        )
 
 
 def test_validate_pull_requests_rejects_invalid_keys_and_entries() -> None:
