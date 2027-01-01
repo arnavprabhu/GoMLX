@@ -9764,3 +9764,55 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+def test_live_inv_adm_01_consolidated_weight_dedup_conservation(tmp_path) -> None:
+    """Live conformance for INV-ADM-01: _safetensors_without_consolidated_copy drops consolidated copy iff model shards exist."""
+    from omlx.model_discovery import (
+        _safetensors_without_consolidated_copy,
+        estimate_model_size,
+    )
+
+    sharded_dir = tmp_path / "sharded"
+    sharded_dir.mkdir()
+    (sharded_dir / "model-00001-of-00002.safetensors").write_bytes(b"x" * 100)
+    (sharded_dir / "model-00002-of-00002.safetensors").write_bytes(b"x" * 150)
+    (sharded_dir / "consolidated.safetensors").write_bytes(b"y" * 250)
+
+    kept_sharded = _safetensors_without_consolidated_copy(sharded_dir)
+    assert {p.name for p in kept_sharded} == {
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    }
+    assert estimate_model_size(sharded_dir) == int(250 * 1.05)
+
+    solo_dir = tmp_path / "solo"
+    solo_dir.mkdir()
+    (solo_dir / "consolidated.safetensors").write_bytes(b"z" * 300)
+    kept_solo = _safetensors_without_consolidated_copy(solo_dir)
+    assert {p.name for p in kept_solo} == {"consolidated.safetensors"}
+    assert estimate_model_size(solo_dir) == int(300 * 1.05)
+
+
+def test_live_inv_adm_02_model_alias_normalization_and_lookup_determinism(
+    tmp_path,
+) -> None:
+    """Live conformance for INV-ADM-02: ModelSettings primary and additional_aliases are disjoint and lookup is deterministic."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    ms = ModelSettings.from_dict(
+        {
+            "model_alias": "primary-alias",
+            "additional_aliases": ["primary-alias", "alt-a", "alt-a", "", "alt-b"],
+        }
+    )
+    assert isinstance(ms, ModelSettings)
+    assert ms.model_alias == "primary-alias"
+    assert ms.all_aliases() == ["primary-alias", "alt-a", "alt-b"]
+
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("org/model-a", ms)
+    assert mgr.get_custom_aliases() == {"primary-alias", "alt-a", "alt-b"}
+    for alias in ("primary-alias", "alt-a", "alt-b"):
+        assert mgr.get_model_id_for_alias(alias) == "org/model-a"
+

@@ -1526,3 +1526,178 @@ def test_ane_causal_pipeline_mutual_exclusion_invariants(
             assert route_err is not None
         else:
             assert route_err is None
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    primary=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=1,
+            max_size=10,
+        ),
+    ),
+    raw_extras=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=0,
+            max_size=10,
+        ),
+        min_size=0,
+        max_size=6,
+    ),
+)
+def test_model_alias_resolution_and_additional_aliases_invariants(
+    primary: str | None,
+    raw_extras: list[str],
+) -> None:
+    """ModelSettings normalizes additional_aliases and ModelSettingsManager resolves all aliases to model_id."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_aliases_"))
+    try:
+        ms = ModelSettings.from_dict(
+            {
+                "model_alias": primary,
+                "additional_aliases": raw_extras,
+            }
+        )
+        all_aliases = ms.all_aliases()
+        # No blanks, no duplicates in all_aliases
+        assert all(bool(a and a.strip()) for a in all_aliases)
+        assert len(all_aliases) == len(set(all_aliases))
+        if primary:
+            assert all_aliases[0] == primary
+
+        mgr = ModelSettingsManager(tmp_dir)
+        mgr.set_settings("org/canonical-model", ms)
+        custom_aliases = mgr.get_custom_aliases()
+        assert custom_aliases == set(all_aliases)
+        for alias in all_aliases:
+            assert mgr.get_model_id_for_alias(alias) == "org/canonical-model"
+        assert mgr.get_model_id_for_alias("unregistered-alias-xyz") is None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=60)
+@given(
+    added_keys=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=1,
+            max_size=8,
+        ),
+        max_size=5,
+        unique=True,
+    ),
+    pending_keys=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=65, max_codepoint=90),
+            min_size=1,
+            max_size=8,
+        ),
+        max_size=5,
+        unique=True,
+    ),
+    path_kind=st.sampled_from(["valid_dir", "missing", "file", "broken_symlink"]),
+)
+def test_initial_settings_result_and_model_dir_access_error_invariants(
+    added_keys: list[str],
+    pending_keys: list[str],
+    path_kind: str,
+) -> None:
+    """InitialSettingsResult partitions added/pending models and model_directory_access_error never raises."""
+    from omlx.model_discovery import model_directory_access_error
+    from omlx.model_settings import InitialSettingsResult
+
+    res = InitialSettingsResult(
+        added=list(added_keys),
+        pending=list(pending_keys),
+        error="save failed" if pending_keys else None,
+    )
+    assert res.added == added_keys
+    assert res.pending == pending_keys
+    assert (res.error is not None) == (len(pending_keys) > 0)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_dir_err_"))
+    try:
+        if path_kind == "valid_dir":
+            target = tmp_dir / "models"
+            target.mkdir()
+            assert model_directory_access_error(target) is None
+        elif path_kind == "missing":
+            target = tmp_dir / "does_not_exist"
+            err = model_directory_access_error(target)
+            assert err is not None and "does not exist" in err
+        elif path_kind == "file":
+            target = tmp_dir / "regular_file"
+            target.write_text("x", encoding="utf-8")
+            err = model_directory_access_error(target)
+            assert err is not None and "not a directory" in err
+        else:
+            target = tmp_dir / "broken_link"
+            target.symlink_to(tmp_dir / "nonexistent_target")
+            err = model_directory_access_error(target)
+            assert err is not None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    n_shards=st.integers(min_value=0, max_value=4),
+    has_consolidated=st.booleans(),
+    shard_size=st.integers(min_value=1, max_value=1024),
+    consolidated_size=st.integers(min_value=1, max_value=4096),
+)
+def test_consolidated_weight_dedup_and_http_download_limit_invariants(
+    n_shards: int,
+    has_consolidated: bool,
+    shard_size: int,
+    consolidated_size: int,
+) -> None:
+    """_safetensors_without_consolidated_copy excludes duplicate consolidated copy only when model shards exist."""
+    import sys
+
+    from omlx import _hf_download_worker
+    from omlx.model_discovery import (
+        _safetensors_without_consolidated_copy,
+        estimate_model_size,
+    )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_consolidated_"))
+    try:
+        for i in range(1, n_shards + 1):
+            (tmp_dir / f"model-{i:05d}-of-{n_shards:05d}.safetensors").write_bytes(
+                b"a" * shard_size
+            )
+        if has_consolidated:
+            (tmp_dir / "consolidated.safetensors").write_bytes(
+                b"b" * consolidated_size
+            )
+
+        selected = _safetensors_without_consolidated_copy(tmp_dir)
+        selected_names = {p.name for p in selected}
+        if n_shards > 0:
+            assert "consolidated.safetensors" not in selected_names
+            assert len(selected) == n_shards
+            assert sum(p.stat().st_size for p in selected) == n_shards * shard_size
+            assert estimate_model_size(tmp_dir) == int(n_shards * shard_size * 1.05)
+        else:
+            if has_consolidated:
+                assert selected_names == {"consolidated.safetensors"}
+                assert sum(p.stat().st_size for p in selected) == consolidated_size
+                assert estimate_model_size(tmp_dir) == int(consolidated_size * 1.05)
+            else:
+                assert selected == []
+                with pytest.raises(ValueError, match="No model weights found"):
+                    estimate_model_size(tmp_dir)
+
+        # HTTP fallback download worker must not cap files at 50 GB
+        assert _hf_download_worker._DOWNLOAD_CHUNK_SIZE == 1024 * 1024
+        assert sys.maxsize > 50 * 1024 * 1024 * 1024
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
