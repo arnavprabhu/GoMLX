@@ -96,8 +96,48 @@ struct AskAIScreen: View {
             }
         }
         .sheet(isPresented: $showsMicrophoneGuide) {
-            MicrophoneGuideSheet(microphone: $microphone)
-                .environment(\.omlxTheme, theme)
+            PermissionGuideSheet(
+                title: String(localized: "talkai.guide.title",
+                              defaultValue: "Allow Microphone Access",
+                              comment: "Title of the Ask AI voice microphone permission guide"),
+                steps: [
+                    String(localized: "talkai.guide.step1",
+                           defaultValue: "Click Continue, then choose Allow when macOS asks to use the microphone.",
+                           comment: "First step of the microphone permission guide"),
+                    String(localized: "talkai.guide.step2",
+                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on \(DistributionConfig.productName()).",
+                           comment: "Second step of the microphone permission guide"),
+                    String(localized: "talkai.guide.step3",
+                           defaultValue: "Choose a voice model below, then press the hotkey and start talking.",
+                           comment: "Third step of the microphone permission guide"),
+                ]
+            ) { dismiss in
+                Button(String(localized: "talkai.guide.open_settings",
+                              defaultValue: "Open System Settings",
+                              comment: "Button that opens the macOS microphone privacy settings")) {
+                    MicrophoneAccess.openSystemSettings()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Spacer()
+                Button(String(localized: "talkai.guide.later",
+                              defaultValue: "Not Now",
+                              comment: "Button that closes the microphone permission guide")) {
+                    dismiss()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Button(String(localized: "talkai.guide.continue",
+                              defaultValue: "Continue",
+                              comment: "Button that asks macOS for microphone access")) {
+                    Task {
+                        _ = await MicrophoneAccess.request()
+                        microphone = MicrophoneAccess.state
+                        if microphone == .authorized { dismiss() }
+                    }
+                }
+                .buttonStyle(.omlx(.primary, size: .small))
+                .disabled(microphone == .denied)
+            }
+            .environment(\.omlxTheme, theme)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             microphone = MicrophoneAccess.state
@@ -664,8 +704,40 @@ private struct ToolRows: View {
                                               comment: "Description of the Ask AI MCP tools toggle"))
                 }
                 .sheet(isPresented: $showsScreenGuide) {
-                    ScreenCaptureGuideSheet()
-                        .environment(\.omlxTheme, theme)
+                    // macOS applies a new screen recording permission only after oMLX restarts.
+                    // The sheet closes before System Settings opens, because an open sheet
+                    // blocks its Quit & Reopen.
+                    PermissionGuideSheet(
+                        title: String(localized: "askai.screen.guide.title",
+                                      defaultValue: "Allow Screen Recording",
+                                      comment: "Title of the screen recording permission guide"),
+                        steps: [
+                            String(localized: "askai.screen.guide.step1",
+                                   defaultValue: "Click Open System Settings, then turn on \(DistributionConfig.productName()) in Screen & System Audio Recording.",
+                                   comment: "First step of the screen recording permission guide"),
+                            String(localized: "askai.screen.guide.step2",
+                                   defaultValue: "The permission applies after \(DistributionConfig.productName()) restarts. Choose Quit & Reopen when macOS asks, or click Restart \(DistributionConfig.productName()) next to the warning.",
+                                   comment: "Second step of the screen recording permission guide"),
+                        ]
+                    ) { dismiss in
+                        Spacer()
+                        Button(String(localized: "askai.screen.guide.later",
+                                      defaultValue: "Not Now",
+                                      comment: "Button that closes the screen recording permission guide")) {
+                            dismiss()
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        Button(String(localized: "askai.screen.guide.open_settings",
+                                      defaultValue: "Open System Settings",
+                                      comment: "Button that opens the macOS screen recording privacy settings")) {
+                            // Only the first request shows the macOS prompt; it also lists oMLX in System Settings.
+                            ScreenCaptureAccess.request()
+                            ScreenCaptureAccess.openSystemSettings()
+                            dismiss()
+                        }
+                        .buttonStyle(.omlx(.primary, size: .small))
+                    }
+                    .environment(\.omlxTheme, theme)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     screenGranted = ScreenCaptureAccess.isGranted
@@ -690,43 +762,26 @@ private struct ToolRows: View {
     }
 }
 
-/// macOS applies a new screen recording permission only after oMLX restarts.
-/// The sheet closes before System Settings opens, because an open sheet
-/// blocks its Quit & Reopen.
-private struct ScreenCaptureGuideSheet: View {
+/// Step-by-step permission guide sheet shared by Ask AI's screen recording,
+/// microphone, and clipboard guides.
+private struct PermissionGuideSheet<Footer: View>: View {
+    let title: String
+    let steps: [String]
+    @ViewBuilder let footer: (DismissAction) -> Footer
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "askai.screen.guide.title",
-                        defaultValue: "Allow Screen Recording",
-                        comment: "Title of the screen recording permission guide"))
+            Text(title)
                 .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
                 .foregroundStyle(theme.text)
-            step(1, String(localized: "askai.screen.guide.step1",
-                           defaultValue: "Click Open System Settings, then turn on \(DistributionConfig.productName()) in Screen & System Audio Recording.",
-                           comment: "First step of the screen recording permission guide"))
-            step(2, String(localized: "askai.screen.guide.step2",
-                           defaultValue: "The permission applies after \(DistributionConfig.productName()) restarts. Choose Quit & Reopen when macOS asks, or click Restart \(DistributionConfig.productName()) next to the warning.",
-                           comment: "Second step of the screen recording permission guide"))
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, text in
+                step(index + 1, text)
+            }
             HStack {
-                Spacer()
-                Button(String(localized: "askai.screen.guide.later",
-                              defaultValue: "Not Now",
-                              comment: "Button that closes the screen recording permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "askai.screen.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS screen recording privacy settings")) {
-                    // Only the first request shows the macOS prompt; it also lists oMLX in System Settings.
-                    ScreenCaptureAccess.request()
-                    ScreenCaptureAccess.openSystemSettings()
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
+                footer(dismiss)
             }
             .padding(.top, 6)
         }
@@ -1054,76 +1109,6 @@ private struct VoiceAdvancedSection: View {
         modelDefault = decoded.instructions
         capabilities = decoded.capabilities.map {
             RealtimeVoiceCapabilities(inputImage: $0.inputImage, tools: $0.tools)
-        }
-    }
-}
-
-/// Step-by-step microphone permission guide shown when Ask via Voice is
-/// turned on without access.
-private struct MicrophoneGuideSheet: View {
-    @Binding var microphone: MicrophoneAccess.State
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "talkai.guide.title",
-                        defaultValue: "Allow Microphone Access",
-                        comment: "Title of the Ask AI voice microphone permission guide"))
-                .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
-                .foregroundStyle(theme.text)
-            step(1, String(localized: "talkai.guide.step1",
-                           defaultValue: "Click Continue, then choose Allow when macOS asks to use the microphone.",
-                           comment: "First step of the microphone permission guide"))
-            step(2, String(localized: "talkai.guide.step2",
-                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on \(DistributionConfig.productName()).",
-                           comment: "Second step of the microphone permission guide"))
-            step(3, String(localized: "talkai.guide.step3",
-                           defaultValue: "Choose a voice model below, then press the hotkey and start talking.",
-                           comment: "Third step of the microphone permission guide"))
-            HStack {
-                Button(String(localized: "talkai.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS microphone privacy settings")) {
-                    MicrophoneAccess.openSystemSettings()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Spacer()
-                Button(String(localized: "talkai.guide.later",
-                              defaultValue: "Not Now",
-                              comment: "Button that closes the microphone permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "talkai.guide.continue",
-                              defaultValue: "Continue",
-                              comment: "Button that asks macOS for microphone access")) {
-                    Task {
-                        _ = await MicrophoneAccess.request()
-                        microphone = MicrophoneAccess.state
-                        if microphone == .authorized { dismiss() }
-                    }
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
-                .disabled(microphone == .denied)
-            }
-            .padding(.top, 6)
-        }
-        .padding(22)
-        .frame(width: 420)
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(number)")
-                .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
-                .foregroundStyle(theme.accentText)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(theme.accent))
-            Text(text)
-                .font(.omlxText(DesignTokens.FontSize.body))
-                .foregroundStyle(theme.text)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1474,8 +1459,40 @@ private struct PromptField: View {
             }
         }
         .sheet(isPresented: $showsClipboardGuide) {
-            ClipboardGuideSheet()
-                .environment(\.omlxTheme, theme)
+            PermissionGuideSheet(
+                title: String(localized: "askai.clipboard.guide.title",
+                              defaultValue: "Allow Clipboard Access",
+                              comment: "Title of the clipboard permission guide"),
+                steps: [
+                    String(localized: "askai.clipboard.guide.step1",
+                           defaultValue: "Click Test, then choose Allow when macOS asks to paste from another app.",
+                           comment: "First step of the clipboard permission guide"),
+                    String(localized: "askai.clipboard.guide.step2",
+                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for \(DistributionConfig.productName()).",
+                           comment: "Second step of the clipboard permission guide"),
+                ]
+            ) { dismiss in
+                Button(String(localized: "askai.clipboard.guide.open_settings",
+                              defaultValue: "Open System Settings",
+                              comment: "Button that opens the macOS Privacy & Security settings")) {
+                    ClipboardAccess.openSystemSettings()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Spacer()
+                Button(String(localized: "askai.clipboard.guide.test",
+                              defaultValue: "Test",
+                              comment: "Button that reads the clipboard once so macOS asks for permission")) {
+                    _ = NSPasteboard.general.string(forType: .string)
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Button(String(localized: "askai.clipboard.guide.done",
+                              defaultValue: "Done",
+                              comment: "Button that closes the clipboard permission guide")) {
+                    dismiss()
+                }
+                .buttonStyle(.omlx(.primary, size: .small))
+            }
+            .environment(\.omlxTheme, theme)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             clipboardNeedsPermission = ClipboardAccess.needsPermission
@@ -1533,66 +1550,6 @@ private struct PlaceholderList: View {
                    comment: "Description of the {clipboard} prompt placeholder")
         default:
             PromptPlaceholders.value(of: placeholder, context: context)
-        }
-    }
-}
-
-/// Step-by-step guide for the paste permission that {clipboard} needs.
-private struct ClipboardGuideSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "askai.clipboard.guide.title",
-                        defaultValue: "Allow Clipboard Access",
-                        comment: "Title of the clipboard permission guide"))
-                .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
-                .foregroundStyle(theme.text)
-            step(1, String(localized: "askai.clipboard.guide.step1",
-                           defaultValue: "Click Test, then choose Allow when macOS asks to paste from another app.",
-                           comment: "First step of the clipboard permission guide"))
-            step(2, String(localized: "askai.clipboard.guide.step2",
-                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for \(DistributionConfig.productName()).",
-                           comment: "Second step of the clipboard permission guide"))
-            HStack {
-                Button(String(localized: "askai.clipboard.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS Privacy & Security settings")) {
-                    ClipboardAccess.openSystemSettings()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Spacer()
-                Button(String(localized: "askai.clipboard.guide.test",
-                              defaultValue: "Test",
-                              comment: "Button that reads the clipboard once so macOS asks for permission")) {
-                    _ = NSPasteboard.general.string(forType: .string)
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "askai.clipboard.guide.done",
-                              defaultValue: "Done",
-                              comment: "Button that closes the clipboard permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
-            }
-            .padding(.top, 6)
-        }
-        .padding(22)
-        .frame(width: 420)
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(number)")
-                .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
-                .foregroundStyle(theme.accentText)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(theme.accent))
-            Text(text)
-                .font(.omlxText(DesignTokens.FontSize.body))
-                .foregroundStyle(theme.text)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
