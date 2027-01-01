@@ -417,6 +417,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     from omlx.api.thinking import (
         BudgetTokenPieces,
         ThinkingBudgetProcessor,
+        leading_thinking_only,
         prompt_opens_thinking,
     )
 
@@ -471,6 +472,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                     leading_token_ids=leading_ids,
                     trailing_token_ids=None if has_grammar else trailing_ids,
                     token_to_piece=token_to_piece,
+                    leading_only=leading_thinking_only(tokenizer),
                 )
             )
         return processors

@@ -760,6 +760,7 @@ final class MenubarControllerPortTests: XCTestCase {
         for state in [ServerProcess.State.stopped, .failed(message: "Port 8000 in use")] {
             let availability = MenubarController.menuAvailability(for: state)
             XCTAssertTrue(availability.settings)
+            XCTAssertTrue(availability.viewLogs)
             XCTAssertFalse(availability.webDashboard)
             XCTAssertFalse(availability.chat)
         }
@@ -768,6 +769,7 @@ final class MenubarControllerPortTests: XCTestCase {
     func testMenuAvailabilityEnablesBrowserItemsOnlyWhenRunning() {
         let availability = MenubarController.menuAvailability(for: .running(pid: 123))
         XCTAssertTrue(availability.settings)
+        XCTAssertTrue(availability.viewLogs)
         XCTAssertTrue(availability.webDashboard)
         XCTAssertTrue(availability.chat)
     }
@@ -782,8 +784,26 @@ final class MenubarControllerPortTests: XCTestCase {
         for state in states {
             let availability = MenubarController.menuAvailability(for: state)
             XCTAssertTrue(availability.settings)
+            XCTAssertTrue(availability.viewLogs)
             XCTAssertFalse(availability.webDashboard)
             XCTAssertFalse(availability.chat)
+        }
+    }
+
+    func testMenuAvailabilityKeepsViewLogsEnabledInEveryServerState() {
+        let allStates: [ServerProcess.State] = [
+            .stopped,
+            .starting,
+            .running(pid: 123),
+            .stopping,
+            .unresponsive(pid: 123),
+            .failed(message: "Startup crash"),
+        ]
+        for state in allStates {
+            XCTAssertTrue(
+                MenubarController.menuAvailability(for: state).viewLogs,
+                "View Logs must remain enabled in state \(state)"
+            )
         }
     }
 

@@ -305,6 +305,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             },
             openAppView: { [weak self] in self?.presentAppView() },
+            openLogs: { [weak self] in
+                guard let self else { return }
+                self.services.requestedSection = .logs
+                self.presentAppView()
+            },
             openAppearanceSettings: { [weak self] in
                 guard let self else { return }
                 self.services.requestedSection = .appearance

@@ -1,5 +1,6 @@
 #include "sparse_mla.h"
 #include "omlx/binary_dir.h"
+#include "sparse_attention_common.h"
 
 #include <cstdlib>
 #include <dlfcn.h>
@@ -17,14 +18,6 @@ namespace omlx::attention {
 namespace {
 
 using namespace mlx::core;
-
-inline int64_t bcast_stride(const array& a, int axis) {
-  return a.shape(axis) == 1 ? 0 : a.strides(axis);
-}
-
-bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
-}
 
 struct GlmDsaSparseMlaParams {
   int B;

@@ -199,15 +199,12 @@
                                                             <span class="text-sm font-semibold sm:font-medium text-neutral-900 break-words sm:truncate max-w-full"
                                                                   :title="model.display_name || model.name"
                                                                   x-text="model.display_name || model.name"></span>
-                                                            <button type="button" x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
-                                                                    @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"
-                                                                    class="min-w-6 min-h-6 flex items-center justify-center p-1 rounded-md transition-all flex-shrink-0"
-                                                                    :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                    :title="window.t('models.manager.copy_model_name_tooltip')"
-                                                                    :aria-label="window.t('models.manager.copy_model_name_tooltip')">
-                                                                <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                                <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-                                                            </button>
+                                                            {{ ui.copy_button(
+                                                                'apiModelName(model.name)',
+                                                                "window.t('models.manager.copy_model_name_tooltip')",
+                                                                click_stop=True,
+                                                                show_expr="model.model_format !== 'lora'"
+                                                            ) }}
                                                             <!-- Mobile-only Type + Size summary -->
                                                             <div class="w-full flex sm:hidden items-center flex-wrap gap-1.5">
                                                                 <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200 uppercase tracking-wide"
@@ -1012,15 +1009,13 @@
                                                 <div class="flex-1 min-w-0">
                                                     <div class="flex items-center gap-2 flex-wrap">
                                                         <span class="text-sm font-medium text-neutral-900 truncate" x-text="{{ title_expr }}"></span>
-                                                        <button type="button" x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
-                                                                @click.stop="copyToClipboard({{ copy_expr }}); copied = true; setTimeout(() => copied = false, 2000)"
-                                                                class="p-1 rounded-md transition-all flex-shrink-0"
-                                                                :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
-                                                                :title="window.t('models.queue.copy_model_name_tooltip')"
-                                                                :aria-label="window.t('models.queue.copy_model_name_tooltip')">
-                                                            <svg aria-hidden="true" focusable="false" x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
-                                                            <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-                                                        </button>
+                                                        {{ ui.copy_button(
+                                                            copy_expr,
+                                                            "window.t('models.queue.copy_model_name_tooltip')",
+                                                            click_stop=True,
+                                                            show_expr="task.status === 'completed'",
+                                                            cloak=True
+                                                        ) }}
                                                         <span class="badge uppercase tracking-wider shrink-0"
                                                               :class="{
                                                                   'bg-blue-50 text-blue-700 border border-blue-200': task.status === 'downloading',

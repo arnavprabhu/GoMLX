@@ -2845,3 +2845,19 @@ class TestSiglipEmbedding:
 
         with pytest.raises(ValueError, match="separately"):
             model.embed([{"text": "a red square", "image": self._uri("red")}])
+
+
+class TestSharedEncoderInheritance:
+    """Verify MLXEmbeddingModel and EmbeddingEngine inherit shared encoder abstractions."""
+
+    def test_embedding_inherits_base_encoder_and_engine_mixin(self):
+        from omlx.engine._encoder_engine_mixin import EncoderEngineDispatchMixin
+        from omlx.engine.embedding import EmbeddingEngine
+        from omlx.models._encoder_common import BaseMLXEncoderModel
+        from omlx.models.embedding import MLXEmbeddingModel
+        from omlx.models.reranker import MLXRerankerModel
+
+        assert issubclass(MLXEmbeddingModel, BaseMLXEncoderModel)
+        assert issubclass(MLXRerankerModel, BaseMLXEncoderModel)
+        assert issubclass(EmbeddingEngine, EncoderEngineDispatchMixin)
+

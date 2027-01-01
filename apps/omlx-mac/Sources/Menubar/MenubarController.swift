@@ -51,6 +51,7 @@ final class MenubarController: NSObject {
     private let openAskAIAction: () -> Void
     private let askAIState: () -> AskAIMenuState
     private let openAppView: () -> Void
+    private let openLogs: () -> Void
     private let openAppearanceSettings: () -> Void
 
     private var statusItem: NSStatusItem
@@ -103,6 +104,7 @@ final class MenubarController: NSObject {
     private var gpuPanelHost: NSHostingView<AnyView>?
     private var memoryPanelHost: NSHostingView<AnyView>?
     private var adminPanelItem: NSMenuItem!
+    private var viewLogsItem: NSMenuItem!
     private var askAIItem: NSMenuItem!
     private var webAdminItem: NSMenuItem!
     private var chatItem: NSMenuItem!
@@ -123,6 +125,7 @@ final class MenubarController: NSObject {
         openAskAI: @escaping () -> Void = {},
         askAIState: @escaping () -> AskAIMenuState = { .disabled },
         openAppView: @escaping () -> Void = {},
+        openLogs: @escaping () -> Void = {},
         openAppearanceSettings: @escaping () -> Void = {}
     ) {
         self.server = server
@@ -134,6 +137,7 @@ final class MenubarController: NSObject {
         self.openAskAIAction = openAskAI
         self.askAIState = askAIState
         self.openAppView = openAppView
+        self.openLogs = openLogs
         self.openAppearanceSettings = openAppearanceSettings
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -364,6 +368,13 @@ final class MenubarController: NSObject {
                               keyEquivalent: ",")
         menu.addItem(adminPanelItem)
 
+        viewLogsItem = item(String(localized: "menubar.item.view_logs",
+                                   defaultValue: "View Logs",
+                                   comment: "Menubar item that opens the native Settings window directly to the Logs screen"),
+                            action: #selector(openLogsScreen),
+                            symbol: "scroll")
+        menu.addItem(viewLogsItem)
+
         let about = item(String(localized: "menubar.item.about",
                                 defaultValue: "About \(DistributionConfig.productName())",
                                 comment: "Menubar item that opens the standard About window"),
@@ -446,6 +457,7 @@ final class MenubarController: NSObject {
             askAIServerMode: askAI.serverMode
         )
         adminPanelItem.isEnabled = availability.settings
+        viewLogsItem.isEnabled = availability.viewLogs
         askAIItem.isEnabled = availability.askAI
         applyAskAIHotKeyHint(askAI.hotKeyDisplay)
         webAdminItem.isEnabled = availability.webDashboard
@@ -1133,6 +1145,10 @@ final class MenubarController: NSObject {
         openAppView()
     }
 
+    @objc private func openLogsScreen() {
+        openLogs()
+    }
+
     @objc private func openWebAdmin() {
         guard serverIsRunning else { return }
         let host = MenubarController.displayHost(server: server, fallback: config.host)
@@ -1598,6 +1614,7 @@ final class MenubarController: NSObject {
 extension MenubarController {
     struct MenuAvailability: Equatable {
         let settings: Bool
+        let viewLogs: Bool
         let webDashboard: Bool
         let chat: Bool
         let askAI: Bool
@@ -1617,6 +1634,7 @@ extension MenubarController {
         let askAIEnabledForState = askAIEnabled && (browserItemsEnabled || askAIServerMode == .remote)
         return MenuAvailability(
             settings: true,
+            viewLogs: true,
             webDashboard: browserItemsEnabled,
             chat: browserItemsEnabled,
             askAI: askAIEnabledForState
@@ -1824,7 +1842,11 @@ extension MenubarController {
             NSWorkspace.shared.activateFileViewerSelecting([logURL])
             return
         }
-        NSWorkspace.shared.open(logURL.deletingLastPathComponent())
+        let dir = logURL.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        NSWorkspace.shared.open(dir)
     }
 }
 
