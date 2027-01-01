@@ -25,6 +25,7 @@ METHODS = [
     "schedulePersistModelSettings",
     "reasoningLevels",
     "samplingSource",
+    "buildResponseFormat",
     "snapshotGenerationSettings",
 ]
 

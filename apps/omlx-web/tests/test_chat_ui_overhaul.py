@@ -303,6 +303,7 @@ def test_profile_picks_where_sampling_values_come_from():
         "thinkingModeValue",
         "reasoningLevels",
         "samplingSource",
+        "buildResponseFormat",
         "snapshotGenerationSettings",
         "samplingFields",
         "samplingMode",
