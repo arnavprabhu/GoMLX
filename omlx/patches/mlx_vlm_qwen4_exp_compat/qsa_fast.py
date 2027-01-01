@@ -1846,6 +1846,8 @@ def _gather_qsa_kv(
         and kv[0].ndim == 4
         and kv[0].shape[-1] == 8 * bits
         and dtype in (mx.bfloat16, mx.float16)
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
     ):
         return _gather_dequant_affine_kv_rows(kv, indices, out_dtype=dtype)
     gathered = tuple(_gather_kv_rows(part, indices) for part in kv)
