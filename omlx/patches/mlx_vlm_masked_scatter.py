@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -39,4 +40,5 @@ def masked_scatter(
 def apply_mlx_vlm_masked_scatter_patch() -> None:
     """Route the Qwen3-VL family's image merge through ``masked_scatter``."""
     for name in _QWEN3_VL_MODULES:
-        importlib.import_module(name).masked_scatter = masked_scatter
+        module: Any = importlib.import_module(name)
+        module.masked_scatter = masked_scatter

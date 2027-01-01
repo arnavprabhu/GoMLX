@@ -288,7 +288,10 @@ class TestJsonResponseOrKeepaliveFastPath:
         assert resp.body == b'{"ok": true}'
 
     @pytest.mark.asyncio
-    async def test_decode_memory_fast_failure_keeps_status_and_headers(self):
+    async def test_decode_memory_fast_failure_keeps_status_and_headers(
+        self, monkeypatch
+    ):
+        self._enable_space_mode(monkeypatch)
         request = MagicMock()
         request.url.path = "/v1/chat/completions"
         resp = await srv._json_response_or_keepalive(
@@ -789,7 +792,6 @@ async def test_anthropic_stream_reports_decode_refusal_instead_of_end_turn():
     assert [event["type"] for event in events] == [
         "message_start",
         "error",
-        "message_stop",
     ]
     assert events[1]["error"]["type"] == "api_error"
     assert "Resource limit (499000) exceeded" in events[1]["error"]["message"]

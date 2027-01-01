@@ -919,11 +919,6 @@ class TestExceptionHandlers:
                 503,
                 "overloaded_error",
             ),
-            (
-                srv.DecodeMemoryExceededError("refused"),
-                503,
-                "api_error",
-            ),
             (RuntimeError("boom"), 500, "api_error"),
             (
                 srv._ToolCallGenerationError({"message": "m", "code": "bad"}),

@@ -988,7 +988,10 @@ def _probe_omlx_health(host: str, port: int, timeout: float):
         payload = None
     if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
         return "running", payload
-    return "unknown", f"HTTP {response.status} from a service that is not {PRODUCT_NAME}"
+    return (
+        "unknown",
+        f"HTTP {response.status} from a service that is not {PRODUCT_NAME}",
+    )
 
 
 def _stop_app_server(timeout: float) -> int:
@@ -999,10 +1002,13 @@ def _stop_app_server(timeout: float) -> int:
     port = settings.server.port
     deadline = time.monotonic() + timeout
 
+    control_error: Exception | None = None
     try:
         response = _send_app_control("stop", timeout=timeout)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         response = None
+        if not isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            control_error = exc
     if response is not None and not response.get("ok"):
         print(response.get("message") or f"{PRODUCT_NAME} stop failed")
         return 1
@@ -1012,6 +1018,8 @@ def _stop_app_server(timeout: float) -> int:
             host, port, max(0.05, min(1.0, deadline - time.monotonic()))
         )
         if state == "stopped":
+            if control_error is not None:
+                raise control_error
             print(f"{PRODUCT_NAME} stopped")
             return 0
         if time.monotonic() >= deadline:

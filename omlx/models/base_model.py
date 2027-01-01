@@ -22,7 +22,7 @@ MAX_COMPILED_TOKENS = 64
 def uses_compiled_forward(input_ids: mx.array) -> bool:
     """Return whether a batch is one short row, which bounds the compiled shapes."""
     rows, tokens = input_ids.shape
-    return rows == 1 and tokens <= MAX_COMPILED_TOKENS
+    return bool(rows == 1 and tokens <= MAX_COMPILED_TOKENS)
 
 
 @dataclass

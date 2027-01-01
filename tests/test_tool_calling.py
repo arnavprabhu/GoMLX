@@ -30,7 +30,6 @@ from omlx.api.tool_calling import (
     _json_value_end,
     _marker_payloads,
     _parse_attribute_function_tool_calls,
-    _parse_bracket_tool_calls,
     _parse_gemma4_tool_call_fallback,
     _parse_hermes_tool_calls,
     _parse_namespaced_tool_calls,
@@ -2328,6 +2327,8 @@ class TestParseBracketToolCalls:
         assert "[Tool call:" not in cleaned
 
     def test_args_string_containing_close_sequence(self):
+        from omlx.api.tool_calling import _parse_bracket_tool_calls
+
         args = {"code": "f({})] [Tool call: g({})]", "n": 1}
         text = f"ok [Tool call: run({json.dumps(args)})] done"
         cleaned, tool_calls = _parse_bracket_tool_calls(text)

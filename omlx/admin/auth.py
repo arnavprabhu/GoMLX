@@ -642,7 +642,8 @@ def is_local_origin(conn: HTTPConnection) -> bool:
 
 def is_other_site_page(conn: HTTPConnection) -> bool:
     """Return whether a request carries a cross-site Origin header."""
-    return "origin" in conn.headers and not is_local_origin(conn)
+    headers = getattr(conn, "headers", None)
+    return headers is not None and "origin" in headers and not is_local_origin(conn)
 
 
 def _active_bind_host(gs) -> str:

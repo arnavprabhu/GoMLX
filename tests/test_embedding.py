@@ -2820,7 +2820,9 @@ class TestJinaOmniEmbedding:
             ): np.array(value)
             for name, value in tree_flatten(JinaOmniModel(config).parameters())
         }
-        torch_weights = {"audio_tower.audio_bos_eos_token.weight": np.zeros((2, 4), "f4")}
+        torch_weights = {
+            "audio_tower.audio_bos_eos_token.weight": np.zeros((2, 4), "f4")
+        }
         for name, value in mlx_weights.items():
             if name.endswith("patch_embed.proj.weight"):
                 value = np.ascontiguousarray(value.transpose(0, 4, 1, 2, 3))
@@ -2854,7 +2856,7 @@ class TestJinaOmniEmbedding:
             tokenizer.save(str(path / "tokenizer.json"))
             save_file(weights, path / "model.safetensors")
             paths.append(path)
-        return tuple(paths)
+        return paths[0], paths[1]
 
     @pytest.mark.parametrize("size", ["small", "nano"])
     def test_layouts_and_mixed_media_batches_match(self, tmp_path, size):
@@ -2874,9 +2876,7 @@ class TestJinaOmniEmbedding:
             assert detect_model_type(path) == "embedding"
             model = MLXEmbeddingModel(str(path), audio_enabled=True)
             batch = np.array(model.embed(items, max_length=3).embeddings)
-            single = [
-                model.embed([item], max_length=3).embeddings[0] for item in items
-            ]
+            single = [model.embed([item], max_length=3).embeddings[0] for item in items]
             np.testing.assert_allclose(batch, single, atol=2e-3)
             no_audio = MLXEmbeddingModel(str(path))
             text_only = no_audio.embed(items[:2], max_length=3).embeddings

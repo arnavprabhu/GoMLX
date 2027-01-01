@@ -257,7 +257,7 @@ class MLXEmbeddingModel:
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
         self._dense = nn.Sequential()
-        self._media_processor = None
+        self._media_processor: Any = None
         self._supports_audio = False
         self._video_processor = None
 
@@ -545,7 +545,7 @@ class MLXEmbeddingModel:
 
             model = JinaOmniModel.from_pretrained(model_path, config)
             model.max_input_length = model.config.max_position_embeddings
-            media = JinaOmniInputs(
+            media: Any = JinaOmniInputs(
                 model_path, config, model.max_input_length, self.audio_max_seconds
             )
             self._hidden_size = model.config.hidden_size
@@ -963,6 +963,7 @@ class MLXEmbeddingModel:
         return adapted_inputs
 
     def _embed_forward(self, inputs: dict[str, Any]) -> mx.array:
+        assert self.model is not None
         outputs = self.model(**self._adapt_model_inputs_for_call(inputs))
         return self._extract_embeddings_array(outputs, inputs.get("attention_mask"))
 

@@ -197,15 +197,16 @@ from .api.stream_lifecycle import ResponsesStreamState as _ResponsesStreamState
 from .api.stream_lifecycle import (
     StreamProtocol,
     format_json_error_body,
+    format_openai_sse_error_body,
     format_sse_error_frames,
     resolve_stream_protocol,
 )
 from .api.stream_lifecycle import aclose_async_iterator as _aclose_async_iterator
 from .api.stream_lifecycle import anthropic_error_body as _anthropic_error_body
-from .api.stream_lifecycle import openai_error_body as _openai_error_body
 from .api.stream_lifecycle import (
     decode_memory_error_body as _decode_memory_openai_error_body,
 )
+from .api.stream_lifecycle import openai_error_body as _openai_error_body
 from .api.stream_lifecycle import (
     prefill_memory_error_body as _prefill_memory_openai_error_body,
 )
@@ -546,9 +547,11 @@ async def verify_inference_api_key(
 
 async def verify_tool_api_key(
     request: FastAPIRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
 ) -> bool:
     """Require an API key for cross-site browser origins on tool routes."""
+    from .admin.auth import is_other_site_page
+
     if is_other_site_page(request):
         return await verify_api_key(request, credentials)
     return await verify_inference_api_key(request, credentials)
@@ -962,7 +965,6 @@ from .admin.auth import (
     check_api_key,
     fingerprint_key,
     is_local_origin,
-    is_other_site_page,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,
@@ -2711,14 +2713,15 @@ def get_max_context_window(model_id: str | None = None) -> int | None:
     """
     pool = _server_state.engine_pool
     settings = _server_state.global_settings
+    model_settings = getattr(settings, "model", None)
     if (
         model_id
         and pool is not None
-        and settings is not None
-        and settings.model.model_fallback
-        and pool.get_entry(resolve_model_id(model_id)) is None
+        and getattr(model_settings, "model_fallback", False)
     ):
-        model_id = _server_state.default_model or model_id
+        resolved_id = resolve_model_id(model_id)
+        if resolved_id is not None and pool.get_entry(resolved_id) is None:
+            model_id = _server_state.default_model or model_id
     limit = _configured_max_context_window(model_id)
     if not model_id or pool is None:
         return limit

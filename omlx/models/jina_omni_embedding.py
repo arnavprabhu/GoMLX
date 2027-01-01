@@ -112,6 +112,7 @@ class JinaOmniModel(nn.Module):
         return sanitized
 
     def _encode_audio(self, mel: mx.array) -> mx.array:
+        assert self.audio_tower is not None and self.audio_projector is not None
         chunk = self.audio_chunk_frames
         bins, frames = mel.shape
         whole = frames - frames % chunk
@@ -191,7 +192,7 @@ class JinaOmniInputs:
         self._max_length = max_length
 
         def token(key: str) -> str:
-            return self.tokenizer.convert_ids_to_tokens(config[key])
+            return str(self.tokenizer.convert_ids_to_tokens(config[key]))
 
         self._audio_tokens = [
             token(f"audio_{part}token_id") for part in ("start_", "", "end_")
@@ -214,7 +215,7 @@ class JinaOmniInputs:
         groups, height, width = grid.tolist()
         block = self._vision_text(self._video_token, height * width)
         if self._is_nano:
-            return block * groups
+            return str(block * groups)
         text = ""
         for first in range(0, 2 * groups, 2):
             last = min(first + 1, frame_count - 1)

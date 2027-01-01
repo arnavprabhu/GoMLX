@@ -816,7 +816,11 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     keyless_allowed = not is_other_site_page(websocket)
     if keyless_allowed and allows_unauthenticated_inference():
         return True
-    if keyless_allowed and _accepts_requests_without_key() and is_local_origin(websocket):
+    if (
+        keyless_allowed
+        and _accepts_requests_without_key()
+        and is_local_origin(websocket)
+    ):
         return True
     if _server_state.api_key is None:
         return False

@@ -3,11 +3,11 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.datastructures import Headers, URL
-from unittest.mock import AsyncMock, MagicMock
+from starlette.datastructures import URL, Headers
 
 from omlx import server
 from omlx.admin import auth
@@ -919,7 +919,9 @@ class TestApiKeyLockout:
         monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
         monkeypatch.setattr(auth, "_web_ui_enabled", True)
         client = TestClient(server.app)
-        ws_client = SimpleNamespace(client=SimpleNamespace(host="testclient"))
+        ws_client = SimpleNamespace(
+            client=SimpleNamespace(host="testclient"), headers={}
+        )
         wrong = {"Authorization": "Bearer wrong-key"}
         good = {"Authorization": "Bearer management-key"}
 
@@ -1290,7 +1292,8 @@ class TestRealtimeWebSocketAuth:
         assert _verify_ws_api_key(cross_origin, None) is False
 
         settings.auth.allow_unauthenticated_inference = True
-        assert _verify_ws_api_key(cross_origin, None) is True
+        assert _verify_ws_api_key(cross_origin, None) is False
+        assert _verify_ws_api_key(cross_origin, "management-key") is True
 
     def test_non_loopback_fails_closed(self, monkeypatch, tmp_path):
         settings = GlobalSettings(base_path=tmp_path)
