@@ -358,6 +358,13 @@ def affine_q8_qmm_t(
     return _affine_qmm_t(8, x, weight, scales, biases, variant, group_size, stream)
 
 
+def _call_stream(symbol: str, *args: Any, stream=None, **kwargs: Any) -> Any:
+    fn = require_symbol(_ext, symbol)
+    if kwargs:
+        return fn(*args, **kwargs, **_native_stream_kwargs(stream))
+    return fn(*args, **_native_stream_kwargs(stream))
+
+
 def moe_weighted_sum(
     x_sorted: mx.array,
     inv_order: mx.array,
@@ -365,12 +372,7 @@ def moe_weighted_sum(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "moe_weighted_sum")(
-        x_sorted,
-        inv_order,
-        scores,
-        **_native_stream_kwargs(stream),
-    )
+    return _call_stream("moe_weighted_sum", x_sorted, inv_order, scores, stream=stream)
 
 
 def moe_weighted_sum_top_ks() -> tuple[int, ...]:
@@ -405,11 +407,7 @@ def oq_a8_quantize(
     Run this once per shared activation and feed the result to every
     projection that consumes it, whatever their bit widths.
     """
-    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
-        x,
-        act_mode,
-        **_native_stream_kwargs(stream),
-    )
+    qa, sa, ra = _call_stream("oq_a8_quantize", x, act_mode, stream=stream)
     return qa, sa, ra
 
 
@@ -427,7 +425,8 @@ def oq_a8_qmm_t(
     packed: bool = False,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "oq_a8_qmm_t")(
+    return _call_stream(
+        "oq_a8_qmm_t",
         qa,
         sa,
         ra,
@@ -438,7 +437,7 @@ def oq_a8_qmm_t(
         act_mode,
         variant,
         packed=packed,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -473,6 +472,16 @@ def oq_a8_linear(
     )
 
 
+def _oq_a8_stage_a(
+    x: mx.array,
+    act_mode: int,
+    layout: int,
+    stream,
+) -> tuple[mx.array, mx.array, mx.array]:
+    qa, sa, ra = _call_stream("oq_a8_quantize", x, act_mode, layout, stream=stream)
+    return qa, sa, ra
+
+
 def oq_a8_stage_a_v8(
     x: mx.array,
     act_mode: int = 0,
@@ -480,13 +489,7 @@ def oq_a8_stage_a_v8(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Quantize activations directly into v8-permuted K order with [G, M] metadata."""
-    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
-        x,
-        act_mode,
-        2,
-        **_native_stream_kwargs(stream),
-    )
-    return qa, sa, ra
+    return _oq_a8_stage_a(x, act_mode, 2, stream)
 
 
 def oq_a8_stage_a_natural(
@@ -496,13 +499,7 @@ def oq_a8_stage_a_natural(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Quantize activations in checkpoint K order with [G, M] metadata."""
-    qa, sa, ra = require_symbol(_ext, "oq_a8_quantize")(
-        x,
-        act_mode,
-        1,
-        **_native_stream_kwargs(stream),
-    )
-    return qa, sa, ra
+    return _oq_a8_stage_a(x, act_mode, 1, stream)
 
 
 def sym_int_available() -> bool:
@@ -526,11 +523,16 @@ def _sym_kernel_unavailable_error(kernel_name: str) -> RuntimeError:
     )
 
 
+def _call_sym(symbol: str, *args: Any, stream=None, **kwargs: Any) -> Any:
+    fn = require_symbol(_ext, symbol, error_factory=_sym_kernel_unavailable_error)
+    if kwargs:
+        return fn(*args, **kwargs, **_native_stream_kwargs(stream))
+    return fn(*args, **_native_stream_kwargs(stream))
+
+
 def sym_fwht_128(x: mx.array, *, stream=None) -> mx.array:
     """Orthonormal 128-point Fast Walsh-Hadamard Transform along the last axis."""
-    return require_symbol(
-        _ext, "sym_fwht_128", error_factory=_sym_kernel_unavailable_error
-    )(x, **_native_stream_kwargs(stream))
+    return _call_sym("sym_fwht_128", x, stream=stream)
 
 
 def sym_a8_stage_a(
@@ -540,9 +542,7 @@ def sym_a8_stage_a(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Fused GS=128 Stage A returning (Qa int8 [..., K], Sa float32 [K/128, M])."""
-    qa, sa = require_symbol(
-        _ext, "sym_a8_stage_a", error_factory=_sym_kernel_unavailable_error
-    )(x, hadamard, **_native_stream_kwargs(stream))
+    qa, sa = _call_sym("sym_a8_stage_a", x, hadamard, stream=stream)
     return qa, sa
 
 
@@ -557,16 +557,15 @@ def sym_qmm_t_nax(
     stream=None,
 ) -> mx.array:
     """M5 NAX symmetric block-integer GEMM (W2N/W3N/W4S/W4N/W6S/W8S, GS=128)."""
-    return require_symbol(
-        _ext, "sym_qmm_t_nax", error_factory=_sym_kernel_unavailable_error
-    )(
+    return _call_sym(
+        "sym_qmm_t_nax",
         qa,
         sa,
         weight,
         scales,
         bits,
         out_dtype_mode=out_dtype_mode,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -580,9 +579,7 @@ def sym_qmv(
     stream=None,
 ) -> mx.array:
     """Symmetric A16 decode GEMV / small-M matmul (W8S/W6S/W4S, GS=128)."""
-    return require_symbol(_ext, "sym_qmv", error_factory=_sym_kernel_unavailable_error)(
-        x, weight, scales, bits, hadamard, **_native_stream_kwargs(stream)
-    )
+    return _call_sym("sym_qmv", x, weight, scales, bits, hadamard, stream=stream)
 
 
 def sym_dequant(
@@ -593,9 +590,7 @@ def sym_dequant(
     stream=None,
 ) -> mx.array:
     """Reference dequantization for packed symmetric W8S/W6S/W4S weights."""
-    return require_symbol(
-        _ext, "sym_dequant", error_factory=_sym_kernel_unavailable_error
-    )(weight, scales, bits, **_native_stream_kwargs(stream))
+    return _call_sym("sym_dequant", weight, scales, bits, stream=stream)
 
 
 def sym_rmsnorm_fwht_128(
@@ -606,9 +601,7 @@ def sym_rmsnorm_fwht_128(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Fused RMSNorm + orthonormal FWHT-128 returning ``(rot, plain)``."""
-    rot, plain = require_symbol(
-        _ext, "sym_rmsnorm_fwht_128", error_factory=_sym_kernel_unavailable_error
-    )(x, weight, eps, **_native_stream_kwargs(stream))
+    rot, plain = _call_sym("sym_rmsnorm_fwht_128", x, weight, eps, stream=stream)
     return rot, plain
 
 
@@ -621,9 +614,9 @@ def sym_rmsnorm_a8_stage_a(
     stream=None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Fused RMSNorm + optional FWHT-128 + INT8 Stage A returning ``(plain, qa, sa)``."""
-    plain, qa, sa = require_symbol(
-        _ext, "sym_rmsnorm_a8_stage_a", error_factory=_sym_kernel_unavailable_error
-    )(x, weight, eps, hadamard, **_native_stream_kwargs(stream))
+    plain, qa, sa = _call_sym(
+        "sym_rmsnorm_a8_stage_a", x, weight, eps, hadamard, stream=stream
+    )
     return plain, qa, sa
 
 
@@ -638,16 +631,8 @@ def sym_gather_qmv(
     stream=None,
 ) -> mx.array:
     """Gathered symmetric A16 GEMV for routed MoE experts (SymSwitchLinear)."""
-    return require_symbol(
-        _ext, "sym_gather_qmv", error_factory=_sym_kernel_unavailable_error
-    )(
-        x,
-        weight,
-        scales,
-        rhs_indices,
-        bits,
-        hadamard,
-        **_native_stream_kwargs(stream),
+    return _call_sym(
+        "sym_gather_qmv", x, weight, scales, rhs_indices, bits, hadamard, stream=stream
     )
 
 
@@ -658,9 +643,9 @@ def sym_moe_tile_scan(
     stream=None,
 ) -> tuple[mx.array, mx.array]:
     """Build 32-route NAX tile schedule ``(tile_meta, tile_count)`` on GPU."""
-    tile_meta, tile_count = require_symbol(
-        _ext, "sym_moe_tile_scan", error_factory=_sym_kernel_unavailable_error
-    )(sorted_experts, num_experts, **_native_stream_kwargs(stream))
+    tile_meta, tile_count = _call_sym(
+        "sym_moe_tile_scan", sorted_experts, num_experts, stream=stream
+    )
     return tile_meta, tile_count
 
 
@@ -681,11 +666,9 @@ def sym_gather_qmm_nax(
     stream=None,
 ) -> mx.array:
     """Sorted-RHS M5 NAX INT8xINT8->INT32 gathered GEMM for routed MoE experts."""
-    fn = require_symbol(
-        _ext, "sym_gather_qmm_nax", error_factory=_sym_kernel_unavailable_error
-    )
     resolved_mode = (1 if use_order else 0) if order_mode is None else int(order_mode)
-    return fn(
+    return _call_sym(
+        "sym_gather_qmm_nax",
         qa,
         sa,
         weight,
@@ -697,7 +680,7 @@ def sym_gather_qmm_nax(
         routes_per_x,
         resolved_mode,
         out_dtype_mode=out_dtype_mode,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -713,11 +696,8 @@ def oq_a8_decode_weights(
     Test helper only: the production path never materializes unpacked weights
     in device memory.
     """
-    return require_symbol(_ext, "oq_a8_decode_weights")(
-        weight,
-        bits,
-        group_count,
-        **_native_stream_kwargs(stream),
+    return _call_stream(
+        "oq_a8_decode_weights", weight, bits, group_count, stream=stream
     )
 
 
@@ -729,13 +709,7 @@ def q8_head_flat_qmm(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "q8_head_flat_qmm")(
-        x,
-        weight,
-        scales,
-        biases,
-        **_native_stream_kwargs(stream),
-    )
+    return _call_stream("q8_head_flat_qmm", x, weight, scales, biases, stream=stream)
 
 
 def mxfp4_gather_qmm_blocks(
@@ -748,14 +722,15 @@ def mxfp4_gather_qmm_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "mxfp4_gather_qmm_blocks")(
+    return _call_stream(
+        "mxfp4_gather_qmm_blocks",
         x,
         weight,
         scales,
         block_meta,
         block_count,
         variant,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -771,7 +746,8 @@ def mxfp4_gather_qmm_pair_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "mxfp4_gather_qmm_pair_blocks")(
+    return _call_stream(
+        "mxfp4_gather_qmm_pair_blocks",
         x,
         weight0,
         scales0,
@@ -780,7 +756,7 @@ def mxfp4_gather_qmm_pair_blocks(
         block_meta,
         block_count,
         variant,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -796,7 +772,8 @@ def mxfp4_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "mxfp4_gather_qmm_pair_concat_blocks")(
+    return _call_stream(
+        "mxfp4_gather_qmm_pair_concat_blocks",
         x,
         weight0,
         scales0,
@@ -805,7 +782,7 @@ def mxfp4_gather_qmm_pair_concat_blocks(
         block_meta,
         block_count,
         variant,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -822,7 +799,8 @@ def affine_gather_qmm_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "affine_gather_qmm_blocks")(
+    return _call_stream(
+        "affine_gather_qmm_blocks",
         x,
         weight,
         scales,
@@ -832,7 +810,7 @@ def affine_gather_qmm_blocks(
         group_size,
         bits,
         variant,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -844,12 +822,8 @@ def nvfp4_gather_qmm_rhs(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "nvfp4_gather_qmm_rhs")(
-        x,
-        weight,
-        scales,
-        indices,
-        **_native_stream_kwargs(stream),
+    return _call_stream(
+        "nvfp4_gather_qmm_rhs", x, weight, scales, indices, stream=stream
     )
 
 
@@ -869,7 +843,8 @@ def affine_gather_qmm_pair_concat_blocks(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "affine_gather_qmm_pair_concat_blocks")(
+    return _call_stream(
+        "affine_gather_qmm_pair_concat_blocks",
         x,
         weight0,
         scales0,
@@ -882,7 +857,7 @@ def affine_gather_qmm_pair_concat_blocks(
         group_size,
         bits,
         variant,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 
@@ -895,13 +870,14 @@ def mxfp8_qmv_pair(
     *,
     stream=None,
 ) -> mx.array:
-    return require_symbol(_ext, "mxfp8_qmv_pair")(
+    return _call_stream(
+        "mxfp8_qmv_pair",
         input,
         weight_a,
         scales_a,
         weight_b,
         scales_b,
-        **_native_stream_kwargs(stream),
+        stream=stream,
     )
 
 

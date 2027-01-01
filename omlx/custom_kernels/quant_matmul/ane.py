@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import mlx.core as mx
 
 from .._loader import call_bool_probe, ext_has_symbol, require_symbol
@@ -29,6 +32,48 @@ def _up_suffix_kwargs(
     return {"up_weight": weight, "up_scales": scales, "up_biases": biases}
 
 
+def _call_ext(symbol: str, message: str, *args: Any) -> Any:
+    return require_symbol(_ext, symbol, message)(*args)
+
+
+def _call_swiglu(
+    symbol: str,
+    message: str,
+    *args: Any,
+    up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
+) -> Any:
+    fn = require_symbol(_ext, symbol, message)
+    if up_suffix is None:
+        return fn(*args)
+    return fn(*args, **_up_suffix_kwargs(up_suffix))
+
+
+def _call_cpu_shared(
+    symbol: str,
+    message: str,
+    *args: Any,
+    cpu_shared_resource: bool = False,
+    up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
+) -> Any:
+    fn = require_symbol(_ext, symbol, message)
+    if ext_has_symbol(_ext, "cpu_shared_resource_available"):
+        args = (*args, cpu_shared_resource)
+    if up_suffix is None:
+        return fn(*args)
+    return fn(*args, **_up_suffix_kwargs(up_suffix))
+
+
+def _call_checked(
+    check: Callable[[], bool],
+    symbol: str,
+    message: str,
+    *args: Any,
+) -> Any:
+    if not check():
+        raise RuntimeError(message)
+    return require_symbol(_ext, symbol, message)(*args)
+
+
 def cpu_fp16_affine_qmm_t(
     x: mx.array,
     cpu_weight: mx.array,
@@ -41,12 +86,9 @@ def cpu_fp16_affine_qmm_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    fn = require_symbol(
-        _ext,
+    return _call_cpu_shared(
         "cpu_fp16_affine_qmm_t",
         "CPU/GPU fp16 hybrid qmm native kernel is unavailable",
-    )
-    args = (
         x,
         cpu_weight,
         gpu_weight,
@@ -56,11 +98,8 @@ def cpu_fp16_affine_qmm_t(
         variant,
         group_size,
         cpu_threads,
+        cpu_shared_resource=cpu_shared_resource,
     )
-    if ext_has_symbol(_ext, "cpu_shared_resource_available"):
-        result: mx.array = fn(*args, cpu_shared_resource)
-        return result
-    return fn(*args)
 
 
 def ane_dual_cpu_fp16_q4_swiglu_t(
@@ -77,12 +116,9 @@ def ane_dual_cpu_fp16_q4_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    fn = require_symbol(
-        _ext,
+    return _call_cpu_shared(
         "ane_dual_cpu_fp16_q4_swiglu_t",
         "ANE/CPU/GPU fp16 hybrid SwiGLU is unavailable",
-    )
-    args = (
         x,
         cpu_weight,
         gpu_weight,
@@ -93,10 +129,9 @@ def ane_dual_cpu_fp16_q4_swiglu_t(
         variant,
         group_size,
         cpu_threads,
+        cpu_shared_resource=cpu_shared_resource,
+        up_suffix=up_suffix,
     )
-    if ext_has_symbol(_ext, "cpu_shared_resource_available"):
-        return fn(*args, cpu_shared_resource, **_up_suffix_kwargs(up_suffix))
-    return fn(*args, **_up_suffix_kwargs(up_suffix))
 
 
 def ane_cpu_fp16_q4_swiglu_t(
@@ -112,11 +147,9 @@ def ane_cpu_fp16_q4_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_cpu_fp16_q4_swiglu_t",
         "Single-ANE/CPU/GPU fp16 q4 SwiGLU is unavailable",
-    )(
         x,
         cpu_weight,
         gpu_weight,
@@ -127,7 +160,7 @@ def ane_cpu_fp16_q4_swiglu_t(
         group_size,
         cpu_threads,
         cpu_shared_resource,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -145,11 +178,9 @@ def ane_cpu_fp16_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_cpu_fp16_swiglu_t",
         "Single-ANE/CPU/GPU fp16 SwiGLU is unavailable",
-    )(
         x,
         cpu_weight,
         gpu_weight,
@@ -161,7 +192,7 @@ def ane_cpu_fp16_swiglu_t(
         group_size,
         cpu_threads,
         cpu_shared_resource,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -179,11 +210,9 @@ def ane_cpu_fp16_affine_qmm_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_cpu_fp16_affine_qmm_t",
         "Single-ANE/CPU/GPU fp16 affine qmm is unavailable",
-    )(
         x,
         cpu_weight,
         gpu_weight,
@@ -214,11 +243,9 @@ def ane_dual_cpu_fp16_swiglu_t(
     cpu_shared_resource: bool = False,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_dual_cpu_fp16_swiglu_t",
         "ANE/CPU/GPU fp16 hybrid SwiGLU is unavailable",
-    )(
         x,
         cpu_weight,
         gpu_weight,
@@ -231,7 +258,7 @@ def ane_dual_cpu_fp16_swiglu_t(
         group_size,
         cpu_threads,
         cpu_shared_resource,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -250,11 +277,9 @@ def ane_dual_cpu_fp16_affine_qmm_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_cpu_fp16_affine_qmm_t",
         "ANE/CPU/GPU fp16 hybrid affine qmm is unavailable",
-    )(
         x,
         cpu_weight,
         gpu_weight,
@@ -372,38 +397,37 @@ def ane_bank_compiler_available() -> bool:
 def ane_compile_linear_bank(
     weights: list[mx.array], sequence_length: int, ane_instance: int
 ):
-    if not ane_bank_compiler_available():
-        raise RuntimeError("Private ANE procedure-bank compiler is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_bank_compiler_available,
         "ane_compile_linear_bank",
         "Private ANE procedure-bank compiler is unavailable",
-    )(weights, sequence_length, ane_instance)
+        weights,
+        sequence_length,
+        ane_instance,
+    )
 
 
 def ane_linear_bank_builder(sequence_length: int):
     """Incremental bank builder: add() converts one fp32 slice at a time so
     the caller can release each staging array immediately (issue #2781)."""
-    if not ane_available():
-        raise RuntimeError("Private ANE procedure-bank builder is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_available,
         "AneLinearBankBuilder",
         "Private ANE procedure-bank builder is unavailable",
-    )(sequence_length)
+        sequence_length,
+    )
 
 
 def ane_fused_bank_builder(sequence_length: int):
     """Incremental fused SwiGLU/down bank builder: add() converts one fp32
     gate/up/down triple at a time so the caller can release each staging
     array immediately (the issue #2781 recipe applied to fused banks)."""
-    if not ane_available():
-        raise RuntimeError("Private ANE procedure-bank builder is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_available,
         "AneFusedBankBuilder",
         "Private ANE procedure-bank builder is unavailable",
-    )(sequence_length)
+        sequence_length,
+    )
 
 
 def ane_affine_qmm_t(
@@ -417,11 +441,9 @@ def ane_affine_qmm_t(
     group_size: int = 128,
     profile_category: int = 1,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_affine_qmm_t",
         "ANE hybrid affine qmm native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -435,13 +457,13 @@ def ane_affine_qmm_t(
 
 
 def ane_compile_fp16_linear(weight: mx.array, sequence_length: int):
-    if not ane_available():
-        raise RuntimeError("Private ANE fp16 runtime is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_available,
         "ane_compile_fp16_linear",
         "Private ANE fp16 runtime is unavailable",
-    )(weight, sequence_length)
+        weight,
+        sequence_length,
+    )
 
 
 def ane_swiglu_down_available() -> bool:
@@ -459,13 +481,16 @@ def ane_compile_swiglu_down(
     sequence_length: int,
     ane_instance: int = 0,
 ):
-    if not ane_swiglu_down_available():
-        raise RuntimeError("Private ANE SwiGLU/down runtime is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_swiglu_down_available,
         "ane_compile_swiglu_down",
         "Private ANE SwiGLU/down runtime is unavailable",
-    )(gate_weight, up_weight, down_weight, sequence_length, ane_instance)
+        gate_weight,
+        up_weight,
+        down_weight,
+        sequence_length,
+        ane_instance,
+    )
 
 
 def ane_compile_swiglu_down_bank(
@@ -475,11 +500,9 @@ def ane_compile_swiglu_down_bank(
     sequence_length: int,
     ane_instance: int,
 ):
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_compile_swiglu_down_bank",
         "Private ANE SwiGLU/down bank compiler is unavailable",
-    )(
         gate_weights,
         up_weights,
         down_weights,
@@ -497,11 +520,9 @@ def ane_q4_affine_qmm_t(
     variant: int = 8,
     group_size: int = 128,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_q4_affine_qmm_t",
         "ANE hybrid q4 qmm native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -522,11 +543,9 @@ def ane_q4_swiglu_t(
     group_size: int = 128,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_q4_swiglu_t",
         "ANE hybrid q4 SwiGLU native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -534,7 +553,7 @@ def ane_q4_swiglu_t(
         ane_model,
         variant,
         group_size,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -549,11 +568,9 @@ def ane_affine_swiglu_t(
     group_size: int = 128,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_affine_swiglu_t",
         "ANE hybrid affine SwiGLU native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -562,7 +579,7 @@ def ane_affine_swiglu_t(
         bits,
         variant,
         group_size,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -578,11 +595,9 @@ def ane_dual_affine_qmm_t(
     group_size: int = 128,
     profile_category: int = 1,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_affine_qmm_t",
         "Dual ANE hybrid affine qmm native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -607,11 +622,9 @@ def ane_dual_q4_swiglu_t(
     group_size: int = 128,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_dual_q4_swiglu_t",
         "Dual ANE hybrid q4 SwiGLU native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -620,7 +633,7 @@ def ane_dual_q4_swiglu_t(
         ane_model1,
         variant,
         group_size,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -636,11 +649,9 @@ def ane_dual_affine_swiglu_t(
     group_size: int = 128,
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_swiglu(
         "ane_dual_affine_swiglu_t",
         "Dual ANE hybrid affine SwiGLU native kernel is unavailable",
-    )(
         x,
         gpu_weight,
         gpu_scales,
@@ -650,7 +661,7 @@ def ane_dual_affine_swiglu_t(
         bits,
         variant,
         group_size,
-        **_up_suffix_kwargs(up_suffix),
+        up_suffix=up_suffix,
     )
 
 
@@ -666,13 +677,10 @@ def ane_q4_swiglu_down_t(
     variant: int = 8,
     group_size: int = 128,
 ) -> mx.array:
-    if not ane_swiglu_down_available():
-        raise RuntimeError("ANE hybrid SwiGLU/down native kernel is unavailable")
-    return require_symbol(
-        _ext,
+    return _call_checked(
+        ane_swiglu_down_available,
         "ane_q4_swiglu_down_t",
         "ANE hybrid SwiGLU/down native kernel is unavailable",
-    )(
         x,
         gpu_gate_up_weight,
         gpu_gate_up_scales,
@@ -699,11 +707,9 @@ def ane_dual_q4_swiglu_down_t(
     variant: int = 8,
     group_size: int = 128,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_q4_swiglu_down_t",
         "Dual-ANE hybrid SwiGLU/down native kernel is unavailable",
-    )(
         x,
         gpu_gate_up_weight,
         gpu_gate_up_scales,
@@ -735,11 +741,9 @@ def ane_dual_cpu_fp16_q4_swiglu_down_t(
     cpu_threads: int = 0,
     cpu_shared_resource: bool = False,
 ) -> mx.array:
-    return require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_cpu_fp16_q4_swiglu_down_t",
         "Dual-ANE/CPU fused SwiGLU/down native kernel is unavailable",
-    )(
         x,
         cpu_gate_up_weight,
         cpu_down_weight,
@@ -766,18 +770,15 @@ def ane_dual_only_t(
     fuse_swiglu: bool = False,
     profile_category: int = 0,
 ) -> mx.array:
-    result: mx.array = require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_only_t",
         "Dual ANE-only native kernel is unavailable",
-    )(
         x,
         ane_model0,
         ane_model1,
         fuse_swiglu,
         profile_category,
     )
-    return result
 
 
 def ane_dual_launch(
@@ -788,18 +789,15 @@ def ane_dual_launch(
     slot: int = 0,
     profile_category: int = 0,
 ) -> mx.array:
-    result: mx.array = require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_launch",
         "Dual ANE async launch native kernel is unavailable",
-    )(
         x,
         ane_model0,
         ane_model1,
         slot,
         profile_category,
     )
-    return result
 
 
 def ane_dual_consume(
@@ -813,11 +811,9 @@ def ane_dual_consume(
     gpu_suffix: mx.array | None = None,
     output_dtype: mx.Dtype = mx.bfloat16,
 ) -> mx.array:
-    result: mx.array = require_symbol(
-        _ext,
+    return _call_ext(
         "ane_dual_consume",
         "Dual ANE async consume native kernel is unavailable",
-    )(
         token,
         ane_model0,
         ane_model1,
@@ -827,4 +823,3 @@ def ane_dual_consume(
         gpu_suffix,
         output_dtype,
     )
-    return result
