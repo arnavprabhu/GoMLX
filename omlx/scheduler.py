@@ -92,6 +92,7 @@ from .utils.generation_config import load_generation_config_token_ids
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
+    get_non_graphics_footprint,
     get_phys_footprint,
 )
 from .utils.sampling import (
@@ -7104,8 +7105,7 @@ class Scheduler:
         """
         active = max(0, int(mx.get_active_memory()))
         pooled = max(0, int(mx.get_cache_memory()))
-        cpu = max(0, int(get_phys_footprint()) - int(get_graphics_footprint()))
-        return active, active + pooled, cpu
+        return active, active + pooled, get_non_graphics_footprint()
 
     def _unowned_pool_bytes(self, n_tokens: int, pre_pool: int, post_pool: int) -> int:
         """Return pre-chunk pool this chunk did not fill, and record what it owns.

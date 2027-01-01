@@ -812,6 +812,313 @@ _MPP_ROWS_SOURCE = r"""
 """
 
 
+_SIMD_HEADER = r"""
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline uint4 load4(const device uint *p, int group, long stride) {
+    p += 4 * group * stride;
+    if (stride == 1)
+        return uint4(*reinterpret_cast<const device packed_uint4*>(p));
+    return uint4(p[0], p[stride], p[2 * stride], p[3 * stride]);
+}
+"""
+
+
+@cache
+def _simd_lanes_as_assumed() -> bool:
+    try:
+        probe = mx.fast.metal_kernel(
+            name="affine8_simd_matrix_layout",
+            input_names=["tile"],
+            output_names=["owned"],
+            header="#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+            source="""
+                simdgroup_float8x8 m;
+                simdgroup_load(m, tile, 8);
+                uint i = thread_index_in_simdgroup * 2;
+                owned[i] = m.thread_elements()[0];
+                owned[i + 1] = m.thread_elements()[1];
+            """,
+        )
+        owned = probe(
+            inputs=[mx.arange(64, dtype=mx.float32)],
+            output_shapes=[(32, 2)],
+            output_dtypes=[mx.float32],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+        )[0].tolist()
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        logger.debug("SIMD matrix probe failed", exc_info=True)
+        return False
+    for lane, pair in enumerate(owned):
+        row = 4 * (lane >> 4) + ((lane >> 1) & 3)
+        column = 4 * ((lane >> 3) & 1) + 2 * (lane & 1)
+        start = 8 * row + column
+        if pair != [start, start + 1]:
+            return False
+    return True
+
+
+_SIMD_ATTENTION_SOURCE = r"""
+    constexpr int D = 128;
+    constexpr int TokFrags = 4;
+    constexpr int SimdGroups = 2;
+    constexpr int TotalRows = Repeats * QueryLength;
+    constexpr int BT = 8 * TokFrags;
+    constexpr float Masked = -3.0e38f;
+    constexpr float Live = -1.0e38f;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint3 group = threadgroup_position_in_grid;
+    // Apple's 8x8 simdgroup matrix layout: a lane owns (fm, fn) and (fm, fn + 1).
+    const int fm = int(((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+    const int fn = int(((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
+    const int batch = int(group.y);
+    const int bank = int(banks[batch]);
+    const int kv_head = int(group.x) / Chunks;
+    const int row_base = (int(group.x) % Chunks) * 16;
+    const int block = int(group.z);
+    const int tokens = int(params[0]);
+    const int blocks = int(params[1]) / SimdGroups;
+    // Scores use log2 units. The partial maxima return to natural units.
+    const float qgain = as_type<float>(params[2]) * 1.4426950408889634f;
+    const bool causal = bool(params[3]);
+    const int valid_start = int(valid_starts[batch]);
+    const int valid_end = int(valid_ends[batch]);
+
+    threadgroup float qp[16 * 8 * 16];
+    for (int i = int(sg * 32u + lane); i < 2048; i += 32 * SimdGroups) {
+        int f = i >> 7;
+        int k = (i >> 4) & 7;
+        int n = i & 15;
+        int row = row_base + n;
+        float value = 0.0f;
+        if (row < TotalRows) {
+            int dim = 64 * (f >> 3) + 16 * (k >> 1) + 2 * (f & 7) + (k & 1);
+            value = float(queries[
+                batch * long(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(queries_strides[1]) +
+                (row % QueryLength) * long(queries_strides[2]) +
+                dim * long(queries_strides[3])]) * qgain;
+        }
+        qp[i] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int row_end[2][2];
+    bool live[2][2];
+    long mask_row[2][2];
+    const uint unread = uint(hidden[batch]);
+    // RowLayout.seen clamps every distance past 31 to bit 31.
+    int unmasked_end = (unread >> 31) ? 0 : valid_end - 32 + int(clz(unread));
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            int row = row_base + 8 * j + fn + e;
+            int position = row % QueryLength;
+            live[j][e] = row < TotalRows;
+            row_end[j][e] = causal ? valid_end - QueryLength + position + 1 : valid_end;
+            mask_row[j][e] = batch * long(mask_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * long(mask_strides[1]) +
+                position * long(mask_strides[2]);
+            if (live[j][e])
+                unmasked_end = min(unmasked_end, row_end[j][e]);
+        }
+    }
+    // Tiles inside [valid_start, unmasked_end) skip the per-element tests.
+    unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
+
+    const device uint* kbase = keys + bank * long(keys_strides[0]) +
+        kv_head * long(keys_strides[1]);
+    const device uint* vbase = values + bank * long(values_strides[0]) +
+        kv_head * long(values_strides[1]);
+    const long kstride = long(keys_strides[2]);
+    const long vstride = long(values_strides[2]);
+    auto kscale = key_scales + bank * long(key_scales_strides[0]) +
+        kv_head * long(key_scales_strides[1]);
+    auto vscale = value_scales + bank * long(value_scales_strides[0]) +
+        kv_head * long(value_scales_strides[1]);
+    const long kss = long(key_scales_strides[2]);
+    const long vss = long(value_scales_strides[2]);
+    const long mask_stride = long(mask_strides[3]);
+
+    simdgroup_float8x8 o[16][2];
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        o[g][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o[g][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+    float l[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+    const int ntiles = (tokens + BT - 1) / BT;
+    const int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    const int tile_begin = block * tiles_per_block;
+    const int tile_end = min(ntiles, tile_begin + tiles_per_block);
+    for (int tile = tile_begin + int(sg); tile < tile_end; tile += SimdGroups) {
+        const int t0 = tile * BT;
+        if (t0 + BT <= valid_start || t0 >= valid_end)
+            continue;
+        const bool full = t0 >= valid_start && t0 + BT <= unmasked_end;
+
+        uint4 kw[TokFrags][2];
+        float ks[TokFrags];
+        float vs[TokFrags];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = min(t0 + 8 * tf + fm, tokens - 1);
+            auto kr = kbase + long(t) * kstride;
+            kw[tf][0] = load4(kr, fn >> 1, keys_strides[3]);
+            kw[tf][1] = load4(kr, (fn >> 1) + 4, keys_strides[3]);
+            ks[tf] = float(kscale[long(t) * kss]);
+            vs[tf] = float(vscale[long(t) * vss]);
+        }
+
+        simdgroup_float8x8 s[TokFrags][2];
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            s[tf][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            s[tf][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (short f = 0; f < 16; ++f) {
+            simdgroup_float8x8 qb0, qb1;
+            simdgroup_load(qb0, qp + f * 128, 16);
+            simdgroup_load(qb1, qp + f * 128 + 8, 16);
+            #pragma clang loop unroll(full)
+            for (short tf = 0; tf < TokFrags; ++tf) {
+                char4 c = as_type<char4>(kw[tf][f >> 3][(f & 7) >> 1]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(c[(f & 1) * 2]);
+                a.thread_elements()[1] = float(c[(f & 1) * 2 + 1]);
+                simdgroup_multiply_accumulate(s[tf][0], a, qb0, s[tf][0]);
+                simdgroup_multiply_accumulate(s[tf][1], a, qb1, s[tf][1]);
+            }
+        }
+
+        float tile_m[2][2] = {{Masked, Masked}, {Masked, Masked}};
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int t = t0 + 8 * tf + fm;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e] * ks[tf];
+                    if (!full) {
+                        bool on = live[j][e] && t >= valid_start &&
+                            t < row_end[j][e] && t < tokens &&
+                            !((unread >> clamp(valid_end - 1 - t, 0, 31)) & 1u);
+                        if (HasMask)
+                            on = on && mask[mask_row[j][e] +
+                                long(min(t, tokens - 1)) * mask_stride];
+                        x = on ? x : Masked;
+                    }
+                    s[tf][j].thread_elements()[e] = x;
+                    tile_m[j][e] = max(tile_m[j][e], x);
+                }
+            }
+        }
+        float factor[2][2];
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                float x = tile_m[j][e];
+                x = max(x, simd_shuffle_xor(x, ushort(2)));
+                x = max(x, simd_shuffle_xor(x, ushort(4)));
+                x = max(x, simd_shuffle_xor(x, ushort(16)));
+                float new_m = max(m[j][e], x);
+                factor[j][e] = m[j][e] > Live ? fast::exp2(m[j][e] - new_m) : 0.0f;
+                m[j][e] = new_m;
+                l[j][e] *= factor[j][e];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                #pragma clang loop unroll(full)
+                for (short e = 0; e < 2; ++e) {
+                    float x = s[tf][j].thread_elements()[e];
+                    float p = x > Live ? fast::exp2(x - m[j][e]) : 0.0f;
+                    l[j][e] += p;
+                    s[tf][j].thread_elements()[e] = p * vs[tf];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (short g = 0; g < 16; ++g) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+                o[g][j].thread_elements()[0] *= factor[j][0];
+                o[g][j].thread_elements()[1] *= factor[j][1];
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (short tf = 0; tf < TokFrags; ++tf) {
+            int ta = min(t0 + 8 * tf + fn, tokens - 1);
+            int tb = min(t0 + 8 * tf + fn + 1, tokens - 1);
+            uint4 va = load4(vbase + long(ta) * vstride, fm, values_strides[3]);
+            uint4 vb = load4(vbase + long(tb) * vstride, fm, values_strides[3]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 16; ++g) {
+                char4 ca = as_type<char4>(va[g >> 2]);
+                char4 cb = as_type<char4>(vb[g >> 2]);
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(ca[g & 3]);
+                a.thread_elements()[1] = float(cb[g & 3]);
+                simdgroup_multiply_accumulate(o[g][0], a, s[tf][0], o[g][0]);
+                simdgroup_multiply_accumulate(o[g][1], a, s[tf][1], o[g][1]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (short j = 0; j < 2; ++j) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 2; ++e) {
+            float x = l[j][e];
+            x += simd_shuffle_xor(x, ushort(2));
+            x += simd_shuffle_xor(x, ushort(4));
+            x += simd_shuffle_xor(x, ushort(16));
+            l[j][e] = x;
+        }
+    }
+    const int total_blocks = blocks * SimdGroups;
+    const int out_block = block * SimdGroups + int(sg);
+    const long out_row = long(batch * NumKvHeads * Chunks + int(group.x)) * 16;
+    #pragma clang loop unroll(full)
+    for (short g = 0; g < 16; ++g) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long row = out_row + 8 * j + fn + e;
+                partials[(row * total_blocks + out_block) * D + 16 * fm + g] =
+                    o[g][j].thread_elements()[e];
+            }
+        }
+    }
+    if ((lane & 22u) == 0u) {
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 2; ++e) {
+                long idx = (out_row + 8 * j + fn + e) * total_blocks + out_block;
+                sums[idx] = l[j][e];
+                maxs[idx] = m[j][e] * 0.6931471805599453f;
+            }
+        }
+    }
+"""
+
+
 def _mpp_attention_kernel(
     dim: int,
     repeats: int,
@@ -823,15 +1130,24 @@ def _mpp_attention_kernel(
     kv_heads: int,
     bits: int = _BITS,
     rows: bool = False,
+    *,
+    simd: bool = False,
 ):
-    return get_or_compile_kernel(
-        _KERNEL_CACHE,
-        name=(
-            f"affine{bits}_{'rows' if rows else 'mpp'}_d{dim}_r{repeats}_"
-            f"l{query_length}_c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_"
-            f"h{kv_heads}"
-        ),
-        input_names=[
+    variant = "simd" if simd else "rows" if rows else "mpp"
+    source = _MPP_ROWS_SOURCE if rows else _MPP_ATTENTION_SOURCE
+    input_names = [
+        "queries",
+        "keys",
+        "key_scales",
+        "values",
+        "value_scales",
+        "valid_starts",
+        "valid_ends",
+        "mask",
+        "params",
+    ]
+    if simd:
+        input_names = [
             "queries",
             "keys",
             "key_scales",
@@ -839,12 +1155,22 @@ def _mpp_attention_kernel(
             "value_scales",
             "valid_starts",
             "valid_ends",
+            "banks",
+            "hidden",
             "mask",
             "params",
-        ],
+        ]
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        name=(
+            f"affine{bits}_{variant}_d{dim}_r{repeats}_"
+            f"l{query_length}_c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_"
+            f"h{kv_heads}"
+        ),
+        input_names=input_names,
         output_names=["partials", "sums", "maxs"],
-        header=_MPP_HEADER,
-        source=_MPP_ROWS_SOURCE if rows else _MPP_ATTENTION_SOURCE,
+        header=_SIMD_HEADER if simd else _MPP_HEADER,
+        source=_SIMD_ATTENTION_SOURCE if simd else source,
         ensure_row_contiguous=False,
         compile_options={"math_mode": "fast"},
     )
