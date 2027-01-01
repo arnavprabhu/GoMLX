@@ -658,7 +658,9 @@ test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelS
 });
 
 test('_resetPresetApplicableFields uses canonical defaults and preserves non-preset fields', () => {
-    const { state } = createFixture({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }) });
+    const { state } = createFixture({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
     state.modelSettings = {
         ...state.buildModelSettingsState({}, {}),
         model_alias: 'keep-alias',
@@ -687,7 +689,9 @@ test('_resetPresetApplicableFields uses canonical defaults and preserves non-pre
 });
 
 test('buildModelSettingsPayload preserves diffusion wire contract including 0 for disabled limits', () => {
-    const { state } = createFixture({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }) });
+    const { state } = createFixture({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
     state.selectedModel = { id: 'diff-1', config_model_type: 'diffusion_gemma' };
     state.modelSettings = {
         ...state.buildModelSettingsState(state.selectedModel, {}),

@@ -70,11 +70,14 @@ def test_kv_compression_dashboard_state_and_profile_serialization():
     if node is None:
         pytest.skip("Node.js is required to exercise dashboard state")
     root = Path(__file__).resolve().parents[1]
-    script = """
+    script = (
+        """
 const assert = require('node:assert/strict');
 globalThis.localStorage = {getItem: () => null};
 globalThis.window = {t: key => key};
-""" + _dashboard_script() + """
+"""
+        + _dashboard_script()
+        + """
 const app = dashboard();
 const legacy = app.buildModelSettingsState({}, {turboquant_kv_enabled: true, turboquant_kv_bits: 2.5});
 assert.equal(legacy.turboquant_kv_scheme, 'turboquant');
@@ -97,7 +100,10 @@ for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]
     assert.equal(payload.turboquant_kv_bits, bits);
 }
 """
-    result = subprocess.run([node], input=script, cwd=root, capture_output=True, text=True)
+    )
+    result = subprocess.run(
+        [node], input=script, cwd=root, capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -476,22 +482,34 @@ console.log(JSON.stringify(vm.runInContext('MODEL_SETTINGS_DEFAULTS', ctx)));
     }
 
     shared_keys = sorted(set(js_defaults) & set(backend_defaults))
-    assert shared_keys, "Expected shared keys between MODEL_SETTINGS_DEFAULTS and ModelSettings"
+    assert (
+        shared_keys
+    ), "Expected shared keys between MODEL_SETTINGS_DEFAULTS and ModelSettings"
 
     mismatches = {}
     for key in shared_keys:
         expected = expected_ui_overrides.get(key, backend_defaults[key])
         actual = js_defaults[key]
-        if actual != expected or type(actual) is not type(expected) and not (
-            isinstance(actual, (int, float))
-            and isinstance(expected, (int, float))
-            and not isinstance(actual, bool)
-            and not isinstance(expected, bool)
-            and actual == expected
+        if (
+            actual != expected
+            or type(actual) is not type(expected)
+            and not (
+                isinstance(actual, (int, float))
+                and isinstance(expected, (int, float))
+                and not isinstance(actual, bool)
+                and not isinstance(expected, bool)
+                and actual == expected
+            )
         ):
-            mismatches[key] = {"js": actual, "expected": expected, "backend": backend_defaults[key]}
+            mismatches[key] = {
+                "js": actual,
+                "expected": expected,
+                "backend": backend_defaults[key],
+            }
 
-    assert mismatches == {}, f"MODEL_SETTINGS_DEFAULTS drifted from ModelSettings: {mismatches}"
+    assert (
+        mismatches == {}
+    ), f"MODEL_SETTINGS_DEFAULTS drifted from ModelSettings: {mismatches}"
 
 
 def test_js_embedded_translations_escape_apostrophes():
