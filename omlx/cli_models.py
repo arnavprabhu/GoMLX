@@ -3,6 +3,7 @@
 
 import base64
 import contextlib
+import ipaddress
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TypeGuard
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from rich.console import Console
@@ -745,6 +746,7 @@ def _validate_pull_selectors(
     flag_quant: str | None,
     requested_files: list[str] | None,
     all_files: bool,
+    file_flag: str = "--file",
 ) -> tuple[str | None, list[str] | None]:
     cleaned_flag_quant: str | None = None
     if flag_quant is not None:
@@ -758,7 +760,7 @@ def _validate_pull_selectors(
         for raw_path in requested_files:
             path = raw_path.strip()
             if not path:
-                raise CLIError("--file path cannot be empty.")
+                raise CLIError(f"{file_flag} path cannot be empty.")
             if path not in deduped:
                 deduped.append(path)
         cleaned_files = deduped
@@ -772,12 +774,14 @@ def _validate_pull_selectors(
 
     if source == "ms" and (quant is not None or cleaned_files):
         raise CLIError(
-            "--quant, ':QUANT', and --file are only supported for HuggingFace (--source hf) downloads."
+            f"--quant, ':QUANT', and {file_flag} are only supported for HuggingFace (--source hf) downloads."
         )
     if cleaned_files and quant is not None:
-        raise CLIError("Cannot combine --file with --quant or ':QUANT'.")
+        raise CLIError(f"Cannot combine {file_flag} with --quant or ':QUANT'.")
     if all_files and (quant is not None or cleaned_files):
-        raise CLIError("Cannot combine --all-files with --quant, ':QUANT', or --file.")
+        raise CLIError(
+            f"Cannot combine --all-files with --quant, ':QUANT', or {file_flag}."
+        )
 
     return quant, cleaned_files
 
@@ -1509,6 +1513,90 @@ def pull_command(args, *, poll_interval: float = 0.5) -> int:
     )
 
 
+def _is_loopback_server_url(base_url: str) -> bool:
+    """Return True if base_url targets the local machine (loopback host)."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _import_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    if not _is_loopback_server_url(client.base_url):
+        raise CLIError(
+            f"Cannot import local files to remote server '{client.base_url}'. "
+            "Local model import requires a server running on the same machine "
+            "(localhost / 127.0.0.1 / ::1); uploading model weights over HTTP is not supported."
+        )
+
+    raw_path = str(getattr(args, "path", "") or "").strip()
+    if not raw_path:
+        raise CLIError("Source path is required.", exit_code=2)
+    abs_path = os.path.abspath(os.path.expanduser(raw_path))
+
+    mode = getattr(args, "mode", None) or "symbolic-link"
+    user_repo = getattr(args, "user_repo", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    overwrite = bool(getattr(args, "overwrite", False))
+    as_json = bool(getattr(args, "json", False))
+
+    client.check_health()
+    payload: dict[str, object] = {
+        "path": abs_path,
+        "mode": mode,
+        "dry_run": dry_run,
+        "overwrite": overwrite,
+    }
+    if user_repo is not None:
+        payload["user_repo"] = user_repo
+
+    _, data = client.request_json(
+        "POST",
+        "/admin/api/models/import",
+        json_body=payload,
+        timeout=_LOAD_TIMEOUT,
+    )
+
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    model_id = data.get("model_id", "")
+    model_ids = data.get("model_ids") or ([model_id] if model_id else [])
+    fmt = data.get("format", "unknown")
+    resolved_mode = data.get("mode", mode)
+    dest_path = data.get("destination_path", "")
+    source_files = data.get("source_files") or []
+
+    if dry_run:
+        print("Dry run (no changes made):")
+        print(f"  Model ID:    {', '.join(str(m) for m in model_ids)}")
+        print(f"  Format:      {fmt}")
+        print(f"  Mode:        {resolved_mode}")
+        print(
+            f"  Source:      {data.get('source_path', abs_path)} ({len(source_files)} file(s))"
+        )
+        print(f"  Destination: {dest_path}")
+        return 0
+
+    print(f"Imported {', '.join(str(m) for m in model_ids)} ({fmt}, {resolved_mode})")
+    if dest_path:
+        print(f"  Destination: {dest_path}")
+    return 0
+
+
+def import_command(args) -> int:
+    """Import a local GGUF file or MLX model directory via the running server."""
+    return _run_with_error_handling(_import_impl, args)
+
+
 def _load_impl(args) -> int:
     body: dict[str, object] = {}
     context_length = getattr(args, "context_length", None)
@@ -2137,6 +2225,7 @@ def _ensure_model_available(
         flag_quant=flag_quant,
         requested_files=requested_files,
         all_files=False,
+        file_flag="--pull-file",
     )
 
     _, data = client.request_json("GET", "/admin/api/models")

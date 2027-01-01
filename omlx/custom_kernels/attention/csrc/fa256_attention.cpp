@@ -1,6 +1,7 @@
 #include "fa256_attention.h"
 #include "attn_params.h"
 #include "omlx/binary_dir.h"
+#include "sparse_attention_common.h"
 
 #include <algorithm>
 #include <sstream>
@@ -20,10 +21,6 @@ namespace {
 
 using namespace mlx::core;
 using namespace mlx::steel;
-
-bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
-}
 
 bool row_contiguous(const array& arr) {
   return arr.flags().row_contiguous && arr.strides(-1) == 1;
