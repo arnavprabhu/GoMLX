@@ -144,5 +144,3 @@ private struct TLSSection: View {
         }
     }
 }
-
-
