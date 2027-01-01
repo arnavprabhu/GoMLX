@@ -3455,12 +3455,186 @@ async def abort_model_request(
 
 
 class LoadModelRequest(BaseModel):
-    """Optional ephemeral runtime overrides for POST /api/models/{model_id}/load."""
+    """Optional ephemeral runtime overrides for model load endpoints."""
 
     max_context_window: int | None = None
     ttl_seconds: int | None = None
     turboquant_kv_bits: float | None = None
     is_pinned: bool | None = None
+    echo_load_config: bool = False
+
+
+def _build_load_config(
+    effective_settings: ModelSettings,
+    entry: Any,
+    *,
+    has_overrides: bool,
+) -> dict[str, Any]:
+    """Build the echoed load_config payload from effective load settings."""
+    if has_overrides:
+        max_context_window = effective_settings.max_context_window
+        ttl_seconds = effective_settings.ttl_seconds
+        is_pinned = effective_settings.is_pinned
+    else:
+        runtime_max_ctx = getattr(entry, "runtime_max_context_window", None)
+        runtime_ttl = getattr(entry, "runtime_ttl_seconds", None)
+        runtime_pin = getattr(entry, "runtime_pin_override", None)
+        max_context_window = (
+            runtime_max_ctx
+            if runtime_max_ctx is not None
+            else effective_settings.max_context_window
+        )
+        ttl_seconds = (
+            runtime_ttl if runtime_ttl is not None else effective_settings.ttl_seconds
+        )
+        is_pinned = (
+            runtime_pin if runtime_pin is not None else effective_settings.is_pinned
+        )
+
+    return {
+        "max_context_window": max_context_window,
+        "ttl_seconds": ttl_seconds,
+        "turboquant_kv_enabled": effective_settings.turboquant_kv_enabled,
+        "turboquant_kv_bits": (
+            effective_settings.turboquant_kv_bits
+            if effective_settings.turboquant_kv_enabled
+            else None
+        ),
+        "is_pinned": is_pinned,
+    }
+
+
+async def load_model_with_overrides(
+    engine_pool: Any,
+    settings_manager: ModelSettingsManager | None,
+    resolved_id: str,
+    original_model_id: str,
+    request: LoadModelRequest | None = None,
+) -> dict[str, Any]:
+    """Validate optional ephemeral overrides, load a model, and apply runtime state."""
+    entry = engine_pool.get_entry(resolved_id)
+    if entry is None:
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {original_model_id}"
+        )
+
+    has_overrides = request is not None and (
+        request.max_context_window is not None
+        or request.ttl_seconds is not None
+        or request.turboquant_kv_bits is not None
+        or request.is_pinned is not None
+    )
+
+    if (
+        not has_overrides
+        and entry.engine is not None
+        and not entry.pending_unload_reason
+    ):
+        response: dict[str, Any] = {
+            "status": "ok",
+            "model_id": resolved_id,
+            "message": f"Already loaded: {resolved_id}",
+        }
+        if request is not None and request.echo_load_config:
+            base_settings = (
+                settings_manager.get_settings(resolved_id)
+                if settings_manager is not None
+                else ModelSettings()
+            )
+            response["load_config"] = _build_load_config(
+                base_settings, entry, has_overrides=False
+            )
+        return response
+
+    if entry.is_loading:
+        raise HTTPException(
+            status_code=409, detail=f"Model is already loading: {resolved_id}"
+        )
+
+    runtime_settings: ModelSettings | None = None
+    if has_overrides and request is not None:
+        if request.max_context_window is not None and request.max_context_window <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="max_context_window must be a positive integer",
+            )
+        if request.ttl_seconds is not None and request.ttl_seconds < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="ttl_seconds must be a non-negative integer",
+            )
+        base_settings = (
+            settings_manager.get_settings(resolved_id)
+            if settings_manager is not None
+            else ModelSettings()
+        )
+        override_data = base_settings.to_dict()
+        if request.turboquant_kv_bits is not None:
+            kv_scheme = override_data.get("turboquant_kv_scheme", "turboquant")
+            try:
+                validate_kv_compression_settings(kv_scheme, request.turboquant_kv_bits)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            override_data["turboquant_kv_enabled"] = True
+            override_data["turboquant_kv_bits"] = request.turboquant_kv_bits
+        if request.max_context_window is not None:
+            override_data["max_context_window"] = request.max_context_window
+        if request.ttl_seconds is not None:
+            override_data["ttl_seconds"] = request.ttl_seconds
+        if request.is_pinned is not None:
+            override_data["is_pinned"] = request.is_pinned
+        try:
+            runtime_settings = ModelSettings.from_dict(override_data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+    try:
+        if runtime_settings is not None:
+            await engine_pool.get_engine(resolved_id, runtime_settings=runtime_settings)
+        else:
+            await engine_pool.get_engine(resolved_id)
+    except ModelNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ModelTooLargeError, InsufficientMemoryError) as e:
+        # Both mean "cannot fit": too large for the ceiling, or no room even
+        # after eviction. Same mapping as the inference path in server.py.
+        raise HTTPException(status_code=507, detail=str(e))
+    except (ModelUnavailableError, ModelLoadingError, ModelBusyError) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        # Some load failures are not EnginePoolError; keep their reason.
+        raise HTTPException(status_code=500, detail=str(e))
+
+    loaded_entry = engine_pool.get_entry(resolved_id) or entry
+    if has_overrides and request is not None:
+        if request.ttl_seconds is not None:
+            loaded_entry.runtime_ttl_seconds = request.ttl_seconds
+            loaded_entry.runtime_ttl_never_expire = False
+        if request.is_pinned is not None:
+            loaded_entry.runtime_pin_override = request.is_pinned
+        if request.max_context_window is not None:
+            loaded_entry.runtime_max_context_window = request.max_context_window
+
+    logger.info(f"Manually loaded model: {resolved_id}")
+    response = {
+        "status": "ok",
+        "model_id": resolved_id,
+        "message": f"Loaded {resolved_id}",
+    }
+    if request is not None and request.echo_load_config:
+        effective_settings = (
+            runtime_settings
+            if runtime_settings is not None
+            else (
+                settings_manager.get_settings(resolved_id)
+                if settings_manager is not None
+                else ModelSettings()
+            )
+        )
+        response["load_config"] = _build_load_config(
+            effective_settings, loaded_entry, has_overrides=has_overrides
+        )
+    return response
 
 
 @router.post("/api/models/unload-all")
@@ -3524,104 +3698,19 @@ async def load_model(
     is_admin: AdminDep,
 ):
     """Manually load a model into memory."""
-    engine_pool = _get_engine_pool()
+    engine_pool = _get_engine_pool() if _get_engine_pool is not None else None
     if engine_pool is None:
         raise HTTPException(status_code=503, detail="Engine pool not initialized")
 
     resolved_id = _resolve_model_id(engine_pool, model_id)
-    entry = engine_pool.get_entry(resolved_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-
-    has_overrides = request is not None and (
-        request.max_context_window is not None
-        or request.ttl_seconds is not None
-        or request.turboquant_kv_bits is not None
-        or request.is_pinned is not None
+    settings_manager = _get_settings_manager() if _get_settings_manager else None
+    return await load_model_with_overrides(
+        engine_pool=engine_pool,
+        settings_manager=settings_manager,
+        resolved_id=resolved_id,
+        original_model_id=model_id,
+        request=request,
     )
-
-    if (
-        not has_overrides
-        and entry.engine is not None
-        and not entry.pending_unload_reason
-    ):
-        return {
-            "status": "ok",
-            "model_id": resolved_id,
-            "message": f"Already loaded: {resolved_id}",
-        }
-    if entry.is_loading:
-        raise HTTPException(
-            status_code=409, detail=f"Model is already loading: {resolved_id}"
-        )
-
-    runtime_settings: ModelSettings | None = None
-    if has_overrides and request is not None:
-        if request.max_context_window is not None and request.max_context_window <= 0:
-            raise HTTPException(
-                status_code=400,
-                detail="max_context_window must be a positive integer",
-            )
-        if request.ttl_seconds is not None and request.ttl_seconds < 0:
-            raise HTTPException(
-                status_code=400,
-                detail="ttl_seconds must be a non-negative integer",
-            )
-        settings_manager = _get_settings_manager() if _get_settings_manager else None
-        base_settings = (
-            settings_manager.get_settings(resolved_id)
-            if settings_manager is not None
-            else ModelSettings()
-        )
-        override_data = base_settings.to_dict()
-        if request.turboquant_kv_bits is not None:
-            kv_scheme = override_data.get("turboquant_kv_scheme", "turboquant")
-            try:
-                validate_kv_compression_settings(kv_scheme, request.turboquant_kv_bits)
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            override_data["turboquant_kv_enabled"] = True
-            override_data["turboquant_kv_bits"] = request.turboquant_kv_bits
-        if request.max_context_window is not None:
-            override_data["max_context_window"] = request.max_context_window
-        if request.ttl_seconds is not None:
-            override_data["ttl_seconds"] = request.ttl_seconds
-        if request.is_pinned is not None:
-            override_data["is_pinned"] = request.is_pinned
-        try:
-            runtime_settings = ModelSettings.from_dict(override_data)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
-    try:
-        if runtime_settings is not None:
-            await engine_pool.get_engine(resolved_id, runtime_settings=runtime_settings)
-        else:
-            await engine_pool.get_engine(resolved_id)
-    except ModelNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except (ModelTooLargeError, InsufficientMemoryError) as e:
-        # Both mean "cannot fit": too large for the ceiling, or no room even
-        # after eviction. Same mapping as the inference path in server.py.
-        raise HTTPException(status_code=507, detail=str(e))
-    except (ModelUnavailableError, ModelLoadingError, ModelBusyError) as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except Exception as e:
-        # Some load failures are not EnginePoolError; keep their reason.
-        raise HTTPException(status_code=500, detail=str(e))
-
-    if has_overrides and request is not None:
-        loaded_entry = engine_pool.get_entry(resolved_id) or entry
-        if request.ttl_seconds is not None:
-            loaded_entry.runtime_ttl_seconds = request.ttl_seconds
-            loaded_entry.runtime_ttl_never_expire = False
-        if request.is_pinned is not None:
-            loaded_entry.runtime_pin_override = request.is_pinned
-        if request.max_context_window is not None:
-            loaded_entry.runtime_max_context_window = request.max_context_window
-
-    logger.info(f"Manually loaded model: {resolved_id}")
-    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
 
 
 @router.get("/api/models/{model_id}/moe-offload-fit")

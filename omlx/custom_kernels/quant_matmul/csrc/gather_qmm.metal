@@ -194,6 +194,250 @@ struct DeepseekAffineBlockLoader {
   }
 };
 
+struct DeepseekBlockMeta {
+  int row_start;
+  int expert;
+  int rows;
+};
+
+inline bool deepseek_unpack_block_meta(
+    const device int32_t* block_meta,
+    const device int32_t* block_count,
+    int block_id,
+    int max_blocks,
+    thread DeepseekBlockMeta& meta) {
+  const int nblocks = block_count[0];
+  if (block_id >= max_blocks || block_id >= nblocks) {
+    return false;
+  }
+  meta.row_start = block_meta[block_id * 3 + 0];
+  meta.expert = block_meta[block_id * 3 + 1];
+  meta.rows = block_meta[block_id * 3 + 2];
+  return meta.rows > 0;
+}
+
+inline bool deepseek_resolve_concat_col(
+    int tid_x,
+    int BN,
+    int N,
+    thread int& pair_id,
+    thread int& y_col) {
+  const int y_col_concat = tid_x * BN;
+  if (y_col_concat >= 2 * N) {
+    return false;
+  }
+  pair_id = y_col_concat >= N ? 1 : 0;
+  y_col = pair_id == 0 ? y_col_concat : y_col_concat - N;
+  return y_col < N;
+}
+
+template <
+    typename T,
+    int BM,
+    int BN,
+    int BK,
+    int WM,
+    int WN,
+    int BK_padded,
+    typename LoaderW>
+inline void deepseek_run_block_gemm(
+    const device T* xl,
+    device T* yl,
+    threadgroup T* Xs,
+    threadgroup T* Ws,
+    thread LoaderW& loader_w,
+    int rows,
+    int y_col,
+    int N,
+    int K,
+    int ld_y,
+    uint simd_group_id,
+    uint simd_lane_id) {
+  using mma_t = mlx::steel::BlockMMA<
+      T,
+      T,
+      BM,
+      BN,
+      BK,
+      WM,
+      WN,
+      false,
+      true,
+      BK_padded,
+      BK_padded>;
+  using loader_x_t =
+      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+
+  const short tgp_bm = short(min(BM, rows));
+  const short tgp_bn = short(min(BN, N - y_col));
+  const int K_it = K / BK;
+  const int k_remain = K - K_it * BK;
+  const short2 tile_x = short2(k_remain, tgp_bm);
+  const short2 tile_w = short2(k_remain, tgp_bn);
+
+  thread mma_t mma_op(simd_group_id, simd_lane_id);
+  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
+
+  if (rows == BM && tgp_bn == BN) {
+    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
+    if (k_remain != 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
+    }
+    mma_op.store_result(yl, ld_y);
+  } else if (tgp_bn == BN) {
+    gemm_loop_unaligned<false, true, true>(
+        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    if (k_remain != 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
+    }
+    mma_op.store_result_slice(yl, ld_y, short2(0, 0), short2(BN, tgp_bm));
+  } else if (rows == BM) {
+    gemm_loop_unaligned<true, false, true>(
+        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    if (k_remain != 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
+    }
+    mma_op.store_result_slice(yl, ld_y, short2(0, 0), short2(tgp_bn, BM));
+  } else {
+    gemm_loop_unaligned<false, false, true>(
+        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
+    if (k_remain != 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
+    }
+    mma_op.store_result_slice(yl, ld_y, short2(0, 0), short2(tgp_bn, tgp_bm));
+  }
+}
+
+template <typename T, int BM, int BN, int BK, int WM, int WN, int BK_padded>
+inline void deepseek_mxfp4_block_gemm(
+    const device T* x,
+    const device uint32_t* w,
+    const device uint8_t* scales,
+    device T* yl,
+    threadgroup T* Xs,
+    threadgroup T* Ws,
+    DeepseekBlockMeta meta,
+    int y_col,
+    int N,
+    int K,
+    int ld_y,
+    uint simd_group_id,
+    uint simd_lane_id) {
+  constexpr int group_size = 32;
+  constexpr int bits = 4;
+  constexpr int pack_factor = get_pack_factor<8, bits>();
+  constexpr int bytes_per_pack = get_bytes_per_pack();
+
+  using loader_w_t = QuantizedBlockLoader<
+      T,
+      BN,
+      BK,
+      BK_padded,
+      true,
+      WM * WN * SIMD_SIZE,
+      group_size,
+      bits>;
+
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_g = K / group_size;
+  const size_t stride_w = size_t(N) * K_w;
+  const size_t stride_s = size_t(N) * K_g;
+
+  const device T* xl = x + size_t(meta.row_start) * K;
+  const device uint8_t* wl =
+      ((const device uint8_t*)w) + size_t(meta.expert) * stride_w +
+      size_t(y_col) * K_w;
+  const device uint8_t* sl =
+      scales + size_t(meta.expert) * stride_s + size_t(y_col) * K_g;
+
+  thread loader_w_t loader_w(wl, sl, K, Ws, simd_group_id, simd_lane_id);
+  deepseek_run_block_gemm<T, BM, BN, BK, WM, WN, BK_padded>(
+      xl,
+      yl,
+      Xs,
+      Ws,
+      loader_w,
+      meta.rows,
+      y_col,
+      N,
+      K,
+      ld_y,
+      simd_group_id,
+      simd_lane_id);
+}
+
+template <
+    typename T,
+    int BM,
+    int BN,
+    int BK,
+    int WM,
+    int WN,
+    int BK_padded,
+    int GROUP_SIZE,
+    int BITS>
+inline void deepseek_affine_block_gemm(
+    const device T* x,
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    device T* yl,
+    threadgroup T* Xs,
+    threadgroup T* Ws,
+    DeepseekBlockMeta meta,
+    int y_col,
+    int N,
+    int K,
+    int ld_y,
+    uint simd_group_id,
+    uint simd_lane_id) {
+  constexpr int pack_factor = deepseek_affine_pack_factor<BITS, 8>();
+  constexpr int bytes_per_pack = deepseek_affine_bytes_per_pack<BITS, 8>();
+
+  using loader_w_t = DeepseekAffineBlockLoader<
+      T,
+      BN,
+      BK,
+      BK_padded,
+      1,
+      WM * WN * SIMD_SIZE,
+      GROUP_SIZE,
+      BITS>;
+
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_g = K / GROUP_SIZE;
+  const size_t stride_w = size_t(N) * K_w;
+  const size_t stride_s = size_t(N) * K_g;
+
+  const device T* xl = x + size_t(meta.row_start) * K;
+  const device uint8_t* wl =
+      ((const device uint8_t*)w) + size_t(meta.expert) * stride_w +
+      size_t(y_col) * K_w;
+  const device T* sl =
+      scales + size_t(meta.expert) * stride_s + size_t(y_col) * K_g;
+  const device T* bl =
+      biases + size_t(meta.expert) * stride_s + size_t(y_col) * K_g;
+
+  thread loader_w_t loader_w(wl, sl, bl, K, Ws, simd_group_id, simd_lane_id);
+  deepseek_run_block_gemm<T, BM, BN, BK, WM, WN, BK_padded>(
+      xl,
+      yl,
+      Xs,
+      Ws,
+      loader_w,
+      meta.rows,
+      y_col,
+      N,
+      K,
+      ld_y,
+      simd_group_id,
+      simd_lane_id);
+}
+
 template <
     typename T,
     int BM,
@@ -216,113 +460,21 @@ template <
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
   (void)M;
-  constexpr int group_size = 32;
-  constexpr int bits = 4;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<
-      T,
-      T,
-      BM,
-      BN,
-      BK,
-      WM,
-      WN,
-      false,
-      true,
-      BK_padded,
-      BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      true,
-      WM * WN * SIMD_SIZE,
-      group_size,
-      bits>;
-
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
-  const int block_id = int(tid.y);
-  const int nblocks = block_count[0];
-  if (block_id >= max_blocks || block_id >= nblocks) {
-    return;
-  }
-
   const int y_col = int(tid.x) * BN;
-  if (y_col >= N) {
+  DeepseekBlockMeta meta;
+  if (y_col >= N ||
+      !deepseek_unpack_block_meta(
+          block_meta, block_count, int(tid.y), max_blocks, meta)) {
     return;
   }
 
-  const int row_start = block_meta[block_id * 3 + 0];
-  const int expert = block_meta[block_id * 3 + 1];
-  const int rows = block_meta[block_id * 3 + 2];
-  if (rows <= 0) {
-    return;
-  }
-
-  const short tgp_bm = short(min(BM, rows));
-  const short tgp_bn = short(min(BN, N - y_col));
-  const int K_it = K / BK;
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
-
-  const device T* xl = x + size_t(row_start) * K;
-  device T* yl = y + size_t(row_start) * N + y_col;
-  const device uint8_t* wl =
-      ((const device uint8_t*)w) + size_t(expert) * stride_w +
-      size_t(y_col) * K_w;
-  const device uint8_t* sl =
-      scales + size_t(expert) * stride_s + size_t(y_col) * K_g;
-
-  thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sl, K, Ws, simd_group_id, simd_lane_id);
-
-  if (rows == BM && tgp_bn == BN) {
-    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result(yl, N);
-  } else if (tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(BN, tgp_bm));
-  } else if (rows == BM) {
-    gemm_loop_unaligned<true, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, BM));
-  } else {
-    gemm_loop_unaligned<false, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, tgp_bm));
-  }
+  device T* yl = y + size_t(meta.row_start) * N + y_col;
+  deepseek_mxfp4_block_gemm<T, BM, BN, BK, WM, WN, BK_padded>(
+      x, w, scales, yl, Xs, Ws, meta, y_col, N, K, N, simd_group_id, simd_lane_id);
 }
 
 #define instantiate_deepseek_mxfp4_blocks(type, bm, bn, bk, wm, wn)            \
@@ -372,118 +524,25 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int group_size = 32;
-  constexpr int bits = 4;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<
-      T,
-      T,
-      BM,
-      BN,
-      BK,
-      WM,
-      WN,
-      false,
-      true,
-      BK_padded,
-      BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      true,
-      WM * WN * SIMD_SIZE,
-      group_size,
-      bits>;
-
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
   const int pair_id = int(tid.z);
-  const int block_id = int(tid.y);
-  const int nblocks = block_count[0];
-  if (pair_id >= 2 || block_id >= max_blocks || block_id >= nblocks) {
-    return;
-  }
-
   const int y_col = int(tid.x) * BN;
-  if (y_col >= N) {
+  DeepseekBlockMeta meta;
+  if (pair_id >= 2 || y_col >= N ||
+      !deepseek_unpack_block_meta(
+          block_meta, block_count, int(tid.y), max_blocks, meta)) {
     return;
   }
-
-  const int row_start = block_meta[block_id * 3 + 0];
-  const int expert = block_meta[block_id * 3 + 1];
-  const int rows = block_meta[block_id * 3 + 2];
-  if (rows <= 0) {
-    return;
-  }
-
-  const short tgp_bm = short(min(BM, rows));
-  const short tgp_bn = short(min(BN, N - y_col));
-  const int K_it = K / BK;
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
 
   const device uint32_t* w = pair_id == 0 ? w0 : w1;
   const device uint8_t* scales = pair_id == 0 ? scales0 : scales1;
-
-  const device T* xl = x + size_t(row_start) * K;
   device T* yl = y + size_t(pair_id) * size_t(M) * N +
-      size_t(row_start) * N + y_col;
-  const device uint8_t* wl =
-      ((const device uint8_t*)w) + size_t(expert) * stride_w +
-      size_t(y_col) * K_w;
-  const device uint8_t* sl =
-      scales + size_t(expert) * stride_s + size_t(y_col) * K_g;
-
-  thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sl, K, Ws, simd_group_id, simd_lane_id);
-
-  if (rows == BM && tgp_bn == BN) {
-    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result(yl, N);
-  } else if (tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(BN, tgp_bm));
-  } else if (rows == BM) {
-    gemm_loop_unaligned<true, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, BM));
-  } else {
-    gemm_loop_unaligned<false, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, tgp_bm));
-  }
+      size_t(meta.row_start) * N + y_col;
+  deepseek_mxfp4_block_gemm<T, BM, BN, BK, WM, WN, BK_padded>(
+      x, w, scales, yl, Xs, Ws, meta, y_col, N, K, N, simd_group_id, simd_lane_id);
 }
 
 #define instantiate_deepseek_mxfp4_pair_blocks(type, bm, bn, bk, wm, wn)       \
@@ -534,124 +593,26 @@ template <
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
   (void)M;
-  constexpr int group_size = 32;
-  constexpr int bits = 4;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<
-      T,
-      T,
-      BM,
-      BN,
-      BK,
-      WM,
-      WN,
-      false,
-      true,
-      BK_padded,
-      BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      true,
-      WM * WN * SIMD_SIZE,
-      group_size,
-      bits>;
-
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
-  const int block_id = int(tid.y);
-  const int nblocks = block_count[0];
-  if (block_id >= max_blocks || block_id >= nblocks) {
+  int pair_id;
+  int y_col;
+  DeepseekBlockMeta meta;
+  if (!deepseek_resolve_concat_col(int(tid.x), BN, N, pair_id, y_col) ||
+      !deepseek_unpack_block_meta(
+          block_meta, block_count, int(tid.y), max_blocks, meta)) {
     return;
   }
 
-  const int y_col_concat = int(tid.x) * BN;
-  if (y_col_concat >= 2 * N) {
-    return;
-  }
-
-  const int pair_id = y_col_concat >= N ? 1 : 0;
-  const int y_col = pair_id == 0 ? y_col_concat : y_col_concat - N;
-  if (y_col >= N) {
-    return;
-  }
-
-  const int row_start = block_meta[block_id * 3 + 0];
-  const int expert = block_meta[block_id * 3 + 1];
-  const int rows = block_meta[block_id * 3 + 2];
-  if (rows <= 0) {
-    return;
-  }
-
-  const short tgp_bm = short(min(BM, rows));
-  const short tgp_bn = short(min(BN, N - y_col));
-  const int K_it = K / BK;
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
   const int N_out = 2 * N;
-
   const device uint32_t* w = pair_id == 0 ? w0 : w1;
   const device uint8_t* scales = pair_id == 0 ? scales0 : scales1;
-
-  const device T* xl = x + size_t(row_start) * K;
-  device T* yl = y + size_t(row_start) * N_out +
-      size_t(pair_id) * N + y_col;
-  const device uint8_t* wl =
-      ((const device uint8_t*)w) + size_t(expert) * stride_w +
-      size_t(y_col) * K_w;
-  const device uint8_t* sl =
-      scales + size_t(expert) * stride_s + size_t(y_col) * K_g;
-
-  thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sl, K, Ws, simd_group_id, simd_lane_id);
-
-  if (rows == BM && tgp_bn == BN) {
-    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result(yl, N_out);
-  } else if (tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(BN, tgp_bm));
-  } else if (rows == BM) {
-    gemm_loop_unaligned<true, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(tgp_bn, BM));
-  } else {
-    gemm_loop_unaligned<false, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(tgp_bn, tgp_bm));
-  }
+  device T* yl =
+      y + size_t(meta.row_start) * N_out + size_t(pair_id) * N + y_col;
+  deepseek_mxfp4_block_gemm<T, BM, BN, BK, WM, WN, BK_padded>(
+      x, w, scales, yl, Xs, Ws, meta, y_col, N, K, N_out, simd_group_id, simd_lane_id);
 }
 
 #define instantiate_deepseek_mxfp4_pair_concat_blocks(type, bm, bn, bk, wm, wn) \
@@ -703,113 +664,34 @@ template <
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
   (void)M;
-  constexpr int pack_factor = deepseek_affine_pack_factor<BITS, 8>();
-  constexpr int bytes_per_pack = deepseek_affine_bytes_per_pack<BITS, 8>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<
-      T,
-      T,
-      BM,
-      BN,
-      BK,
-      WM,
-      WN,
-      false,
-      true,
-      BK_padded,
-      BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = DeepseekAffineBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      1,
-      WM * WN * SIMD_SIZE,
-      GROUP_SIZE,
-      BITS>;
-
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
-  const int block_id = int(tid.y);
-  const int nblocks = block_count[0];
-  if (block_id >= max_blocks || block_id >= nblocks) {
-    return;
-  }
-
   const int y_col = int(tid.x) * BN;
-  if (y_col >= N) {
+  DeepseekBlockMeta meta;
+  if (y_col >= N ||
+      !deepseek_unpack_block_meta(
+          block_meta, block_count, int(tid.y), max_blocks, meta)) {
     return;
   }
 
-  const int row_start = block_meta[block_id * 3 + 0];
-  const int expert = block_meta[block_id * 3 + 1];
-  const int rows = block_meta[block_id * 3 + 2];
-  if (rows <= 0) {
-    return;
-  }
-
-  const short tgp_bm = short(min(BM, rows));
-  const short tgp_bn = short(min(BN, N - y_col));
-  const int K_it = K / BK;
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / GROUP_SIZE;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
-
-  const device T* xl = x + size_t(row_start) * K;
-  device T* yl = y + size_t(row_start) * N + y_col;
-  const device uint8_t* wl =
-      ((const device uint8_t*)w) + size_t(expert) * stride_w +
-      size_t(y_col) * K_w;
-  const device T* sl =
-      scales + size_t(expert) * stride_s + size_t(y_col) * K_g;
-  const device T* bl =
-      biases + size_t(expert) * stride_s + size_t(y_col) * K_g;
-
-  thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sl, bl, K, Ws, simd_group_id, simd_lane_id);
-
-  if (rows == BM && tgp_bn == BN) {
-    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result(yl, N);
-  } else if (tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(BN, tgp_bm));
-  } else if (rows == BM) {
-    gemm_loop_unaligned<true, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, BM));
-  } else {
-    gemm_loop_unaligned<false, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N, short2(0, 0), short2(tgp_bn, tgp_bm));
-  }
+  device T* yl = y + size_t(meta.row_start) * N + y_col;
+  deepseek_affine_block_gemm<T, BM, BN, BK, WM, WN, BK_padded, GROUP_SIZE, BITS>(
+      x,
+      w,
+      scales,
+      biases,
+      yl,
+      Xs,
+      Ws,
+      meta,
+      y_col,
+      N,
+      K,
+      N,
+      simd_group_id,
+      simd_lane_id);
 }
 
 #define instantiate_deepseek_affine_blocks(type, bm, bn, bk, wm, wn, gs, bits) \
@@ -876,125 +758,40 @@ template <
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
   (void)M;
-  constexpr int pack_factor = deepseek_affine_pack_factor<BITS, 8>();
-  constexpr int bytes_per_pack = deepseek_affine_bytes_per_pack<BITS, 8>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<
-      T,
-      T,
-      BM,
-      BN,
-      BK,
-      WM,
-      WN,
-      false,
-      true,
-      BK_padded,
-      BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = DeepseekAffineBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      1,
-      WM * WN * SIMD_SIZE,
-      GROUP_SIZE,
-      BITS>;
-
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
-  const int block_id = int(tid.y);
-  const int nblocks = block_count[0];
-  if (block_id >= max_blocks || block_id >= nblocks) {
+  int pair_id;
+  int y_col;
+  DeepseekBlockMeta meta;
+  if (!deepseek_resolve_concat_col(int(tid.x), BN, N, pair_id, y_col) ||
+      !deepseek_unpack_block_meta(
+          block_meta, block_count, int(tid.y), max_blocks, meta)) {
     return;
   }
 
-  const int y_col_concat = int(tid.x) * BN;
-  if (y_col_concat >= 2 * N) {
-    return;
-  }
-
-  const int pair_id = y_col_concat >= N ? 1 : 0;
-  const int y_col = pair_id == 0 ? y_col_concat : y_col_concat - N;
-  if (y_col >= N) {
-    return;
-  }
-
-  const int row_start = block_meta[block_id * 3 + 0];
-  const int expert = block_meta[block_id * 3 + 1];
-  const int rows = block_meta[block_id * 3 + 2];
-  if (rows <= 0) {
-    return;
-  }
-
-  const short tgp_bm = short(min(BM, rows));
-  const short tgp_bn = short(min(BN, N - y_col));
-  const int K_it = K / BK;
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / GROUP_SIZE;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
   const int N_out = 2 * N;
-
   const device uint32_t* w = pair_id == 0 ? w0 : w1;
   const device T* scales = pair_id == 0 ? scales0 : scales1;
   const device T* biases = pair_id == 0 ? biases0 : biases1;
-
-  const device T* xl = x + size_t(row_start) * K;
-  device T* yl = y + size_t(row_start) * N_out +
-      size_t(pair_id) * N + y_col;
-  const device uint8_t* wl =
-      ((const device uint8_t*)w) + size_t(expert) * stride_w +
-      size_t(y_col) * K_w;
-  const device T* sl =
-      scales + size_t(expert) * stride_s + size_t(y_col) * K_g;
-  const device T* bl =
-      biases + size_t(expert) * stride_s + size_t(y_col) * K_g;
-
-  thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(xl, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sl, bl, K, Ws, simd_group_id, simd_lane_id);
-
-  if (rows == BM && tgp_bn == BN) {
-    gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result(yl, N_out);
-  } else if (tgp_bn == BN) {
-    gemm_loop_unaligned<false, true, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(BN, tgp_bm));
-  } else if (rows == BM) {
-    gemm_loop_unaligned<true, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(tgp_bn, BM));
-  } else {
-    gemm_loop_unaligned<false, false, true>(
-        Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (k_remain != 0) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-    }
-    mma_op.store_result_slice(yl, N_out, short2(0, 0), short2(tgp_bn, tgp_bm));
-  }
+  device T* yl =
+      y + size_t(meta.row_start) * N_out + size_t(pair_id) * N + y_col;
+  deepseek_affine_block_gemm<T, BM, BN, BK, WM, WN, BK_padded, GROUP_SIZE, BITS>(
+      x,
+      w,
+      scales,
+      biases,
+      yl,
+      Xs,
+      Ws,
+      meta,
+      y_col,
+      N,
+      K,
+      N_out,
+      simd_group_id,
+      simd_lane_id);
 }
 
 #define instantiate_deepseek_affine_pair_concat_blocks(                        \
