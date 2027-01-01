@@ -4227,6 +4227,53 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+@pytest.mark.parametrize(
+    "budget,plain,closed",
+    [(1000, set(), []), (21, {17, 21}, [20]), (20, {12, 20}, [19])],
+)
+def test_a_lone_drafted_request_leaves_the_fast_path_only_where_its_budget_acts(
+    monkeypatch, budget, plain, closed
+):
+    model = _drafted_counting_model(7, adaptive=True)
+    drafter = model._omlx_drafter
+    draft, verify = drafter.draft, bg._run_verify_cycle_chain
+    sizer = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    sizer.depth = lambda conf: mx.array([4], dtype=mx.int32)
+    cycles, windows, predrafts = set(), set(), set()
+
+    def draft_with_confidence(jobs):
+        draft(jobs)
+        for _, state, *_ in jobs:
+            state.draft_accept_lps = selection.GreedyDraft(mx.ones((7,)))
+
+    def predraft(batch, *_):
+        predrafts.add(batch._num_tokens[0])
+        return False
+
+    def record_cycle(batch, state):
+        emitted = batch._num_tokens[0]
+        verify(batch, state)
+        cycles.add(emitted)
+        if state.live_depth is not None:
+            windows.add(emitted)
+
+    drafter.draft = draft_with_confidence
+    drafter.predraft = predraft
+    drafter.depth_sizer = lambda batch, depth: sizer
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+
+    def run():
+        processors = [[ThinkingBudgetProcessor([60], budget)]]
+        return generate(model, [[1, 2]], [40], processors=processors)[0]
+
+    drafted = run()
+    assert cycles - windows == cycles - predrafts == plain
+    model._omlx_mtp_decode_enabled = False
+    assert drafted == run()
+    assert [at for at, token in enumerate(drafted[0]) if token == 60] == closed
+
+
 def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
     model = _drafted_counting_model(2)
     model._omlx_mtp_commit_align = 4
@@ -6167,6 +6214,185 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
         assert all(owner.head is None for owner in owners)
     finally:
         mlx_lm_mtp.set_mtp_active(active)
+
+
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
+    previous = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    materialize, backbone = bg._materialize_mtp_boundary_emit, bg._call_backbone_captured
+    cycles, batched, materialized = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        key = (state.uid, len(row.tokens[0]))
+        cycles[key] = (tuple(state.drafts.tolist()), state.hist_offset)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def record_materialize(row, state):
+        materialized.append(state.uid)
+        return materialize(row, state)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_materialize_mtp_boundary_emit", record_materialize)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model(family)
+        mx.eval(model.parameters())
+        model._omlx_mtp_commit_align = 13
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
+
+        def run():
+            cycles.clear(), materialized.clear()
+            output, _ = generate(model, prompts, [41, 45, 43])
+            return output, dict(cycles), list(materialized)
+
+        together = run()
+        assert batched and together[2]
+        monkeypatch.setattr(batched_head, "eligible", lambda batch, rows: False)
+        assert together == run()
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("stochastic", [False, True])
+@pytest.mark.parametrize(
+    "budget,row_verified,row_drafted",
+    [
+        (9, {9}, {5, 9}),
+        (10, {9, 13}, {9, 13}),
+        (11, {13}, {9, 13}),
+        (1000, set(), set()),
+    ],
+)
+def test_thinking_budget_batches_until_it_can_act(
+    monkeypatch, budget, row_verified, row_drafted, stochastic
+):
+    active = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    backbone = bg._call_backbone_captured
+    cycles, shared, drafted = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        emitted = len(row.tokens[0])
+        cycles[state.uid, emitted] = state.drafts.tolist()
+        settled = kwargs.get("greedy_result"), kwargs.get("stochastic_result")
+        if state.uid == 0 and settled != (None, None):
+            shared.append(emitted)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        drafted.append(len(jobs[0][0].tokens[0]))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+
+        def run():
+            cycles.clear(), shared.clear(), drafted.clear()
+            output, _ = generate(
+                model,
+                [[3, 4, 5], [3, 6, 7]],
+                [40, 40],
+                processors=[[ThinkingBudgetProcessor([31], budget)], []],
+                samplers=(
+                    [_coupled_sampler(0), _coupled_sampler(1)] if stochastic else None
+                ),
+            )
+            return output, dict(cycles)
+
+        batched = run()
+        starts = {emitted for uid, emitted in batched[1] if uid == 0}
+        assert starts - set(shared) == row_verified
+        assert starts - set(drafted) == row_drafted
+        assert budget == 1000 or batched[0][0].index(31) == budget - 1
+        if not stochastic:
+            monkeypatch.setattr(bg, "_live_processors", lambda procs, positions: procs)
+            assert batched == run()
+            assert not shared and not drafted
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("copying", [1, 2])
+def test_batched_head_yields_when_every_row_copies(monkeypatch, copying):
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    draft, backbone, batched = batched_head.draft, bg._call_backbone_captured, []
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        following = mx.concatenate([inputs[:, 1:], inputs[:, -1:]], axis=1)
+        hit = mx.arange(logits.shape[-1]) == following[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    monkeypatch.setattr(
+        bg._context_copy.ContextCopy,
+        "propose",
+        lambda self, limit: [9, 9] if self._ids[0] <= copying else [],
+    )
+    try:
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+        generate(model, [[1, 4, 5], [2, 4, 5]], [24, 24])
+        assert bool(batched) == (copying == 1)
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+
+
+def test_context_copy_index_catches_up_without_a_rebuild():
+    history = list(range(40)) + list(range(20))
+    behind, fresh = (bg._context_copy.ContextCopy() for _ in range(2))
+    assert behind.extend(history[:45], [])
+    assert not behind.extend(history[:-1], history[-1:])
+    fresh.extend(history, [])
+    assert behind.propose(7) == fresh.propose(7) == list(range(20, 27))
 
 
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
