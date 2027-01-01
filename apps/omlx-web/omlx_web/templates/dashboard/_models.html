@@ -743,13 +743,31 @@
                                     </div>
                                 </div>
                                 <!-- Filter toggles -->
-                                <div class="mt-3 flex items-center gap-2">
-                                    <button @click="hfSearchFiltersOpen = !hfSearchFiltersOpen"
+                                <div class="mt-3 flex items-center gap-2 flex-wrap" role="group" aria-label="{{ t('models.search.filter.capabilities_aria') }}">
+                                    <button type="button" @click="hfSearchFiltersOpen = !hfSearchFiltersOpen"
                                             :class="hfSearchFiltersOpen ? 'bg-neutral-900 text-white' : 'bg-neutral-100 text-neutral-600 hover:bg-neutral-200'"
                                             class="px-3 py-1.5 text-xs font-medium rounded-lg transition-all flex items-center gap-1.5">
                                         <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
                                         {{ t('models.search.filters') }}
-                                        <span x-show="hfSearchFiltersActive" x-cloak class="w-1.5 h-1.5 rounded-full bg-white"></span>
+                                        <span x-show="hfSearchFiltersActive" x-cloak
+                                              :class="hfSearchFiltersOpen ? 'bg-white' : 'bg-neutral-900'"
+                                              class="w-1.5 h-1.5 rounded-full"></span>
+                                    </button>
+                                    {% for cap in ('vision', 'tools', 'reasoning', 'embedding') %}
+                                    <button type="button"
+                                            @click="toggleHFSearchCapability('{{ cap }}')"
+                                            :aria-pressed="hfSearchCapabilities.includes('{{ cap }}').toString()"
+                                            :class="hfSearchCapabilities.includes('{{ cap }}') ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200 hover:bg-neutral-200'"
+                                            class="px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-all inline-flex items-center gap-1.5">
+                                        {{ t('models.capability.' ~ cap) }}
+                                    </button>
+                                    {% endfor %}
+                                    <button type="button"
+                                            @click="clearHFSearchFilters()"
+                                            x-show="hfSearchFiltersActive && !hfSearchFiltersOpen"
+                                            x-cloak
+                                            class="text-xs text-neutral-500 hover:text-neutral-700 underline ml-1">
+                                        {{ t('models.search.filter.clear') }}
                                     </button>
                                     <span x-show="hfSearchResults.length > 0" x-cloak class="text-xs text-neutral-400">
                                         <span x-text="hfSearchResults.length"></span> {{ t('models.search.results') }}
@@ -805,8 +823,8 @@
                                     </div>
                                     <!-- Clear filters -->
                                     <div class="mt-3 flex justify-end">
-                                        <button @click="clearHFSearchFilters()"
-                                                x-show="hfSearchMinParams || hfSearchMaxParams || hfSearchMinSize || hfSearchMaxSize"
+                                        <button type="button" @click="clearHFSearchFilters()"
+                                                x-show="hfSearchFiltersActive"
                                                 x-cloak
                                                 class="text-xs text-neutral-500 hover:text-neutral-700 underline">
                                             {{ t('models.search.filter.clear') }}
@@ -938,15 +956,28 @@
                                                             :title="model.name"
                                                             class="max-md:hidden block text-sm font-medium text-neutral-900 hover:underline truncate transition-colors text-left cursor-pointer max-w-[280px] lg:max-w-[480px] xl:max-w-[600px]" x-text="model.name"></button>
                                                     {% endif %}
-                                                    <!-- Desktop: only params shown below name -->
-                                                    <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
-                                                    <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
+                                                    <!-- Desktop: params, architecture, and capability badges below name -->
+                                                    <div x-show="model.params || model.architecture || (model.capabilities && model.capabilities.length > 0)" x-cloak
+                                                         class="max-md:hidden flex items-center gap-1.5 flex-wrap mt-1">
+                                                        <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
+                                                        <span x-show="model.architecture" x-cloak class="badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
+                                                        <template x-for="cap in (model.capabilities || [])" :key="cap">
+                                                            <span class="badge" :class="capabilityBadgeClass(cap)" x-text="capabilityLabel(cap)"></span>
+                                                        </template>
+                                                    </div>
                                                     <!-- Mobile: inline params + size + downloads + likes -->
                                                     <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
                                                         <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                         <span x-show="model.size > 0" x-cloak x-text="model.size_formatted"></span>
                                                         <span x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
                                                         <span x-text="'&#9829; ' + model.likes"></span>
+                                                    </div>
+                                                    <!-- Mobile: capability badges -->
+                                                    <div x-show="model.capabilities && model.capabilities.length > 0" x-cloak
+                                                         class="md:hidden flex items-center gap-1.5 flex-wrap mt-1">
+                                                        <template x-for="cap in (model.capabilities || [])" :key="cap">
+                                                            <span class="badge" :class="capabilityBadgeClass(cap)" x-text="capabilityLabel(cap)"></span>
+                                                        </template>
                                                     </div>
                                                     <!-- Mobile: badge + download button on their own row -->
                                                     <div class="md:hidden flex items-center gap-2 mt-2">{{ hub_action_badges('downloadRecommended', 'hfDownloading') }}</div>
@@ -1183,6 +1214,28 @@
                                                     {{ t('models.search.button') }}
                                                 </button>
                                             </div>
+                                            <!-- MS Capability filter chips -->
+                                            <div class="mt-3 flex items-center gap-2 flex-wrap" role="group" aria-label="{{ t('models.search.filter.capabilities_aria') }}">
+                                                {% for cap in ('vision', 'tools', 'reasoning', 'embedding') %}
+                                                <button type="button"
+                                                        @click="toggleMSSearchCapability('{{ cap }}')"
+                                                        :aria-pressed="msSearchCapabilities.includes('{{ cap }}').toString()"
+                                                        :class="msSearchCapabilities.includes('{{ cap }}') ? 'bg-neutral-900 text-white border-neutral-900' : 'bg-neutral-100 text-neutral-600 border-neutral-200 hover:bg-neutral-200'"
+                                                        class="px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-all inline-flex items-center gap-1.5">
+                                                    {{ t('models.capability.' ~ cap) }}
+                                                </button>
+                                                {% endfor %}
+                                                <button type="button"
+                                                        @click="clearMSSearchFilters()"
+                                                        x-show="msSearchCapabilities.length > 0"
+                                                        x-cloak
+                                                        class="text-xs text-neutral-500 hover:text-neutral-700 underline ml-1">
+                                                    {{ t('models.search.filter.clear') }}
+                                                </button>
+                                                <span x-show="msSearchResults.length > 0" x-cloak class="text-xs text-neutral-400">
+                                                    <span x-text="msSearchResults.length"></span> {{ t('models.search.results') }}
+                                                </span>
+                                            </div>
                                         </div>
                                     </div>
 
@@ -1239,6 +1292,12 @@
                                                                     <span x-show="model.params" x-cloak class="text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                                     <span class="text-xs text-neutral-400" x-text="'&#11015; ' + formatDownloads(model.downloads)"></span>
                                                                     <span class="text-xs text-neutral-400" x-text="'&#9829; ' + model.likes"></span>
+                                                                </div>
+                                                                <div x-show="model.capabilities && model.capabilities.length > 0" x-cloak
+                                                                     class="flex items-center gap-1.5 flex-wrap mt-1">
+                                                                    <template x-for="cap in (model.capabilities || [])" :key="cap">
+                                                                        <span class="badge" :class="capabilityBadgeClass(cap)" x-text="capabilityLabel(cap)"></span>
+                                                                    </template>
                                                                 </div>
                                                             </div>
                                                             <div class="flex items-center gap-2 shrink-0 ml-4">
