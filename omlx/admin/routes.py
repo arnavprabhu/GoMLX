@@ -3776,6 +3776,87 @@ async def import_mtplx(
     return {"status": "ok", "model_id": model_id, **result}
 
 
+class ImportModelRequest(BaseModel):
+    """Request body for importing a local GGUF or MLX model into the primary model dir."""
+
+    path: str
+    mode: Literal["symbolic-link", "hard-link", "copy"] = "symbolic-link"
+    user_repo: str | None = None
+    dry_run: bool = False
+    overwrite: bool = False
+
+
+@router.post("/api/models/import")
+async def import_local_model(
+    request: ImportModelRequest,
+    is_admin: AdminDep,
+):
+    """Validate and import a local GGUF file/folder or MLX directory into the primary model dir."""
+    from .local_import import (
+        LocalImportError,
+        execute_local_import,
+        plan_local_import,
+    )
+
+    global_settings = _get_global_settings() if callable(_get_global_settings) else None
+    engine_pool = _get_engine_pool() if callable(_get_engine_pool) else None
+    if global_settings is None or engine_pool is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    primary_model_dir = global_settings.model.get_model_dir(global_settings.base_path)
+
+    try:
+        plan = await asyncio.to_thread(
+            plan_local_import,
+            request.path,
+            primary_model_dir,
+            mode=request.mode,
+            user_repo=request.user_repo,
+            overwrite=request.overwrite,
+        )
+    except LocalImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    if request.dry_run:
+        return plan.to_response(
+            dry_run=True,
+            reloaded=False,
+            message=(
+                f"Dry run: would import {plan.model_id} ({plan.format}, {plan.mode}) "
+                f"to {plan.destination_path}"
+            ),
+        )
+
+    try:
+        await asyncio.to_thread(execute_local_import, plan)
+    except LocalImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to import model: {exc}"
+        ) from exc
+
+    success, reload_msg = await _reload_models()
+    if not success:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Imported model files to {plan.destination_path}, but reload failed: {reload_msg}",
+        )
+
+    logger.info(
+        "Imported local %s model '%s' (%s) to %s",
+        plan.format,
+        plan.model_id,
+        plan.mode,
+        plan.destination_path,
+    )
+    return plan.to_response(
+        dry_run=False,
+        reloaded=True,
+        message=f"Imported {plan.model_id} ({plan.format}, {plan.mode}) to {plan.destination_path}",
+    )
+
+
 @router.post("/api/reload")
 async def reload_models(is_admin: AdminDep):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
@@ -9571,6 +9652,7 @@ async def delete_hf_model(
         # Search the discovery directories in flat, HF cache and org-folder layouts
         found_path: Path | None = None
         found_parent: Path | None = None
+        found_is_hf_cache = False
         for model_dir in model_dirs:
             if not model_dir.exists() or is_ollama_models_dir(model_dir):
                 continue
@@ -9592,6 +9674,7 @@ async def delete_hf_model(
                     ):
                         found_path = subdir
                         found_parent = model_dir
+                        found_is_hf_cache = True
                         break
                     continue
                 candidate = subdir / model_name
@@ -9605,21 +9688,39 @@ async def delete_hf_model(
         if found_path is None or found_parent is None:
             raise HTTPException(status_code=404, detail="Model not found")
 
-        read_only_source = _read_only_store_for_path(
-            found_path, global_settings
+        is_symlink_model = found_path.is_symlink()
+        if found_is_hf_cache and is_symlink_model:
+            raise HTTPException(status_code=400, detail="Not a model directory")
+
+        read_only_source = (
+            _read_only_store_for_path(found_path.parent, global_settings)
+            if is_symlink_model
+            else _read_only_store_for_path(found_path, global_settings)
         ) or _read_only_store_for_path(found_parent, global_settings)
         if read_only_source is not None:
             _reject_read_only_delete(read_only_source, model_name)
 
-        # Validate path traversal against parent model directory
+        # Validate path traversal against parent model directory.
+        # For a symlinked model directory we verify the symlink itself lives inside
+        # found_parent (its target may live outside the managed model directory).
         try:
-            if not found_path.resolve().is_relative_to(found_parent.resolve()):
+            parent_resolved = found_parent.resolve()
+            if is_symlink_model:
+                if (
+                    "/" in model_name
+                    or "\\" in model_name
+                    or model_name in ("", ".", "..")
+                    or not (
+                        found_path.parent.resolve() / found_path.name
+                    ).is_relative_to(parent_resolved)
+                ):
+                    raise HTTPException(status_code=400, detail="Invalid model name")
+            elif not found_path.resolve().is_relative_to(parent_resolved):
                 raise HTTPException(status_code=400, detail="Invalid model name")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid model name")
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail="Invalid model name") from err
 
-        # rmtree refuses a symlinked root, and the link target is not ours to delete.
-        if found_path.is_symlink() or not found_path.is_dir():
+        if not is_symlink_model and not found_path.is_dir():
             raise HTTPException(status_code=400, detail="Not a model directory")
 
         return found_path, found_parent
@@ -9642,8 +9743,12 @@ async def delete_hf_model(
 
     def _remove_model_dir() -> None:
         try:
-            _rmtree_ignore_apple_double(model_path)
-            logger.info(f"Deleted model directory: {model_path}")
+            if model_path.is_symlink():
+                model_path.unlink()
+                logger.info(f"Unlinked symlinked model: {model_path}")
+            else:
+                _rmtree_ignore_apple_double(model_path)
+                logger.info(f"Deleted model directory: {model_path}")
         except Exception as e:
             logger.error(f"Failed to delete model directory {model_path}: {e}")
             raise HTTPException(

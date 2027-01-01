@@ -1034,6 +1034,8 @@ class ExpertSavingsSummary:
         """Compute expert offload byte savings in memory for a resident fraction."""
         if not 0 < fraction <= 1:
             raise ValueError("MoE resident fraction must be in (0, 1]")
+        if self.count <= 0:
+            return 0
         capacity = min(self.count, max(self.floor, round(self.count * fraction)))
         resident = sum(size * capacity // self.count for size in self.layer_bytes)
         draft = 0 if mtp_resident else self.draft_bytes
