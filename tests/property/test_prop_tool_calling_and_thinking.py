@@ -1082,3 +1082,45 @@ def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
     factory = detect_output_parser(family, tok, model_config={"model_type": family})
     assert factory is not None
     assert factory.thinking_start_output_text == "<think>"
+
+
+@given(
+    tool_name=st.from_regex(r"[a-zA-Z_][a-zA-Z0-9_]{1,12}", fullmatch=True),
+    arg_val=st.integers(min_value=-500, max_value=500),
+    n_repeats=st.integers(min_value=1, max_value=4),
+    opener_kind=st.sampled_from(["calls", "invoke"]),
+    with_tools=st.booleans(),
+)
+def test_deepseek_v41_repeated_dsml_opener_recovers_tool_calls(
+    tool_name: str,
+    arg_val: int,
+    n_repeats: int,
+    opener_kind: str,
+    with_tools: bool,
+) -> None:
+    """DeepSeekV41OutputParserSession recovers calls after repeated DSML opener lines when tools are active (#7114)."""
+    import json
+
+    from omlx.patches.deepseek_v41.output_parser import DeepSeekV41OutputParserSession
+
+    opener_tag = f"<｜DSML｜ {opener_kind}>"
+    repeated = "\n".join([opener_tag] * n_repeats)
+    body = (
+        f"<｜DSML｜ calls>\n{repeated}\n"
+        f'<｜DSML｜ invoke name="{tool_name}">\n'
+        f'<｜DSML｜ parameter name="v" string="false">{arg_val}</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    )
+    tools = [{"type": "function", "function": {"name": tool_name}}] if with_tools else None
+    session = DeepSeekV41OutputParserSession(None, tools=tools)
+    session._buffer = body
+    session._ended_by_eos = True
+    res = session.finalize()
+    if with_tools:
+        assert len(res.tool_calls) == 1
+        assert res.tool_calls[0]["name"] == tool_name
+        assert json.loads(res.tool_calls[0]["arguments"]) == {"v": arg_val}
+    else:
+        assert res.tool_calls == []
+        assert body in res.visible_text
+

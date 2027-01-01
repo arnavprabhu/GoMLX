@@ -4180,3 +4180,296 @@ def test_prop_sym_block_sensitivity_monotonicity_and_default_yaqa(
             scored["model.layers.1.mlp.switch_mlp.down_proj"]
             >= scored["model.layers.0.mlp.switch_mlp.down_proj"]
         )
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    n_layers=st.integers(min_value=1, max_value=4),
+    non_layer_name=st.sampled_from(["lm_head", "model.embed_tokens", "model.norm"]),
+    shared_shard=st.booleans(),
+)
+def test_oq_refine_writer_non_layer_flush_and_no_read_cache_retention(
+    n_layers: int,
+    non_layer_name: str,
+    shared_shard: bool,
+) -> None:
+    """_OQRefineWriter ignores non-layer tensors for layer flush scheduling and never caches read shards."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_refine_writer_"))
+    try:
+        shard_a = "model-00001-of-00002.safetensors"
+        shard_b = shard_a if shared_shard else "model-00002-of-00002.safetensors"
+        weight_map: dict[str, str] = {}
+        tensors_a: dict[str, mx.array] = {}
+        tensors_b: dict[str, mx.array] = {}
+        for idx in range(n_layers):
+            base = f"model.layers.{idx}.self_attn.q_proj"
+            w = mx.zeros((4, 32), dtype=mx.float16)
+            pw, sc, bi = mx.quantize(w, group_size=32, bits=4)
+            for suffix, arr in (("weight", pw), ("scales", sc), ("biases", bi)):
+                key = f"{base}.{suffix}"
+                weight_map[key] = shard_a
+                tensors_a[key] = arr
+        w_nl = mx.zeros((4, 32), dtype=mx.float16)
+        pw_nl, sc_nl, bi_nl = mx.quantize(w_nl, group_size=32, bits=4)
+        for suffix, arr in (("weight", pw_nl), ("scales", sc_nl), ("biases", bi_nl)):
+            key = f"{non_layer_name}.{suffix}"
+            weight_map[key] = shard_b
+            (tensors_a if shared_shard else tensors_b)[key] = arr
+        mx.save_safetensors(str(tmp_dir / shard_a), tensors_a)
+        if not shared_shard:
+            mx.save_safetensors(str(tmp_dir / shard_b), tensors_b)
+
+        writer = oq._OQRefineWriter(
+            tmp_dir, weight_map, {"bits": 4, "group_size": 32}
+        )
+        # Non-layer tensors must not inflate last_layer to sys.maxsize.
+        assert writer.last_layer.get(shard_a) == n_layers - 1
+        if not shared_shard:
+            assert shard_b not in writer.last_layer
+
+        # Reading must not retain shard tensors on the writer instance (#7180).
+        read_parts = writer.read("model.layers.0.self_attn.q_proj")
+        assert len(read_parts) == 3
+        assert not hasattr(writer, "_read_tensors")
+
+        # Flushing last layer flushes shard_a; writing non-layer tensor is flushed by finish().
+        writer.write("model.layers.0.self_attn.q_proj", read_parts[0])
+        writer.layer_done(n_layers - 1)
+        assert shard_a not in writer.pending
+        writer.write(non_layer_name, pw_nl)
+        assert shard_b in writer.pending
+        writer.finish()
+        assert writer.pending == {}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    attr_val=st.integers(min_value=1, max_value=100),
+    n_calls=st.integers(min_value=1, max_value=4),
+)
+def test_oq_sensitivity_recorded_preserves_metadata_and_records_calls(
+    attr_val: int,
+    n_calls: int,
+) -> None:
+    """oq_sensitivity._recorded preserves wrapped __call__ metadata via functools.wraps (#6886)."""
+    from omlx import oq_sensitivity
+
+    class _DummyBlock:
+        def __call__(self, x):
+            return x + attr_val
+
+    _DummyBlock.__call__._omlx_mtp_marker = attr_val  # type: ignore[attr-defined]
+    blk = _DummyBlock()
+    targets = {0: (blk, "layer0")}
+    calls: dict[int, list] = {}
+    with oq_sensitivity._recorded(targets, calls, eps={}) as rec:
+        assert getattr(_DummyBlock.__call__, "__wrapped__", None) is not None
+        assert getattr(_DummyBlock.__call__, "_omlx_mtp_marker", None) == attr_val
+        for i in range(n_calls):
+            out = blk(mx.array([float(i)]))
+            assert float(out.item()) == float(i + attr_val)
+        assert len(calls.get(0, [])) == n_calls
+        assert isinstance(rec, dict)
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    should_fail=st.booleans(),
+    cancelled=st.booleans(),
+)
+def test_oq_manager_run_quantization_releases_mlx_memory_on_completion(
+    should_fail: bool,
+    cancelled: bool,
+) -> None:
+    """OQManager._run_quantization releases MLX and malloc memory after success/failure, skipping only on cancel (#6842)."""
+    import asyncio
+
+    from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_oq_mgr_"))
+    try:
+        mgr = OQManager([str(tmp_dir)])
+        task = QuantTask(
+            task_id="prop-task",
+            model_name="prop-model",
+            model_path=str(tmp_dir / "src"),
+            output_name="out",
+            output_path=str(tmp_dir / "out"),
+            oq_level=4.0,
+        )
+        mgr._tasks[task.task_id] = task
+        clear_calls: list[int] = []
+        malloc_calls: list[int] = []
+
+        def _fake_quantize(*_args, **_kwargs):
+            if cancelled:
+                raise asyncio.CancelledError()
+            if should_fail:
+                raise RuntimeError("boom")
+            return {"output_path": task.output_path}
+
+        async def _noop_progress(_tid: str) -> None:
+            return None
+
+        with (
+            patch("omlx.oq.quantize_oq_streaming", side_effect=_fake_quantize),
+            patch("omlx.admin.oq_manager.HAS_MLX", True),
+            patch("omlx.admin.oq_manager.mx.synchronize", create=True),
+            patch(
+                "omlx.admin.oq_manager.mx.clear_cache",
+                side_effect=lambda: clear_calls.append(1),
+                create=True,
+            ),
+            patch(
+                "omlx.admin.oq_manager.release_free_malloc_memory",
+                side_effect=lambda: malloc_calls.append(1),
+            ),
+            patch.object(mgr, "_estimate_progress", side_effect=_noop_progress),
+        ):
+            asyncio.run(mgr._run_quantization(task.task_id))
+
+        if cancelled:
+            assert task.status is QuantStatus.CANCELLED
+            assert len(clear_calls) == 1
+            assert malloc_calls == []
+        else:
+            expected_status = QuantStatus.FAILED if should_fail else QuantStatus.COMPLETED
+            assert task.status is expected_status
+            assert len(clear_calls) == 2
+            assert len(malloc_calls) == 1
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    low_score=st.floats(min_value=0.1, max_value=1.0, allow_nan=False, allow_infinity=False),
+    high_score=st.floats(min_value=5.0, max_value=50.0, allow_nan=False, allow_infinity=False),
+    n_layers=st.integers(min_value=4, max_value=8),
+)
+def test_oq_capped_boosts_prioritize_most_sensitive_layers(
+    low_score: float,
+    high_score: float,
+    n_layers: int,
+) -> None:
+    """_build_quant_plan visits highest-sensitivity layers first when boosts are cap-limited (#7013)."""
+    named_shapes: dict[str, tuple[int, ...]] = {}
+    layer_scores: dict[str, float] = {}
+    hot_layer = n_layers - 1
+    for i in range(n_layers):
+        named_shapes[f"model.layers.{i}.self_attn.q_proj"] = (256, 256)
+        named_shapes[f"model.layers.{i}.self_attn.k_proj"] = (256, 256)
+        named_shapes[f"model.layers.{i}.self_attn.v_proj"] = (256, 256)
+        named_shapes[f"model.layers.{i}.self_attn.o_proj"] = (256, 256)
+        named_shapes[f"model.layers.{i}.mlp.gate_proj"] = (512, 256)
+        named_shapes[f"model.layers.{i}.mlp.up_proj"] = (512, 256)
+        named_shapes[f"model.layers.{i}.mlp.down_proj"] = (256, 512)
+        layer_scores[str(i)] = high_score if i == hot_layer else low_score
+
+    config = {
+        "model_type": "qwen3",
+        "num_hidden_layers": n_layers,
+        "hidden_size": 256,
+        "_oq_sensitivity_map": layer_scores,
+    }
+    plan = oq._build_quant_plan(named_shapes, config, 3.0)
+    hot_bits = plan.boost_map.get(f"model.layers.{hot_layer}.self_attn.q_proj", {}).get("bits", 3)
+    cold_bits = [
+        plan.boost_map.get(f"model.layers.{i}.self_attn.q_proj", {}).get("bits", 3)
+        for i in range(hot_layer)
+    ]
+    assert hot_bits >= min(cold_bits)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    n_parts=st.integers(min_value=2, max_value=4),
+    in_dim=st.sampled_from([8, 16]),
+    n_rows=st.integers(min_value=2, max_value=6),
+)
+def test_oq_gram_collector_switch_rows_merge_clears_cache(
+    n_parts: int,
+    in_dim: int,
+    n_rows: int,
+) -> None:
+    """_OQGramCollector._merged_switch_rows merges chunks and clears MLX cache (#6972)."""
+    collector = oq._OQGramCollector()
+    parts = [
+        (
+            mx.ones((n_rows, in_dim), dtype=mx.float16),
+            np.arange(n_rows, dtype=np.int64),
+            np.zeros(n_rows, dtype=np.int64),
+        )
+        for _ in range(n_parts)
+    ]
+    collector.switch_rows["layer0.switch"] = list(parts)
+    clears: list[int] = []
+    with (
+        patch.object(oq.mx, "synchronize"),
+        patch.object(oq.mx, "clear_cache", side_effect=lambda: clears.append(1)),
+    ):
+        merged_x, merged_row_idx, merged_exp_idx = collector._merged_rows("layer0.switch")
+    assert merged_x.shape == (n_parts * n_rows, in_dim)
+    assert merged_row_idx.shape == (n_parts * n_rows,)
+    assert merged_exp_idx.shape == (n_parts * n_rows,)
+    assert len(clears) == 1
+    assert len(collector.switch_rows["layer0.switch"]) == 1
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    initial_nax=st.booleans(),
+    raise_inside=st.booleans(),
+)
+def test_oq_sensitivity_bypasses_m5_kernels_while_measuring(
+    initial_nax: bool,
+    raise_inside: bool,
+) -> None:
+    """oq_sensitivity._without_custom_kernels disables M5 NAX host check during measurement and restores it (#7074)."""
+    from omlx import oq_sensitivity
+    from omlx.patches import m5_gather_qmm
+
+    with patch.object(m5_gather_qmm, "_on_nax_host", return_value=initial_nax):
+        assert m5_gather_qmm._on_nax_host() is initial_nax
+        try:
+            with oq_sensitivity._differentiable(nn.Module()):
+                assert m5_gather_qmm._on_nax_host() is False
+                if raise_inside:
+                    raise ValueError("probe")
+        except ValueError:
+            assert raise_inside
+        assert m5_gather_qmm._on_nax_host() is initial_nax
+
+
+@profile_settings(ci_max_examples=12)
+@given(
+    hidden_size=st.sampled_from([32, 64]),
+    vocab_size=st.sampled_from([16, 32]),
+    n_states=st.integers(min_value=1, max_value=3),
+)
+def test_oq_streamed_refine_refines_untied_output_head(
+    hidden_size: int,
+    vocab_size: int,
+    n_states: int,
+) -> None:
+    """_refine_normed_head captures Gram statistics and refines an untied lm_head (#7179)."""
+    norm = nn.RMSNorm(hidden_size)
+    head = nn.Linear(hidden_size, vocab_size, bias=False)
+    hidden_states = [mx.ones((1, 4, hidden_size), dtype=mx.float32) for _ in range(n_states)]
+    captured_names: list[str] = []
+
+    def _fake_refine_captured(collector, modules, writer, stats):
+        captured_names.extend(modules.keys())
+        assert "lm_head" in collector.grams
+        assert collector.grams["lm_head"].shape == (hidden_size, hidden_size)
+        stats["refined"] = stats.get("refined", 0) + 1
+
+    stats: dict[str, int] = {"refined": 0}
+    with patch.object(oq, "_refine_captured", side_effect=_fake_refine_captured):
+        oq._refine_normed_head("lm_head", norm, head, hidden_states, object(), stats)
+
+    assert captured_names == ["lm_head"]
+    assert stats["refined"] == 1
+
