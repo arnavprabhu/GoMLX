@@ -2939,6 +2939,176 @@ def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
     )
 
 
+def test_inv_eng_08_moe_offload_admission_non_negativity():
+    """INV-ENG-08: MoE offload admission bytes are non-negative and never lower projected memory."""
+
+    def build_model(clamp_admission: bool):
+        tag = "ok" if clamp_admission else "bug"
+        full_size, saved, current, ceiling = z3.Ints(
+            f"full_{tag} saved_{tag} cur_{tag} ceil_{tag}"
+        )
+        raw_admission = z3.If(saved <= 0, full_size, full_size - saved)
+        if clamp_admission:
+            clamped_full = z3_max(0, full_size)
+            admission = z3.If(
+                saved <= 0,
+                clamped_full,
+                z3_max(0, clamped_full - saved),
+            )
+            base = z3_max(0, admission)
+        else:
+            admission = raw_admission
+            base = admission
+
+        projected = current + base
+        admitted = projected <= ceiling
+
+        premises = [
+            full_size >= 0,
+            saved >= 0,
+            current >= 0,
+            ceiling > 0,
+        ]
+        # Violation: negative admission/base, projected memory dropping below current,
+        # or admitting when current already exceeds ceiling.
+        violation = z3.Or(
+            admission < 0,
+            base < 0,
+            projected < current,
+            z3.And(current > ceiling, admitted),
+        )
+        return premises, violation
+
+    premises, violation = build_model(clamp_admission=True)
+    mut_premises, mut_violation = build_model(clamp_admission=False)
+    assert_proven_invariant(
+        name="INV-ENG-08",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_eng_09_residency_cache_key_isolation_and_invalidation():
+    """INV-ENG-09: _EntryResidencyCache isolates mtp_resident keys and invalidates on clear."""
+    steps = 3
+
+    def build_model(clear_invalidates: bool):
+        tag = "ok" if clear_invalidates else "bug"
+        # Checkpoint generation on disk (monotonically non-decreasing).
+        disk_gen = [z3.Int(f"dgen_{tag}_{t}") for t in range(steps + 1)]
+        # Cache state for mtp_resident=False and mtp_resident=True.
+        valid_f = [z3.Bool(f"vf_{tag}_{t}") for t in range(steps + 1)]
+        valid_t = [z3.Bool(f"vt_{tag}_{t}") for t in range(steps + 1)]
+        gen_f = [z3.Int(f"gf_{tag}_{t}") for t in range(steps + 1)]
+        gen_t = [z3.Int(f"gt_{tag}_{t}") for t in range(steps + 1)]
+        # Track whether a clear occurred since the last disk update.
+        cleared_since_update = [z3.Bool(f"clr_{tag}_{t}") for t in range(steps + 1)]
+
+        premises = [
+            disk_gen[0] == 0,
+            z3.Not(valid_f[0]),
+            z3.Not(valid_t[0]),
+            gen_f[0] == -1,
+            gen_t[0] == -1,
+            cleared_since_update[0],
+        ]
+
+        bad = []
+        for t in range(steps):
+            # op: 0=lookup(mtp=False), 1=lookup(mtp=True), 2=update_disk+clear
+            op = z3.Int(f"op_{tag}_{t}")
+            premises.extend([op >= 0, op <= 2])
+
+            # On op==2, disk generation increments and clear_residency_cache() runs.
+            premises.append(
+                disk_gen[t + 1] == z3.If(op == 2, disk_gen[t] + 1, disk_gen[t])
+            )
+
+            # Lookup(mtp=False): hit reuses gen_f, miss populates from disk_gen.
+            # Lookup(mtp=True): hit reuses gen_t, miss populates from disk_gen.
+            # Clear: drops both slots if clear_invalidates else leaves them stale.
+            if clear_invalidates:
+                vf_after_clear = z3.BoolVal(False)
+                vt_after_clear = z3.BoolVal(False)
+            else:
+                vf_after_clear = valid_f[t]
+                vt_after_clear = valid_t[t]
+
+            premises.append(
+                valid_f[t + 1]
+                == z3.If(op == 0, True, z3.If(op == 2, vf_after_clear, valid_f[t]))
+            )
+            premises.append(
+                valid_t[t + 1]
+                == z3.If(op == 1, True, z3.If(op == 2, vt_after_clear, valid_t[t]))
+            )
+            premises.append(
+                gen_f[t + 1]
+                == z3.If(
+                    op == 0,
+                    z3.If(valid_f[t], gen_f[t], disk_gen[t]),
+                    gen_f[t],
+                )
+            )
+            premises.append(
+                gen_t[t + 1]
+                == z3.If(
+                    op == 1,
+                    z3.If(valid_t[t], gen_t[t], disk_gen[t]),
+                    gen_t[t],
+                )
+            )
+            premises.append(
+                cleared_since_update[t + 1]
+                == z3.If(op == 2, True, cleared_since_update[t])
+            )
+
+            # Invariants at step t+1:
+            # 1. Lookup on mtp=False never mutates mtp=True validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 0,
+                    z3.Or(valid_t[t + 1] != valid_t[t], gen_t[t + 1] != gen_t[t]),
+                )
+            )
+            # 2. Lookup on mtp=True never mutates mtp=False validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 1,
+                    z3.Or(valid_f[t + 1] != valid_f[t], gen_f[t + 1] != gen_f[t]),
+                )
+            )
+            # 3. After clear_residency_cache(), any subsequent lookup must observe disk_gen.
+            bad.append(
+                z3.And(
+                    op == 0,
+                    cleared_since_update[t],
+                    gen_f[t + 1] != disk_gen[t],
+                )
+            )
+            bad.append(
+                z3.And(
+                    op == 1,
+                    cleared_since_update[t],
+                    gen_t[t + 1] != disk_gen[t],
+                )
+            )
+
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_model(clear_invalidates=True)
+    mut_premises, mut_violation = build_model(clear_invalidates=False)
+    assert_proven_invariant(
+        name="INV-ENG-09",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 def test_inv_clu_01_contiguous_layer_partition_and_stage_starts():
     """INV-CLU-01: Layer cuts form an exact contiguous partition of [0, L) respecting stage_starts."""
     N = 4
