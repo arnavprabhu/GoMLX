@@ -575,12 +575,33 @@ final class LogsScreenVM {
     private(set) var rawText: String = ""
     private(set) var rows: [LogRow] = []
     var availableFiles: [String] = []
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
     private(set) var isOfflineMode: Bool = false
     private(set) var isLoading: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
     private(set) var totalLines: Int = 0
     private(set) var refreshKey: Int = 0
+
+    @ObservationIgnored
+    var diagnosticsExporter: @MainActor (OMLXClient, ServerProcess.State, AppConfig, URL) async throws -> Bool = {
+        client, serverState, config, logURL in
+        try await DiagnosticBundleExporter.export(
+            client: client,
+            serverState: serverState,
+            config: config,
+            logURL: logURL
+        )
+    }
 
     @ObservationIgnored
     private var records: [LogRecord] = []
@@ -716,15 +737,12 @@ final class LogsScreenVM {
         isExportingDiagnostics = true
         defer { isExportingDiagnostics = false }
         do {
-            _ = try await DiagnosticBundleExporter.export(
-                client: client,
-                serverState: serverState,
-                config: config,
-                logURL: logURL
-            )
-            self.lastError = nil
+            _ = try await diagnosticsExporter(client, serverState, config, logURL)
+            bannerError.clearActionError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                await self?.exportDiagnostics()
+            }
         }
     }
 
@@ -762,14 +780,16 @@ final class LogsScreenVM {
                 self.selectedFile = dto.logFile
             }
             self.isOfflineMode = true
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
             self.isOfflineMode = true
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self] in
+                await self?.reload()
+            }
         }
     }
 
-    private func tick() async {
+    func tick() async {
         guard let client else { return }
         isLoading = true
         defer { isLoading = false }
@@ -784,7 +804,7 @@ final class LogsScreenVM {
                     self.selectedFile = dto.logFile
                 }
                 self.isOfflineMode = false
-                self.lastError = nil
+                bannerError.clearPollError()
                 return
             } catch {
                 // Server HTTP call failed while running; fall back to local disk logs

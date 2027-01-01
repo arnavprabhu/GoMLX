@@ -39,7 +39,18 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     var showResetNotice = false
     private(set) var isLoading = false
     var isResetting = false
-    var lastError: String?
+    private(set) var isApplying = false
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
     private(set) var isMovingBasePath: Bool = false
 
     // Server default profile (GlobalSettings.sampling). Backed by 6
@@ -162,6 +173,7 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     }
 
     func load(client: OMLXClient) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         self.client = client
@@ -205,11 +217,14 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 self.samplingTopKText = String(s.topK)
                 self.samplingRepetitionPenaltyText = trimDouble(s.repetitionPenalty)
             }
-            self.lastError = nil
+            bannerError.clearPollError()
             self.hasLoaded = true
             self.snapshotApplyBaselines()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(client: client)
+            }
         }
     }
 
@@ -266,6 +281,13 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     /// port-only change with no storage move goes through
     /// `applyServerEndpoint` instead.
     func applyServerSettings(services: AppServices) {
+        Task {
+            await performApplyServerSettings(services: services)
+        }
+    }
+
+    func performApplyServerSettings(services: AppServices) async {
+        guard !isApplying else { return }
         let t = { (s: String) in s.trimmingCharacters(in: .whitespaces) }
         var patch = GlobalSettingsPatch()
         var nextPort: Int? = nil
@@ -282,9 +304,9 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
 
         if t(portText) != baselinePortText {
             guard let p = Int(t(portText)), (1...65535).contains(p) else {
-                self.lastError = String(localized: "server.error.port_invalid",
-                                        defaultValue: "Port must be a number between 1 and 65535.",
-                                        comment: "Server screen error when port value is out of valid range")
+                bannerError.setValidationError(String(localized: "server.error.port_invalid",
+                                                      defaultValue: "Port must be a number between 1 and 65535.",
+                                                      comment: "Server screen error when port value is out of valid range"))
                 return
             }
             patch.port = p
@@ -292,54 +314,54 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         }
         if t(samplingContextText) != baselineSamplingContextText {
             guard let n = Int(t(samplingContextText)), n > 0 else {
-                self.lastError = String(localized: "server.error.context_window_invalid",
-                                        defaultValue: "Context Window must be a positive integer.",
-                                        comment: "Server screen error when Context Window input is invalid")
+                bannerError.setValidationError(String(localized: "server.error.context_window_invalid",
+                                                      defaultValue: "Context Window must be a positive integer.",
+                                                      comment: "Server screen error when Context Window input is invalid"))
                 return
             }
             patch.samplingMaxContextWindow = n
         }
         if t(samplingMaxTokensText) != baselineSamplingMaxTokensText {
             guard let n = Int(t(samplingMaxTokensText)), n > 0 else {
-                self.lastError = String(localized: "server.error.max_tokens_invalid",
-                                        defaultValue: "Max Tokens must be a positive integer.",
-                                        comment: "Server screen error when Max Tokens input is invalid")
+                bannerError.setValidationError(String(localized: "server.error.max_tokens_invalid",
+                                                      defaultValue: "Max Tokens must be a positive integer.",
+                                                      comment: "Server screen error when Max Tokens input is invalid"))
                 return
             }
             patch.samplingMaxTokens = n
         }
         if t(samplingTemperatureText) != baselineSamplingTemperatureText {
             guard let v = Double(t(samplingTemperatureText)), v >= 0, v <= 2 else {
-                self.lastError = String(localized: "server.error.temperature_invalid",
-                                        defaultValue: "Temperature must be a number in [0, 2].",
-                                        comment: "Server screen error when Temperature input is out of range")
+                bannerError.setValidationError(String(localized: "server.error.temperature_invalid",
+                                                      defaultValue: "Temperature must be a number in [0, 2].",
+                                                      comment: "Server screen error when Temperature input is out of range"))
                 return
             }
             patch.samplingTemperature = v
         }
         if t(samplingTopPText) != baselineSamplingTopPText {
             guard let v = Double(t(samplingTopPText)), v >= 0, v <= 1 else {
-                self.lastError = String(localized: "server.error.top_p_invalid",
-                                        defaultValue: "Top P must be a number in [0, 1].",
-                                        comment: "Server screen error when Top P input is out of range")
+                bannerError.setValidationError(String(localized: "server.error.top_p_invalid",
+                                                      defaultValue: "Top P must be a number in [0, 1].",
+                                                      comment: "Server screen error when Top P input is out of range"))
                 return
             }
             patch.samplingTopP = v
         }
         if t(samplingTopKText) != baselineSamplingTopKText {
             guard let n = Int(t(samplingTopKText)), n >= 0 else {
-                self.lastError = String(localized: "server.error.top_k_invalid",
-                                        defaultValue: "Top K must be ≥ 0.",
-                                        comment: "Server screen error when Top K input is negative or not a number")
+                bannerError.setValidationError(String(localized: "server.error.top_k_invalid",
+                                                      defaultValue: "Top K must be ≥ 0.",
+                                                      comment: "Server screen error when Top K input is negative or not a number"))
                 return
             }
             patch.samplingTopK = n
         }
         if t(samplingRepetitionPenaltyText) != baselineSamplingRepetitionPenaltyText {
             guard let v = Double(t(samplingRepetitionPenaltyText)), v >= 0 else {
-                self.lastError = String(localized: "server.error.repetition_penalty_invalid",
-                                        defaultValue: "Repetition Penalty must be a non-negative number.",
-                                        comment: "Server screen error when Repetition Penalty is invalid")
+                bannerError.setValidationError(String(localized: "server.error.repetition_penalty_invalid",
+                                                      defaultValue: "Repetition Penalty must be a non-negative number.",
+                                                      comment: "Server screen error when Repetition Penalty is invalid"))
                 return
             }
             patch.samplingRepetitionPenalty = v
@@ -347,11 +369,11 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         if t(maxAudioUploadSizeText) != baselineMaxAudioUploadSizeText {
             let value = t(maxAudioUploadSizeText)
             guard Self.isValidAudioUploadSize(value) else {
-                self.lastError = String(
+                bannerError.setValidationError(String(
                     localized: "server.error.audio_upload_size_invalid",
                     defaultValue: "Maximum Audio Upload Size must be a positive value such as 100MB or 1GB.",
                     comment: "Server screen error when the audio upload size is invalid"
-                )
+                ))
                 return
             }
             patch.maxAudioUploadSize = value
@@ -376,15 +398,15 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
 
         let diff = storageDiff(services: services)
         if diff.baseChanged && diff.normalizedBase.isEmpty {
-            self.lastError = String(localized: "server.error.base_path_empty",
-                                    defaultValue: "Base path cannot be empty.",
-                                    comment: "Server screen error when Base Path is empty on Apply")
+            bannerError.setValidationError(String(localized: "server.error.base_path_empty",
+                                                  defaultValue: "Base path cannot be empty.",
+                                                  comment: "Server screen error when Base Path is empty on Apply"))
             return
         }
         if diff.modelDirsChanged && diff.normalizedModelDirs.isEmpty {
-            self.lastError = String(localized: "server.error.models_dir_empty",
-                                    defaultValue: "At least one model directory is required.",
-                                    comment: "Server screen error when all model directory fields are empty on Apply")
+            bannerError.setValidationError(String(localized: "server.error.models_dir_empty",
+                                                  defaultValue: "At least one model directory is required.",
+                                                  comment: "Server screen error when all model directory fields are empty on Apply"))
             return
         }
         if diff.modelDirsChanged && !diff.baseChanged {
@@ -407,96 +429,100 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
             || patch.modelDirs != nil
 
         if !patchHasFields && !diff.hasChanges {
-            self.lastError = String(localized: "server.error.nothing_to_apply",
-                                    defaultValue: "Nothing to apply — every field matches the current config.",
-                                    comment: "Server screen error when Apply is tapped with no pending changes")
+            bannerError.setValidationError(String(localized: "server.error.nothing_to_apply",
+                                                  defaultValue: "Nothing to apply — every field matches the current config.",
+                                                  comment: "Server screen error when Apply is tapped with no pending changes"))
             return
         }
 
         if services.canSaveSettingsOffline && patchHasFields {
             guard let nextPort, patch == GlobalSettingsPatch(port: nextPort), !diff.hasChanges else {
-                self.lastError = String(
+                bannerError.setValidationError(String(
                     localized: "server.error.offline_port_only",
                     defaultValue: "Apply the port change separately while the server is stopped. Start the server before applying other settings.",
                     comment: "Offline Apply supports port recovery without a running server"
-                )
+                ))
                 return
             }
-            Task {
-                do {
-                    try await services.applyServerEndpoint(port: nextPort)
-                    self.effectivePort = nextPort
-                    self.baselinePortText = String(nextPort)
-                    self.lastError = nil
-                } catch {
-                    self.lastError = error.omlxDescription
+            isApplying = true
+            defer { isApplying = false }
+            do {
+                try await services.applyServerEndpoint(port: nextPort)
+                self.effectivePort = nextPort
+                self.baselinePortText = String(nextPort)
+                bannerError.clearActionError()
+            } catch {
+                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                    guard let self, let services else { return }
+                    await self.performApplyServerSettings(services: services)
                 }
             }
             return
         }
 
+        isApplying = true
         if diff.baseChanged { isMovingBasePath = true }
-        Task {
-            defer {
-                Task { @MainActor in
-                    if self.isMovingBasePath { self.isMovingBasePath = false }
+        defer {
+            isApplying = false
+            if isMovingBasePath { isMovingBasePath = false }
+        }
+        do {
+            let oldBase = services.config.basePath
+            if patchHasFields, let client {
+                _ = try await client.updateGlobalSettings(patch)
+            }
+            if hasPendingDefaults {
+                try services.setAutoStartOnLaunch(autoStartOnLaunch, persist: false)
+            }
+            if diff.baseChanged {
+                // Hand the bundled port to the storage flow so its single
+                // restart binds the new port. Without this the restart
+                // reuses the cached --port args and silently keeps the old
+                // port even though we just PATCHed the new one.
+                let relocatedModelDirs = diff.modelDirsChanged
+                    ? diff.normalizedModelDirs.map {
+                        AppServices.relocate(
+                            path: $0,
+                            oldBase: oldBase,
+                            newBase: diff.normalizedBase
+                        )
+                    }
+                    : nil
+                try await services.applyStorageChanges(
+                    basePath: diff.baseChanged ? diff.normalizedBase : nil,
+                    modelDirs: relocatedModelDirs,
+                    port: nextPort,
+                    host: nextHost
+                )
+                self.basePathText = services.config.basePath
+                self.modelDirTexts = services.config.effectiveModelDirs
+                if let p = nextPort { self.effectivePort = p }
+            } else {
+                if nextPort != nil || nextHost != nil {
+                    try await services.applyServerEndpoint(host: nextHost, port: nextPort)
+                    if let p = nextPort { self.effectivePort = p }
+                }
+                if diff.modelDirsChanged {
+                    var updated = services.config
+                    updated.setModelDirs(diff.normalizedModelDirs)
+                    services.updateConfig(updated)
+                    self.modelDirTexts = diff.normalizedModelDirs
                 }
             }
-            do {
-                let oldBase = services.config.basePath
-                if patchHasFields, let client {
-                    _ = try await client.updateGlobalSettings(patch)
-                }
-                if hasPendingDefaults {
-                    try services.setAutoStartOnLaunch(autoStartOnLaunch, persist: false)
-                }
-                if diff.baseChanged {
-                    // Hand the bundled port to the storage flow so its single
-                    // restart binds the new port. Without this the restart
-                    // reuses the cached --port args and silently keeps the old
-                    // port even though we just PATCHed the new one.
-                    let relocatedModelDirs = diff.modelDirsChanged
-                        ? diff.normalizedModelDirs.map {
-                            AppServices.relocate(
-                                path: $0,
-                                oldBase: oldBase,
-                                newBase: diff.normalizedBase
-                            )
-                        }
-                        : nil
-                    try await services.applyStorageChanges(
-                        basePath: diff.baseChanged ? diff.normalizedBase : nil,
-                        modelDirs: relocatedModelDirs,
-                        port: nextPort,
-                        host: nextHost
-                    )
-                    self.basePathText = services.config.basePath
-                    self.modelDirTexts = services.config.effectiveModelDirs
-                    if let p = nextPort { self.effectivePort = p }
-                } else {
-                    if nextPort != nil || nextHost != nil {
-                        try await services.applyServerEndpoint(host: nextHost, port: nextPort)
-                        if let p = nextPort { self.effectivePort = p }
-                    }
-                    if diff.modelDirsChanged {
-                        var updated = services.config
-                        updated.setModelDirs(diff.normalizedModelDirs)
-                        services.updateConfig(updated)
-                        self.modelDirTexts = diff.normalizedModelDirs
-                    }
-                }
-                if let nextHost {
-                    self.appliedBindAddress = nextHost
-                    self.effectiveHost = AppConfig.connectableHost(for: nextHost)
-                }
-                if patch.hfToken != nil {
-                    self.hfTokenSet = true
-                    self.hfTokenText = ""
-                }
-                self.lastError = nil
-                self.snapshotApplyBaselines()
-            } catch {
-                self.lastError = error.omlxDescription
+            if let nextHost {
+                self.appliedBindAddress = nextHost
+                self.effectiveHost = AppConfig.connectableHost(for: nextHost)
+            }
+            if patch.hfToken != nil {
+                self.hfTokenSet = true
+                self.hfTokenText = ""
+            }
+            bannerError.clearActionError()
+            self.snapshotApplyBaselines()
+        } catch {
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                guard let self, let services else { return }
+                await self.performApplyServerSettings(services: services)
             }
         }
     }
@@ -637,8 +663,12 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 try await services.applyServerEndpoint(host: next)
                 self.appliedBindAddress = next
                 self.effectiveHost = AppConfig.connectableHost(for: next)
+                bannerError.clearActionError()
             } catch {
-                self.lastError = error.omlxDescription
+                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                    guard let self, let services else { return }
+                    self.saveHost(services: services)
+                }
             }
         }
     }
@@ -693,15 +723,15 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         let hostChanged = host != appliedBindAddress
 
         if portChanged, let p = parsedPort, !(1...65535).contains(p) {
-            self.lastError = String(localized: "server.error.port_invalid",
-                                    defaultValue: "Port must be a number between 1 and 65535.",
-                                    comment: "Server screen error when port value is out of valid range")
+            bannerError.setValidationError(String(localized: "server.error.port_invalid",
+                                                  defaultValue: "Port must be a number between 1 and 65535.",
+                                                  comment: "Server screen error when port value is out of valid range"))
             return
         }
         if parsedPort == nil {
-            self.lastError = String(localized: "server.error.port_invalid",
-                                    defaultValue: "Port must be a number between 1 and 65535.",
-                                    comment: "Server screen error when port value is out of valid range")
+            bannerError.setValidationError(String(localized: "server.error.port_invalid",
+                                                  defaultValue: "Port must be a number between 1 and 65535.",
+                                                  comment: "Server screen error when port value is out of valid range"))
             return
         }
 
@@ -726,8 +756,12 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 } else {
                     try await services.restartServer()
                 }
+                bannerError.clearActionError()
             } catch {
-                self.lastError = error.omlxDescription
+                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                    guard let self, let services else { return }
+                    self.restart(services: services)
+                }
             }
         }
     }
@@ -773,8 +807,12 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
                 default:
                     try services.setAutoStartOnLaunch(enabled)
                 }
+                bannerError.clearActionError()
             } catch {
-                self.lastError = error.omlxDescription
+                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                    guard let self, let services else { return }
+                    self.saveAutoStartOnLaunch(services: services)
+                }
             }
         }
     }
@@ -786,10 +824,13 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
         guard let client else { return false }
         do {
             _ = try await client.updateGlobalSettings(patch)
-            self.lastError = nil
+            bannerError.clearActionError()
             return true
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                guard let self else { return }
+                await self.commit(patch)
+            }
             return false
         }
     }

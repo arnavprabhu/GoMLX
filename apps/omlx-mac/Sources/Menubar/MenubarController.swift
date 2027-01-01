@@ -1291,28 +1291,35 @@ final class MenubarController: NSObject {
             errorItem.isEnabled = false
             sub.addItem(errorItem)
 
-            let retryTitle: String
-            let retrySelector: Selector
+            let retryConfig: (title: String, selector: Selector)?
             switch actionError.action {
             case .load:
-                retryTitle = String(
-                    localized: "menubar.models.retry_load",
-                    defaultValue: "Retry Load",
-                    comment: "Menu item to retry a failed model load from the menubar"
+                retryConfig = (
+                    String(
+                        localized: "menubar.models.retry_load",
+                        defaultValue: "Retry Load",
+                        comment: "Menu item to retry a failed model load from the menubar"
+                    ),
+                    #selector(loadModelAction(_:))
                 )
-                retrySelector = #selector(loadModelAction(_:))
             case .unload:
-                retryTitle = String(
-                    localized: "menubar.models.retry_unload",
-                    defaultValue: "Retry Unload",
-                    comment: "Menu item to retry a failed model unload from the menubar"
+                retryConfig = (
+                    String(
+                        localized: "menubar.models.retry_unload",
+                        defaultValue: "Retry Unload",
+                        comment: "Menu item to retry a failed model unload from the menubar"
+                    ),
+                    #selector(unloadModelAction(_:))
                 )
-                retrySelector = #selector(unloadModelAction(_:))
+            case .setFavorite, .remove:
+                retryConfig = nil
             }
-            let retryItem = item(retryTitle, action: retrySelector, symbol: "arrow.clockwise")
-            retryItem.representedObject = m.id
-            retryItem.isEnabled = (state == .load || state == .unload)
-            sub.addItem(retryItem)
+            if let retryConfig {
+                let retryItem = item(retryConfig.title, action: retryConfig.selector, symbol: "arrow.clockwise")
+                retryItem.representedObject = m.id
+                retryItem.isEnabled = (state == .load || state == .unload)
+                sub.addItem(retryItem)
+            }
 
             let clearItem = item(
                 String(
@@ -1527,6 +1534,18 @@ final class MenubarController: NSObject {
                 localized: "menubar.models.error_prefix.unload",
                 defaultValue: "Unload failed",
                 comment: "Prefix for an unload error summary item in the menubar model submenu"
+            )
+        case .setFavorite:
+            prefix = String(
+                localized: "menubar.models.error_prefix.favorite",
+                defaultValue: "Favorite failed",
+                comment: "Prefix for a favorite toggle error summary item in the menubar model submenu"
+            )
+        case .remove:
+            prefix = String(
+                localized: "menubar.models.error_prefix.remove",
+                defaultValue: "Remove failed",
+                comment: "Prefix for a model removal error summary item in the menubar model submenu"
             )
         }
         let compact = error.message
