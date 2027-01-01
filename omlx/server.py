@@ -5402,7 +5402,11 @@ def _resolve_stream_terminal_tool_calls(
     )
     if last_output and last_output.tool_calls:
         return (
-            clean_special_tokens(regular_content) if regular_content else "",
+            (
+                clean_special_tokens(regular_content, engine.tokenizer)
+                if regular_content
+                else ""
+            ),
             _convert_parser_tool_calls(last_output.tool_calls),
             None,
             (),
@@ -6007,7 +6011,9 @@ async def _run_nonstream_chat_and_extract(
         is_diffusion=getattr(engine, "is_diffusion_model", False),
     )
 
-    raw_text = clean_special_tokens(output.text) if output.text else ""
+    raw_text = (
+        clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
+    )
     start_in_thinking = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
     thinking_content, regular_content = extract_thinking(
         raw_text,
@@ -10207,12 +10213,14 @@ async def stream_responses_api(
                 truncated=truncated,
             )
             cleaned_text = (
-                clean_special_tokens(regular_content) if regular_content else ""
+                clean_special_tokens(regular_content, engine.tokenizer)
+                if regular_content
+                else ""
             )
         if recovered_content:
             # The parser strips the prose before the marker, so rebuild the final
             # text from the raw answer to match the streamed deltas.
-            cleaned_text = clean_special_tokens(regular_content)
+            cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
         if not tool_calls and not tool_failure:
             for ev in _emit_reasoning_delta(recovered_thinking):
                 yield ev

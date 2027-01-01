@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
+from omlx.api.anthropic_models import MessagesRequest
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
@@ -140,6 +141,35 @@ async def test_text_completion_stream_forwards_transport_request_id():
 
     assert chunks == ["data: [DONE]\n\n"]
     assert engine.kwargs["_request_id"] == "transport-completion-1"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_completes_when_engine_yields_nothing():
+    class Engine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            if False:
+                yield None
+
+    request = MessagesRequest(
+        model="model",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=8,
+    )
+    frames = [
+        frame async for frame in srv.stream_anthropic_messages(Engine(), [], request)
+    ]
+    events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert events[3]["delta"] == {"stop_reason": "end_turn", "stop_sequence": None}
 
 
 class _PrefillingChatEngine:
