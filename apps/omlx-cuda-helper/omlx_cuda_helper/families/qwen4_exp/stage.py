@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -62,7 +63,8 @@ class Stage(LayerwiseStage):
         def load_layer(i: int) -> Layer:
             wanted = [n for n in names if n.startswith(f"{root}layers.{i}.")]
             weights = Weights(load(model_dir, wanted), config, root)
-            return Layer(weights.at(f"layers.{i}"), text, kinds[i], i in ple)
+            sub: Any = weights.at(f"layers.{i}")
+            return Layer(sub, text, kinds[i], i in ple)
 
         self.load_layers(load_layer)
         self.embedding = None
@@ -103,6 +105,7 @@ class Stage(LayerwiseStage):
     ) -> Generator[None, None, tuple[mx.array, dict[str, mx.array]]]:
         """Run the job's layers; ``inputs`` is None only for a warm-up chunk."""
         if h is None:
+            assert self.embedding is not None
             h = mx.tile(self.embedding(tokens)[None], (1, 1, self.streams))
         state: dict[str, mx.array] = {}
         for j, cache in enumerate(job):

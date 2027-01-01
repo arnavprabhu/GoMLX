@@ -3,6 +3,7 @@
 
 import sys
 from pathlib import Path
+from typing import Any
 
 here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here.parent)]
@@ -17,6 +18,7 @@ class FakeStream:
         self.layers, self.loaded, self.held = {*in_ram, *on_disk}, set(), in_ram[:1]
 
 
-worker.LayerStream = FakeStream
+worker_mod: Any = worker
+worker_mod.LayerStream = FakeStream
 families.FAMILIES["fake"] = families.Family(contract=7, module="fake_family")
 sys.exit(worker.main())

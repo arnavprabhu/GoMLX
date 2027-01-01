@@ -16,7 +16,7 @@ import itertools
 import math
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,7 +78,7 @@ class _Driver:
         if status:
             raise RuntimeError(f"{name} failed with CUDA error {status}")
 
-    def enter_thread(self, blocks: Sequence[_Block | None] = ()) -> None:
+    def enter_thread(self, blocks: list[_Block | None] | None = None) -> None:
         self._call("cuCtxSetCurrent", self._context)
         self.thread.queue = ctypes.c_void_p()
         self._call("cuStreamCreate", ctypes.byref(self.thread.queue), 0)
@@ -88,8 +88,11 @@ class _Driver:
         start = ctypes.c_void_p()
         if self._cuda.cuMemHostAlloc(ctypes.byref(start), ctypes.c_size_t(size), 0):
             return None
-        block = (ctypes.c_uint8 * size).from_address(start.value)
-        return start.value, memoryview(block).cast("B")
+        addr = start.value
+        if addr is None:
+            return None
+        block = (ctypes.c_uint8 * size).from_address(addr)
+        return addr, memoryview(block).cast("B")
 
     def free(self, block: _Block) -> None:
         self._call("cuMemFreeHost", ctypes.c_void_p(block[0]))
@@ -120,7 +123,7 @@ def _gpu_address(array: mx.array) -> int:
         output_shapes=[(1,)],
         output_dtypes=[mx.uint64],
     )
-    return address.item()
+    return int(address.item())
 
 
 class LayerStream:
@@ -410,6 +413,8 @@ class LayerwiseStage:
                     free_weights(layer)
             stream.next_turn()
 
+    steps: Any
+
     def run_group(
         self,
         job: list[Any],
@@ -425,13 +430,20 @@ class LayerwiseStage:
                 return None
             for run in runs:
                 next(run)
-        return [next(run) for run in runs]
+        out: list[tuple[Arrays, Arrays]] = []
+        for run in runs:
+            result = next(run)
+            assert result is not None
+            out.append(result)
+        return out
 
     def run(self, job: list[Any], **chunk: Any) -> tuple[Arrays, Arrays]:
-        return self.run_group(job, [chunk])[0]
+        results = self.run_group(job, [chunk])
+        assert results is not None
+        return results[0]
 
     def memory_bytes(self) -> int:
-        return mx.get_active_memory()
+        return int(mx.get_active_memory())
 
     def peak_bytes(self) -> int:
         return tensors.peak_bytes()

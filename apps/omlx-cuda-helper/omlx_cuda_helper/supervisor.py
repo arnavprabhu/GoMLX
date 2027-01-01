@@ -184,21 +184,32 @@ class _Placer:
 
     def held(self, layers: int) -> _Placement | None:
         free, first_min = [gpu["free"] for gpu in self.found], self._first_min
-        fit, more = _fit(*self._sizes, layers, free, first_min), None
+        shared, sizes = self._sizes
+        fit, more = _fit(shared, sizes, layers, free, first_min), None
         short = fit is None or fit[0] < layers
         if short and getattr(self._family, "PACKS_WEIGHTS", False):
-            packed = self._family.plan(self.model_dir, True)
-            more = _fit(*packed, layers, free, first_min)
+            p_shared, p_sizes = self._family.plan(self.model_dir, True)
+            more = _fit(p_shared, p_sizes, layers, free, first_min)
         if more is not None and (fit is None or more[0] > fit[0]):
             return _Placement(more[1], packed=True)
         return _Placement(fit[1]) if fit else None
 
     def streamed(self, layers: int) -> _Placement | None:
-        sizes = *self._sizes, self._stored
-        given = *sizes, layers, self.found, self.ram, self._first_min
-        spread = plan_streamed(*given)
+        shared, sizes = self._sizes
+        spread = plan_streamed(
+            shared, sizes, self._stored, layers, self.found, self.ram, self._first_min
+        )
         if spread and all(p["bps"] >= _KEEPS_UP_BPS for p in self.lanes(spread)):
-            return plan_streamed(*given, streamed_last=True)
+            return plan_streamed(
+                shared,
+                sizes,
+                self._stored,
+                layers,
+                self.found,
+                self.ram,
+                self._first_min,
+                streamed_last=True,
+            )
         return spread
 
     def correct(self, placed: _Placement, in_ram: list[int]) -> None:
@@ -218,7 +229,7 @@ class _Placer:
             sizes = enumerate(self._stored[: placed.layers])
             return [size if i in layers else 0 for i, size in sizes]
 
-        more = {}
+        more: dict[str, Any] = {}
         if placed.streamed_last and all(bps >= _KEEPS_UP_BPS for bps, _ in lanes):
             more["resident"] = min(moved) + checkpoint.UPLOAD_BUFFERS
             more["runs_before"] = [placed.stages[-1][1], min(moved)]

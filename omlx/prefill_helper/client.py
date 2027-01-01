@@ -53,6 +53,8 @@ class Chunk:
 
 
 class HelperJob:
+    """In-flight prefill job tracked by a HelperClient."""
+
     def __init__(
         self, client: HelperClient, job_id: str, chunks: list[int], group: int
     ):
@@ -208,7 +210,11 @@ class HelperClient:
         arrays = {"tokens": (np.asarray(tokens, np.int32).reshape(1, -1), "int32")}
         for name, value in (prefix or {}).items():
             arrays[f"p:{name}"] = wire.to_host(value)
-        meta = {"op": "job", "job_id": job.job_id, "chunks": job.chunks}
+        meta: dict[str, object] = {
+            "op": "job",
+            "job_id": job.job_id,
+            "chunks": job.chunks,
+        }
         if layers is not None:
             meta["layers"] = int(layers)
             meta["fewer_layers"] = True

@@ -51,7 +51,7 @@ def held_bytes(value: Any) -> int:
     """Bytes of the arrays in *value*, in what it contains and in its attributes,
     without the rows of the last chunk that caches pass on as ``appended``."""
     if isinstance(value, mx.array):
-        return value.nbytes
+        return int(value.nbytes)
     if not isinstance(value, (list, tuple, dict)):
         own = getattr(value, "__dict__", {})
         value = [part for name, part in own.items() if name != "appended"]
@@ -178,7 +178,7 @@ class Embedding:
         ids = np.asarray(tokens)
         rows = [mx.array(table[ids]).view(dtype) for table, dtype in self._tables]
         weight, scales, biases = (*rows, None, None)[:3]
-        if scales is None:
+        if scales is None or self._quant is None:
             return weight
         return unpack(weight, scales, biases, self._quant)
 

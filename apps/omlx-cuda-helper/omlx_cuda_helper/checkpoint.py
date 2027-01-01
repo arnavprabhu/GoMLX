@@ -8,7 +8,6 @@ plan which layers fit on which GPU before any worker starts.
 from __future__ import annotations
 
 import json
-import math
 import mmap
 import os
 import re

@@ -93,8 +93,8 @@ def memory_limit(gpu: dict[str, Any]) -> int:
     On an integrated GPU that is the free RAM its layers were planned with.
     """
     if gpu.get("integrated"):
-        return gpu["free"]
-    return gpu["free"] - max(int(gpu["total"] * 0.05), UNCOUNTED_BYTES)
+        return int(gpu["free"])
+    return int(gpu["free"]) - max(int(gpu["total"] * 0.05), UNCOUNTED_BYTES)
 
 
 def wsl() -> bool:

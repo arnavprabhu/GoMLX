@@ -36,6 +36,8 @@ def _closed(sock: socket.socket) -> bool:
 
 
 class ControlServer:
+    """Authenticated control server for the CUDA prefill helper."""
+
     def __init__(
         self,
         state: State,

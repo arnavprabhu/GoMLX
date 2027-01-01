@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from omlx.cluster import routes
 from omlx.cluster.planner import ModelLayout
 from omlx.cluster.registry import configure_cluster_registry
-from omlx.exceptions import InsufficientMemoryError, ModelBusyError
+from omlx.exceptions import ModelBusyError
 
 
 @pytest.fixture(autouse=True)
@@ -856,6 +856,8 @@ def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
     pool = _install_ready_pool(monkeypatch, model_path)
 
     async def refuse_load(model_id):
+        from omlx.exceptions import InsufficientMemoryError
+
         raise InsufficientMemoryError(100, 90, "Not enough memory after eviction")
 
     accept_load = pool.get_engine
@@ -1746,13 +1748,19 @@ def test_autoconfigure_remote_ssh_calls_scale_linearly_across_full_rdma_mesh(
 def test_autoconfigure_host_reordering_does_not_reprobe_hosts_or_links(monkeypatch):
     hosts = {
         "127.0.0.1": _interfaces(
-            "127.0.0.1", [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)], rdma={"en4", "en5"}
+            "127.0.0.1",
+            [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)],
+            rdma={"en4", "en5"},
         ),
         "studio.local": _interfaces(
-            "studio.local", [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)], rdma={"en4", "en5"}
+            "studio.local",
+            [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)],
+            rdma={"en4", "en5"},
         ),
         "mini.local": _interfaces(
-            "mini.local", [("en4", "10.0.2.3", 30), ("en5", "10.0.3.3", 30)], rdma={"en4", "en5"}
+            "mini.local",
+            [("en4", "10.0.2.3", 30), ("en5", "10.0.3.3", 30)],
+            rdma={"en4", "en5"},
         ),
     }
     probe_calls: list[str] = []
@@ -1911,9 +1919,7 @@ def test_autoconfigure_batched_reachability_isolates_unreachable_peer_link(monke
                 results.append({"ok": False, "kind": "ping"})
             else:
                 results.append({"ok": True})
-        return subprocess.CompletedProcess(
-            list(command), 0, json.dumps(results), ""
-        )
+        return subprocess.CompletedProcess(list(command), 0, json.dumps(results), "")
 
     monkeypatch.setattr(transport, "_run_link_command", fake_link_command)
 

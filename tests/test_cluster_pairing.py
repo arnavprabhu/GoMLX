@@ -39,7 +39,6 @@ from omlx.cluster.pairing import (
     PairingManager,
     PairingRequestError,
     PairingStateError,
-    _default_http_get,
     default_enrollment_driver,
     generate_pairing_code,
     pairing_code_hash,
@@ -1337,6 +1336,8 @@ def test_wrong_code_does_not_probe_advertised_addresses(tmp_path):
 
 
 def test_default_http_get_does_not_follow_redirects():
+    from omlx.cluster.pairing import _default_http_get
+
     hits: list[str] = []
 
     class RedirectHandler(BaseHTTPRequestHandler):

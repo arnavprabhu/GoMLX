@@ -616,6 +616,7 @@ class Stage(LayerwiseStage):
         capture: dict[str, Any] | None,
     ) -> Iterator[tuple[Arrays, Arrays] | None]:
         if boundary is None:
+            assert self.embedding is not None
             h = self.embedding(tokens)[None]
         else:
             h = from_host(boundary["h"])
@@ -632,6 +633,6 @@ class Stage(LayerwiseStage):
                 state[f"{i}.ik"] = to_host(index)
             if keep and i in keep:
                 out[f"cap.{i}"] = to_host(h[:, keep[i] :])
-            yield
+            yield None
         out["h"] = to_host(h)
         yield out, state

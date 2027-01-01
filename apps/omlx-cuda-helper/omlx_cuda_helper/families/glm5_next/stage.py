@@ -94,7 +94,9 @@ class Stage(LayerwiseStage):
             paths = [prefix + "embed_tokens", "model.embed_tokens"]
             path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
             quant = checkpoint.quantization(raw, path)
-            self.embedding = tensors.Embedding(model_dir, prefix + "embed_tokens", quant)
+            self.embedding = tensors.Embedding(
+                model_dir, prefix + "embed_tokens", quant
+            )
         self.device = device_name()
         # A later stage makes its own input for the warm run in this dtype.
         self.dtype = self.layers[0].attn_norm.weight.dtype
@@ -156,6 +158,7 @@ class Stage(LayerwiseStage):
         capture: dict[str, Any] | None,
     ) -> Iterator[tuple[Arrays, Arrays] | None]:
         if boundary is None:
+            assert self.embedding is not None
             h = self.embedding(tokens[None])
             streams = (*h.shape[:2], self.config.hc_mult, h.shape[-1])
             h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
@@ -172,7 +175,7 @@ class Stage(LayerwiseStage):
                 out[f"cap.{index}"] = h.mean(axis=2)[:, keep[index] :]
             mx.eval(h, list(arrays.values()), list(out.values()))
             state.update(arrays)
-            yield
+            yield None
         out["h"] = h
         yield (
             {name: tensors.to_host(value) for name, value in out.items()},

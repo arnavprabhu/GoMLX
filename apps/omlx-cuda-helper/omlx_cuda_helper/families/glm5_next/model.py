@@ -738,6 +738,7 @@ class SparseAttention:
     def state_arrays(self, layer: int, state: SparseState) -> dict[str, mx.array]:
         """Latent and pooled rows added since the last call, and the tail."""
         kv_from, pool_from = state.sent
+        assert state.kv is not None
         # mlx: a slice keeps the whole cache buffer.
         out = {f"{layer}.kv": mx.contiguous(state.kv[:, :, kv_from:])}
         if state.pool is not None:

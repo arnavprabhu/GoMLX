@@ -151,7 +151,8 @@ def capture_mtp_prompt_priming(
 def _header(file: Path) -> dict[str, Any]:
     with open(file, "rb") as f:
         (length,) = struct.unpack("<Q", f.read(8))
-        return json.loads(f.read(length))
+        header: dict[str, Any] = json.loads(f.read(length))
+        return header
 
 
 def in_mlx_format(model_path: str | Path) -> bool:

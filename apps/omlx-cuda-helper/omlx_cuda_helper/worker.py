@@ -373,7 +373,7 @@ class StageServer:
         need = self.stage.memory_bytes()
         if own:
             need += int(own * size * use.kept) + use.passing
-        return need > self.memory_limit > 0
+        return bool(need > self.memory_limit > 0)
 
     def _fit(
         self, job: _Job, state: Any, own: int, sizes: list[int], use: _Use

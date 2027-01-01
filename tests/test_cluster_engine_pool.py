@@ -376,9 +376,7 @@ def load_route(tmp_path, monkeypatch):
     engine.cluster_status.return_value = {"ranks": []}
     monkeypatch.setattr(routes, "_get_engine_pool", lambda: pool)
     monkeypatch.setattr(routes, "get_cluster_registry", lambda: pool._cluster_registry)
-    with patch(
-        "omlx.engine.distributed.DistributedBatchedEngine", return_value=engine
-    ):
+    with patch("omlx.engine.distributed.DistributedBatchedEngine", return_value=engine):
         yield engine
 
 

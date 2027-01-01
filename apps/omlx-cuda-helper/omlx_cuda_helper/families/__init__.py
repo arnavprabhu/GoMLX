@@ -26,13 +26,12 @@ class Family:
 FAMILIES: dict[str, Family] = {
     "qwen4_exp": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1, streams=True),
     "qwen4_moe": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1, streams=True),
-    "minimax_m3_vl": Family(
-        1, "omlx_cuda_helper.families.minimax_m3_vl", streams=True
-    ),
+    "minimax_m3_vl": Family(1, "omlx_cuda_helper.families.minimax_m3_vl", streams=True),
     "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next", oqh=1, streams=True),
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=1),
     "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", oqh=1, streams=True),
     "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),
+    "muse_glimmer": Family(1, "omlx_cuda_helper.families.muse_glimmer", streams=True),
 }
 
 
@@ -60,9 +59,7 @@ def stage_module(model_type: str) -> ModuleType:
     return importlib.import_module(FAMILIES[model_type].module + ".stage")
 
 
-def load_stage(
-    model_type: str, model_dir: str | Path, first: int, last: int
-) -> Any:
+def load_stage(model_type: str, model_dir: str | Path, first: int, last: int) -> Any:
     """Instantiate the stage for ``model_type`` over layers ``[first, last)``."""
     mod = stage_module(model_type)
     loader = getattr(mod, "load_stage", None) or mod.Stage

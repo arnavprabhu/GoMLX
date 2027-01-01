@@ -80,7 +80,8 @@ def default_speeds_path() -> Path:
 
 def _load_speeds(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text())
+        loaded: dict[str, Any] = json.loads(path.read_text())
+        return loaded
     except (OSError, ValueError):
         return {}
 
@@ -1172,7 +1173,7 @@ class PrefillHelperManager:
             session.alone_ratio,
             self._auto_layers,
         )
-        if None in speeds[:2] or speeds == self._saved:
+        if session is None or None in speeds[:2] or speeds == self._saved:
             return
         with _SPEEDS_LOCK:
             data = _load_speeds(self.speeds_path)

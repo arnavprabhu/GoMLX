@@ -190,7 +190,7 @@ class PrefillHelperSession:
         have saved the most time on the prompts since it was last behind; None
         until that is a tenth of their time and pays for a start."""
         helper = self.unit_helper
-        if not plans or None in (helper, self.unit_host):
+        if not plans or helper is None or self.unit_host is None:
             return None
 
         def seconds(count: int, lanes: list[dict[str, Any]], grid: list[int]) -> float:

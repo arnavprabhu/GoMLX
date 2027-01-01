@@ -99,7 +99,9 @@ def read_rate(model_path: str | Path) -> float:
     for path in sorted(Path(model_path).glob("*.safetensors")):
         with open(path, "rb") as file:
             _drop_cached(file.fileno())
-            fcntl.fcntl(file, fcntl.F_NOCACHE, 1)
+            nocache = getattr(fcntl, "F_NOCACHE", None)
+            if nocache is not None:
+                fcntl.fcntl(file, nocache, 1)
             for offset in range(0, os.path.getsize(path) - len(target), len(target)):
                 for future in _read(file.fileno(), offset, target):
                     future.result()
