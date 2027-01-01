@@ -9794,9 +9794,9 @@ def test_live_inv_q51_wls_scale_search_initial_baseline_and_finite_monotonicity(
         refit_iters=2,
     )
     mx.eval(out_s)
-    assert mx.allclose(out_s, init_scales, atol=1e-6).item(), (
-        f"INV-Q51 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
-    )
+    assert mx.allclose(
+        out_s, init_scales, atol=1e-6
+    ).item(), f"INV-Q51 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
 
     # 2. Suboptimal init_scales must still accept strictly better finite candidate.
     subopt = mx.array([4.0, 6.0], dtype=mx.float32)
@@ -9835,13 +9835,17 @@ def test_live_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
 
     # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
     # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
-    init_codes = mx.zeros((1, 1, 128), dtype=mx.float32)  # exact match: lut[0] = -1.0 -> obj = 0
+    init_codes = mx.zeros(
+        (1, 1, 128), dtype=mx.float32
+    )  # exact match: lut[0] = -1.0 -> obj = 0
     cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
     h_b = mx.eye(128, dtype=mx.float32)[None]
 
     def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
         new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
-        dw = (lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]) * s_g[:, None]
+        dw = (
+            lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]
+        ) * s_g[:, None]
         return (new_c, dw)
 
     out_codes, out_s, _, _ = _run_gpu_cd_refinement(
@@ -9856,9 +9860,9 @@ def test_live_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
         lut=lut,
     )
     mx.eval(out_codes, out_s)
-    assert mx.allclose(out_codes, init_codes, atol=1e-6).item(), (
-        "INV-Q52 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
-    )
+    assert mx.allclose(
+        out_codes, init_codes, atol=1e-6
+    ).item(), "INV-Q52 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
 
 
 def test_live_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
@@ -9879,9 +9883,9 @@ def test_live_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
 
     q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
     mx.eval(q_out)
-    assert mx.array_equal(q_out, q_init).item(), (
-        f"INV-Q53 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
-    )
+    assert mx.array_equal(
+        q_out, q_init
+    ).item(), f"INV-Q53 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
 
     # On well-conditioned finite inputs, quadratic objective must not increase.
     wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
@@ -9897,4 +9901,3 @@ def test_live_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
     obj0 = float(mx.sum(err0 * err0).item())
     obj1 = float(mx.sum(err1 * err1).item())
     assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
-

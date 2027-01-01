@@ -547,9 +547,7 @@ def _hessian_refine_codes(
             step = new_q - old_q
             dw = step * s_j
             d_obj = dw * (hd_j * dw - 2.0 * g_j)
-            accept = (
-                (s_j > 0.0) & (step != 0.0) & mx.isfinite(d_obj) & (d_obj < 0.0)
-            )
+            accept = (s_j > 0.0) & (step != 0.0) & mx.isfinite(d_obj) & (d_obj < 0.0)
             eff_step = mx.where(accept, step, 0.0)
             eff_dw = eff_step * s_j
             q_gn = q_gn.at[:, :, j].add(eff_step)

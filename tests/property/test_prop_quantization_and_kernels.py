@@ -4219,14 +4219,13 @@ def test_prop_search_wls_scales_monotonic_and_finite_guard(
         inv = mx.where(s_arr > 0, 1.0 / mx.maximum(s_arr, 1e-30), 0.0)
         q_c = _qfn(wf * inv[..., None])
         sq = (wf - q_c * s_arr[..., None]) ** 2
-        res = mx.sum(sq * chan_w, axis=-1) if chan_w is not None else mx.mean(sq, axis=-1)
+        res = (
+            mx.sum(sq * chan_w, axis=-1) if chan_w is not None else mx.mean(sq, axis=-1)
+        )
         mx.eval(res)
         return np.asarray(res, dtype=np.float32)
 
-    candidates = [
-        init_s * float(mult)
-        for mult in rng.uniform(0.25, 3.0, size=3)
-    ]
+    candidates = [init_s * float(mult) for mult in rng.uniform(0.25, 3.0, size=3)]
     candidates.append(mx.full(init_s.shape, float("nan"), dtype=mx.float32))
     candidates.append(mx.full(init_s.shape, float("inf"), dtype=mx.float32))
 
@@ -4346,9 +4345,10 @@ def test_prop_hessian_refine_codes_monotonic_and_nonfinite_rejection(
     )
     # Build random symmetric positive-definite block Hessians.
     a_np = rng.normal(0.0, 0.5, size=(n_groups, blk, blk)).astype(np.float32)
-    h_np = np.matmul(np.swapaxes(a_np, -1, -2), a_np) + 0.5 * np.eye(
-        blk, dtype=np.float32
-    )[None]
+    h_np = (
+        np.matmul(np.swapaxes(a_np, -1, -2), a_np)
+        + 0.5 * np.eye(blk, dtype=np.float32)[None]
+    )
     hessian = mx.array(h_np, dtype=mx.float32)
 
     q_out = sym_block_int._hessian_refine_codes(
@@ -4382,4 +4382,3 @@ def test_prop_hessian_refine_codes_monotonic_and_nonfinite_rejection(
     )
     mx.eval(q_ovf_out)
     assert mx.array_equal(q_ovf_out, q_ovf).item()
-

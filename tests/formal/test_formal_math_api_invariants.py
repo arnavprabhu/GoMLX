@@ -5672,9 +5672,7 @@ def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
 def test_inv_q51_wls_scale_search_initial_baseline_and_finite_monotonicity():
     """INV-Q51: _search_wls_scales scores init_scales first and rejects non-finite updates."""
     e_init, e_cand, e_refit = z3.Reals("e_init_q51 e_cand_q51 e_refit_q51")
-    init_fin, cand_fin, refit_fin = z3.Bools(
-        "init_fin_q51 cand_fin_q51 refit_fin_q51"
-    )
+    init_fin, cand_fin, refit_fin = z3.Bools("init_fin_q51 cand_fin_q51 refit_fin_q51")
     s_cand_fin, s_refit_fin = z3.Bools("s_cand_fin_q51 s_refit_fin_q51")
 
     # Extended-real error representation: (is_finite, val) where is_finite=False
@@ -5745,7 +5743,11 @@ def test_inv_q51_wls_scale_search_initial_baseline_and_finite_monotonicity():
     mut_b_fin = z3.If(mut_b_take, cand_fin, best_fin_0)
     assert_proven_invariant(
         name="INV-Q51-wls-nonfinite-guard",
-        premises=[*base_premises, init_fin, z3.Implies(cand_is_neg_inf, z3.Not(cand_fin))],
+        premises=[
+            *base_premises,
+            init_fin,
+            z3.Implies(cand_is_neg_inf, z3.Not(cand_fin)),
+        ],
         violation=z3.And(init_fin, z3.Not(best_fin_1)),
         mutated_violation=z3.And(init_fin, z3.Not(mut_b_fin)),
     )
@@ -5782,9 +5784,7 @@ def test_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
 
     # Quadratic objective with s=1, H=I: (lut[idx] - w)^2 where lut[i] = i.
     obj_val = (z3.ToReal(idx_val) - w_target) * (z3.ToReal(idx_val) - w_target)
-    obj_commit = (z3.ToReal(idx_commit) - w_target) * (
-        z3.ToReal(idx_commit) - w_target
-    )
+    obj_commit = (z3.ToReal(idx_commit) - w_target) * (z3.ToReal(idx_commit) - w_target)
 
     premises = [
         n_lev >= 2,
@@ -5806,9 +5806,7 @@ def test_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
     )
 
     # Mutation (pre-fix): validation truncates (idx_trunc) while commit rounds (idx_round).
-    mut_obj_val = (z3.ToReal(idx_trunc) - w_target) * (
-        z3.ToReal(idx_trunc) - w_target
-    )
+    mut_obj_val = (z3.ToReal(idx_trunc) - w_target) * (z3.ToReal(idx_trunc) - w_target)
     mut_premises = [
         n_lev >= 2,
         n_lev <= 16,
@@ -5842,9 +5840,7 @@ def test_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
     )
 
     # Extended-real classification: mutually exclusive non-finite flags.
-    is_finite = z3.And(
-        z3.Not(d_is_neg_inf), z3.Not(d_is_pos_inf), z3.Not(d_is_nan)
-    )
+    is_finite = z3.And(z3.Not(d_is_neg_inf), z3.Not(d_is_pos_inf), z3.Not(d_is_nan))
     lt_zero = z3.If(
         d_is_nan,
         z3.BoolVal(False),
@@ -5887,4 +5883,3 @@ def test_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
     )
     assert eval_bool(m, d_is_neg_inf)
     assert eval_bool(m, mut_accept)
-
