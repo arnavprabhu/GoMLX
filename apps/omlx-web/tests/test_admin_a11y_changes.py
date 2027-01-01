@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
-from playwright_helpers import launch_chromium
+from playwright_helpers import launch_chromium, traced_page
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_DIR = ROOT / "omlx_web"
@@ -186,7 +186,7 @@ def _assert_heading_outline(page):
 
 
 @pytest.fixture
-def keyboard_page():
+def keyboard_page(request):
     playwright = pytest.importorskip("playwright.sync_api")
 
     rendered = _render_template("dashboard.html")
@@ -217,18 +217,22 @@ def keyboard_page():
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", _route_static_and_html(rendered))
-        page.goto("http://omlx.test/admin/dashboard")
-        playwright.expect(page.locator("#tab-models")).to_have_attribute(
-            "aria-current", "page"
-        )
-        yield page, playwright.expect
-        browser.close()
-        assert not errors
+        try:
+            with traced_page(
+                browser, request=request, viewport={"width": 1440, "height": 1000}
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.route("**/*", _route_static_and_html(rendered))
+                page.goto("http://omlx.test/admin/dashboard")
+                playwright.expect(page.locator("#tab-models")).to_have_attribute(
+                    "aria-current", "page"
+                )
+                yield page, playwright.expect
+                assert not errors
+        finally:
+            browser.close()
 
 
 @pytest.mark.integration
@@ -504,56 +508,71 @@ def test_skip_link_landmarks_and_headings_on_chat_and_login():
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
+        try:
+            for configured in (False, True):
+                login_html = _render_template(
+                    "login.html", api_key_configured=configured
+                )
+                with traced_page(
+                    browser,
+                    name=f"skip_link_login_configured_{configured}",
+                    viewport={"width": 1280, "height": 900},
+                ) as page:
+                    page.set_default_timeout(5000)
+                    errors = []
+                    page.on(
+                        "pageerror",
+                        lambda error, _errors=errors: _errors.append(str(error)),
+                    )
+                    page.route("**/*", _route_static_and_html(login_html))
+                    page.goto("http://omlx.test/admin/login")
+                    skip = page.locator("a.skip-link")
+                    skip.focus()
+                    page.keyboard.press("Enter")
+                    playwright.expect(page.locator("main#main-content")).to_be_focused()
+                    headings = _assert_heading_outline(page)
+                    assert headings[0] == {"level": 1, "text": "GoMLX"}
+                    assert not errors
 
-        for configured in (False, True):
-            login_html = _render_template("login.html", api_key_configured=configured)
-            page = browser.new_page(viewport={"width": 1280, "height": 900})
-            page.set_default_timeout(5000)
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.route("**/*", _route_static_and_html(login_html))
-            page.goto("http://omlx.test/admin/login")
-            skip = page.locator("a.skip-link")
-            skip.focus()
-            page.keyboard.press("Enter")
-            playwright.expect(page.locator("main#main-content")).to_be_focused()
-            headings = _assert_heading_outline(page)
-            assert headings[0] == {"level": 1, "text": "GoMLX"}
-            page.close()
-            assert not errors
+            chat_html = _render_template("chat.html", api_key="test-key")
+            with traced_page(
+                browser,
+                name="skip_link_chat",
+                viewport={"width": 1440, "height": 1000},
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.route("**/*", _route_static_and_html(chat_html))
+                page.goto("http://127.0.0.1/admin/chat")
+                playwright.expect(page.locator("main#main-content")).to_be_visible()
+                playwright.expect(
+                    page.locator('nav[aria-label="Chat history"]')
+                ).to_be_visible()
+                skip = page.locator("a.skip-link")
+                skip.focus()
+                page.keyboard.press("Enter")
+                playwright.expect(page.locator("main#main-content")).to_be_focused()
+                empty_headings = _assert_heading_outline(page)
+                assert empty_headings[0] == {"level": 1, "text": "Chat with GoMLX"}
 
-        chat_html = _render_template("chat.html", api_key="test-key")
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", _route_static_and_html(chat_html))
-        page.goto("http://127.0.0.1/admin/chat")
-        playwright.expect(page.locator("main#main-content")).to_be_visible()
-        playwright.expect(
-            page.locator('nav[aria-label="Chat history"]')
-        ).to_be_visible()
-        skip = page.locator("a.skip-link")
-        skip.focus()
-        page.keyboard.press("Enter")
-        playwright.expect(page.locator("main#main-content")).to_be_focused()
-        empty_headings = _assert_heading_outline(page)
-        assert empty_headings[0] == {"level": 1, "text": "Chat with GoMLX"}
-
-        page.evaluate("""() => {
-            const data = Alpine.$data(document.querySelector('[x-data]'));
-            data.currentChatId = 'chat-1';
-            data.chatHistory = [{ id: 'chat-1', title: 'Accessibility Audit', messages: [] }];
-            data.messages = [{ id: 'm1', role: 'user', content: 'Hello', _web: {} }];
-        }""")
-        playwright.expect(page.locator("h1.sr-only")).to_have_text(
-            "Accessibility Audit"
-        )
-        populated_headings = _assert_heading_outline(page)
-        assert populated_headings[0] == {"level": 1, "text": "Accessibility Audit"}
-        page.close()
-        browser.close()
-        assert not errors
+                page.evaluate("""() => {
+                    const data = Alpine.$data(document.querySelector('[x-data]'));
+                    data.currentChatId = 'chat-1';
+                    data.chatHistory = [{ id: 'chat-1', title: 'Accessibility Audit', messages: [] }];
+                    data.messages = [{ id: 'm1', role: 'user', content: 'Hello', _web: {} }];
+                }""")
+                playwright.expect(page.locator("h1.sr-only")).to_have_text(
+                    "Accessibility Audit"
+                )
+                populated_headings = _assert_heading_outline(page)
+                assert populated_headings[0] == {
+                    "level": 1,
+                    "text": "Accessibility Audit",
+                }
+                assert not errors
+        finally:
+            browser.close()
 
 
 @pytest.mark.integration
@@ -1002,60 +1021,71 @@ def test_chat_sidebar_controls_meet_minimum_target_size(theme):
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", route_request)
-        page.goto("http://omlx.test/admin/chat")
-        playwright.expect(page.locator("html")).to_have_attribute("data-theme", theme)
+        try:
+            with traced_page(browser, viewport={"width": 1440, "height": 1000}) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.route("**/*", route_request)
+                page.goto("http://omlx.test/admin/chat")
+                playwright.expect(page.locator("html")).to_have_attribute(
+                    "data-theme", theme
+                )
 
-        brand = page.locator(
-            'a[href="/admin/dashboard"]', has_text=locale["chat.brand"]
-        )
-        version = page.locator('a[aria-describedby="chat-version-tooltip"]')
-        brand_box = _assert_min_target_size(brand)
-        version_box = _assert_min_target_size(version)
-        assert (
-            version_box["x"] >= brand_box["x"] + brand_box["width"]
-            or version_box["y"] >= brand_box["y"] + brand_box["height"]
-        )
+                brand = page.locator(
+                    'a[href="/admin/dashboard"]', has_text=locale["chat.brand"]
+                )
+                version = page.locator('a[aria-describedby="chat-version-tooltip"]')
+                brand_box = _assert_min_target_size(brand)
+                version_box = _assert_min_target_size(version)
+                assert (
+                    version_box["x"] >= brand_box["x"] + brand_box["width"]
+                    or version_box["y"] >= brand_box["y"] + brand_box["height"]
+                )
 
-        clear_search = page.locator("button[\\@click=\"chatSearchQuery = ''\"]")
-        stop_streaming = page.locator(
-            'button[\\@click="stopChatStreaming(chat.id)"]'
-        ).first
-        playwright.expect(clear_search).to_be_visible()
-        playwright.expect(stop_streaming).to_be_visible()
-        _assert_min_target_size(clear_search)
-        _assert_min_target_size(stop_streaming)
+                clear_search = page.locator("button[\\@click=\"chatSearchQuery = ''\"]")
+                stop_streaming = page.locator(
+                    'button[\\@click="stopChatStreaming(chat.id)"]'
+                ).first
+                playwright.expect(clear_search).to_be_visible()
+                playwright.expect(stop_streaming).to_be_visible()
+                _assert_min_target_size(clear_search)
+                _assert_min_target_size(stop_streaming)
 
-        row = page.locator("div.group", has_text="KV cache benchmark")
-        row.hover()
-        pin_btn = row.locator('button[\\@click\\.stop="togglePinChat(chat.id)"]')
-        more_btn = row.locator('button[\\@click\\.stop="toggleChatMenu(chat.id, $el)"]')
-        pin_box = _assert_min_target_size(pin_btn)
-        more_box = _assert_min_target_size(more_btn)
-        assert more_box["x"] >= pin_box["x"] + pin_box["width"]
+                row = page.locator("div.group", has_text="KV cache benchmark")
+                row.hover()
+                pin_btn = row.locator(
+                    'button[\\@click\\.stop="togglePinChat(chat.id)"]'
+                )
+                more_btn = row.locator(
+                    'button[\\@click\\.stop="toggleChatMenu(chat.id, $el)"]'
+                )
+                pin_box = _assert_min_target_size(pin_btn)
+                more_box = _assert_min_target_size(more_btn)
+                assert more_box["x"] >= pin_box["x"] + pin_box["width"]
 
-        page.evaluate("""() => {
-            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
-            app.renamingChatId = 'chat-2';
-            app.renameDraft = 'KV cache benchmark';
-        }""")
-        save_rename = page.locator('button[\\@click\\.stop="saveRenamedChat(chat.id)"]')
-        cancel_rename = page.locator('button[\\@click\\.stop="cancelRenamingChat()"]')
-        playwright.expect(save_rename).to_be_visible()
-        playwright.expect(cancel_rename).to_be_visible()
-        _assert_min_target_size(save_rename)
-        _assert_min_target_size(cancel_rename)
-
-        browser.close()
-        assert not errors
+                page.evaluate("""() => {
+                    const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+                    app.renamingChatId = 'chat-2';
+                    app.renameDraft = 'KV cache benchmark';
+                }""")
+                save_rename = page.locator(
+                    'button[\\@click\\.stop="saveRenamedChat(chat.id)"]'
+                )
+                cancel_rename = page.locator(
+                    'button[\\@click\\.stop="cancelRenamingChat()"]'
+                )
+                playwright.expect(save_rename).to_be_visible()
+                playwright.expect(cancel_rename).to_be_visible()
+                _assert_min_target_size(save_rename)
+                _assert_min_target_size(cancel_rename)
+                assert not errors
+        finally:
+            browser.close()
 
 
 @pytest.fixture
-def chat_page():
+def chat_page(request):
     playwright = pytest.importorskip("playwright.sync_api")
     from jinja2 import Environment, FileSystemLoader
 
@@ -1089,18 +1119,22 @@ def chat_page():
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", route_request)
-        page.goto("http://omlx.test/admin/chat")
-        page.wait_for_function(
-            "() => document.querySelectorAll('svg.lucide').length > 0"
-        )
-        yield page, playwright.expect
-        browser.close()
-        assert not errors
+        try:
+            with traced_page(
+                browser, request=request, viewport={"width": 1440, "height": 1000}
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.route("**/*", route_request)
+                page.goto("http://omlx.test/admin/chat")
+                page.wait_for_function(
+                    "() => document.querySelectorAll('svg.lucide').length > 0"
+                )
+                yield page, playwright.expect
+                assert not errors
+        finally:
+            browser.close()
 
 
 def _assert_rendered_svgs_hidden(page):
@@ -1191,182 +1225,205 @@ def test_auth_credential_inputs_validation_and_focus_recovery():
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
+        try:
+            # 1. Setup screen validation and focus recovery
+            setup_html = _render_template("login.html", api_key_configured=False)
+            with traced_page(
+                browser,
+                name="auth_credential_setup",
+                viewport={"width": 1280, "height": 900},
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
 
-        # 1. Setup screen validation and focus recovery
-        setup_html = _render_template("login.html", api_key_configured=False)
-        page = browser.new_page(viewport={"width": 1280, "height": 900})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
+                def route_setup(route):
+                    path = urlparse(route.request.url).path
+                    if path == "/admin/api/setup-api-key":
+                        route.fulfill(
+                            status=400,
+                            json={"detail": "Server rejected key"},
+                        )
+                    else:
+                        _route_static_and_html(setup_html)(route)
 
-        def route_setup(route):
-            path = urlparse(route.request.url).path
-            if path == "/admin/api/setup-api-key":
-                route.fulfill(
-                    status=400,
-                    json={"detail": "Server rejected key"},
+                page.route("**/*", route_setup)
+                page.goto("http://omlx.test/admin/login")
+
+                setup_key = page.locator("#setup_api_key")
+                setup_confirm = page.locator("#setup_api_key_confirm")
+                setup_error = page.locator("#setup_error")
+                submit_btn = page.locator('button[type="submit"]')
+
+                playwright.expect(setup_key).to_have_attribute("autocomplete", "off")
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "autocomplete", "off"
                 )
-            else:
-                _route_static_and_html(setup_html)(route)
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-invalid", "false"
+                )
+                playwright.expect(setup_key).to_have_attribute(
+                    "aria-describedby", "setup_api_key_hint"
+                )
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-describedby", "setup_api_key_hint"
+                )
+                playwright.expect(setup_error).not_to_be_visible()
 
-        page.route("**/*", route_setup)
-        page.goto("http://omlx.test/admin/login")
+                # Length error -> focuses #setup_api_key
+                setup_key.fill("abc")
+                setup_confirm.fill("abc")
+                submit_btn.click()
+                playwright.expect(setup_error).to_be_visible()
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-invalid", "false"
+                )
+                playwright.expect(setup_key).to_have_attribute(
+                    "aria-describedby", "setup_api_key_hint setup_error"
+                )
+                playwright.expect(setup_key).to_be_focused()
 
-        setup_key = page.locator("#setup_api_key")
-        setup_confirm = page.locator("#setup_api_key_confirm")
-        setup_error = page.locator("#setup_error")
-        submit_btn = page.locator('button[type="submit"]')
+                # Input clears error state
+                setup_key.type("d")
+                playwright.expect(setup_error).not_to_be_visible()
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+                playwright.expect(setup_key).to_have_attribute(
+                    "aria-describedby", "setup_api_key_hint"
+                )
 
-        playwright.expect(setup_key).to_have_attribute("autocomplete", "off")
-        playwright.expect(setup_confirm).to_have_attribute("autocomplete", "off")
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_key).to_have_attribute(
-            "aria-describedby", "setup_api_key_hint"
-        )
-        playwright.expect(setup_confirm).to_have_attribute(
-            "aria-describedby", "setup_api_key_hint"
-        )
-        playwright.expect(setup_error).not_to_be_visible()
+                # Whitespace error -> focuses #setup_api_key
+                setup_key.fill("bad key")
+                setup_confirm.fill("bad key")
+                submit_btn.click()
+                playwright.expect(setup_error).to_be_visible()
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-invalid", "false"
+                )
+                playwright.expect(setup_key).to_be_focused()
 
-        # Length error -> focuses #setup_api_key
-        setup_key.fill("abc")
-        setup_confirm.fill("abc")
-        submit_btn.click()
-        playwright.expect(setup_error).to_be_visible()
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
-        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_key).to_have_attribute(
-            "aria-describedby", "setup_api_key_hint setup_error"
-        )
-        playwright.expect(setup_key).to_be_focused()
+                # Confirmation mismatch -> focuses #setup_api_key_confirm
+                setup_key.fill("valid-key-1234")
+                setup_confirm.fill("different-key-5678")
+                submit_btn.click()
+                playwright.expect(setup_error).to_be_visible()
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-invalid", "true"
+                )
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
+                playwright.expect(setup_confirm).to_have_attribute(
+                    "aria-describedby", "setup_api_key_hint setup_error"
+                )
+                playwright.expect(setup_confirm).to_be_focused()
 
-        # Input clears error state
-        setup_key.type("d")
-        playwright.expect(setup_error).not_to_be_visible()
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_key).to_have_attribute(
-            "aria-describedby", "setup_api_key_hint"
-        )
+                # Server error -> focuses #setup_api_key
+                setup_confirm.fill("valid-key-1234")
+                submit_btn.click()
+                playwright.expect(setup_error).to_have_text("Server rejected key")
+                playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
+                playwright.expect(setup_key).to_be_focused()
+                assert not errors
 
-        # Whitespace error -> focuses #setup_api_key
-        setup_key.fill("bad key")
-        setup_confirm.fill("bad key")
-        submit_btn.click()
-        playwright.expect(setup_error).to_be_visible()
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
-        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_key).to_be_focused()
+            # 2. Login screen error binding and focus recovery
+            login_html = _render_template("login.html", api_key_configured=True)
+            with traced_page(
+                browser,
+                name="auth_credential_login",
+                viewport={"width": 1280, "height": 900},
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
 
-        # Confirmation mismatch -> focuses #setup_api_key_confirm
-        setup_key.fill("valid-key-1234")
-        setup_confirm.fill("different-key-5678")
-        submit_btn.click()
-        playwright.expect(setup_error).to_be_visible()
-        playwright.expect(setup_confirm).to_have_attribute("aria-invalid", "true")
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "false")
-        playwright.expect(setup_confirm).to_have_attribute(
-            "aria-describedby", "setup_api_key_hint setup_error"
-        )
-        playwright.expect(setup_confirm).to_be_focused()
+                def route_login(route):
+                    path = urlparse(route.request.url).path
+                    if path == "/admin/api/login":
+                        route.fulfill(status=401, json={"detail": "Invalid API key"})
+                    else:
+                        _route_static_and_html(login_html)(route)
 
-        # Server error -> focuses #setup_api_key
-        setup_confirm.fill("valid-key-1234")
-        submit_btn.click()
-        playwright.expect(setup_error).to_have_text("Server rejected key")
-        playwright.expect(setup_key).to_have_attribute("aria-invalid", "true")
-        playwright.expect(setup_key).to_be_focused()
-        page.close()
-        assert not errors
+                page.route("**/*", route_login)
+                page.goto("http://omlx.test/admin/login")
 
-        # 2. Login screen error binding and focus recovery
-        login_html = _render_template("login.html", api_key_configured=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 900})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
+                api_key = page.locator("#api_key")
+                login_error = page.locator("#login_error")
+                playwright.expect(api_key).to_have_attribute(
+                    "autocomplete", "current-password"
+                )
+                playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+                assert api_key.get_attribute("aria-describedby") is None
 
-        def route_login(route):
-            path = urlparse(route.request.url).path
-            if path == "/admin/api/login":
-                route.fulfill(status=401, json={"detail": "Invalid API key"})
-            else:
-                _route_static_and_html(login_html)(route)
+                api_key.fill("wrong-key")
+                page.locator('button[type="submit"]').click()
+                playwright.expect(login_error).to_be_visible()
+                playwright.expect(api_key).to_have_attribute("aria-invalid", "true")
+                playwright.expect(api_key).to_have_attribute(
+                    "aria-describedby", "login_error"
+                )
+                playwright.expect(api_key).to_be_focused()
 
-        page.route("**/*", route_login)
-        page.goto("http://omlx.test/admin/login")
+                api_key.type("x")
+                playwright.expect(login_error).not_to_be_visible()
+                playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
+                assert api_key.get_attribute("aria-describedby") is None
+                assert not errors
 
-        api_key = page.locator("#api_key")
-        login_error = page.locator("#login_error")
-        playwright.expect(api_key).to_have_attribute("autocomplete", "current-password")
-        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
-        assert api_key.get_attribute("aria-describedby") is None
+            # 3. Chat API key modal HTTP 401 reopening and focus recovery
+            chat_html = _render_template("chat.html", api_key="")
+            with traced_page(
+                browser,
+                name="auth_credential_chat_401",
+                viewport={"width": 1440, "height": 1000},
+            ) as page:
+                page.set_default_timeout(5000)
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
 
-        api_key.fill("wrong-key")
-        page.locator('button[type="submit"]').click()
-        playwright.expect(login_error).to_be_visible()
-        playwright.expect(api_key).to_have_attribute("aria-invalid", "true")
-        playwright.expect(api_key).to_have_attribute("aria-describedby", "login_error")
-        playwright.expect(api_key).to_be_focused()
+                def route_chat_401(route):
+                    path = urlparse(route.request.url).path
+                    if path == "/v1/models":
+                        route.fulfill(status=401, json={"detail": "Unauthorized"})
+                    else:
+                        _route_static_and_html(chat_html)(route)
 
-        api_key.type("x")
-        playwright.expect(login_error).not_to_be_visible()
-        playwright.expect(api_key).to_have_attribute("aria-invalid", "false")
-        assert api_key.get_attribute("aria-describedby") is None
-        page.close()
-        assert not errors
+                page.route("**/*", route_chat_401)
+                page.goto("http://omlx.test/admin/chat")
 
-        # 3. Chat API key modal HTTP 401 reopening and focus recovery
-        chat_html = _render_template("chat.html", api_key="")
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        page.set_default_timeout(5000)
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
+                dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+                chat_key = page.locator("#chat_api_key")
+                chat_error = page.locator("#chat_api_key_error")
+                playwright.expect(dialog).to_be_visible()
+                playwright.expect(chat_key).to_have_attribute(
+                    "autocomplete", "current-password"
+                )
 
-        def route_chat_401(route):
-            path = urlparse(route.request.url).path
-            if path == "/v1/models":
-                route.fulfill(status=401, json={"detail": "Unauthorized"})
-            else:
-                _route_static_and_html(chat_html)(route)
+                # Dismiss modal, then trigger loadModels() 401 -> must reopen and focus #chat_api_key
+                page.keyboard.press("Escape")
+                playwright.expect(dialog).not_to_be_visible()
+                page.evaluate(
+                    "() => Alpine.$data(document.querySelector('[x-data=\"chatApp()\"]')).loadModels()"
+                )
+                playwright.expect(dialog).to_be_visible()
+                playwright.expect(chat_error).to_be_visible()
+                assert chat_error.evaluate(
+                    "el => el.parentElement.getAttribute('role') === 'alert' "
+                    "&& el.parentElement.getAttribute('aria-live') === 'assertive'"
+                )
+                playwright.expect(chat_key).to_have_attribute("aria-invalid", "true")
+                playwright.expect(chat_key).to_have_attribute(
+                    "aria-describedby", "chat_api_key_error"
+                )
+                playwright.expect(chat_key).to_be_focused()
 
-        page.route("**/*", route_chat_401)
-        page.goto("http://omlx.test/admin/chat")
-
-        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
-        chat_key = page.locator("#chat_api_key")
-        chat_error = page.locator("#chat_api_key_error")
-        playwright.expect(dialog).to_be_visible()
-        playwright.expect(chat_key).to_have_attribute(
-            "autocomplete", "current-password"
-        )
-
-        # Dismiss modal, then trigger loadModels() 401 -> must reopen and focus #chat_api_key
-        page.keyboard.press("Escape")
-        playwright.expect(dialog).not_to_be_visible()
-        page.evaluate(
-            "() => Alpine.$data(document.querySelector('[x-data=\"chatApp()\"]')).loadModels()"
-        )
-        playwright.expect(dialog).to_be_visible()
-        playwright.expect(chat_error).to_be_visible()
-        assert chat_error.evaluate(
-            "el => el.parentElement.getAttribute('role') === 'alert' "
-            "&& el.parentElement.getAttribute('aria-live') === 'assertive'"
-        )
-        playwright.expect(chat_key).to_have_attribute("aria-invalid", "true")
-        playwright.expect(chat_key).to_have_attribute(
-            "aria-describedby", "chat_api_key_error"
-        )
-        playwright.expect(chat_key).to_be_focused()
-
-        chat_key.type("k")
-        playwright.expect(chat_error).not_to_be_visible()
-        playwright.expect(chat_key).to_have_attribute("aria-invalid", "false")
-        assert chat_key.get_attribute("aria-describedby") is None
-
-        page.close()
-        browser.close()
-        assert not errors
+                chat_key.type("k")
+                playwright.expect(chat_error).not_to_be_visible()
+                playwright.expect(chat_key).to_have_attribute("aria-invalid", "false")
+                assert chat_key.get_attribute("aria-describedby") is None
+                assert not errors
+        finally:
+            browser.close()
 
 
 def test_chat_sidebar_inert_dialog_and_focus_css_contracts():
@@ -3129,112 +3186,121 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
 
     with sync_playwright() as p:
         browser = launch_chromium(p)
-        context = browser.new_context(viewport={"width": 1280, "height": 900})
-        page = context.new_page()
-        page.route("http://omlx.test/**", route_request)
-        page.goto(
-            "http://omlx.test/admin/dashboard?tab=status", wait_until="domcontentloaded"
-        )
-        page.wait_for_timeout(800)
+        try:
+            with traced_page(browser, viewport={"width": 1280, "height": 900}) as page:
+                page.route("http://omlx.test/**", route_request)
+                page.goto(
+                    "http://omlx.test/admin/dashboard?tab=status",
+                    wait_until="domcontentloaded",
+                )
+                page.wait_for_timeout(800)
 
-        status_toggle = page.locator("#status-live-updates-toggle")
-        status_refresh = page.locator("#status-live-updates-refresh")
-        expect(status_toggle).to_be_visible()
-        expect(status_toggle).to_have_attribute("aria-label", "Pause live updates")
-        expect(status_toggle).to_have_attribute("aria-pressed", "false")
-        expect(status_refresh).not_to_be_visible()
+                status_toggle = page.locator("#status-live-updates-toggle")
+                status_refresh = page.locator("#status-live-updates-refresh")
+                expect(status_toggle).to_be_visible()
+                expect(status_toggle).to_have_attribute(
+                    "aria-label", "Pause live updates"
+                )
+                expect(status_toggle).to_have_attribute("aria-pressed", "false")
+                expect(status_refresh).not_to_be_visible()
 
-        # Keyboard focus and activate pause on Status tab
-        status_toggle.focus()
-        expect(status_toggle).to_be_focused()
-        page.keyboard.press("Enter")
-        expect(status_toggle).to_have_attribute("aria-pressed", "true")
-        expect(status_refresh).to_be_visible()
-        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates paused.")
+                # Keyboard focus and activate pause on Status tab
+                status_toggle.focus()
+                expect(status_toggle).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(status_toggle).to_have_attribute("aria-pressed", "true")
+                expect(status_refresh).to_be_visible()
+                expect(page.locator("#omlx-sr-polite")).to_have_text(
+                    "Live updates paused."
+                )
 
-        # Wait > 1.2s while paused: zero background stats or usage requests
-        page.wait_for_timeout(200)
-        count_after_pause = len(requests_log)
-        page.wait_for_timeout(1200)
-        background_paths = [
-            p
-            for p in requests_log[count_after_pause:]
-            if p in ("/admin/api/stats", "/admin/api/usage")
-        ]
-        assert (
-            background_paths == []
-        ), f"Unexpected background requests while paused: {background_paths}"
+                # Wait > 1.2s while paused: zero background stats or usage requests
+                page.wait_for_timeout(200)
+                count_after_pause = len(requests_log)
+                page.wait_for_timeout(1200)
+                background_paths = [
+                    p
+                    for p in requests_log[count_after_pause:]
+                    if p in ("/admin/api/stats", "/admin/api/usage")
+                ]
+                assert (
+                    background_paths == []
+                ), f"Unexpected background requests while paused: {background_paths}"
 
-        # Manual refresh fetches stats and usage once without restarting timers
-        before_refresh = len(requests_log)
-        status_refresh.click()
-        page.wait_for_timeout(300)
-        refreshed_paths = requests_log[before_refresh:]
-        assert "/admin/api/stats" in refreshed_paths
-        assert "/admin/api/usage" in refreshed_paths
-        expect(page.locator("#omlx-sr-polite")).to_have_text("Telemetry refreshed.")
+                # Manual refresh fetches stats and usage once without restarting timers
+                before_refresh = len(requests_log)
+                status_refresh.click()
+                page.wait_for_timeout(300)
+                refreshed_paths = requests_log[before_refresh:]
+                assert "/admin/api/stats" in refreshed_paths
+                assert "/admin/api/usage" in refreshed_paths
+                expect(page.locator("#omlx-sr-polite")).to_have_text(
+                    "Telemetry refreshed."
+                )
 
-        after_refresh = len(requests_log)
-        page.wait_for_timeout(1100)
-        assert [
-            p
-            for p in requests_log[after_refresh:]
-            if p in ("/admin/api/stats", "/admin/api/usage")
-        ] == []
+                after_refresh = len(requests_log)
+                page.wait_for_timeout(1100)
+                assert [
+                    p
+                    for p in requests_log[after_refresh:]
+                    if p in ("/admin/api/stats", "/admin/api/usage")
+                ] == []
 
-        # Switch to Cluster tab: pause state is shared and 1s tick polling stays paused
-        page.locator("#tab-cluster").click()
-        page.wait_for_timeout(300)
-        cluster_toggle = page.locator("#cluster-live-updates-toggle")
-        cluster_refresh = page.locator("#cluster-live-updates-refresh")
-        expect(cluster_toggle).to_be_visible()
-        expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
-        expect(cluster_refresh).to_be_visible()
+                # Switch to Cluster tab: pause state is shared and 1s tick polling stays paused
+                page.locator("#tab-cluster").click()
+                page.wait_for_timeout(300)
+                cluster_toggle = page.locator("#cluster-live-updates-toggle")
+                cluster_refresh = page.locator("#cluster-live-updates-refresh")
+                expect(cluster_toggle).to_be_visible()
+                expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
+                expect(cluster_refresh).to_be_visible()
 
-        after_cluster_open = len(requests_log)
-        page.wait_for_timeout(1400)
-        cluster_bg = [
-            p
-            for p in requests_log[after_cluster_open:]
-            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
-        ]
-        assert (
-            cluster_bg == []
-        ), f"Unexpected cluster polling while paused: {cluster_bg}"
+                after_cluster_open = len(requests_log)
+                page.wait_for_timeout(1400)
+                cluster_bg = [
+                    p
+                    for p in requests_log[after_cluster_open:]
+                    if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+                ]
+                assert (
+                    cluster_bg == []
+                ), f"Unexpected cluster polling while paused: {cluster_bg}"
 
-        # Cluster manual refresh fetches one snapshot without restarting 1s timer
-        before_cluster_refresh = len(requests_log)
-        cluster_refresh.click()
-        page.wait_for_timeout(300)
-        cluster_refreshed = requests_log[before_cluster_refresh:]
-        assert "/api/cluster/devices" in cluster_refreshed
-        assert "/admin/api/cluster/runtime" in cluster_refreshed
+                # Cluster manual refresh fetches one snapshot without restarting 1s timer
+                before_cluster_refresh = len(requests_log)
+                cluster_refresh.click()
+                page.wait_for_timeout(300)
+                cluster_refreshed = requests_log[before_cluster_refresh:]
+                assert "/api/cluster/devices" in cluster_refreshed
+                assert "/admin/api/cluster/runtime" in cluster_refreshed
 
-        # Reload preserves paused state from localStorage and does not start polling
-        page.reload(wait_until="domcontentloaded")
-        page.wait_for_timeout(600)
-        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-            "aria-pressed", "true"
-        )
-        after_reload = len(requests_log)
-        page.wait_for_timeout(1400)
-        assert [
-            p
-            for p in requests_log[after_reload:]
-            if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
-        ] == []
+                # Reload preserves paused state from localStorage and does not start polling
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(600)
+                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+                    "aria-pressed", "true"
+                )
+                after_reload = len(requests_log)
+                page.wait_for_timeout(1400)
+                assert [
+                    p
+                    for p in requests_log[after_reload:]
+                    if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
+                ] == []
 
-        # Resume restores polling and announces politely
-        page.locator("#cluster-live-updates-toggle").click()
-        expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-            "aria-pressed", "false"
-        )
-        expect(page.locator("#omlx-sr-polite")).to_have_text("Live updates resumed.")
-        before_resume_poll = len(requests_log)
-        page.wait_for_timeout(1300)
-        assert "/api/cluster/devices" in requests_log[before_resume_poll:]
-
-        browser.close()
+                # Resume restores polling and announces politely
+                page.locator("#cluster-live-updates-toggle").click()
+                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
+                    "aria-pressed", "false"
+                )
+                expect(page.locator("#omlx-sr-polite")).to_have_text(
+                    "Live updates resumed."
+                )
+                before_resume_poll = len(requests_log)
+                page.wait_for_timeout(1300)
+                assert "/api/cluster/devices" in requests_log[before_resume_poll:]
+        finally:
+            browser.close()
 def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
     """WCAG 2.2 SC 2.4.3: Chat API key verification and banner dismissal never drop focus to body."""
     playwright = pytest.importorskip("playwright.sync_api")
@@ -3275,113 +3341,116 @@ def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
 
     with playwright.sync_playwright() as driver:
         browser = launch_chromium(driver)
-        page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.set_default_timeout(5000)
-        errors: list[str] = []
-        page.on("pageerror", lambda err: errors.append(str(err)))
-        page.route("**/*", route_chat)
-        page.goto("http://omlx.test/admin/chat", wait_until="domcontentloaded")
-        page.wait_for_function(
-            "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
-        )
+        try:
+            with traced_page(browser, viewport={"width": 1280, "height": 800}) as page:
+                page.set_default_timeout(5000)
+                errors: list[str] = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.route("**/*", route_chat)
+                page.goto("http://omlx.test/admin/chat", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    "() => !!document.querySelector('[x-data=\"chatApp()\"]')"
+                )
 
-        dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
-        chat_key = page.locator("#chat_api_key")
-        chat_error = page.locator("#chat_api_key_error")
-        continue_btn = dialog.locator("button", has_text="Continue")
-        expect(dialog).to_be_visible()
-        expect(chat_key).to_be_focused()
+                dialog = page.locator('dialog[aria-labelledby="api-key-modal-title"]')
+                chat_key = page.locator("#chat_api_key")
+                chat_error = page.locator("#chat_api_key_error")
+                continue_btn = dialog.locator("button", has_text="Continue")
+                expect(dialog).to_be_visible()
+                expect(chat_key).to_be_focused()
 
-        # 1. Submitting an invalid key via Enter keeps focus inside the modal during
-        # verification (readonly + aria-disabled) and leaves focus on #chat_api_key.
-        chat_key.fill("bad-key-1")
-        page.evaluate("""() => {
-            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
-            const origLoad = app.loadModels.bind(app);
-            window._inFlightActiveTag = null;
-            window._inFlightReadonly = null;
-            window._inFlightAriaDisabled = null;
-            app.loadModels = async (opts) => {
-                await new Promise(r => setTimeout(r, 40));
-                const dlg = document.querySelector('dialog[aria-labelledby="api-key-modal-title"]');
-                window._inFlightInModal = dlg.contains(document.activeElement);
-                window._inFlightActiveId = document.activeElement?.id || document.activeElement?.tagName;
-                window._inFlightReadonly = document.getElementById('chat_api_key')?.readOnly;
-                window._inFlightAriaDisabled = dlg.querySelector('button')?.getAttribute('aria-disabled');
-                return origLoad(opts);
-            };
-        }""")
-        page.keyboard.press("Enter")
-        expect(chat_error).to_be_visible()
-        assert page.evaluate("() => window._inFlightInModal") is True
-        assert page.evaluate("() => window._inFlightReadonly") is True
-        assert page.evaluate("() => window._inFlightAriaDisabled") == "true"
-        expect(chat_key).to_be_focused()
-        expect(chat_key).to_have_attribute("aria-invalid", "true")
-        expect(chat_key).to_have_attribute("aria-describedby", "chat_api_key_error")
+                # 1. Submitting an invalid key via Enter keeps focus inside the modal during
+                # verification (readonly + aria-disabled) and leaves focus on #chat_api_key.
+                chat_key.fill("bad-key-1")
+                page.evaluate("""() => {
+                    const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+                    const origLoad = app.loadModels.bind(app);
+                    window._inFlightActiveTag = null;
+                    window._inFlightReadonly = null;
+                    window._inFlightAriaDisabled = null;
+                    app.loadModels = async (opts) => {
+                        await new Promise(r => setTimeout(r, 40));
+                        const dlg = document.querySelector('dialog[aria-labelledby="api-key-modal-title"]');
+                        window._inFlightInModal = dlg.contains(document.activeElement);
+                        window._inFlightActiveId = document.activeElement?.id || document.activeElement?.tagName;
+                        window._inFlightReadonly = document.getElementById('chat_api_key')?.readOnly;
+                        window._inFlightAriaDisabled = dlg.querySelector('button')?.getAttribute('aria-disabled');
+                        return origLoad(opts);
+                    };
+                }""")
+                page.keyboard.press("Enter")
+                expect(chat_error).to_be_visible()
+                assert page.evaluate("() => window._inFlightInModal") is True
+                assert page.evaluate("() => window._inFlightReadonly") is True
+                assert page.evaluate("() => window._inFlightAriaDisabled") == "true"
+                expect(chat_key).to_be_focused()
+                expect(chat_key).to_have_attribute("aria-invalid", "true")
+                expect(chat_key).to_have_attribute(
+                    "aria-describedby", "chat_api_key_error"
+                )
 
-        # 2. Activating Continue with Space on a failing key keeps focus inside modal
-        # while verifying and returns focus to #chat_api_key once verification fails.
-        continue_btn.focus()
-        expect(continue_btn).to_be_focused()
-        page.keyboard.press("Space")
-        expect(chat_error).to_be_visible()
-        assert page.evaluate("() => window._inFlightInModal") is True
-        expect(chat_key).to_be_focused()
+                # 2. Activating Continue with Space on a failing key keeps focus inside modal
+                # while verifying and returns focus to #chat_api_key once verification fails.
+                continue_btn.focus()
+                expect(continue_btn).to_be_focused()
+                page.keyboard.press("Space")
+                expect(chat_error).to_be_visible()
+                assert page.evaluate("() => window._inFlightInModal") is True
+                expect(chat_key).to_be_focused()
 
-        # 3. Submitting a valid API key closes the modal and moves focus to messageInput.
-        models_mode["status"] = 200
-        chat_key.fill("valid-key")
-        page.keyboard.press("Enter")
-        expect(dialog).not_to_be_visible()
-        message_input = page.locator('textarea[x-ref="messageInput"]')
-        expect(message_input).to_be_enabled()
-        expect(message_input).to_be_focused()
+                # 3. Submitting a valid API key closes the modal and moves focus to messageInput.
+                models_mode["status"] = 200
+                chat_key.fill("valid-key")
+                page.keyboard.press("Enter")
+                expect(dialog).not_to_be_visible()
+                message_input = page.locator('textarea[x-ref="messageInput"]')
+                expect(message_input).to_be_enabled()
+                expect(message_input).to_be_focused()
 
-        # 4. Dismissing modelsRefreshError via Enter moves focus to #chat-model-picker-trigger.
-        page.evaluate("""() => {
-            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
-            app.modelsRefreshError = 'Refresh failed';
-        }""")
-        refresh_banner = page.locator("text=Refresh failed").locator(
-            "xpath=ancestor::div[@x-show][1]"
-        )
-        expect(refresh_banner).to_be_visible()
-        refresh_dismiss = refresh_banner.locator('button[aria-label="Dismiss"]')
-        refresh_dismiss.focus()
-        expect(refresh_dismiss).to_be_focused()
-        page.keyboard.press("Enter")
-        expect(refresh_banner).not_to_be_visible()
-        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+                # 4. Dismissing modelsRefreshError via Enter moves focus to #chat-model-picker-trigger.
+                page.evaluate("""() => {
+                    const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+                    app.modelsRefreshError = 'Refresh failed';
+                }""")
+                refresh_banner = page.locator("text=Refresh failed").locator(
+                    "xpath=ancestor::div[@x-show][1]"
+                )
+                expect(refresh_banner).to_be_visible()
+                refresh_dismiss = refresh_banner.locator('button[aria-label="Dismiss"]')
+                refresh_dismiss.focus()
+                expect(refresh_dismiss).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(refresh_banner).not_to_be_visible()
+                expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
 
-        # 5. Dismissing modelSwitchError via Space moves focus to #chat-model-picker-trigger,
-        # and falls back to messageInput when earlier triggers are disabled.
-        page.evaluate("""() => {
-            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
-            app.modelSwitchError = 'Model settings failed';
-        }""")
-        switch_banner = page.locator("text=Model settings failed").locator(
-            "xpath=ancestor::div[@x-show][1]"
-        )
-        expect(switch_banner).to_be_visible()
-        switch_dismiss = switch_banner.locator('button[aria-label="Dismiss"]')
-        switch_dismiss.focus()
-        page.keyboard.press("Space")
-        expect(switch_banner).not_to_be_visible()
-        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+                # 5. Dismissing modelSwitchError via Space moves focus to #chat-model-picker-trigger,
+                # and falls back to messageInput when earlier triggers are disabled.
+                page.evaluate("""() => {
+                    const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+                    app.modelSwitchError = 'Model settings failed';
+                }""")
+                switch_banner = page.locator("text=Model settings failed").locator(
+                    "xpath=ancestor::div[@x-show][1]"
+                )
+                expect(switch_banner).to_be_visible()
+                switch_dismiss = switch_banner.locator('button[aria-label="Dismiss"]')
+                switch_dismiss.focus()
+                page.keyboard.press("Space")
+                expect(switch_banner).not_to_be_visible()
+                expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
 
-        page.evaluate("""() => {
-            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
-            document.getElementById('chat-model-picker-trigger').disabled = true;
-            document.getElementById('chat-attach-trigger').disabled = true;
-            app.modelSwitchError = 'Model settings failed again';
-        }""")
-        expect(switch_banner).to_be_visible()
-        switch_dismiss.focus()
-        page.keyboard.press("Enter")
-        expect(switch_banner).not_to_be_visible()
-        expect(message_input).to_be_focused()
+                page.evaluate("""() => {
+                    const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+                    document.getElementById('chat-model-picker-trigger').disabled = true;
+                    document.getElementById('chat-attach-trigger').disabled = true;
+                    app.modelSwitchError = 'Model settings failed again';
+                }""")
+                expect(switch_banner).to_be_visible()
+                switch_dismiss.focus()
+                page.keyboard.press("Enter")
+                expect(switch_banner).not_to_be_visible()
+                expect(message_input).to_be_focused()
 
-        page.close()
-        browser.close()
-        assert not errors
+                assert not errors
+        finally:
+            browser.close()

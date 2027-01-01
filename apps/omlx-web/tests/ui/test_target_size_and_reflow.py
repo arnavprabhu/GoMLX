@@ -215,13 +215,17 @@ def _build_stub_app() -> FastAPI:
     return app
 
 
-def _load_launch_chromium():
+def _load_playwright_helpers():
     helper_path = Path(__file__).resolve().parents[1] / "playwright_helpers.py"
     spec = importlib.util.spec_from_file_location("playwright_helpers", helper_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.launch_chromium
+    return module
+
+
+_PW_HELPERS = _load_playwright_helpers()
+traced_page = _PW_HELPERS.traced_page
 
 
 @pytest.fixture(scope="module")
@@ -253,17 +257,15 @@ def webui_server_url() -> Generator[str, None, None]:
 
 @pytest.fixture(scope="module")
 def browser():
-    launch_chromium = _load_launch_chromium()
     with sync_playwright() as p:
-        b = launch_chromium(p)
+        b = _PW_HELPERS.launch_chromium(p)
         yield b
         b.close()
 
 
 @pytest.mark.integration
 def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str):
-    page = browser.new_page(viewport={"width": 1280, "height": 800})
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 800}) as page:
         # Login page
         page.goto(f"{webui_server_url}/admin/", wait_until="domcontentloaded")
         page.wait_for_function(
@@ -391,16 +393,13 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
             assert (
                 rect["w"] >= 24 and rect["h"] >= 24
             ), f"attachment remove too small: {rect}"
-    finally:
-        page.close()
 
 
 @pytest.mark.integration
 def test_narrow_320px_viewport_has_zero_horizontal_overflow(
     browser, webui_server_url: str
 ):
-    page = browser.new_page(viewport={"width": 320, "height": 568})
-    try:
+    with traced_page(browser, viewport={"width": 320, "height": 568}) as page:
         # Dashboard tabs at 320x568
         page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
@@ -470,5 +469,3 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
         assert (
             chat_metrics["scrollWidth"] <= chat_metrics["innerWidth"]
         ), f"chat overflows at 320px: {chat_metrics}"
-    finally:
-        page.close()
