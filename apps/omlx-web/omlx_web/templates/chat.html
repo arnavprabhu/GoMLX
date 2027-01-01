@@ -1104,6 +1104,10 @@
         color: var(--text-primary);
     }
 
+    .composer-menu-item.items-start {
+        align-items: flex-start;
+    }
+
     .composer-menu-item:hover:not(:disabled) {
         background-color: var(--bg-tertiary);
     }
@@ -2287,8 +2291,12 @@
                                             <span x-text="window.t('chat.regenerate_creative')"></span>
                                         </button>
                                         <template x-if="availableModels.length > 1">
-                                            <div class="max-h-40 overflow-y-auto custom-scrollbar">
-                                                <div class="px-3 pt-1 pb-0.5 text-caption font-bold uppercase tracking-wider"
+                                            <div role="group"
+                                                :aria-labelledby="'assistant-msg-regen-label-' + index"
+                                                class="max-h-40 overflow-y-auto custom-scrollbar">
+                                                <div :id="'assistant-msg-regen-label-' + index"
+                                                    role="presentation"
+                                                    class="px-3 pt-1 pb-0.5 text-caption font-bold uppercase tracking-wider"
                                                     style="color: var(--text-tertiary);"
                                                     x-text="window.t('chat.regenerate_with')"></div>
                                                 <template x-for="m in availableModels" :key="m.id">
@@ -2712,17 +2720,18 @@
                                     <i data-lucide="image" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
                                     <span>{{ t('chat.upload_image') }}</span>
                                 </button>
-                                <button type="button" role="menuitem" tabindex="-1" x-show="hasDocumentSupport() && !hasAsrSupport()" class="composer-menu-item"
+                                <button type="button" role="menuitem" tabindex="-1" x-show="hasDocumentSupport() && !hasAsrSupport()"
+                                    class="composer-menu-item items-start"
+                                    aria-labelledby="chat-attach-doc-label"
+                                    aria-describedby="chat-attach-doc-hint"
                                     @click="closeMenu(false); $refs.documentInput.click()"
                                     :disabled="isCurrentChatStreaming() || uploadDocuments.length >= markitdownSettings.max_files_per_request">
-                                    <i data-lucide="file-text" class="w-4 h-4" style="color: var(--text-tertiary);"></i>
-                                    <span>{{ t('chat.upload_document') }}</span>
+                                    <i data-lucide="file-text" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary); margin-top: 0.125rem;"></i>
+                                    <span class="flex flex-col min-w-0">
+                                        <span id="chat-attach-doc-label">{{ t('chat.upload_document') }}</span>
+                                        <span id="chat-attach-doc-hint" class="text-xs leading-snug" style="color: var(--text-tertiary);">{{ t('chat.attach_hint') }}</span>
+                                    </span>
                                 </button>
-                                <div x-show="hasDocumentSupport() && !hasAsrSupport()"
-                                    class="px-2.5 pb-1 text-xs leading-snug"
-                                    style="color: var(--text-tertiary);">
-                                    {{ t('chat.attach_hint') }}
-                                </div>
                                 <button type="button" role="menuitem" tabindex="-1" x-show="hasAsrSupport()" class="composer-menu-item"
                                     @click="closeMenu(false); $refs.audioInput.click()"
                                     :disabled="isCurrentChatStreaming() || micActive() || uploadAudio">
