@@ -9652,7 +9652,10 @@ class Scheduler:
                 if (sampling_params.thinking_budget != 0 or start_in_thinking) and (
                     start_in_thinking or think_start_ids
                 ):
-                    from .api.thinking import ThinkingBudgetProcessor
+                    from .api.thinking import (
+                        ThinkingBudgetProcessor,
+                        leading_thinking_only,
+                    )
 
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
@@ -9677,6 +9680,9 @@ class Scheduler:
                         trailing_token_ids=trailing_ids,
                         token_to_piece=self._thinking_budget_token_to_piece,
                         start_in_thinking=start_in_thinking,
+                        leading_only=leading_thinking_only(
+                            getattr(self, "tokenizer", None)
+                        ),
                     )
                     logits_processors.append(processor)
 

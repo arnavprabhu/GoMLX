@@ -39,6 +39,116 @@ test('storage failure removes stale values and displays unavailable state', asyn
     assert.equal(view.loading, false);
 });
 
+test('failed background poll preserves loaded data and navigation without toggling loading', async () => {
+    const intervals = [];
+    let shouldFail = false;
+    let resolvePending = null;
+    const context = vm.createContext({
+        fetch: () => {
+            if (!shouldFail) {
+                return Promise.resolve({ ok: true, status: 200, json: async () => data });
+            }
+            return new Promise((resolve) => {
+                resolvePending = resolve;
+            });
+        },
+        AbortController,
+        URLSearchParams,
+        Intl,
+        window: { t: (key) => key, location: { href: '/admin/dashboard' } },
+        document: { hidden: false, documentElement: { lang: 'en' } },
+        setInterval: (fn, ms) => {
+            const handle = { fn, ms };
+            intervals.push(handle);
+            return handle;
+        },
+        clearInterval: () => {},
+    });
+    vm.runInContext(countSource, context);
+    vm.runInContext(source, context);
+
+    const view = context.usageHistory();
+    view.mainTab = 'status';
+    await view.load();
+    view.activeRow = 0;
+    view.activeCol = 1;
+    view.activeTrendHour = 5;
+    view.inspectCell(0, 1, '2026-09-08', 120);
+
+    view.startPolling();
+    assert.equal(intervals.length, 1);
+
+    shouldFail = true;
+    intervals[0].fn();
+    assert.equal(view.loading, false);
+
+    resolvePending({ ok: false, status: 500 });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(view.loading, false);
+    assert.equal(view.error, 'usage.unavailable');
+    assert.deepEqual(view.data, data);
+    assert.equal(view.activeRow, 0);
+    assert.equal(view.activeCol, 1);
+    assert.equal(view.activeTrendHour, 5);
+    assert.equal(view.inspected.kind, 'cell');
+
+    // Manual retry recovers and clears the error banner.
+    shouldFail = false;
+    await view.manualRefresh();
+    assert.equal(view.error, '');
+    assert.equal(view.loading, false);
+    assert.deepEqual(view.data, data);
+});
+
+test('filter change clears previous query data on failure', async () => {
+    let shouldFail = false;
+    const view = component(async () => {
+        if (shouldFail) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => data };
+    });
+    await view.load();
+    view.activeCol = 1;
+    view.activeTrendHour = 3;
+
+    shouldFail = true;
+    view.range = '7d';
+    await view.load();
+    assert.equal(view.data, null);
+    assert.equal(view.activeCol, 0);
+    assert.equal(view.activeTrendHour, 0);
+    assert.equal(view.error, 'usage.unavailable');
+    assert.equal(view.loading, false);
+});
+
+test('HTTP 401 redirects to /admin without clearing cached data or flashing error', async () => {
+    let status = 200;
+    const location = { href: '/admin/dashboard' };
+    const context = vm.createContext({
+        fetch: async () => ({ ok: status === 200, status, json: async () => data }),
+        AbortController,
+        URLSearchParams,
+        Intl,
+        window: { t: (key) => key, location },
+        document: { hidden: false, documentElement: { lang: 'en' } },
+        setInterval,
+        clearInterval,
+    });
+    vm.runInContext(countSource, context);
+    vm.runInContext(source, context);
+
+    const view = context.usageHistory();
+    await view.load();
+    assert.deepEqual(view.data, data);
+
+    status = 401;
+    await view.load({ background: true });
+    assert.equal(location.href, '/admin');
+    assert.deepEqual(view.data, data);
+    assert.equal(view.error, '');
+    assert.equal(view.loading, false);
+});
+
 test('slower previous selection cannot overwrite newer range', async () => {
     const pending = [];
     const view = component(() => new Promise(resolve => pending.push(resolve)));
