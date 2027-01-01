@@ -746,7 +746,45 @@ _DOWN = r"""
 # dispatch order, so tokens routed to the same expert read the same 32 rows at about the same
 # time and the repeats hit the GPU caches instead of DRAM (real decode at B = 8 routes 48 slots
 # to ~34 distinct experts; row-block-major order: B = 8 +9%, B = 4 +4%).
-_UP_NB = r"""
+def _up_nb_routed_src(hblock_ref: str, indent: str = "        ") -> str:
+    """Shared routed-expert Metal body for _UP_NB, _UP_NB_MMA, and _UP_NB_ROUTED."""
+    return (
+        f"{indent}const uint b = ys / TOPK, slot = ys % TOPK;\n"
+        f"{indent}const device float* sc_b = scores + b * NE;\n"
+        f"{indent}topk_select<NE, TOPK>(sc_b, bias, chosen, tid);\n"
+        f"{indent}float wsum = 0.0f;\n"
+        f"{indent}for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];\n"
+        f"{indent}const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];\n"
+        f"{indent}if (tid == 0 && rb == 0 && slot == 0)\n"
+        f"{indent}    for (int j = 0; j < TOPK; ++j) {{\n"
+        f"{indent}        out_idx[b * TOPK + j] = chosen[j];\n"
+        f"{indent}        out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];\n"
+        f"{indent}    }}\n"
+        f"{indent}const uint e = uint(chosen[slot]);\n"
+        f"{indent}float g4[4], u4[4];\n"
+        f"{indent}R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);\n"
+        f"{indent}R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);\n"
+        f"{indent}if (lane < 4) {{\n"
+        f"{indent}    float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));\n"
+        f"{indent}    if (limit[0] > 0.0f) {{ up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }}\n"
+        f"{indent}    float h = gate / (1.0f + metal::precise::exp(-gate)) * up;\n"
+        f"{indent}    h = rw * h;\n"
+        f"{indent}    {hblock_ref}[sg * 4 + lane] = float(bfloat16_t(h));\n"
+        f"{indent}}}\n"
+        f"{indent}threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        f"{indent}if (sg == 0) {{\n"
+        f"{indent}    const float v = {hblock_ref}[lane];\n"
+        f"{indent}    const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;\n"
+        f"#if R2_OQH\n"
+        f"{indent}    hb[at] = bfloat16_t(v);\n"
+        f"#else\n"
+        f"{indent}    hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));\n"
+        f"#endif\n"
+        f"{indent}}}\n"
+    )
+
+
+_UP_NB_PROLOGUE = r"""
     threadgroup int chosen[8];
     threadgroup float hblock[NB][32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -754,39 +792,12 @@ _UP_NB = r"""
     const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
     const uint row0 = rb * 32 + sg * 4;
     if (ys < uint(NB * TOPK)) {
-        const uint b = ys / TOPK, slot = ys % TOPK;
-        const device float* sc_b = scores + b * NE;
-        topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-        float wsum = 0.0f;
-        for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-        const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-        if (tid == 0 && rb == 0 && slot == 0)
-            for (int j = 0; j < TOPK; ++j) {
-                out_idx[b * TOPK + j] = chosen[j];
-                out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-            }
-        const uint e = uint(chosen[slot]);
-        float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-        if (lane < 4) {
-            float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
-            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-            float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-            h = rw * h;
-            hblock[0][sg * 4 + lane] = float(bfloat16_t(h));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const float v = hblock[0][lane];
-            const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-            hb[at] = bfloat16_t(v);
-#else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
-#endif
-        }
-    } else {
+"""
+
+_UP_NB = (
+    _UP_NB_PROLOGUE
+    + _up_nb_routed_src("hblock[0]")
+    + r"""    } else {
         float g4[4 * NB], u4[4 * NB];
         S1_ROWS_NB(DIM, 4, NB, sw1, ss1, sb1, row0, xq, uint(DIM), lane, g4);
         S3_ROWS_NB(DIM, 4, NB, sw3, ss3, sb3, row0, xq, uint(DIM), lane, u4);
@@ -804,48 +815,13 @@ _UP_NB = r"""
         }
     }
 """
+)
+
 # _UP_NB with the shared expert on simdgroup matrices (fp8_mma8); routed path unchanged.
-_UP_NB_MMA = r"""
-    threadgroup int chosen[8];
-    threadgroup float hblock[NB][32];
-    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
-    const uint row0 = rb * 32 + sg * 4;
-    if (ys < uint(NB * TOPK)) {
-        const uint b = ys / TOPK, slot = ys % TOPK;
-        const device float* sc_b = scores + b * NE;
-        topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-        float wsum = 0.0f;
-        for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-        const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-        if (tid == 0 && rb == 0 && slot == 0)
-            for (int j = 0; j < TOPK; ++j) {
-                out_idx[b * TOPK + j] = chosen[j];
-                out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-            }
-        const uint e = uint(chosen[slot]);
-        float g4[4], u4[4];
-        R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-        R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-        if (lane < 4) {
-            float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
-            if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-            float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-            h = rw * h;
-            hblock[0][sg * 4 + lane] = float(bfloat16_t(h));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            const float v = hblock[0][lane];
-            const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-            hb[at] = bfloat16_t(v);
-#else
-            hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
-#endif
-        }
-    } else {
+_UP_NB_MMA = (
+    _UP_NB_PROLOGUE
+    + _up_nb_routed_src("hblock[0]")
+    + r"""    } else {
         // shared expert, 32 rows x NB tokens: 4 row tiles x 2 K-halves on the 8 simdgroups,
         // one column tile per 8 tokens
         constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
@@ -873,47 +849,19 @@ _UP_NB_MMA = r"""
         }
     }
 """
+)
 
-_UP_NB_ROUTED = r"""
+_UP_NB_ROUTED = (
+    r"""
     threadgroup int chosen[8];
     threadgroup float hblock[32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
     const uint row0 = rb * 32 + sg * 4;
-    const uint b = ys / TOPK, slot = ys % TOPK;
-    const device float* sc_b = scores + b * NE;
-    topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-    float wsum = 0.0f;
-    for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-    const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-    if (tid == 0 && rb == 0 && slot == 0)
-        for (int j = 0; j < TOPK; ++j) {
-            out_idx[b * TOPK + j] = chosen[j];
-            out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-        }
-    const uint e = uint(chosen[slot]);
-    float g4[4], u4[4];
-    R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-    R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-    if (lane < 4) {
-        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
-        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-        float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-        h = rw * h;
-        hblock[sg * 4 + lane] = float(bfloat16_t(h));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        const float v = hblock[lane];
-        const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-        hb[at] = bfloat16_t(v);
-#else
-        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
-#endif
-    }
 """
+    + _up_nb_routed_src("hblock", indent="    ")
+)
 
 
 _EXPERTS_HEADER = r"""

@@ -6871,8 +6871,10 @@ def test_live_inv_ds41_01_ced_tail_window_reach_coverage():
         ced_prefill=True,
     )
     tail = cfg.ced_tail()
-    assert tail == (nl - mid) * (ws - 1) + 1
-    assert tail > ws
+    expected_depth = (nl - 1 - mid) | 1
+    assert tail == expected_depth * (ws - 1) + 1
+    assert cfg.ced_span(tail) >= (nl - mid) * (ws - 1) + 1
+    assert cfg.ced_span(tail) > ws
 
 
 def test_live_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
