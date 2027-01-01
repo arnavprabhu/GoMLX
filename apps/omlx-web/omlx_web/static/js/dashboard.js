@@ -406,6 +406,21 @@
             }
             return cachedModelsMap;
         };
+        // Memoized raw-view filter result stays outside Alpine reactive state.
+        let filteredRawLogCache = null;
+        const countLogLines = (text) => {
+            if (!text) return 0;
+            let count = 0;
+            let idx = text.indexOf('\n');
+            while (idx !== -1) {
+                count += 1;
+                idx = text.indexOf('\n', idx + 1);
+            }
+            if (!text.endsWith('\n')) {
+                count += 1;
+            }
+            return count;
+        };
         return {
             // Theme
             theme: localStorage.getItem(THEME_STORAGE_KEY) || 'auto',
@@ -8952,21 +8967,57 @@
             },
 
             // Log viewer functions
-            filteredLogContent() {
-                if (window.OmlxLogs && window.OmlxLogs.filterRawText) {
-                    return window.OmlxLogs.filterRawText(this.logContent, this.logMinLevel, this.logSearch);
+            _clearFilteredRawLogCache() {
+                filteredRawLogCache = null;
+            },
+
+            _getFilteredRawLog() {
+                if (this.mainTab !== 'logs' || this.logView !== 'raw') {
+                    return { text: '', lineCount: 0 };
                 }
-                const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
-                const minIdx = LEVELS.indexOf(this.logMinLevel);
-                const needle = (this.logSearch || '').trim().toLowerCase();
-                if (minIdx <= 0 && !needle) return this.logContent;
-                const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
-                let visible = true;
-                return this.logContent.split('\n').filter(line => {
-                    const m = line.match(levelRe);
-                    if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
-                    return visible && (!needle || line.toLowerCase().includes(needle));
-                }).join('\n');
+                const content = this.logContent;
+                const minLevel = this.logMinLevel;
+                const search = this.logSearch;
+                if (
+                    filteredRawLogCache
+                    && filteredRawLogCache.content === content
+                    && filteredRawLogCache.minLevel === minLevel
+                    && filteredRawLogCache.search === search
+                ) {
+                    return filteredRawLogCache;
+                }
+                let text;
+                if (window.OmlxLogs?.filterRawText) {
+                    text = window.OmlxLogs.filterRawText(content, minLevel, search);
+                } else {
+                    const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
+                    const minIdx = LEVELS.indexOf(minLevel);
+                    const needle = (search || '').trim().toLowerCase();
+                    const raw = String(content == null ? '' : content);
+                    if (minIdx <= 0 && !needle) {
+                        text = raw;
+                    } else {
+                        const levelRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - \S+ - (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL) - /;
+                        let visible = true;
+                        text = raw.split('\n').filter(line => {
+                            const m = line.match(levelRe);
+                            if (m) visible = LEVELS.indexOf(m[1]) >= minIdx;
+                            return visible && (!needle || line.toLowerCase().includes(needle));
+                        }).join('\n');
+                    }
+                }
+                filteredRawLogCache = {
+                    content,
+                    minLevel,
+                    search,
+                    text,
+                    lineCount: countLogLines(text),
+                };
+                return filteredRawLogCache;
+            },
+
+            filteredLogContent() {
+                return this._getFilteredRawLog().text;
             },
 
             get logIsFiltered() {
@@ -8978,11 +9029,7 @@
                 if (this.logView === 'table') {
                     return this.logRows.reduce((sum, row) => sum + ((row.lines || 1) * (row.count || 1)), 0);
                 }
-                const text = this.filteredLogContent();
-                if (!text) return 0;
-                const lines = text.split('\n');
-                if (lines.length && lines[lines.length - 1] === '') lines.pop();
-                return lines.length;
+                return this._getFilteredRawLog().lineCount;
             },
 
             get logWindow() {
@@ -9237,6 +9284,7 @@
                 this.logRows = [];
                 this._logEtag = null;
                 this._logEtagKey = '';
+                this._clearFilteredRawLogCache();
                 this.loadLogs();
             },
 
@@ -9405,6 +9453,7 @@
                         this._logEtagKey = etagKey;
                         this.logError = '';
                         this.logContent = data.logs || '';
+                        this._clearFilteredRawLogCache();
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
                         this.logLastUpdated = new Date().toLocaleTimeString();

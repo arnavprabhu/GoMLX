@@ -89,6 +89,7 @@ function setup({ fetchImpl, hidden = false } = {}) {
     return {
         app,
         doc,
+        win,
         intervals,
         triggerVisibility(isHidden) {
             doc.hidden = isHidden;
@@ -727,4 +728,133 @@ test('_logs.html binds line-count reload, auto-scroll toggle, Retry action, and 
         logsTemplate,
         /ui\.status_banner\('logActionError'[\s\S]*?dismiss_expr="logActionError = ''"/,
     );
+    assert.match(
+        logsTemplate,
+        /<template\s+x-if="mainTab === 'logs' && logView === 'raw'">[\s\S]*?<textarea[\s\S]*?x-ref="logTextarea"[\s\S]*?:value="filteredLogContent\(\)"[\s\S]*?<\/textarea>[\s\S]*?<\/template>/,
+    );
+    assert.doesNotMatch(logsTemplate, /x-show="logView === 'raw'"/);
+});
+
+test('table view skips filterRawText and raw view memoizes filtered text and line count across reads', async () => {
+    const file1Logs = `${[
+        '2026-10-08 10:00:01,000 - omlx.server - INFO - [-] - boot ok\r',
+        '2026-10-08 10:00:02,000 - omlx.server - ERROR - [-] - disk full\r',
+        'Traceback (most recent call last):\r',
+        '  File "storage.py", line 42\r',
+    ].join('\n')}\n`;
+    const file2Logs = `${[
+        '2026-10-08 10:05:01,000 - omlx.server - ERROR - [-] - rotated disk full\r',
+    ].join('\n')}\n`;
+
+    let currentPayload = {
+        logs: file1Logs,
+        total_lines: 4,
+        log_file: 'server.log',
+        available_files: ['server.log', 'server.log.1'],
+    };
+
+    const { app, win } = setup({
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: makeHeaders({ ETag: `"etag-${currentPayload.log_file}"` }),
+            json: async () => currentPayload,
+        }),
+    });
+
+    win.t = (key) => ({
+        'logs.showing_lines': 'Showing {lines} of {total} lines',
+        'logs.showing_lines_filtered': 'Showing {lines} of {total} lines (filtered)',
+        'logs.empty_filtered': 'No lines at this level.',
+        'logs.empty_file': 'This log file is empty.',
+    }[key] || key);
+
+    let filterRawTextCalls = 0;
+    const origFilterRawText = win.OmlxLogs.filterRawText;
+    win.OmlxLogs.filterRawText = (...args) => {
+        filterRawTextCalls += 1;
+        return origFilterRawText(...args);
+    };
+
+    app.mainTab = 'logs';
+    app.logView = 'table';
+
+    // Table view: loadLogs, search input, level filter, and reads must trigger zero filterRawText calls
+    await app.loadLogs();
+    app.logSearch = 'disk';
+    app.onLogSearchInput();
+    app.setLogMinLevel('ERROR');
+    assert.equal(app.filteredLogContent(), '');
+    assert.equal(app.logShownLineCount, 3);
+    assert.equal(app.logFilterAnnouncementText(), 'Showing 3 of 4 lines (filtered)');
+    assert.equal(filterRawTextCalls, 0);
+
+    // Away from Logs tab even with logView === 'raw': still zero filterRawText calls
+    app.mainTab = 'models';
+    app.logView = 'raw';
+    assert.equal(app.filteredLogContent(), '');
+    assert.equal(app.logShownLineCount, 0);
+    assert.equal(filterRawTextCalls, 0);
+
+    // Switching from table view to raw view on Logs tab mounts textarea, scrolls to bottom, and parses once
+    app.mainTab = 'logs';
+    app.logView = 'table';
+    app.logAutoScroll = true;
+    const logTextarea = { scrollTop: 0, scrollHeight: 840 };
+    app.$nextTick = (cb) => {
+        // Simulate Alpine x-if mounting logTextarea before $nextTick runs
+        app.$refs.logTextarea = logTextarea;
+        if (cb) cb();
+    };
+    app.setLogView('raw');
+    assert.equal(logTextarea.scrollTop, 840);
+
+    const expectedFiltered = `${[
+        '2026-10-08 10:00:02,000 - omlx.server - ERROR - [-] - disk full\r',
+        'Traceback (most recent call last):\r',
+        '  File "storage.py", line 42\r',
+    ].join('\n')}\n`;
+
+    assert.equal(app.filteredLogContent(), expectedFiltered);
+    assert.equal(app.logShownLineCount, 3);
+    assert.equal(app.logFilterAnnouncementText(), 'Showing 3 of 4 lines (filtered)');
+    assert.equal(app.filteredLogContent(), expectedFiltered);
+    assert.equal(filterRawTextCalls, 1);
+
+    // Changing search invalidates memoization once and reuses cache across subsequent reads
+    app.logSearch = 'storage.py';
+    assert.equal(app.filteredLogContent(), expectedFiltered);
+    assert.equal(app.logShownLineCount, 3);
+    assert.equal(app.logFilterAnnouncementText(), 'Showing 3 of 4 lines (filtered)');
+    assert.equal(filterRawTextCalls, 2);
+
+    // Changing min level invalidates memoization once
+    app.logMinLevel = 'CRITICAL';
+    assert.equal(app.filteredLogContent(), '');
+    assert.equal(app.logShownLineCount, 0);
+    assert.equal(app.logFilterAnnouncementText(), 'No lines at this level.');
+    assert.equal(filterRawTextCalls, 3);
+
+    // File switch clears cached raw output so stale text cannot leak
+    app.logMinLevel = 'ERROR';
+    app.logSearch = 'disk';
+    currentPayload = {
+        logs: file2Logs,
+        total_lines: 1,
+        log_file: 'server.log.1',
+        available_files: ['server.log', 'server.log.1'],
+    };
+    app.logFile = 'server.log.1';
+    app.changeLogFile();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(app.filteredLogContent(), file2Logs);
+    assert.equal(app.logShownLineCount, 1);
+    assert.equal(filterRawTextCalls, 4);
+
+    // Auto-scroll disabled scrolls raw textarea to top on view switch
+    app.logView = 'table';
+    app.logAutoScroll = false;
+    logTextarea.scrollTop = 500;
+    app.setLogView('raw');
+    assert.equal(logTextarea.scrollTop, 0);
 });
