@@ -10,8 +10,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.routes as admin_routes
+import omlx.server  # noqa: F401 — ensure server module is imported first
 from omlx.engine_pool import EnginePool
 from omlx.model_settings import InitialSettingsResult, ModelSettingsManager
 
@@ -66,8 +66,9 @@ class TestReloadModels:
         mock_server_state.settings_manager = settings_manager
 
         try:
-            with patch.object(omlx.server, "_server_state", mock_server_state):
-                with patch(
+            with (
+                patch.object(omlx.server, "_server_state", mock_server_state),
+                patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
                     return_value=(
@@ -75,16 +76,15 @@ class TestReloadModels:
                         "Re-discovered 5 models from 1 directory",
                         InitialSettingsResult([], []),
                     ),
-                ) as mock_apply:
-                    success, msg, _ = asyncio.run(admin_routes._reload_models())
+                ) as mock_apply,
+            ):
+                success, msg, _ = asyncio.run(admin_routes._reload_models())
 
-                    assert success is True
-                    assert "5 models" in msg
-                    settings_manager._load.assert_called_once()
-                    mock_apply.assert_called_once_with(
-                        ["/path/to/models"], writable=False
-                    )
-                    pool.preload_pinned_models.assert_called_once()
+                assert success is True
+                assert "5 models" in msg
+                settings_manager._load.assert_called_once()
+                mock_apply.assert_called_once_with(["/path/to/models"], writable=False)
+                pool.preload_pinned_models.assert_called_once()
         finally:
             _restore_mocks(originals)
 
@@ -147,8 +147,9 @@ class TestReloadModels:
         mock_server_state.engine_pool = pool
 
         try:
-            with patch.object(omlx.server, "_server_state", mock_server_state):
-                with patch(
+            with (
+                patch.object(omlx.server, "_server_state", mock_server_state),
+                patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
                     return_value=(
@@ -156,11 +157,12 @@ class TestReloadModels:
                         "Model directory does not exist: /bad/path",
                         InitialSettingsResult([], []),
                     ),
-                ):
-                    success, msg, _ = asyncio.run(admin_routes._reload_models())
-                    assert success is False
-                    assert "does not exist" in msg
-                    pool.preload_pinned_models.assert_not_called()
+                ),
+            ):
+                success, msg, _ = asyncio.run(admin_routes._reload_models())
+                assert success is False
+                assert "does not exist" in msg
+                pool.preload_pinned_models.assert_not_called()
         finally:
             _restore_mocks(originals)
 
@@ -185,8 +187,9 @@ class TestReloadModels:
         mock_server_state.engine_pool = pool
 
         try:
-            with patch.object(omlx.server, "_server_state", mock_server_state):
-                with patch(
+            with (
+                patch.object(omlx.server, "_server_state", mock_server_state),
+                patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
                     return_value=(
@@ -194,12 +197,11 @@ class TestReloadModels:
                         "Re-discovered 3 models from 1 directory",
                         InitialSettingsResult([], []),
                     ),
-                ) as mock_apply:
-                    success, msg, _ = asyncio.run(admin_routes._reload_models())
-                    assert success is True
-                    mock_apply.assert_called_once_with(
-                        ["/fallback/path"], writable=False
-                    )
+                ) as mock_apply,
+            ):
+                success, msg, _ = asyncio.run(admin_routes._reload_models())
+                assert success is True
+                mock_apply.assert_called_once_with(["/fallback/path"], writable=False)
         finally:
             _restore_mocks(originals)
 
@@ -263,9 +265,7 @@ class TestApplyModelDirsRuntime:
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
             success, msg, _ = asyncio.run(
-                admin_routes._apply_model_dirs_runtime(
-                    [str(primary), str(secondary)]
-                )
+                admin_routes._apply_model_dirs_runtime([str(primary), str(secondary)])
             )
 
         assert success is True
@@ -327,9 +327,7 @@ class TestApplyModelDirsRuntime:
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
             success, msg, _ = asyncio.run(
-                admin_routes._apply_model_dirs_runtime(
-                    [str(primary)], writable=False
-                )
+                admin_routes._apply_model_dirs_runtime([str(primary)], writable=False)
             )
         assert success is True
         pool.discover_models.assert_called_once_with([str(primary.resolve())], [])

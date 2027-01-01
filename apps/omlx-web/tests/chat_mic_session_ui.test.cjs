@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-const {test} = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,14 +13,22 @@ class FakeSocket {
         this.readyState = FakeSocket.CONNECTING;
         this.sent = [];
     }
-    get [Symbol.toStringTag]() { return 'WebSocket'; }
-    send(data) { this.sent.push(data); }
-    close() { this.readyState = FakeSocket.CLOSED; }
+    get [Symbol.toStringTag]() {
+        return 'WebSocket';
+    }
+    send(data) {
+        this.sent.push(data);
+    }
+    close() {
+        this.readyState = FakeSocket.CLOSED;
+    }
     open() {
         this.readyState = FakeSocket.OPEN;
         this.onopen();
     }
-    receive(data) { return this.onmessage({data: JSON.stringify(data)}); }
+    receive(data) {
+        return this.onmessage({ data: JSON.stringify(data) });
+    }
 }
 FakeSocket.CONNECTING = 0;
 FakeSocket.OPEN = 1;
@@ -31,7 +39,8 @@ function loadChatApp() {
     const scripts = html.indexOf('{% block scripts %}');
     const start = html.indexOf('<script>', scripts) + '<script>'.length;
     const end = html.indexOf('</script>', start);
-    const source = html.slice(start, end)
+    const source = html
+        .slice(start, end)
         .replaceAll('{{ api_key | tojson }}', '""')
         .replaceAll("{{ api_key | default('') | tojson }}", '""')
         .replaceAll('{{ api_key_configured | default(false) | tojson }}', 'false')
@@ -50,10 +59,14 @@ function loadChatApp() {
             this.sampleRate = 16000;
             this.state = 'running';
             this.destination = {};
-            this.audioWorklet = {addModule: async () => {}};
+            this.audioWorklet = { addModule: async () => {} };
         }
-        createMediaStreamSource() { return {connect() {}}; }
-        async close() { this.closed = true; }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        async close() {
+            this.closed = true;
+        }
     }
     class FakeAudioWorkletNode {
         constructor(context, name) {
@@ -65,51 +78,55 @@ function loadChatApp() {
         connect() {}
         disconnect() {}
     }
-    const mediaStream = {getTracks: () => [{stop() {}}]};
+    const mediaStream = { getTracks: () => [{ stop() {} }] };
     const storage = new Map();
     const win = {
-        t: key => key,
+        t: (key) => key,
         innerWidth: 1280,
         Element: class {},
         AudioContext: FakeAudioContext,
-        matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
         addEventListener() {},
         removeEventListener() {},
     };
     const context = vm.createContext({
         window: win,
-        document: {createElement: () => ({}), documentElement: {setAttribute() {}}},
+        document: { createElement: () => ({}), documentElement: { setAttribute() {} } },
         MutationObserver: class {},
         queueMicrotask: () => {},
         localStorage: {
-            getItem: key => storage.has(key) ? storage.get(key) : null,
+            getItem: (key) => (storage.has(key) ? storage.get(key) : null),
             setItem: (key, value) => storage.set(key, String(value)),
-            removeItem: key => storage.delete(key),
+            removeItem: (key) => storage.delete(key),
         },
-        navigator: {mediaDevices: {getUserMedia: async () => mediaStream}},
-        location: {protocol: 'http:', host: '127.0.0.1:1234'},
+        navigator: { mediaDevices: { getUserMedia: async () => mediaStream } },
+        location: { protocol: 'http:', host: '127.0.0.1:1234' },
         WebSocket: Socket,
         AudioWorkletNode: FakeAudioWorkletNode,
-        URL: {createObjectURL: () => 'blob:test', revokeObjectURL() {}},
+        URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
         Blob,
         AbortController,
-        alert: message => { throw Error(message); },
+        alert: (message) => {
+            throw Error(message);
+        },
         console,
-        marked: {use() {}},
+        marked: { use() {} },
         OmlxMarkdownHtml: {},
         OmlxMarkdownMath: {},
-        fetch: async () => { throw Error('unexpected fetch'); },
+        fetch: async () => {
+            throw Error('unexpected fetch');
+        },
         setInterval: () => 1,
         clearInterval: () => {},
     });
     vm.runInContext(fs.readFileSync(path.join(WEB, 'static/js/alpine.min.js'), 'utf8'), context);
     context.queueMicrotask = queueMicrotask;
     vm.runInContext(source, context);
-    return {app: context.window.Alpine.reactive(context.chatApp()), sockets, worklets};
+    return { app: context.window.Alpine.reactive(context.chatApp()), sockets, worklets };
 }
 
 test('realtime mic streams PCM and transcript through Alpine reactive state', async () => {
-    const {app, sockets, worklets} = loadChatApp();
+    const { app, sockets, worklets } = loadChatApp();
     app.currentChatId = 'chat-1';
     app.currentModel = 'whisper-small-polish';
     app.chatSessions = {};
@@ -123,19 +140,19 @@ test('realtime mic streams PCM and transcript through Alpine reactive state', as
     const ws = sockets[0];
     ws.open();
 
-    await ws.receive({type: 'ready'});
+    await ws.receive({ type: 'ready' });
     assert.equal(worklets.length, 1, 'ready must start microphone capture');
 
     const chunk = new Float32Array(2048).fill(0.5);
-    worklets[0].port.onmessage({data: chunk});
-    worklets[0].port.onmessage({data: chunk});
+    worklets[0].port.onmessage({ data: chunk });
+    worklets[0].port.onmessage({ data: chunk });
     assert.equal(ws.sent.length, 2, 'captured audio must be sent over the socket');
 
-    await ws.receive({type: 'transcript.delta', delta: 'Hello'});
+    await ws.receive({ type: 'transcript.delta', delta: 'Hello' });
     const stream = app.getStreamSession('chat-1', false);
     assert.equal(stream.streamingContent, 'Hello');
 
-    await ws.receive({type: 'transcript.done', text: 'Hello world'});
+    await ws.receive({ type: 'transcript.done', text: 'Hello world' });
     assert.equal(app.messages.at(-1).content, 'Hello world');
     assert.equal(app.micSession, null);
 });

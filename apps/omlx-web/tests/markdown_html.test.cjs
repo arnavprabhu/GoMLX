@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-const {test} = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
 const WEB = path.join(__dirname, '..', 'omlx_web');
-const {Marked} = require(path.join(WEB, 'static/js/marked.umd.js'));
+const { Marked } = require(path.join(WEB, 'static/js/marked.umd.js'));
 const html = require(path.join(WEB, 'static/js/markdown_html.js'));
 
 const chat = fs.readFileSync(path.join(WEB, 'templates/chat.html'), 'utf8');
-const [, options] = /marked\.use\((\{[\s\S]*?\n    \})\);/.exec(chat);
-const render = src => new Marked(vm.runInNewContext(`(${options})`), html).parse(src);
+const [, options] = /marked\.use\((\{[\s\S]*?\n {4}\})\);/.exec(chat);
+const render = (src) => new Marked(vm.runInNewContext(`(${options})`), html).parse(src);
 
 test('only a double tilde strikes text through', () => {
     assert.equal(
@@ -45,6 +45,7 @@ test('an unknown tag inside code or an HTML block is text and the rest stays HTM
         render('<table>\n<tr><td>vector<int></td></tr>\n</table>'),
         '<table>\n<tr><td>vector&lt;int></td></tr>\n</table>',
     );
-    const unchanged = '<!-- <repo-url> -->\n<div>\n<svg>\n<svg><circle r="4"/></svg>\n\n<rect/>\n</svg>\n</div>';
+    const unchanged =
+        '<!-- <repo-url> -->\n<div>\n<svg>\n<svg><circle r="4"/></svg>\n\n<rect/>\n</svg>\n</div>';
     assert.equal(render(unchanged), unchanged);
 });

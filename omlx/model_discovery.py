@@ -34,10 +34,24 @@ from .utils.formatting import format_bytes
 logger = logging.getLogger(__name__)
 
 ModelType = Literal[
-    "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+    "llm",
+    "vlm",
+    "embedding",
+    "reranker",
+    "audio_stt",
+    "audio_tts",
+    "audio_sts",
+    "decision",
 ]
 EngineType = Literal[
-    "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+    "batched",
+    "vlm",
+    "embedding",
+    "reranker",
+    "audio_stt",
+    "audio_tts",
+    "audio_sts",
+    "decision",
 ]
 DecisionKind = Literal["clef", "openjev", "d3", "d1"]
 
@@ -308,7 +322,9 @@ UNSUPPORTED_RERANKER_ARCHITECTURES = {
 }
 
 # All known reranker architectures (for model type detection)
-RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER_ARCHITECTURES
+RERANKER_ARCHITECTURES = (
+    SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER_ARCHITECTURES
+)
 
 # Unsupported model types — detected and skipped during discovery.
 # Only top-level config fields are checked; nested audio_config/tts_config in
@@ -354,16 +370,21 @@ def _build_audio_detection_sets():
         def _dir_names(subdir: str) -> set:
             d = _base / subdir / "models"
             if d.is_dir():
-                return {p.name for p in d.iterdir()
-                        if p.is_dir() and not p.name.startswith("__")}
+                return {
+                    p.name
+                    for p in d.iterdir()
+                    if p.is_dir() and not p.name.startswith("__")
+                }
             return set()
 
         # TTS: MODEL_REMAPPING keys + model dir names
         from mlx_audio.tts.utils import MODEL_REMAPPING as _tts_remap
+
         tts = set(_tts_remap.keys()) | _dir_names("tts")
 
         # STT: MODEL_REMAPPING keys + model dir names
         from mlx_audio.stt.utils import MODEL_REMAPPING as _stt_remap
+
         stt = set(_stt_remap.keys()) | _dir_names("stt")
 
         # STS: model dir names only (no unified utils/remapping)
@@ -374,8 +395,10 @@ def _build_audio_detection_sets():
         stt -= _LLM_TYPE_COLLISIONS
 
         logger.debug(
-            "Audio detection sets loaded from mlx-audio: "
-            "STT=%d, TTS=%d, STS=%d", len(stt), len(tts), len(sts),
+            "Audio detection sets loaded from mlx-audio: " "STT=%d, TTS=%d, STS=%d",
+            len(stt),
+            len(tts),
+            len(sts),
         )
         return stt, tts, sts
 
@@ -383,7 +406,15 @@ def _build_audio_detection_sets():
         logger.debug("mlx-audio not available — using static audio detection sets")
         # Static fallback so model discovery still works without mlx-audio
         _stt = {"whisper", "qwen3_asr", "parakeet", "qwen2_audio"}
-        _tts = {"qwen3_tts", "kokoro", "chatterbox", "vibevoice", "vibevoice_streaming", "kugelaudio", "audiodit"}
+        _tts = {
+            "qwen3_tts",
+            "kokoro",
+            "chatterbox",
+            "vibevoice",
+            "vibevoice_streaming",
+            "kugelaudio",
+            "audiodit",
+        }
         _sts = {"deepfilternet", "mossformer2_se", "sam_audio", "lfm_audio"}
         return _stt, _tts, _sts
 
@@ -419,6 +450,7 @@ def __getattr__(name: str) -> Any:
         _get_audio_detection_sets()
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Architecture-based detection — these are checked before model_type and
 # are always static because architecture strings are stable identifiers.
@@ -529,9 +561,7 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _is_unsupported_model(
-    model_path: Path, *, config: Any = _MISSING
-) -> bool:
+def _is_unsupported_model(model_path: Path, *, config: Any = _MISSING) -> bool:
     """
     Check if model is an unsupported type that should be skipped during discovery.
 
@@ -554,7 +584,9 @@ def _is_unsupported_model(
 
     model_type = config.get("model_type", "")
     normalized = model_type.lower().replace("-", "_")
-    return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
+    return (
+        normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
+    )
 
 
 def _model_name_hint(model_path: Path) -> str:
@@ -666,9 +698,7 @@ def _has_sentence_transformers_embedding_pipeline(model_path: Path) -> bool:
         return False
 
     module_types = {
-        module.get("type", "")
-        for module in modules
-        if isinstance(module, dict)
+        module.get("type", "") for module in modules if isinstance(module, dict)
     }
     if "sentence_transformers.models.Transformer" not in module_types:
         return False
@@ -842,9 +872,13 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
     # directory name heuristic. Must come before VLM detection below so
     # the reranker/embedding hint wins over default VLM classification.
     for arch in architectures:
-        if arch in MULTIMODAL_RERANKER_ARCHITECTURES and _is_causal_lm_reranker(model_path):
+        if arch in MULTIMODAL_RERANKER_ARCHITECTURES and _is_causal_lm_reranker(
+            model_path
+        ):
             return "reranker"
-        if arch in MULTIMODAL_EMBEDDING_ARCHITECTURES and _is_causal_lm_embedding(model_path):
+        if arch in MULTIMODAL_EMBEDDING_ARCHITECTURES and _is_causal_lm_embedding(
+            model_path
+        ):
             return "embedding"
 
     if _has_sentence_transformers_embedding_pipeline(model_path):
@@ -897,9 +931,7 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
         return "llm"
 
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
-        logger.info(
-            f"{model_type} detected as mlx-vlm native text model"
-        )
+        logger.info(f"{model_type} detected as mlx-vlm native text model")
         return "vlm"
 
     # Check for VLM: architectures field
@@ -933,9 +965,7 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
             "qwen3_omni_moe",
             "nemotron_parse_v3_5",
         }:
-            logger.info(
-                f"{model_type} detected as VLM (mlx-vlm native model)"
-            )
+            logger.info(f"{model_type} detected as VLM (mlx-vlm native model)")
             return "vlm"
         if _has_vision_subconfig(config):
             return "vlm"
@@ -987,7 +1017,10 @@ def detect_model_type(model_path: Path, *, config: Any = _MISSING) -> ModelType:
     # mlx-audio LFM STS may use an "lfm*" model_type without a known architecture
     # string yet. Liquid LFM *text* checkpoints share that prefix — disambiguate
     # with CausalLM architecture names (LFM2 / LFM2.5 MoE, future lfm* LMs).
-    if normalized_type.startswith("lfm") and normalized_type not in EMBEDDING_MODEL_TYPES:
+    if (
+        normalized_type.startswith("lfm")
+        and normalized_type not in EMBEDDING_MODEL_TYPES
+    ):
         if _architecture_indicates_causal_lm(architectures):
             return "llm"
         return "audio_sts"
@@ -1220,9 +1253,7 @@ def detect_reasoning_effort(
 
 def _exclude_consolidated_duplicate(entries: list[Any]) -> list[Any]:
     if any(entry.name.startswith("model") for entry in entries):
-        return [
-            entry for entry in entries if entry.name != "consolidated.safetensors"
-        ]
+        return [entry for entry in entries if entry.name != "consolidated.safetensors"]
     return entries
 
 
@@ -1259,9 +1290,7 @@ def estimate_model_size(
 
     # Fallback: .bin files (older PyTorch format)
     if total_size == 0:
-        entries = (
-            model_path.glob("*.bin") if bin_entries is _MISSING else bin_entries
-        )
+        entries = model_path.glob("*.bin") if bin_entries is _MISSING else bin_entries
         for f in entries:
             # Filter out non-weight files
             name_lower = f.name.lower()
@@ -1303,16 +1332,25 @@ _VISION_WEIGHT_PREFIXES = (
 )
 
 _SAFETENSORS_DTYPE_BYTES = {
-    "F64": 8, "I64": 8, "U64": 8,
-    "F32": 4, "I32": 4, "U32": 4,
-    "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
-    "F8_E4M3": 1, "F8_E5M2": 1, "I8": 1, "U8": 1, "BOOL": 1,
+    "F64": 8,
+    "I64": 8,
+    "U64": 8,
+    "F32": 4,
+    "I32": 4,
+    "U32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "I16": 2,
+    "U16": 2,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I8": 1,
+    "U8": 1,
+    "BOOL": 1,
 }
 
 
-def _vision_weight_bytes(
-    model_path: Path, *, safetensors_paths: Any = _MISSING
-) -> int:
+def _vision_weight_bytes(model_path: Path, *, safetensors_paths: Any = _MISSING) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1336,9 +1374,7 @@ def _vision_weight_bytes(
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(_VISION_WEIGHT_PREFIXES):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)
@@ -1373,11 +1409,7 @@ def estimate_text_only_model_size(
         )
         if vision_bytes <= 0:
             return 0
-        full = (
-            full_size
-            if full_size is not None
-            else estimate_model_size(model_path)
-        )
+        full = full_size if full_size is not None else estimate_model_size(model_path)
     except (OSError, ValueError):
         return 0
     text_only = full - int(vision_bytes * 1.05)
@@ -1427,9 +1459,7 @@ def _missing_weight_shards(
     """
     idx_path = model_dir / "model.safetensors.index.json"
     index_missing: tuple[int, list[str]] | None = None
-    safetensors_set = (
-        set(safetensors_names) if safetensors_names is not None else None
-    )
+    safetensors_set = set(safetensors_names) if safetensors_names is not None else None
     if idx_path.is_file():
         try:
             index = json.loads(idx_path.read_text())
@@ -1572,10 +1602,7 @@ def model_directory_access_error(path: Path) -> str | None:
             return f"Model directory is not a directory: {path}"
         next(path.iterdir(), None)
     except OSError as e:
-        return (
-            f"Model directory is not readable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not readable: {path} " f"({type(e).__name__}: {e})"
     return None
 
 
@@ -1589,10 +1616,7 @@ def model_directory_write_error(path: Path, *, create: bool = False) -> str | No
         if not path.is_dir():
             return f"Model directory is not a directory: {path}"
     except OSError as e:
-        return (
-            f"Model directory is not writable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not writable: {path} " f"({type(e).__name__}: {e})"
 
     access_error = model_directory_access_error(path)
     if access_error is not None:
@@ -1607,10 +1631,7 @@ def model_directory_write_error(path: Path, *, create: bool = False) -> str | No
             f.write(b"")
             f.flush()
     except OSError as e:
-        return (
-            f"Model directory is not writable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not writable: {path} " f"({type(e).__name__}: {e})"
 
     return None
 
@@ -1650,7 +1671,7 @@ def _decode_hf_cache_model_id(path: Path) -> tuple[str, str] | None:
     if not name.startswith("models--"):
         return None
 
-    encoded = name[len("models--"):]
+    encoded = name[len("models--") :]
     if not encoded:
         return None
 
@@ -1923,6 +1944,7 @@ def _safetensors_has_mlx_metadata(path: Path) -> bool:
 
 _MLX_NAME_RE = re.compile(r"(^|[-_/])mlx($|[-_/])", re.IGNORECASE)
 
+
 # Speculative-decoding helper checkpoints (e.g. z-lab/Qwen3.6-27B-DFlash) are
 # MLX-loadable drafts even though their safetensors are saved in PyTorch ("pt")
 # format and the repo name carries no "mlx" token, so the HF-cache MLX
@@ -2011,7 +2033,10 @@ def is_inkling2_release_config(config: dict) -> bool:
 def is_gomlx_sym_block_int_config(config: dict) -> bool:
     """True for GoMLX symmetric block-integer (W8S/W6S/W4S) checkpoints."""
     qcfg = config.get("quantization_config")
-    return isinstance(qcfg, dict) and str(qcfg.get("quant_method") or "").lower() == "gomlx_sym_block_int"
+    return (
+        isinstance(qcfg, dict)
+        and str(qcfg.get("quant_method") or "").lower() == "gomlx_sym_block_int"
+    )
 
 
 def extract_gomlx_sym_block_metadata(config: dict) -> dict[str, Any] | None:
@@ -2060,7 +2085,9 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
             logger.debug("Invalid K2 cache checkpoint %s: %s", source_repo_id, error)
             return False
     if not list(model_dir.glob("model*.safetensors")):
-        logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
+        logger.debug(
+            f"Skipping HF cache model without model*.safetensors: {source_repo_id}"
+        )
         return False
     if _is_deepseek_v41_loadable_config(config):
         logger.info(
@@ -2242,9 +2269,7 @@ def _register_model(
             if has_tc_json
             else None
         )
-        template_text = _read_chat_template_text(
-            model_dir, tokenizer_config=tc_config
-        )
+        template_text = _read_chat_template_text(model_dir, tokenizer_config=tc_config)
         thinking_default = detect_thinking_default(
             model_dir, template_text, config=_config
         )

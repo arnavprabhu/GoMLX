@@ -1940,6 +1940,8 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     )
     assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
     assert b_q4 < b_q8 < b_bf16
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     layer=st.sampled_from([15, 16, 18, 29, 35, 37]),
@@ -2101,4 +2103,3 @@ def test_duration_rounding_carry_invariants(seconds: float) -> None:
         assert out == "1m"
     if seconds >= 3599.5 and seconds < 3600.0:
         assert out == "1h"
-

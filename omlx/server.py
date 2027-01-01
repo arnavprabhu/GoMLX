@@ -293,7 +293,10 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, str]] = {
     "GenerationOutput": (".engine", "GenerationOutput"),
     "VLMBatchedEngine": (".engine", "VLMBatchedEngine"),
     "MINIMAX_M3_MODEL_TYPES": (".engine.vlm", "MINIMAX_M3_MODEL_TYPES"),
-    "_apply_qwen4_moe_reasoning_mode": (".engine.vlm", "_apply_qwen4_moe_reasoning_mode"),
+    "_apply_qwen4_moe_reasoning_mode": (
+        ".engine.vlm",
+        "_apply_qwen4_moe_reasoning_mode",
+    ),
     "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
     "RerankerEngine": (".engine.reranker", "RerankerEngine"),
     "DecisionEngine": (".engine.decision", "DecisionEngine"),
@@ -440,9 +443,7 @@ async def require_mcp_tools_exposed() -> bool:
 
 def _accepts_requests_without_key() -> bool:
     global_settings = _server_state.global_settings
-    configured_host = getattr(
-        getattr(global_settings, "server", None), "host", None
-    )
+    configured_host = getattr(getattr(global_settings, "server", None), "host", None)
     if not isinstance(configured_host, str):
         configured_host = None
     bind_host = getattr(_server_state, "bind_host", None)
@@ -494,11 +495,7 @@ async def verify_api_key(
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
     global_settings = _server_state.global_settings
-    sub_keys = (
-        global_settings.auth.sub_keys
-        if global_settings is not None
-        else []
-    )
+    sub_keys = global_settings.auth.sub_keys if global_settings is not None else []
     return await _verify_key(
         request,
         credentials,
@@ -526,8 +523,7 @@ async def verify_admin_api_key(
 def allows_unauthenticated_inference() -> bool:
     settings = _server_state.global_settings
     return (
-        settings is not None
-        and settings.auth.allow_unauthenticated_inference is True
+        settings is not None and settings.auth.allow_unauthenticated_inference is True
     )
 
 
@@ -724,7 +720,7 @@ async def lifespan(app: FastAPI):
                         _server_state.global_settings.server.port
                         if _server_state.global_settings is not None
                         else 8000
-                    )
+                    ),
                 ),
             )
             bind_host = _server_state.bind_host
@@ -1149,11 +1145,7 @@ def _error_body_for(
 
 def _record_http_error(request: FastAPIRequest, status_code: int) -> None:
     path = request.url.path
-    if (
-        status_code == 401
-        and path.startswith("/admin/")
-        and path != "/admin/api/login"
-    ):
+    if status_code == 401 and path.startswith("/admin/") and path != "/admin/api/login":
         return
     get_server_metrics().record_http_error(status_code, classify_route_group(path))
 
@@ -2254,7 +2246,9 @@ def get_sampling_params(
         model_settings and model_settings.force_sampling
     )
 
-    def _pick(req_val, attr: str, default, *, ocr_key: str | None = None, forced: bool = False):
+    def _pick(
+        req_val, attr: str, default, *, ocr_key: str | None = None, forced: bool = False
+    ):
         if not forced and req_val is not None:
             return req_val
         if model_settings is not None:
@@ -2265,9 +2259,21 @@ def get_sampling_params(
             return ocr_defaults[ocr_key]
         return default
 
-    temperature = _pick(req_temperature, "temperature", global_sampling.temperature, ocr_key="temperature", forced=force)
+    temperature = _pick(
+        req_temperature,
+        "temperature",
+        global_sampling.temperature,
+        ocr_key="temperature",
+        forced=force,
+    )
     top_p = _pick(req_top_p, "top_p", global_sampling.top_p, forced=force)
-    top_k = _pick(req_top_k, "top_k", global_sampling.top_k, ocr_key=None if force else "top_k", forced=force)
+    top_k = _pick(
+        req_top_k,
+        "top_k",
+        global_sampling.top_k,
+        ocr_key=None if force else "top_k",
+        forced=force,
+    )
     repetition_penalty = _pick(
         req_repetition_penalty,
         "repetition_penalty",
@@ -2327,8 +2333,7 @@ def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
     limits = [
         watts
         for watts in limits
-        if type(watts) is int
-        and gpu_power.MIN_WATTS <= watts <= gpu_power.MAX_WATTS
+        if type(watts) is int and gpu_power.MIN_WATTS <= watts <= gpu_power.MAX_WATTS
     ]
     return min(limits) if limits else None
 
@@ -2755,7 +2760,10 @@ def _prepare_chat_prompt_for_request(
     is_partial: bool | None = None,
 ) -> tuple[int, tuple[str, list[int]] | None]:
     # Subclasses (e.g. distributed) have their own prompt handling.
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    if type(engine) in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    ):
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
@@ -2780,7 +2788,10 @@ async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs)
 
     Encoding a long prompt on the event loop stalls every other stream.
     """
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    if type(engine) in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    ):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
@@ -2958,10 +2969,7 @@ def init_server(
         _server_state.sampling = SamplingDefaults()
 
     # Normalize model_dirs to list
-    if isinstance(model_dirs, str):
-        dir_list = [model_dirs]
-    else:
-        dir_list = list(model_dirs)
+    dir_list = [model_dirs] if isinstance(model_dirs, str) else list(model_dirs)
     if global_settings and hasattr(global_settings, "get_effective_model_dirs"):
         dir_list = [str(d) for d in global_settings.get_effective_model_dirs()]
 
@@ -3862,9 +3870,7 @@ async def _json_response_or_keepalive(
         )
     task = asyncio.ensure_future(coro)
     try:
-        done, _pending = await asyncio.wait(
-            {task}, timeout=_JSON_KEEPALIVE_GRACE_S
-        )
+        done, _pending = await asyncio.wait({task}, timeout=_JSON_KEEPALIVE_GRACE_S)
     except BaseException:
         # The handler can unwind during the grace period (server shutdown,
         # middleware cancellation, or another request-level abort). The task
@@ -3903,9 +3909,7 @@ async def _json_response_or_keepalive(
             await lease.release()
             raise
 
-    generator = _with_json_keepalive(
-        http_request, task, protocol=resolved_protocol
-    )
+    generator = _with_json_keepalive(http_request, task, protocol=resolved_protocol)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
     return StreamingResponse(generator, media_type=media_type, headers=headers)
@@ -4400,11 +4404,9 @@ async def _list_visible_models() -> list[ModelInfo]:
                     max_model_len=get_max_context_window(model_id),
                 )
             )
-            extra_ids = (
-                [a for a in ms.all_aliases() if a != display_id] if ms else []
-            )
+            extra_ids = [a for a in ms.all_aliases() if a != display_id] if ms else []
             for extra_id in extra_ids:
-                if ms.is_favorite:
+                if ms is not None and ms.is_favorite:
                     favorite_ids.add(extra_id)
                 models.append(
                     ModelInfo(
@@ -4569,11 +4571,7 @@ async def list_models_status(_: ApiKeyDep):
             base_ms = sm.get_settings(source_model_id)
             if base_ms and base_ms.model_alias and source_model_id == model_id:
                 m["model_alias"] = base_ms.model_alias
-            if (
-                base_ms
-                and base_ms.additional_aliases
-                and source_model_id == model_id
-            ):
+            if base_ms and base_ms.additional_aliases and source_model_id == model_id:
                 m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
@@ -4596,7 +4594,10 @@ async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
 
 
 def _resolve_configured_alias(model_id: str) -> str:
-    if _server_state.engine_pool.get_entry(model_id) is not None:
+    if (
+        _server_state.engine_pool is not None
+        and _server_state.engine_pool.get_entry(model_id) is not None
+    ):
         return model_id
     if _server_state.settings_manager is None:
         return model_id
@@ -5055,7 +5056,11 @@ async def _decision_json_body(
         resolved_model or model,
         cached_tokens=cached_tokens,
     )
-    body = {"model": model, "answers": answers, "usage": {"input_tokens": input_tokens, "output_tokens": 0}}
+    body = {
+        "model": model,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
     if object_name is not None:
         body = {"object": object_name, **body}
     return json.dumps(body, ensure_ascii=False)
@@ -5189,9 +5194,7 @@ async def _chat_model_decisions(
     return _decide
 
 
-async def _decisions_body(
-    request: DecisionRequest, run, lease: _LLMEngineLease
-) -> str:
+async def _decisions_body(request: DecisionRequest, run, lease: _LLMEngineLease) -> str:
     return await _decision_json_body(
         "Decisions",
         request.model,
@@ -5534,10 +5537,14 @@ def _record_generation_metrics(
         raw_gen = end_time - first_token_time
         gen_duration = max(0.0, raw_gen) if clamp_ttft else raw_gen
     else:
-        gen_duration = total_duration if clamp_ttft else (
-            total_duration - (ttft if ttft and ttft > 0 else 0.0)
+        gen_duration = (
+            total_duration
+            if clamp_ttft
+            else (total_duration - (ttft if ttft and ttft > 0 else 0.0))
         )
-    prefill_arg = ttft if ttft is not None else (total_duration if none_ttft_uses_total else 0.0)
+    prefill_arg = (
+        ttft if ttft is not None else (total_duration if none_ttft_uses_total else 0.0)
+    )
     if output is not None:
         metric_prefill, metric_gen = _resolve_metric_durations(
             output,
@@ -5643,8 +5650,7 @@ def _resolve_tools_for_template(
             combined = (mcp_openai_tools or []) + (effective_tools or [])
             if combined:
                 seen = {
-                    tool.get("function", {}).get("name", ""): tool
-                    for tool in combined
+                    tool.get("function", {}).get("name", ""): tool for tool in combined
                 }
                 effective_tools = list(seen.values())
             else:
@@ -5698,7 +5704,9 @@ async def _prepare_structured_output(
     )
     native_rf = _native_response_format(engine, response_format, norm_structured)
     rf_for_grammar = (
-        grammar_response_format if grammar_response_format is not None else response_format
+        grammar_response_format
+        if grammar_response_format is not None
+        else response_format
     )
     if native_rf is None and (norm_structured is not None or response_format):
         await engine.start()
@@ -5717,7 +5725,9 @@ async def _prepare_structured_output(
     )
     response_format_warning = None
     if native_rf is None:
-        if compiled_grammar is None and _response_format_requests_grammar(rf_for_grammar):
+        if compiled_grammar is None and _response_format_requests_grammar(
+            rf_for_grammar
+        ):
             response_format_warning = _response_format_warning_header(rf_for_grammar)
             json_instruction = _json_instruction_for_request(
                 rf_for_grammar,
@@ -5734,7 +5744,13 @@ async def _prepare_structured_output(
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
-    return messages, compiled_grammar, native_rf, response_format_warning, reasoning_parser
+    return (
+        messages,
+        compiled_grammar,
+        native_rf,
+        response_format_warning,
+        reasoning_parser,
+    )
 
 
 async def _prepare_and_validate_prompt(
@@ -8015,8 +8031,7 @@ def _chat_can_stream_qwen_tool_envelopes(engine: BaseEngine) -> bool:
     return bool(
         parser is expected_parser
         and getattr(parser, "__name__", None) == "parse_tool_call"
-        and getattr(parser, "__module__", None)
-        == "mlx_lm.tool_parsers.qwen3_coder"
+        and getattr(parser, "__module__", None) == "mlx_lm.tool_parsers.qwen3_coder"
     )
 
 
@@ -8101,9 +8116,7 @@ class _ChatSSEChunkEncoder:
             )
             return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
         return (
-            self._reasoning_prefix
-            + json.dumps(text, ensure_ascii=False)
-            + self._suffix
+            self._reasoning_prefix + json.dumps(text, ensure_ascii=False) + self._suffix
         )
 
 
@@ -8356,9 +8369,8 @@ async def stream_chat_completion(
                         completed_keys = [
                             _tool_call_semantic_key(tc) for tc in completed_calls
                         ]
-                        if (
-                            not completed_calls
-                            or any(key is None for key in completed_keys)
+                        if not completed_calls or any(
+                            key is None for key in completed_keys
                         ):
                             stream_tool_sequence_safe = False
                             continue
@@ -8861,9 +8873,7 @@ async def stream_anthropic_messages(
         # 6. Send message_delta with stop_reason and actual token counts
         final_finish_reason = last_output.finish_reason if last_output else "stop"
         matched_stop_sequence = (
-            getattr(last_output, "matched_stop_sequence", None)
-            if last_output
-            else None
+            getattr(last_output, "matched_stop_sequence", None) if last_output else None
         )
         stop_reason = map_finish_reason_to_stop_reason(
             final_finish_reason,
@@ -8979,9 +8989,7 @@ async def _prepare_anthropic_prompt(
     # Convert Anthropic format to internal format
     # Harmony models need special handling to preserve tool format
     is_vlm = _engine_accepts_images(engine)
-    native_reasoning = _resolve_native_reasoning(
-        resolved_model, engine, entry=_entry
-    )
+    native_reasoning = _resolve_native_reasoning(resolved_model, engine, entry=_entry)
     if engine.model_type == "gpt_oss":
         messages = convert_anthropic_to_internal_harmony(
             request,
@@ -9866,7 +9874,9 @@ async def create_response(
                 top_p=top_p,
                 max_output_tokens=request.max_output_tokens,
                 previous_response_id=request.previous_response_id,
-                incomplete_details={"reason": "max_output_tokens"} if truncated else None,
+                incomplete_details=(
+                    {"reason": "max_output_tokens"} if truncated else None
+                ),
             )
 
             # Store response
@@ -10414,7 +10424,8 @@ async def stream_responses_api(
             usage_data = {
                 "input_tokens": last_output.prompt_tokens,
                 "output_tokens": last_output.completion_tokens,
-                "total_tokens": last_output.prompt_tokens + last_output.completion_tokens,
+                "total_tokens": last_output.prompt_tokens
+                + last_output.completion_tokens,
                 "input_tokens_details": {"cached_tokens": last_output.cached_tokens},
                 "output_tokens_details": {"reasoning_tokens": reasoning_token_count},
             }

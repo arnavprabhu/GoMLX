@@ -8,9 +8,7 @@ from pathlib import Path
 
 import pytest
 
-CHAT_TEMPLATE = (
-    Path(__file__).parents[1] / "omlx_web" / "templates" / "chat.html"
-)
+CHAT_TEMPLATE = Path(__file__).parents[1] / "omlx_web" / "templates" / "chat.html"
 
 
 def test_stop_cancels_the_open_response_reader_before_aborting_fetch():
@@ -30,9 +28,7 @@ def test_stream_exposes_its_response_reader_to_every_stop_path():
 
     assert "stream.responseReader = reader;" in source
     assert "this.cancelStreamTransport(stream);" in source
-    assert (
-        "this.cancelStreamTransport(this.getStreamSession(chatId, false));" in source
-    )
+    assert "this.cancelStreamTransport(this.getStreamSession(chatId, false));" in source
 
 
 def _stream_error_branch():
@@ -78,11 +74,7 @@ def test_mid_stream_sse_error_surfaces_in_chat():
     source = CHAT_TEMPLATE.read_text(encoding="utf-8")
     start = source.index("async streamResponse(streamContext = null, depth = 0)")
     method = source[start : source.index("stopStreaming()", start)]
-    script = (
-        "const methods = {"
-        + method
-        + "};\n"
-        + """
+    script = "const methods = {" + method + "};\n" + """
 const session = {messages: [{role: 'user', content: 'hi'}], model: 'm'};
 const stream = {thinkingState: {}, statusLog: [], targetMessageId: null};
 const state = {
@@ -121,7 +113,6 @@ globalThis.fetch = async () => new Response(
 app.streamResponse().then(() => process.stdout.write(
     JSON.stringify(session.messages.slice(1).map(m => ({content: m.content, error: m._error})))));
 """
-    )
     result = json.loads(subprocess.check_output([node, "-e", script], text=True))
 
     assert len(result) == 1
