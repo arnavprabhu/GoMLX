@@ -4906,12 +4906,8 @@ def test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
             vlm_key >= 0,
             vlm_start >= 0,
         ]
-        effective_key_a = (
-            adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
-        )
-        effective_key_b = (
-            adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
-        )
+        effective_key_a = adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        effective_key_b = adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
         effective_start_a = (
             z3.If(adapter_a > 0, 0, vlm_start) if prepend_lora_key else vlm_start
         )
@@ -4953,13 +4949,13 @@ def test_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation():
             else z3.BoolVal(True)
         )
         reset_called = (
-            (next_active != prev_active)
-            if lazy_and_invalidate
-            else z3.BoolVal(False)
+            (next_active != prev_active) if lazy_and_invalidate else z3.BoolVal(False)
         )
         violation = z3.Or(
             # Base-only path must not wrap projections
-            z3.And(z3.Not(was_wrapped), prev_active == 0, next_active == 0, now_wrapped),
+            z3.And(
+                z3.Not(was_wrapped), prev_active == 0, next_active == 0, now_wrapped
+            ),
             # Selecting a non-base adapter must wrap projections
             z3.And(next_active > 0, z3.Not(now_wrapped)),
             # Changing active adapter must trigger projection-state invalidation
@@ -4990,9 +4986,7 @@ def test_inv_str_01_unstarted_stream_lease_release():
         premises = [z3.BoolVal(True)]
         stream_finally_releases = z3.If(body_started, 1, 0)
         unstarted_releases = (
-            z3.If(z3.Not(body_started), 1, 0)
-            if has_unstarted_cleanup
-            else z3.IntVal(0)
+            z3.If(z3.Not(body_started), 1, 0) if has_unstarted_cleanup else z3.IntVal(0)
         )
         total_releases = stream_finally_releases + unstarted_releases
         violation = total_releases != 1

@@ -1531,7 +1531,9 @@ def test_ane_causal_pipeline_mutual_exclusion_invariants(
 @profile_settings(ci_max_examples=80)
 @given(
     base_adapter=st.text(
-        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/_-."),
+        alphabet=st.characters(
+            whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/_-."
+        ),
         min_size=1,
         max_size=32,
     ),
@@ -1570,7 +1572,9 @@ def test_profile_explicit_lora_null_always_clears_base_adapter(
 @profile_settings(ci_max_examples=80)
 @given(
     alias=st.text(
-        alphabet=st.characters(min_codepoint=65, max_codepoint=122, blacklist_characters="[\\]^_`"),
+        alphabet=st.characters(
+            min_codepoint=65, max_codepoint=122, blacklist_characters="[\\]^_`"
+        ),
         min_size=2,
         max_size=24,
     ),
@@ -1593,7 +1597,9 @@ def test_case_insensitive_alias_lookup_symmetry(alias: str) -> None:
 @profile_settings(ci_max_examples=80)
 @given(
     suffix=st.text(
-        alphabet=st.characters(whitelist_categories=("Ll", "Nd"), whitelist_characters="_"),
+        alphabet=st.characters(
+            whitelist_categories=("Ll", "Nd"), whitelist_characters="_"
+        ),
         min_size=1,
         max_size=12,
     ),

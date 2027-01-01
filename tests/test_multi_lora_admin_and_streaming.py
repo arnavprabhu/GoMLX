@@ -367,19 +367,21 @@ def test_engine_pool_shared_lora_eligibility_and_signature() -> None:
     base_s = ModelSettings(lora_adapter=None)
     lora_s = ModelSettings(lora_adapter="/tmp/adapter-a")
     # Shared-LoRA models share the same signature across base and adapter profiles.
-    assert pool._engine_runtime_signature("qwen-llm", base_s) == pool._engine_runtime_signature(
-        "qwen-llm", lora_s
-    )
-    assert pool._engine_runtime_signature("qwen-vlm", base_s) == pool._engine_runtime_signature(
-        "qwen-vlm", lora_s
-    )
+    assert pool._engine_runtime_signature(
+        "qwen-llm", base_s
+    ) == pool._engine_runtime_signature("qwen-llm", lora_s)
+    assert pool._engine_runtime_signature(
+        "qwen-vlm", base_s
+    ) == pool._engine_runtime_signature("qwen-vlm", lora_s)
     # Non-eligible models still include lora_adapter in the signature.
-    assert pool._engine_runtime_signature("omni-voice", base_s) != pool._engine_runtime_signature(
-        "omni-voice", lora_s
-    )
+    assert pool._engine_runtime_signature(
+        "omni-voice", base_s
+    ) != pool._engine_runtime_signature("omni-voice", lora_s)
 
 
-def test_explicit_lora_adapter_null_clears_base_and_case_insensitive_alias(tmp_path: Path) -> None:
+def test_explicit_lora_adapter_null_clears_base_and_case_insensitive_alias(
+    tmp_path: Path,
+) -> None:
     assert filter_profile_fields({"lora_adapter": None, "temperature": None}) == {
         "lora_adapter": None
     }
@@ -401,7 +403,9 @@ def test_explicit_lora_adapter_null_clears_base_and_case_insensitive_alias(tmp_p
         settings={"lora_adapter": None},
         expose_as_model=True,
     )
-    resolved = mgr.get_exposed_profile_runtime_settings_for_request("MYMODEL:clean-base")
+    resolved = mgr.get_exposed_profile_runtime_settings_for_request(
+        "MYMODEL:clean-base"
+    )
     assert resolved is not None
     base_id, runtime_settings = resolved
     assert base_id == "qwen-base"

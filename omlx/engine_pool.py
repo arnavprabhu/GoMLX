@@ -1850,7 +1850,11 @@ class EnginePool:
         runtime_settings: object | None = None,
     ) -> None:
         """Sync exposed LoRA adapters on an already-loaded shared engine."""
-        if entry is None or entry.engine is None or not self._supports_shared_lora(entry):
+        if (
+            entry is None
+            or entry.engine is None
+            or not self._supports_shared_lora(entry)
+        ):
             return
         engine = entry.engine
         if not hasattr(engine, "sync_lora_adapters"):
@@ -3636,9 +3640,7 @@ class EnginePool:
                                 self._pre_reserved_loads[model_id] = load_event
 
             if loaded_engine is not None:
-                await self._sync_shared_adapters(
-                    sync_entry, model_id, runtime_settings
-                )
+                await self._sync_shared_adapters(sync_entry, model_id, runtime_settings)
                 return loaded_engine
             if unload_target is not None:
                 await self._unload_engine(unload_target)
@@ -5144,10 +5146,13 @@ class EnginePool:
                         config_model_type=entry.config_model_type,
                     )
                 else:
-                    engine = _lazy_import('BatchedEngine')(**llm_engine_kwargs)
+                    engine = _lazy_import("BatchedEngine")(**llm_engine_kwargs)
 
             initial_lora_adapters: tuple[str, ...] = ()
-            if self._supports_shared_lora(entry) and effective_type in ("batched", "vlm"):
+            if self._supports_shared_lora(entry) and effective_type in (
+                "batched",
+                "vlm",
+            ):
                 initial_lora_adapters = self._lora_adapter_set(model_id, model_settings)
                 if hasattr(engine, "_apply_post_offload_weight_transforms"):
                     engine_obj: Any = engine
@@ -5429,7 +5434,9 @@ class EnginePool:
                         else {}
                     )
                     entry._synced_lora_adapters = (
-                        initial_lora_adapters if self._supports_shared_lora(entry) else None
+                        initial_lora_adapters
+                        if self._supports_shared_lora(entry)
+                        else None
                     )
                     entry.last_access = time.time()
                     self._release_load_reservation_locked(entry)

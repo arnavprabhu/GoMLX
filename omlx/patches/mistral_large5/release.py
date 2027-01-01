@@ -14,9 +14,7 @@ MTP_LAYER = re.compile(r"mtp_layers\.(\d+)\.(.+)")
 FUSED_PART = re.compile(
     r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta|[qkv]_conv1d)\.weight"
 )
-FUSED_LINEAR_PART = re.compile(
-    r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta)$"
-)
+FUSED_LINEAR_PART = re.compile(r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta)$")
 CONNECTION = re.compile(
     r"(attention|ffn|shortcut_moe)"
     r"(?:_connection\.(?:reader|writer|writer\.discount)|_reader)\."

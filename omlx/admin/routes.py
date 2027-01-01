@@ -4560,7 +4560,9 @@ def _raise_if_alias_conflicts_exposed_profiles(
     settings_manager,
     engine_pool,
 ):
-    exposed_ids = {eid.casefold() for eid in settings_manager.get_exposed_profile_model_ids()}
+    exposed_ids = {
+        eid.casefold() for eid in settings_manager.get_exposed_profile_model_ids()
+    }
     if alias_value.casefold() in exposed_ids:
         raise HTTPException(
             status_code=400,

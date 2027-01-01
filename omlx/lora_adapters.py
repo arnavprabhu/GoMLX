@@ -462,7 +462,9 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def _mistral_part_widths(attn: nn.Module, fused_name: str) -> tuple[tuple[str, int], ...]:
+def _mistral_part_widths(
+    attn: nn.Module, fused_name: str
+) -> tuple[tuple[str, int], ...]:
     """Return ``((part_name, out_width), ...)`` in fusion order for a Mistral Large 5 projection."""
     if fused_name == "wqkv_gate":
         return (
@@ -495,7 +497,10 @@ def _from_mistral_release(
     layers: list[nn.Module],
     *,
     allow_wrapped: bool = False,
-) -> tuple[list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]], dict[str, dict[str, Any]]]:
+) -> tuple[
+    list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]],
+    dict[str, dict[str, Any]],
+]:
     """Map Mistral Large 5 release PEFT sublayer adapters onto fused runtime projections.
 
     Uses lazy function-scoped imports so startup never imports mistral_large5 patches.
@@ -516,10 +521,14 @@ def _from_mistral_release(
         rename_module,
     )
 
-    blocks = blocks_of_sublayers(pattern) if isinstance(pattern, str) and pattern else None
+    blocks = (
+        blocks_of_sublayers(pattern) if isinstance(pattern, str) and pattern else None
+    )
     remaining: dict[str, dict[str, Any]] = {}
     # Grouped fused parts: {(block_idx, fused_name): [(part_name, module_path, a, b, scale)]}
-    fused_groups: dict[tuple[int, str], list[tuple[str, str, mx.array, mx.array, float]]] = {}
+    fused_groups: dict[
+        tuple[int, str], list[tuple[str, str, mx.array, mx.array, float]]
+    ] = {}
     plan: list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]] = []
 
     for module_path, pair in pairs.items():
@@ -561,11 +570,11 @@ def _from_mistral_release(
             part_name = fused_match.group(1)
             attn = getattr(layer, "self_attn", None)
             if attn is None:
-                raise AdapterError(f"layer {block_idx} has no self_attn for {module_path}")
+                raise AdapterError(
+                    f"layer {block_idx} has no self_attn for {module_path}"
+                )
             fusions = (
-                GDP_LINEAR_FUSIONS
-                if hasattr(attn, "wqkv_gate")
-                else MQA_LINEAR_FUSIONS
+                GDP_LINEAR_FUSIONS if hasattr(attn, "wqkv_gate") else MQA_LINEAR_FUSIONS
             )
             fused_name = next(
                 (fname for fname, parts in fusions if part_name in parts),
@@ -724,7 +733,10 @@ def _plan_adapter(
         target = "attn.o_proj" if inkling is not None else name
         if sidecar:
             assert inkling is not None and segment is not None
-            if not allow_wrapped and getattr(inkling, "lora_" + segment, None) is not None:
+            if (
+                not allow_wrapped
+                and getattr(inkling, "lora_" + segment, None) is not None
+            ):
                 raise AdapterError(f"{name} already has an adapter")
             base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
             if isinstance(base, LoRALinear) and allow_wrapped:
@@ -824,9 +836,7 @@ class AdapterSwitch:
         existing = self._adapters.get(key)
         if existing is not None:
             return len(existing.plans) + len(existing.sidecars)
-        signature, plan, sidecars = _plan_adapter(
-            self.model, key, allow_wrapped=True
-        )
+        signature, plan, sidecars = _plan_adapter(self.model, key, allow_wrapped=True)
         mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
         loaded = _LoadedAdapter(
             path=key,
@@ -900,7 +910,9 @@ class AdapterSwitch:
                 self._bases[(id(parent), name)] = (parent, name, orig_base)
                 wrapped = LoRALinear(orig_base, a, b)
                 if name != "lm_head":
-                    object.__setattr__(wrapped, "_omlx_lora_signature", loaded.signature)
+                    object.__setattr__(
+                        wrapped, "_omlx_lora_signature", loaded.signature
+                    )
                 parent.update_modules(tree_unflatten([(name, wrapped)]))
             from .oqh import runtime as oqh_runtime
 

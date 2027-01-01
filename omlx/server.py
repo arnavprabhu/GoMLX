@@ -5181,9 +5181,7 @@ async def _chat_model_decisions(
     chat_kwargs: dict[str, Any] = dict(
         _specprefill_kwargs(engine, request.model, serving_model_id)
     )
-    chat_kwargs.update(
-        _lora_adapter_kwargs(engine, request.model, serving_model_id)
-    )
+    chat_kwargs.update(_lora_adapter_kwargs(engine, request.model, serving_model_id))
 
     def _prepare_readout(messages):
         try:
@@ -5316,8 +5314,9 @@ def _build_sampling_generation_kwargs(
     gen_kwargs.update(
         _lora_adapter_kwargs(engine, req_model, resolved_model or req_model)
     )
-    if include_seed and getattr(request, "seed", None) is not None:
-        gen_kwargs["seed"] = request.seed
+    seed = getattr(request, "seed", None)
+    if include_seed and seed is not None:
+        gen_kwargs["seed"] = seed
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
     return gen_kwargs, temperature, top_p, max_tokens
@@ -5351,6 +5350,7 @@ async def _streaming_sse_response(
         headers["x-omlx-serving-model"] = serving_attribution
     if response_format_warning:
         headers["Warning"] = response_format_warning
+
     async def _cleanup_unstarted_sse() -> None:
         await _aclose_async_iterator(stream_gen)
         await lease.release()

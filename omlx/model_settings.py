@@ -1512,7 +1512,10 @@ class ModelSettingsManager:
                 api_name = self._profile_api_name(profile)
                 if needle == self._profile_model_id(base_model_id, api_name).casefold():
                     return base_model_id, profile
-                if alias and needle == self._profile_model_id(alias, api_name).casefold():
+                if (
+                    alias
+                    and needle == self._profile_model_id(alias, api_name).casefold()
+                ):
                     return base_model_id, profile
         return None
 

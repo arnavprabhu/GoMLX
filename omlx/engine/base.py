@@ -1794,7 +1794,9 @@ class _BatchedEngineBase(BaseEngine):
         """Per-adapter load failures recorded during lazy staging or sync."""
         return dict(getattr(self, "_adapter_load_failures", None) or {})
 
-    async def sync_lora_adapters(self, paths: list[str] | tuple[str, ...] | set[str]) -> dict[str, str]:
+    async def sync_lora_adapters(
+        self, paths: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, str]:
         """Synchronize loaded LoRA adapters on the resident AdapterSwitch without reloading."""
         switch = getattr(self, "_adapter_switch", None)
         if switch is None:

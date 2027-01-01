@@ -1572,13 +1572,9 @@ class BlockAwarePrefixCache:
                 # Isolate the whole chain. Intermediate split-GDN exact-prefix
                 # blocks carry structural recurrent placeholders and must never
                 # enter ordinary partial-prefix matching.
-                block_extra_keys = (
-                    (*(extra_keys or ()), _EXACT_PREFIX_SPLIT_BLOCK_KEY)
-                )
+                block_extra_keys = (*(extra_keys or ()), _EXACT_PREFIX_SPLIT_BLOCK_KEY)
             elif is_exact_terminal:
-                block_extra_keys = (
-                    (*(extra_keys or ()), _EXACT_PREFIX_TERMINAL_KEY)
-                )
+                block_extra_keys = (*(extra_keys or ()), _EXACT_PREFIX_TERMINAL_KEY)
             else:
                 block_extra_keys = resolve_block_extra_keys(
                     global_end,
@@ -2180,9 +2176,7 @@ class BlockAwarePrefixCache:
         extra_keys: tuple[Any, ...] | None = None,
     ) -> list[Any] | None:
         """Reconstruct a complete exact prefix and release temporary block refs."""
-        block_table = self.fetch_exact_prefix(
-            request_id, tokens, extra_keys=extra_keys
-        )
+        block_table = self.fetch_exact_prefix(request_id, tokens, extra_keys=extra_keys)
         if block_table is None:
             self._exact_prefix_misses += 1
             return None
