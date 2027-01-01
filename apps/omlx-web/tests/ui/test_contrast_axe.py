@@ -125,3 +125,182 @@ def test_chat_highlighted_code_blocks_meet_contrast(
         _assert_no_contrast_violations(page, "#contrast-probe-code")
     finally:
         page.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("theme_mode", ["light", "dark"])
+def test_dashboard_status_badges_and_black_buttons_meet_contrast(
+    browser, webui_server_url: str, theme_mode: str
+):
+    page = browser.new_page(viewport={"width": 1280, "height": 900})
+    try:
+        page.add_init_script(
+            f"localStorage.setItem('omlx-chat-theme', '{theme_mode}');"
+        )
+        page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => !!document.querySelector('[x-data]')?._x_dataStack"
+        )
+
+        # 1. Kernel warning banner Copy fix (bg-amber-100 / hover:bg-amber-200)
+        #    and Dismiss (text-amber-800 / hover:bg-amber-100) in _status.html.
+        page.evaluate(
+            """(mode) => {
+              document.documentElement.setAttribute('data-theme', mode);
+              const root = document.querySelector('[x-data]')._x_dataStack[0];
+              root.mainTab = 'status';
+              root.kernelWarningDismissed = false;
+              root.stats.custom_kernels = {
+                all_available: false,
+                available_count: 3,
+                total_count: 5,
+                missing_packages: ['gomlx-nax-kernels'],
+                affected_model_families: ['qwen3', 'deepseek'],
+                recovery_command: 'uv pip install gomlx-nax-kernels',
+              };
+            }""",
+            theme_mode,
+        )
+        banner = page.locator("[data-testid='kernel-warning-banner']")
+        banner.wait_for(state="visible", timeout=5000)
+        _assert_no_contrast_violations(page, "[data-testid='kernel-warning-banner']")
+
+        copy_btn = banner.locator("button.bg-amber-100")
+        copy_btn.hover()
+        page.wait_for_timeout(100)
+        _assert_no_contrast_violations(page, "[data-testid='kernel-warning-banner']")
+
+        dismiss_btn = page.locator("[data-testid='kernel-warning-dismiss']")
+        dismiss_btn.hover()
+        page.wait_for_timeout(100)
+        _assert_no_contrast_violations(page, "[data-testid='kernel-warning-banner']")
+
+        # 2. Model Manager status pills (loading amber-100, hover unload red-100,
+        #    hover load green-100) and role="switch" bg-black track preservation.
+        page.evaluate(
+            """(mode) => {
+              document.documentElement.setAttribute('data-theme', mode);
+              const root = document.querySelector('[x-data]')._x_dataStack[0];
+              root.mainTab = 'models';
+              root.modelsTab = 'manager';
+              root.managerModels = [
+                {
+                  name: 'mlx-community/Loading-Model-4bit',
+                  model_type: 'llm',
+                  model_format: 'mlx',
+                  size_bytes: 3_000_000_000,
+                  is_default: true,
+                  virtual: false,
+                },
+                {
+                  name: 'mlx-community/Loaded-Model-4bit',
+                  model_type: 'llm',
+                  model_format: 'mlx',
+                  size_bytes: 4_500_000_000,
+                  is_default: false,
+                  virtual: false,
+                },
+                {
+                  name: 'mlx-community/Unloaded-Model-4bit',
+                  model_type: 'llm',
+                  model_format: 'mlx',
+                  size_bytes: 2_100_000_000,
+                  is_default: false,
+                  virtual: false,
+                },
+              ];
+              root.models = [
+                { id: 'mlx-community/Loading-Model-4bit', loaded: false, is_loading: true, virtual: false },
+                { id: 'mlx-community/Loaded-Model-4bit', loaded: true, is_loading: false, virtual: false },
+                { id: 'mlx-community/Unloaded-Model-4bit', loaded: false, is_loading: false, virtual: false },
+              ];
+            }""",
+            theme_mode,
+        )
+        page.wait_for_selector(
+            "#panel-models .bg-amber-100", state="visible", timeout=5000
+        )
+        _assert_no_contrast_violations(page, "#panel-models")
+
+        if theme_mode == "dark":
+            switch_bg = page.evaluate("""() => {
+              const sw = document.querySelector('#panel-models button[role="switch"].bg-black');
+              return sw ? getComputedStyle(sw).backgroundColor : null;
+            }""")
+            assert switch_bg == "rgb(161, 161, 170)"
+
+        # 3. Quantizer precision toggles (button.bg-black.text-white) and
+        #    queue badges (bg-{blue,green,red,orange}-100) in _models.html.
+        page.evaluate("""() => {
+              const root = document.querySelector('[x-data]')._x_dataStack[0];
+              root.modelsTab = 'quantizer';
+              root.quantFormat = 'oq';
+              root.oqAdvancedOpen = true;
+              root.oqDtype = 'bfloat16';
+              root.oqTasks = [
+                { task_id: 't1', output_name: 'Qwen3-8B-oq4', status: 'quantizing', progress: 45, phase: 'Quantizing' },
+                { task_id: 't2', output_name: 'Llama-3.2-3B-oq4', status: 'completed', progress: 100 },
+                { task_id: 't3', output_name: 'Mistral-7B-oq4', status: 'failed', error: 'Out of memory' },
+                { task_id: 't4', output_name: 'Gemma-2-9B-oq4', status: 'cancelled' },
+              ];
+            }""")
+        dtype_btn = page.locator(
+            "#panel-models button.bg-black.text-white", has_text="bfloat16"
+        )
+        dtype_btn.wait_for(state="visible", timeout=5000)
+        page.locator("#panel-models .bg-orange-100").wait_for(
+            state="visible", timeout=5000
+        )
+        _assert_no_contrast_violations(page, "#panel-models")
+
+        if theme_mode == "dark":
+            dtype_colors = dtype_btn.evaluate(
+                "el => ({ bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color })"
+            )
+            assert dtype_colors == {
+                "bg": "rgb(229, 229, 229)",
+                "fg": "rgb(24, 24, 27)",
+            }
+
+        # 4. Model Settings modal: experimental tab badge (bg-amber-100 text-amber-800)
+        #    and prefill helper action buttons (bg-black text-white hover:bg-neutral-800).
+        page.evaluate("""() => {
+              const root = document.querySelector('[x-data]')._x_dataStack[0];
+              root.selectedModel = {
+                id: 'mlx-community/Qwen2.5-7B-Instruct-4bit',
+                name: 'mlx-community/Qwen2.5-7B-Instruct-4bit',
+                model_type: 'llm',
+              };
+              root.showModelSettingsModal = true;
+              root.modelSettingsTab = 'performance';
+              root.modelSettingsSearchActive = true;
+              root.modelSettingsSearchCounts = { essentials: 1, performance: 1, experimental: 2, presets: 0 };
+              root.globalSettings.server.distributed_inference_active = true;
+              root.modelSettings.prefill_helper_supported = true;
+              root.modelSettings.prefill_helper_node_id = 'peer-1';
+              root.prefillHelper.busy = false;
+              root.prefillHelper.status = { state: 'files_missing', name: 'Mac Studio' };
+            }""")
+        modal = page.locator("[aria-labelledby='model-settings-modal-title']")
+        modal.wait_for(state="visible", timeout=5000)
+        apply_btn = modal.locator("button.bg-black.text-white").first
+        apply_btn.wait_for(state="visible", timeout=5000)
+        _assert_no_contrast_violations(
+            page, "[aria-labelledby='model-settings-modal-title']"
+        )
+
+        apply_btn.hover()
+        page.wait_for_timeout(100)
+        if theme_mode == "dark":
+            hover_colors = apply_btn.evaluate(
+                "el => ({ bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color })"
+            )
+            assert hover_colors == {
+                "bg": "rgb(212, 212, 216)",
+                "fg": "rgb(24, 24, 27)",
+            }
+        _assert_no_contrast_violations(
+            page, "[aria-labelledby='model-settings-modal-title']"
+        )
+    finally:
+        page.close()

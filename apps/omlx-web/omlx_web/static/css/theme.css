@@ -468,7 +468,9 @@ textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
 }
 
 /* === Toggle switches and selected choices (ON state: bg-black) === */
-button.bg-black { background-color: var(--switch-on); }
+button[role="switch"].bg-black { background-color: var(--switch-on); }
+button.bg-black:not([role="switch"]) { background-color: var(--btn-primary); color: var(--btn-primary-text); }
+[data-theme="dark"] button.bg-black:not([role="switch"]).text-white { color: var(--btn-primary-text); }
 button.border-black { border-color: var(--switch-on); }
 button[role="switch"].switch-off,
 button[role="switch"].bg-neutral-200 {
