@@ -641,6 +641,7 @@ def test_live_bug_q2_turboquant_infer_head_dim():
     assert empty_batch.extract(0).offset == 3
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
 def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
     """BUG-Q3 live: oq_a8_qmm_t must reject layout=0 [M, G] metadata when M>1, G>1."""
@@ -3722,6 +3723,7 @@ def test_live_inv_q12_oq_packed_linear_metadata_alignment():
     assert expected_bytes == actual_bytes
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
     """Live conformance for INV-Q15: sorted expert runs & tile bounds via quant_matmul/fast.py."""
     rng = np.random.default_rng(15)
@@ -3817,6 +3819,7 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
             )
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
     """Live conformance for INV-Q16: NAX kwargs/dispatch guards and 5-bit affine packing roundtrip."""
     rng = np.random.default_rng(16)
@@ -3862,6 +3865,7 @@ def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
             qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q18_split_n_affine_nax_tile_bounds():
     """Live conformance for INV-Q18: NAX availability/tile matching and split-N tile bounds."""
     rng = np.random.default_rng(18)
