@@ -4561,6 +4561,12 @@
                     }
                     this.aneTuning.tuningId = data.tuning_id;
                     this.aneTuning.total = Number(data.total || 0);
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(
+                            window.t('modal.model_settings.qwen_ane_tune_preparing'),
+                            'polite',
+                        );
+                    }
                     await this.pollANETuning();
                 } catch (error) {
                     this.aneTuning.running = false;
@@ -4609,6 +4615,9 @@
                     this.aneTuning.cancelling = false;
                     this.aneTuning.error = data.detail || error?.message || window.t('js.error.cancel_ane_tuning_failed');
                     return;
+                }
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(window.t('bench.progress.cancelling'), 'polite');
                 }
                 await this.pollANETuning();
             },
@@ -4684,6 +4693,12 @@
                         model.settings = { ...res.data.settings };
                     }
                     this.aneTuning.applied = true;
+                    if (typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(
+                            window.t('modal.model_settings.qwen_ane_tune_applied'),
+                            'polite',
+                        );
+                    }
                 } finally {
                     this.aneTuning.applying = false;
                 }
