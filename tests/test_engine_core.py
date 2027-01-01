@@ -1394,9 +1394,7 @@ class TestEngineCoreAbortAllRequests:
                 await engine.start()
                 engine.scheduler.has_requests = lambda: False
                 engine.scheduler._memory_hard_limit_bytes = 30 * 1024**3
-                engine.scheduler._memory_hard_watermark_bytes = int(
-                    30 * 1024**3 * 0.95
-                )
+                engine.scheduler._memory_hard_watermark_bytes = int(30 * 1024**3 * 0.95)
 
                 rid = await engine.add_request(prompt="Hello")
                 await engine.abort_all_requests()
@@ -1477,8 +1475,7 @@ class TestEngineCoreAbortAllRequests:
                     "Request aborted mid-prefill: process memory limit exceeded"
                 )
                 assert decode.error.startswith(
-                    "Request aborted during generation: process memory limit "
-                    "exceeded"
+                    "Request aborted during generation: process memory limit exceeded"
                 )
                 assert decode.error_code == "prefill_memory_aborted"
             finally:
@@ -1652,8 +1649,7 @@ class TestGlobalMLXExecutor:
         with patch("omlx.engine_core.get_registry") as mock_registry:
             mock_registry.return_value.acquire.return_value = True
             engines = [
-                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-                for _ in range(2)
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer) for _ in range(2)
             ]
             try:
                 results = [
@@ -1679,8 +1675,7 @@ class TestGlobalMLXExecutor:
         ):
             mock_registry.return_value.acquire.return_value = True
             engines = [
-                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-                for _ in range(3)
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer) for _ in range(3)
             ]
             for e in engines:
                 e.close()
@@ -2214,9 +2209,7 @@ class TestStepBurst:
         finally:
             engine.close()
 
-    def _run_timed_burst(
-        self, engine, durations, outputs=None, chunk_steps=()
-    ):
+    def _run_timed_burst(self, engine, durations, outputs=None, chunk_steps=()):
         """Run one burst where step i takes durations[i] seconds."""
         clock = [100.0]
         calls = iter(range(len(durations)))
@@ -2263,7 +2256,9 @@ class TestStepBurst:
             finished_request_ids={"a"},
         )
         try:
-            outs = self._run_timed_burst(engine, [0.01] * 4, [finished, None, None, None])
+            outs = self._run_timed_burst(
+                engine, [0.01] * 4, [finished, None, None, None]
+            )
             assert outs == [finished]
         finally:
             engine.close()

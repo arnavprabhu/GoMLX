@@ -85,11 +85,14 @@ def _drop_unbound_mtp_weights(model, weights: dict) -> dict:
     return kept
 
 
+_UNBOUND_MTP_FILTER_ATTR = "_omlx_unbound_mtp_filter"
+
+
 def _install_unbound_mtp_filter() -> None:
     from mlx_vlm import utils as vlm_utils
 
     original = vlm_utils.load_model_weights
-    if getattr(original, "_omlx_unbound_mtp_filter", False):
+    if getattr(original, _UNBOUND_MTP_FILTER_ATTR, False):
         return
 
     def load_model_weights(model, config, weights, *args, **kwargs):
@@ -97,7 +100,7 @@ def _install_unbound_mtp_filter() -> None:
             model, config, _drop_unbound_mtp_weights(model, weights), *args, **kwargs
         )
 
-    load_model_weights._omlx_unbound_mtp_filter = True
+    setattr(load_model_weights, _UNBOUND_MTP_FILTER_ATTR, True)
     vlm_utils.load_model_weights = load_model_weights
 
 

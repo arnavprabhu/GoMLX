@@ -174,9 +174,7 @@ def test_batch_tq_merge_rejects_mixed_bit_depths():
         BatchTurboQuantKVCache.merge([c4, c3])
 
     with pytest.raises(ValueError, match="mixed quantization"):
-        BatchTurboQuantKVCache.merge(
-            [c4, TurboQuantKVCache(bits=4.0, seed=1)]
-        )
+        BatchTurboQuantKVCache.merge([c4, TurboQuantKVCache(bits=4.0, seed=1)])
 
 
 def test_batch_tq_merge_preserves_empty_rows():
@@ -296,8 +294,8 @@ def test_batch_make_mask_matches_fp16_left_padding():
     got = bt.make_mask(1, return_array=True)
     assert mx.array_equal(ref, got).item(), (
         "B>1 make_mask diverges from BatchKVCache for left-padding "
-        f"(member masks: BK={ref[:,0,0,:].sum(-1).tolist()} "
-        f"TQ={got[:,0,0,:].sum(-1).tolist()})"
+        f"(member masks: BK={ref[:, 0, 0, :].sum(-1).tolist()} "
+        f"TQ={got[:, 0, 0, :].sum(-1).tolist()})"
     )
 
 
@@ -664,9 +662,7 @@ def test_attention_patch_keeps_short_prefill_fast_path(monkeypatch):
         return mx.zeros_like(queries)
 
     monkeypatch.setattr(TurboQuantKVCache, "prefill_attention", fake_prefill)
-    monkeypatch.setattr(
-        TurboQuantKVCache, "quantized_attention", fake_quantized
-    )
+    monkeypatch.setattr(TurboQuantKVCache, "quantized_attention", fake_quantized)
 
     queries = mx.random.normal((1, 4, 2, 32))
     result = mlx_base.scaled_dot_product_attention(
@@ -1211,9 +1207,7 @@ def test_fused_multirow_kernel_respects_token_floor(monkeypatch):
     def fail_fused(*args, **kwargs):
         raise AssertionError("fused kernel must not run below the token floor")
 
-    monkeypatch.setattr(
-        tq_attention, "_fused_multirow_mse_attention", fail_fused
-    )
+    monkeypatch.setattr(tq_attention, "_fused_multirow_mse_attention", fail_fused)
     monkeypatch.setattr(tq_attention, "_mma_mse_attention", lambda *a, **k: None)
     out = tq_attention._decode_multirow_attention(tq, queries, ks, vs, D**-0.5)
     assert out is not None
@@ -1280,8 +1274,11 @@ def test_attention_patch_multirow_ignores_non_causal_masks():
     assert out.shape == queries.shape
     dk, dv = tq.dequantize()
     ref = mx.fast.scaled_dot_product_attention(
-        queries, dk.astype(queries.dtype), dv.astype(queries.dtype),
-        scale=32**-0.5, mask=None,
+        queries,
+        dk.astype(queries.dtype),
+        dv.astype(queries.dtype),
+        scale=32**-0.5,
+        mask=None,
     )
     assert mx.abs(out - ref).max().item() < 5e-2
 
@@ -1817,9 +1814,9 @@ def test_batch_tq_append_position_survives_min_lp_row_departure():
     dk, _ = batch.dequantize()
     lp = int(batch.left_padding[0].item())
     stored = dk.shape[2] - lp
-    assert stored >= ref_k.shape[1], (
-        f"appended tokens lost: {stored} stored of {ref_k.shape[1]} logical"
-    )
+    assert (
+        stored >= ref_k.shape[1]
+    ), f"appended tokens lost: {stored} stored of {ref_k.shape[1]} logical"
     got = dk[0, :, lp : lp + ref_k.shape[1], :].astype(mx.float32)
     err = mx.abs(got - ref_k.astype(mx.float32)).max().item()
     assert err < 0.2, f"surviving row KV stomped in place (max err {err:.3f})"
@@ -1866,10 +1863,9 @@ def test_batch_tq_filter_compacts_left_padding_like_batch_kv():
         f"left_padding diverges after filter: TQ={tq.left_padding.tolist()} "
         f"BK={dense.left_padding.tolist()}"
     )
-    assert tq._phys_end == dense._idx, (
-        f"physical end diverges after filter: TQ={tq._phys_end} "
-        f"BK={dense._idx}"
-    )
+    assert (
+        tq._phys_end == dense._idx
+    ), f"physical end diverges after filter: TQ={tq._phys_end} BK={dense._idx}"
 
     # Next decode step: shared mask width vs dense layer keys width.
     k = mx.random.normal((2, 2, 1, 32)).astype(mx.float16)
@@ -1919,14 +1915,19 @@ def test_batch_tq_append_growth_keeps_content_and_geometry():
 
     ks, _ = batch.state
     from omlx.turboquant_kv import _state_length as _sl
-    assert _sl(getattr(ks, "_state", ks)) == 49, (
-        f".state exposes {_sl(getattr(ks, '_state', ks))} columns, expected 49"
-    )
+
+    assert (
+        _sl(getattr(ks, "_state", ks)) == 49
+    ), f".state exposes {_sl(getattr(ks, '_state', ks))} columns, expected 49"
     dk, _ = batch.dequantize()
     got = dk[0, :, :48, :].astype(mx.float32)
     err = mx.abs(got - k1[0].astype(mx.float32)).max().item()
     assert err < 0.2, f"row0 content shifted/corrupted after growth ({err:.3f})"
-    err_new = mx.abs(dk[0, :, 48, :].astype(mx.float32) - nk[0, :, 0, :].astype(mx.float32)).max().item()
+    err_new = (
+        mx.abs(dk[0, :, 48, :].astype(mx.float32) - nk[0, :, 0, :].astype(mx.float32))
+        .max()
+        .item()
+    )
     assert err_new < 0.2, f"appended token not at written end ({err_new:.3f})"
 
 
@@ -1945,10 +1946,9 @@ def test_batch_tq_state_restore_resets_phys_end():
 
     assert isinstance(batch.offset, int) and batch.offset == 20
     batch._ensure_array_offset()
-    assert batch._phys_end == 20, (
-        f"stale batch-mode _phys_end leaked through restore "
-        f"({batch._phys_end} != 20)"
-    )
+    assert (
+        batch._phys_end == 20
+    ), f"stale batch-mode _phys_end leaked through restore ({batch._phys_end} != 20)"
 
 
 @pytest.mark.parametrize("retained", [[2, 2, 2], [1, 2, 2], [1, 2, 3]])
@@ -2291,7 +2291,10 @@ def test_turboquant_sdpa_hook_preserves_per_package_originals(monkeypatch):
     assert tq_attn.apply_turboquant_attention_patch() is True
     assert lm_base.scaled_dot_product_attention is not lm_orig
     assert vlm_base.scaled_dot_product_attention is not vlm_orig
-    assert lm_base.scaled_dot_product_attention is not vlm_base.scaled_dot_product_attention
+    assert (
+        lm_base.scaled_dot_product_attention
+        is not vlm_base.scaled_dot_product_attention
+    )
 
     assert (
         lm_base.scaled_dot_product_attention(
@@ -2418,7 +2421,9 @@ def test_dequantize_restored_tq_prefix_batches_by_chunk(
         assert mx.array_equal(dense.values, want_v).item()
 
 
-def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(restored_prefill):
+def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(
+    restored_prefill,
+):
     """A failed mx.eval must not leave unevaluated dense caches in prompt_cache."""
     import omlx.scheduler as scheduler_mod
 
@@ -2437,9 +2442,7 @@ def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(restored_
 
     with (
         patch.object(mx, "eval", side_effect=fail_second_chunk),
-        patch.object(
-            Scheduler, "_prefill_peak_target", return_value=64 * 1024**3
-        ),
+        patch.object(Scheduler, "_prefill_peak_target", return_value=64 * 1024**3),
         patch.object(scheduler, "_current_usage_bytes", return_value=0),
         patch.object(
             scheduler_mod,
@@ -2454,7 +2457,10 @@ def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(restored_
 
     for idx in range(4):
         assert isinstance(cache[idx], KVCache)
-        assert getattr(cache[idx], scheduler_mod._RESTORED_TQ_PREFIX_ATTR) is originals[idx]
+        assert (
+            getattr(cache[idx], scheduler_mod._RESTORED_TQ_PREFIX_ATTR)
+            is originals[idx]
+        )
     for idx in range(4, 8):
         assert cache[idx] is originals[idx]
     assert cache[-1] is originals[-1]
@@ -2521,4 +2527,3 @@ def test_tq_decode_matches_single_rows_and_preserves_custom_masks(monkeypatch):
     decode(mask & (mx.arange(mask.shape[-1]) != 50))
     decode(batch.make_mask(1, window_size=8))
     assert fallback.call_count == 2
-

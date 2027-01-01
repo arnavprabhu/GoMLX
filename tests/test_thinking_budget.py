@@ -127,7 +127,9 @@ class TestThinkingBudgetProcessor:
         assert logits1[0, self.NEWLINE_ID].item() == 0.0
 
         # Call 3: _force_idx advances to 2 == len([42, 99]) → done
-        logits2 = proc(_make_tokens(10, self.THINK_END_ID, self.NEWLINE_ID), _make_logits())
+        logits2 = proc(
+            _make_tokens(10, self.THINK_END_ID, self.NEWLINE_ID), _make_logits()
+        )
         assert proc._done
         assert mx.array_equal(logits2, _make_logits())
 
@@ -414,7 +416,9 @@ class TestThinkingBudgetProcessor:
         # Re-entry via the same multi-token start marker enforces budget again.
         for tok in (70, 71):
             history.append(tok)
-            assert mx.array_equal(proc(_make_tokens(*history), _make_logits()), _make_logits())
+            assert mx.array_equal(
+                proc(_make_tokens(*history), _make_logits()), _make_logits()
+            )
         history.append(72)
         reforced = proc(_make_tokens(*history), _make_logits())
         assert proc._forcing
@@ -443,7 +447,9 @@ class TestThinkingBudgetProcessor:
         # Rewind to mid-start-marker and replay a different branch, then restore and verify exact match.
         proc.restore_state(snap_start)
         assert not proc._in_thinking
-        assert mx.array_equal(proc(_make_tokens(1, 70, 99), _make_logits()), _make_logits())
+        assert mx.array_equal(
+            proc(_make_tokens(1, 70, 99), _make_logits()), _make_logits()
+        )
 
         proc.restore_state(snap_start)
         proc(_make_tokens(1, 70, 71), _make_logits())
@@ -462,10 +468,11 @@ class TestThinkingBudgetProcessor:
         assert not proc.inert_for(0)
         assert not proc.inert_for(1)
         assert mx.array_equal(proc(_make_tokens(10), _make_logits()), _make_logits())
-        assert mx.array_equal(proc(_make_tokens(10, 20), _make_logits()), _make_logits())
+        assert mx.array_equal(
+            proc(_make_tokens(10, 20), _make_logits()), _make_logits()
+        )
         forced = proc(_make_tokens(10, 20, self.THINK_START_ID), _make_logits())
         assert forced[0, self.THINK_END_ID].item() == 0.0
-
 
     def test_done_without_start_ids_skips_token_reads(self):
         class CountingArray:
@@ -527,7 +534,9 @@ class TestModelSettingsThinkingBudget:
     """Test thinking_budget fields in ModelSettings."""
 
     def test_to_dict_includes_thinking_budget(self):
-        settings = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=4096)
+        settings = ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=4096
+        )
         d = settings.to_dict()
         assert d["thinking_budget_enabled"] is True
         assert d["thinking_budget_tokens"] == 4096
@@ -588,9 +597,9 @@ class TestParserBackedThinkingBudgetWiring:
         )
 
         tokenizer = MagicMock()
-        tokenizer.encode.side_effect = lambda text, add_special_tokens=False: encode_map[
-            text
-        ]
+        tokenizer.encode.side_effect = lambda text, add_special_tokens=False: (
+            encode_map[text]
+        )
         scheduler.tokenizer = tokenizer
         return scheduler
 
@@ -858,6 +867,7 @@ class TestResolveThinkingBudget:
 
     def _import_resolve(self):
         from omlx.server import _resolve_thinking_budget
+
         return _resolve_thinking_budget
 
     def test_request_override_takes_priority(self):
@@ -894,12 +904,16 @@ class TestResolveThinkingBudget:
         )
         assert server_mod._resolve_thinking_budget(req, "test-model") is None
 
-    def test_merge_chat_template_kwargs_zero_budget_disables_thinking(self, monkeypatch):
+    def test_merge_chat_template_kwargs_zero_budget_disables_thinking(
+        self, monkeypatch
+    ):
         from types import SimpleNamespace
 
         import omlx.server as server_mod
 
-        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: None)
+        monkeypatch.setattr(
+            server_mod, "get_model_settings_for_request", lambda _: None
+        )
         req = SimpleNamespace(
             model="test-model",
             thinking_budget=0,
@@ -928,7 +942,9 @@ class TestResolveThinkingBudget:
         from types import SimpleNamespace
 
         import omlx.server as server_mod
-        from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
+        from omlx.api.anthropic_models import (
+            MessagesRequest as AnthropicMessagesRequest,
+        )
 
         ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
         monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
@@ -972,7 +988,9 @@ class TestResolveThinkingBudget:
         assert prompt_disabled.chat_template_kwargs["enable_thinking"] is False
 
         # Case 2: zero budget with no explicit enable_thinking sets enable_thinking=False.
-        monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: None)
+        monkeypatch.setattr(
+            server_mod, "get_model_settings_for_request", lambda _: None
+        )
         req_zero = AnthropicMessagesRequest(
             model="test-model",
             max_tokens=64,
@@ -1094,7 +1112,9 @@ class TestCompletionsThinkingBudget:
                     continue
                 for keyword in call.keywords:
                     # inline: engine.generate(..., thinking_budget=_resolve_thinking_budget(...))
-                    if keyword.arg == "thinking_budget" and _is_resolve_call(keyword.value):
+                    if keyword.arg == "thinking_budget" and _is_resolve_call(
+                        keyword.value
+                    ):
                         return True
                     # dict-unpack: engine.generate(..., **gen_kwargs)
                     if (
@@ -1117,7 +1137,9 @@ class TestCompletionsThinkingBudget:
         )
 
     def test_streaming_completion_path_resolves_the_budget(self):
-        assert self._engine_call_passes_budget("stream_completion", "stream_generate"), (
+        assert self._engine_call_passes_budget(
+            "stream_completion", "stream_generate"
+        ), (
             "/v1/completions (streaming) must pass "
             "thinking_budget=_resolve_thinking_budget(...) to "
             "engine.stream_generate; dropping it silently disables the "

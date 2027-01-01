@@ -37,10 +37,10 @@ from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapsho
 from .paged_ssd_cache import (
     HAS_MLX,
     _encode_shape,
+    _extract_tensor_bytes,
     _extract_tensors_bytes_batch,
     _fsync_parent_dir,
     _has_zero_dim,
-    _extract_tensor_bytes,
     _restore_tensor_from_bytes,
     _unique_tmp_path,
     _write_safetensors_no_mx,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import struct
 from functools import cache, lru_cache
+from typing import Any
 
 import mlx.core as mx
 
@@ -828,7 +829,7 @@ inline uint4 load4(const device uint *p, int group, long stride) {
 @cache
 def _simd_lanes_as_assumed() -> bool:
     try:
-        probe = mx.fast.metal_kernel(
+        probe: Any = mx.fast.metal_kernel(
             name="affine8_simd_matrix_layout",
             input_names=["tile"],
             output_names=["owned"],

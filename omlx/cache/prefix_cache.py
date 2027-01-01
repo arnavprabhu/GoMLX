@@ -144,6 +144,7 @@ class _PendingSSDSave:
     block_kv_data: list[Any]
     block_meta: list[Any] | None
 
+
 # Lightning-MTP prompt priming has one small attention cache of its own.  The
 # normal prefix cache stores only the backbone cache, so a warm trunk restore
 # used to lose the MTP history and restart speculative decode unprimed.  Keep a
@@ -853,11 +854,9 @@ class BlockAwarePrefixCache:
         if block is None or block.block_hash is None or self.paged_ssd_cache is None:
             return False
         metadata = self.paged_ssd_cache.get_block_metadata(block.block_hash)
-        return (
-            metadata is not None
-            and self._canonical_layer_cache_types(metadata.layer_cache_types)
-            == self._canonical_layer_cache_types(layer_cache_types)
-        )
+        return metadata is not None and self._canonical_layer_cache_types(
+            metadata.layer_cache_types
+        ) == self._canonical_layer_cache_types(layer_cache_types)
 
     def lookup_prefix(
         self,
@@ -1103,7 +1102,7 @@ class BlockAwarePrefixCache:
         tokens: list[int],
         cache_data: list[Any],
         model_cache_config: ModelCacheConfig | None = None,
-        boundary_snapshots: dict[int, list[Any]] | None = None,
+        boundary_snapshots: Any | None = None,
         extra_keys: tuple[Any, ...] | None = None,
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
@@ -1428,7 +1427,10 @@ class BlockAwarePrefixCache:
                         f"Failed to save block {item.block.block_id} to tiered cache"
                     )
                     for trailing_idx in range(idx + 1, len(batch)):
-                        if trailing_idx < len(saved_flags) and saved_flags[trailing_idx]:
+                        if (
+                            trailing_idx < len(saved_flags)
+                            and saved_flags[trailing_idx]
+                        ):
                             _discard_ssd_block(batch[trailing_idx].block)
                     for rollback_item in reversed(batch[idx:]):
                         self._rollback_allocated_block(
@@ -1468,7 +1470,10 @@ class BlockAwarePrefixCache:
                         )
                         _discard_ssd_block(item.block)
                         for trailing_idx in range(idx + 1, len(batch)):
-                            if trailing_idx < len(saved_flags) and saved_flags[trailing_idx]:
+                            if (
+                                trailing_idx < len(saved_flags)
+                                and saved_flags[trailing_idx]
+                            ):
                                 _discard_ssd_block(batch[trailing_idx].block)
                         for rollback_item in reversed(batch[idx:]):
                             self._rollback_allocated_block(
@@ -1904,9 +1909,11 @@ class BlockAwarePrefixCache:
                             block_meta=block_meta,
                         )
                     )
-                    if not use_batched_save or len(pending_saves) >= _STORE_SAVE_CHUNK_SIZE:
-                        if not _flush_pending_saves():
-                            break
+                    if (
+                        not use_batched_save
+                        or len(pending_saves) >= _STORE_SAVE_CHUNK_SIZE
+                    ) and not _flush_pending_saves():
+                        break
                 else:
                     logger.debug(
                         f"Failed to extract tensor slice [{global_start}:{global_end}], "
@@ -2771,7 +2778,7 @@ class BlockAwarePrefixCache:
             return None
 
         try:
-            block_slices = []
+            block_slices: list[Any] = []
             for layer_idx, layer_state in enumerate(cache_data):
                 if "state" not in layer_state:
                     continue
@@ -3095,7 +3102,11 @@ class BlockAwarePrefixCache:
                         arity = len(state) if isinstance(state, (list, tuple)) else 0
                         if arity not in (0, 2):
                             block_slices.append(
-                                ("__nstate__", marker_class, self._clone_elements(state))
+                                (
+                                    "__nstate__",
+                                    marker_class,
+                                    self._clone_elements(state),
+                                )
                             )
                         elif isinstance(state, (list, tuple)) and len(state) >= 2:
                             conv_state = (
@@ -3229,6 +3240,8 @@ class BlockAwarePrefixCache:
             if all(block_data[i][0] is not None for i in rotating):
                 return
             block = self.paged_cache.allocated_blocks[block_table.block_ids[idx]]
+            if self.paged_ssd_cache is None or block.block_hash is None:
+                continue
             loaded, _ = self.paged_ssd_cache.load_block_with_metadata(
                 block.block_hash, promote_to_hot_cache=promote_to_hot_cache
             )
@@ -3330,14 +3343,17 @@ class BlockAwarePrefixCache:
         bound_transient: bool,
         flush_bytes: int,
         snapshot_drop_state: dict[str, Any],
-    ) -> tuple[
-        list[list[Any]],
-        int,
-        list[str] | None,
-        Any,
-        Any,
-        list[Any],
-    ] | None:
+    ) -> (
+        tuple[
+            list[list[Any]],
+            int,
+            list[str] | None,
+            Any,
+            Any,
+            list[Any],
+        ]
+        | None
+    ):
         all_block_data: list[list[Any]] = []
         valid_block_count = 0
         valid_token_count = 0
@@ -3356,12 +3372,8 @@ class BlockAwarePrefixCache:
         last_block_meta_states = None
         all_block_meta_states: list[Any] = []
         current_model_name = self.paged_cache.model_name
-        signature_gate = getattr(
-            self.paged_ssd_cache, "is_signature_compatible", None
-        )
-        reason_getter = getattr(
-            self.paged_ssd_cache, "signature_mismatch_reason", None
-        )
+        signature_gate = getattr(self.paged_ssd_cache, "is_signature_compatible", None)
+        reason_getter = getattr(self.paged_ssd_cache, "signature_mismatch_reason", None)
 
         last_idx = len(block_table.block_ids) - 1
         for idx, block_id in enumerate(block_table.block_ids):
@@ -3379,12 +3391,12 @@ class BlockAwarePrefixCache:
                 )
                 break
 
-            block_data, block_metadata = (
-                self.paged_ssd_cache.load_block_with_metadata(
-                    block.block_hash,
-                    promote_to_hot_cache=promote_to_hot_cache,
-                    skip_rotating=idx < last_idx,
-                )
+            if self.paged_ssd_cache is None:
+                break
+            block_data, block_metadata = self.paged_ssd_cache.load_block_with_metadata(
+                block.block_hash,
+                promote_to_hot_cache=promote_to_hot_cache,
+                skip_rotating=idx < last_idx,
             )
             if block_data is None:
                 logger.debug(
@@ -3396,9 +3408,7 @@ class BlockAwarePrefixCache:
                         block.block_hash, block.block_id
                     )
                     self.paged_cache._notify_hash_dropped(block.block_hash)
-                    logger.debug(
-                        f"Removed missing block {block_id} from hash cache"
-                    )
+                    logger.debug(f"Removed missing block {block_id} from hash cache")
                 break
 
             if not block_metadata:
@@ -3407,9 +3417,7 @@ class BlockAwarePrefixCache:
                     f"Truncating cached prefix before this block "
                     f"({valid_block_count} valid blocks)."
                 )
-                self._forget_incompatible_ssd_block(
-                    block.block_hash, block.block_id
-                )
+                self._forget_incompatible_ssd_block(block.block_hash, block.block_id)
                 break
 
             block_model_name = block_metadata.get("model_name", "")
@@ -3474,9 +3482,7 @@ class BlockAwarePrefixCache:
                     block_layer_cache_types,
                     layer_cache_types,
                 )
-                self._forget_incompatible_ssd_block(
-                    block.block_hash, block.block_id
-                )
+                self._forget_incompatible_ssd_block(block.block_hash, block.block_id)
                 break
 
             if callable(signature_gate) and not signature_gate(
@@ -3484,9 +3490,7 @@ class BlockAwarePrefixCache:
             ):
                 mismatch_reason = "TurboQuant depth or CacheList sub composition"
                 if callable(reason_getter):
-                    candidate = reason_getter(
-                        block_metadata.get("cache_signature", "")
-                    )
+                    candidate = reason_getter(block_metadata.get("cache_signature", ""))
                     if isinstance(candidate, str) and candidate:
                         mismatch_reason = candidate
                 logger.warning(
@@ -3495,9 +3499,7 @@ class BlockAwarePrefixCache:
                     block_id,
                     mismatch_reason,
                 )
-                self._forget_incompatible_ssd_block(
-                    block.block_hash, block.block_id
-                )
+                self._forget_incompatible_ssd_block(block.block_hash, block.block_id)
                 break
 
             block_layer_meta_states = block_metadata.get("layer_meta_states")
@@ -3527,8 +3529,7 @@ class BlockAwarePrefixCache:
         if bound_transient and snapshot_drop_state:
             dropped_count = snapshot_drop_state.get("dropped", 0)
             (logger.info if dropped_count else logger.debug)(
-                "Bounded restore of %d tokens: dropped %d superseded "
-                "snapshot payloads",
+                "Bounded restore of %d tokens: dropped %d superseded snapshot payloads",
                 valid_token_count,
                 dropped_count,
             )
@@ -3580,9 +3581,7 @@ class BlockAwarePrefixCache:
             "get_gdn_checkpoint_file_with_diagnostic",
             None,
         )
-        sidecar_getter = getattr(
-            self.paged_ssd_cache, "get_gdn_checkpoint_file", None
-        )
+        sidecar_getter = getattr(self.paged_ssd_cache, "get_gdn_checkpoint_file", None)
         if not callable(signature_builder) or (
             not callable(sidecar_lookup_getter) and not callable(sidecar_getter)
         ):
@@ -3631,9 +3630,7 @@ class BlockAwarePrefixCache:
                 if checkpoint_path is None:
                     break
                 if self._gdn_checkpoint_loader is None:
-                    logger.warning(
-                        "Split GDN cache enabled without checkpoint loader"
-                    )
+                    logger.warning("Split GDN cache enabled without checkpoint loader")
                     return None
                 load_started = time.perf_counter()
                 dequantizations_before = self._gdn_dequantization_count()
@@ -3759,17 +3756,13 @@ class BlockAwarePrefixCache:
             _state_length,
         )
 
-        cache_class = (
-            Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
-        )
+        cache_class = Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
         parts = []
         affine_meta = None
         for block_idx, block_data in enumerate(all_block_data):
             bd = block_data[layer_idx]
             if not (
-                isinstance(bd, tuple)
-                and len(bd) == 2
-                and bd[0] == expected_marker
+                isinstance(bd, tuple) and len(bd) == 2 and bd[0] == expected_marker
             ):
                 logger.warning("Affine layer %d: mixed block formats", layer_idx)
                 return None
@@ -3782,9 +3775,7 @@ class BlockAwarePrefixCache:
                 return None
             affine_meta = meta
             ks, vs = bd[1]
-            block = self.paged_cache.allocated_blocks[
-                block_table.block_ids[block_idx]
-            ]
+            block = self.paged_cache.allocated_blocks[block_table.block_ids[block_idx]]
             if (
                 _state_length(ks) != block.token_count
                 or _state_length(vs) != block.token_count
@@ -3808,8 +3799,7 @@ class BlockAwarePrefixCache:
     ) -> Any:
         """Rebuild pooled rows using cumulative snapshots as bases."""
         if not any(
-            _sub_state_class(bd[j]) == POOLING_CACHE_DELTA_CLASS
-            for bd in cl_block_data
+            _sub_state_class(bd[j]) == POOLING_CACHE_DELTA_CLASS for bd in cl_block_data
         ):
             return _NO_POOLING_DELTA
 
@@ -3984,7 +3974,9 @@ class BlockAwarePrefixCache:
         if pm_mode:
             pm_slice_sub_indices: list[int] = []
             for j in range(num_sub_caches):
-                per_block_elements = [_sub_state_elements(bd[j]) for bd in cl_block_data]
+                per_block_elements = [
+                    _sub_state_elements(bd[j]) for bd in cl_block_data
+                ]
                 if any(e is None for e in per_block_elements):
                     logger.error(
                         f"CacheList layer {layer_idx}: invalid per-member sub {j} state"
@@ -4044,7 +4036,9 @@ class BlockAwarePrefixCache:
                     return None
         elif len(cl_block_data) > 1 and stored_slice_mode:
             for j in range(num_sub_caches):
-                per_block_elements = [_sub_state_elements(bd[j]) for bd in cl_block_data]
+                per_block_elements = [
+                    _sub_state_elements(bd[j]) for bd in cl_block_data
+                ]
                 concatenated_sub_states.append(
                     _concat_sub_columns(
                         per_block_elements, min_ndim=3, preserve_dtype=False
@@ -4064,7 +4058,11 @@ class BlockAwarePrefixCache:
             if last_block_meta_states and layer_idx < len(last_block_meta_states)
             else None
         )
-        if meta_state and isinstance(meta_state, (list, tuple)) and len(meta_state) >= 2:
+        if (
+            meta_state
+            and isinstance(meta_state, (list, tuple))
+            and len(meta_state) >= 2
+        ):
             class_names = meta_state[0]
             adjusted_sub_metas = []
             for j in range(num_sub_caches):
@@ -4090,7 +4088,9 @@ class BlockAwarePrefixCache:
                     and isinstance(orig_sub_meta, (list, tuple))
                     and len(orig_sub_meta) > 0
                 ):
-                    adjusted_sub_metas.append((actual_seq_len,) + tuple(orig_sub_meta[1:]))
+                    adjusted_sub_metas.append(
+                        (actual_seq_len,) + tuple(orig_sub_meta[1:])
+                    )
                 else:
                     adjusted_sub_metas.append(orig_sub_meta if orig_sub_meta else "")
             meta_state = (class_names, adjusted_sub_metas)
@@ -4287,9 +4287,7 @@ class BlockAwarePrefixCache:
             concat_state = marker_handler.concatenate_states(layer_states)
             cache = marker_handler.reconstruct_cache(concat_state, layer_meta_state)
             if cache is None:
-                logger.error(
-                    f"Layer {layer_idx}: failed to reconstruct {marker_class}"
-                )
+                logger.error(f"Layer {layer_idx}: failed to reconstruct {marker_class}")
             return cache
 
         if cache_type_name == "DeepseekV41Cache":
@@ -4315,15 +4313,15 @@ class BlockAwarePrefixCache:
             )
             cache = (
                 marker_handler.reconstruct_cache(
-                    {"states": list(elements)}, meta_state, token_count=valid_token_count
+                    {"states": list(elements)},
+                    meta_state,
+                    token_count=valid_token_count,
                 )
                 if marker_handler.is_variable_length_state()
                 else marker_handler.deserialize_state(tuple(elements), meta_state)
             )
             if cache is None:
-                logger.error(
-                    f"Layer {layer_idx}: failed to reconstruct {marker_class}"
-                )
+                logger.error(f"Layer {layer_idx}: failed to reconstruct {marker_class}")
             return cache
 
         layer_states = []

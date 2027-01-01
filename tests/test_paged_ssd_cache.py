@@ -4454,9 +4454,7 @@ class TestInlineLRUUnlinks:
             mgr._max_size = mgr._index.total_size // 2
             assert mgr.wait_for_pending_writes(5)
             mgr.forget_block(old[1])
-            assert self._save_block(
-                mgr, mx, old[1], num_layers=1, parent_hash=old[0]
-            )
+            assert self._save_block(mgr, mx, old[1], num_layers=1, parent_hash=old[0])
             assert [mgr._index.contains(h) for h in old] == [True, True, True]
 
             mgr._max_size = mgr._index.total_size * 16 // 15

@@ -1050,7 +1050,7 @@ def _make_generation_batch(
         inputs=mx.array([p[-1] for p in prompts], dtype=mx.uint32),
         prompt_cache=[_RowScriptCache(uids)],
         tokens=[list(p[:-1]) for p in prompts],
-        samplers=[None] * len(uids),
+        samplers=[_greedy] * len(uids),
         fallback_sampler=_greedy,
         logits_processors=logits_processors,
         stop_sequences=[StopSequences(None) for _ in uids],
@@ -1206,9 +1206,7 @@ class TestInertThinkingBudgetDeferral:
         )
         first_row = np.zeros((1, 1, 32), dtype=np.float32)
         first_row[0, 0, 9] = 10.0
-        scheduler._register_uid_rows(
-            model, [1], [None], [[proc]], mx.array(first_row)
-        )
+        scheduler._register_uid_rows(model, [1], [None], [[proc]], mx.array(first_row))
         try:
             batch = _make_generation_batch(
                 model,

@@ -995,7 +995,7 @@ class TestQwenCpuShareMemoryEstimate:
         pool._entries[entry.model_id] = entry
 
         with patch(
-            "omlx.patches.deepseek_v41.residency." "deepseek_v41_residency_estimate",
+            "omlx.patches.deepseek_v41.residency.deepseek_v41_residency_estimate",
             return_value=estimate,
         ):
             projected = pool._entry_runtime_resident_size(entry, settings)
@@ -1012,8 +1012,12 @@ class TestQwenCpuShareMemoryEstimate:
 
         pool = _make_pool(ceiling=500)
         entry = EngineEntry(
-            model_id="v41", model_path=str(tmp_path), model_type="vlm",
-            engine_type="vlm", config_model_type="deepseek_v41", estimated_size=100,
+            model_id="v41",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="deepseek_v41",
+            estimated_size=100,
         )
         pool._entries[entry.model_id] = entry
         settings = ModelSettings()
@@ -1031,8 +1035,11 @@ class TestQwenCpuShareMemoryEstimate:
 
         pool = _make_pool(ceiling=500)
         entry = EngineEntry(
-            model_id="m", model_path=str(tmp_path), model_type="llm",
-            engine_type="batched", estimated_size=100,
+            model_id="m",
+            model_path=str(tmp_path),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=100,
         )
         pool._entries[entry.model_id] = entry
         settings = ModelSettings()
@@ -1080,8 +1087,7 @@ class TestQwenCpuShareMemoryEstimate:
             patch("omlx.engine_pool.get_phys_footprint", return_value=0),
             patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
             patch(
-                "omlx.patches.deepseek_v41.residency."
-                "deepseek_v41_residency_estimate",
+                "omlx.patches.deepseek_v41.residency.deepseek_v41_residency_estimate",
                 return_value=estimate,
             ),
         ):
@@ -1845,10 +1851,7 @@ class TestEnginePoolAsync:
 
         assert engine is mock_engine
         mock_engine.start.assert_called_once()
-        assert any(
-            "no draft model is set" in r.getMessage()
-            for r in caplog.records
-        )
+        assert any("no draft model is set" in r.getMessage() for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_dflash_bare_draft_name_resolves_to_local_path(
@@ -1969,9 +1972,7 @@ class TestEnginePoolAsync:
         )
         assert pool._entry_runtime_resident_size(
             entry, ModelSettings(mtp_enabled=True)
-        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
-            437_846_016
-        )
+        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (437_846_016)
 
     @pytest.mark.asyncio
     async def test_minimax_bundled_dspark_is_charged_and_takes_the_mtp_depth(
@@ -2797,9 +2798,7 @@ class TestEnginePoolEviction:
             hwm["v"] = max(hwm["v"], pool._current_model_memory)
             return hwm["v"]
 
-        monkeypatch.setattr(
-            "omlx.engine_pool.get_phys_footprint", lagging_footprint
-        )
+        monkeypatch.setattr("omlx.engine_pool.get_phys_footprint", lagging_footprint)
         monkeypatch.setattr("omlx.engine_pool.mx.get_active_memory", lambda: 0)
         return pool
 
@@ -2891,7 +2890,6 @@ class TestEnginePoolEviction:
             with pytest.raises(InsufficientMemoryError):
                 await pool.get_engine("model-b")
 
-
     @pytest.mark.asyncio
     async def test_load_releases_a_kept_turn_cache_of_a_pinned_model(
         self, small_mock_model_dir
@@ -2954,9 +2952,7 @@ class TestAdmissionSoftTargetEviction:
         return pool
 
     @pytest.mark.asyncio
-    async def test_soft_band_swap_evicts_idle_model_before_load(
-        self, soft_band_pool
-    ):
+    async def test_soft_band_swap_evicts_idle_model_before_load(self, soft_band_pool):
         """Projected total in the soft..ceiling band must evict the idle
         LRU model before the new one loads, not admit both."""
         pool = soft_band_pool
@@ -3083,9 +3079,7 @@ class TestGuardOffBestEffortAdmission:
         assert pool._entries["model-b"].engine is not None
 
     @pytest.mark.asyncio
-    async def test_nothing_evictable_admits_over_ceiling(
-        self, guard_off_pool, caplog
-    ):
+    async def test_nothing_evictable_admits_over_ceiling(self, guard_off_pool, caplog):
         """Guard off + nothing to evict: warn and load anyway, never raise."""
         pool = guard_off_pool
         pool._entries["model-a"].is_pinned = True
@@ -3352,7 +3346,9 @@ class TestEnginePoolPrefillEviction:
                 patch(
                     "omlx.engine_pool.mx.get_cache_memory", side_effect=lambda: pool[0]
                 ),
-                patch("omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]),
+                patch(
+                    "omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]
+                ),
             ):
                 admitted = await pool_obj._evict_idle_lru_for_prefill("target", req)
 
@@ -3543,6 +3539,7 @@ class TestEnginePoolPrefillEviction:
 
         async def unload(model_id):
             pool_obj._entries[model_id].engine = None
+
         req = PrefillEvictionRequest(
             request_id="req-1",
             model_id="target",
@@ -3704,14 +3701,10 @@ class TestEnginePoolPrefillEviction:
                 ),
             ):
                 # Pass 1: the marginal reclaim satisfies the target check.
-                first = await pool._evict_idle_lru_for_prefill(
-                    "target", make_req()
-                )
+                first = await pool._evict_idle_lru_for_prefill("target", make_req())
                 # KV growth brings the pressure back on the same request.
                 phys[0] = 45 * gb
-                second = await pool._evict_idle_lru_for_prefill(
-                    "target", make_req()
-                )
+                second = await pool._evict_idle_lru_for_prefill("target", make_req())
 
         assert first is True and second is True
         # One reclaim (pass 1 only); pass 2 escalated straight to release.
@@ -4430,7 +4423,9 @@ class TestMemorySettleBarrier:
                 entry, settings
             )
             entry.runtime_settle_size = pool._entry_runtime_resident_size(
-                entry, settings, include_ane_reservation=False,
+                entry,
+                settings,
+                include_ane_reservation=False,
             )
         charge = (50 if offload else 80) * gib
         assert entry.runtime_estimated_size == charge
@@ -5543,9 +5538,7 @@ class TestFailedLoadReclaim:
                     side_effect=_drop_on_clear,
                 ),
                 patch("omlx.engine_pool.get_phys_footprint", return_value=0),
-                patch(
-                    "omlx.engine_pool.get_mlx_executor", return_value=executor
-                ),
+                patch("omlx.engine_pool.get_mlx_executor", return_value=executor),
                 patch(
                     "omlx.engine_pool.asyncio.sleep",
                     new=AsyncMock(return_value=None),
@@ -5554,9 +5547,7 @@ class TestFailedLoadReclaim:
                 pool._schedule_failed_load_reclaim(
                     "model-x", pre_load_memory=1 * 1024**3
                 )
-                await asyncio.wait_for(
-                    pool._failed_load_reclaim_task, timeout=10
-                )
+                await asyncio.wait_for(pool._failed_load_reclaim_task, timeout=10)
         finally:
             executor.shutdown(wait=False)
 
@@ -5579,9 +5570,7 @@ class TestFailedLoadReclaim:
                 patch("omlx.engine_pool.mx.synchronize"),
                 patch("omlx.engine_pool.mx.clear_cache"),
                 patch("omlx.engine_pool.get_phys_footprint", return_value=0),
-                patch(
-                    "omlx.engine_pool.get_mlx_executor", return_value=executor
-                ),
+                patch("omlx.engine_pool.get_mlx_executor", return_value=executor),
                 patch(
                     "omlx.engine_pool.asyncio.sleep",
                     new=AsyncMock(return_value=None),
@@ -5590,9 +5579,7 @@ class TestFailedLoadReclaim:
                 pool._schedule_failed_load_reclaim(
                     "model-x", pre_load_memory=1 * 1024**3
                 )
-                await asyncio.wait_for(
-                    pool._failed_load_reclaim_task, timeout=10
-                )
+                await asyncio.wait_for(pool._failed_load_reclaim_task, timeout=10)
         finally:
             executor.shutdown(wait=False)
 
@@ -5637,7 +5624,9 @@ class TestSchedulerConfigModelId:
             await pool.get_engine("model-a")
 
         assert pool._scheduler_config.model_name == "model-a"
-        assert pool._scheduler_config.model_path == str(small_mock_model_dir / "model-a")
+        assert pool._scheduler_config.model_path == str(
+            small_mock_model_dir / "model-a"
+        )
 
 
 class _StubEnforcer:
@@ -5888,8 +5877,7 @@ def test_qwen4_ple_resident_load_must_leave_room_to_serve(tmp_path, headroom, fo
             _prefill_headroom_safety=headroom
         )
     with patch(
-        "omlx.patches.mlx_vlm_qwen4_exp_compat.residency."
-        "qwen4_exp_residency_estimate",
+        "omlx.patches.mlx_vlm_qwen4_exp_compat.residency.qwen4_exp_residency_estimate",
         return_value=estimate,
     ):
         _, is_forced, _ = pool._qwen4_ple_offload_status(
@@ -6203,7 +6191,9 @@ class TestIsMetalOutOfMemory:
         assert is_metal_out_of_memory(a) is False
 
     def test_out_of_memory_found_down_the_chain(self):
-        oom = RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory")
+        oom = RuntimeError(
+            "[METAL] Command buffer execution failed: Insufficient Memory"
+        )
         outer = RuntimeError("load failed")
         outer.__cause__ = oom
 
@@ -6251,7 +6241,9 @@ class TestColdImportLazyLoading:
             check=True,
         )
         loaded = json.loads(proc.stdout.strip())
-        assert loaded == [], f"{import_stmt!r} eagerly loaded heavy modules: {loaded[:10]}"
+        assert (
+            loaded == []
+        ), f"{import_stmt!r} eagerly loaded heavy modules: {loaded[:10]}"
 
     def test_lazy_exports_and_affine4_dir(self):
         import omlx.affine4 as affine4_mod
@@ -6330,7 +6322,9 @@ class TestColdImportLazyLoading:
 
 
 @pytest.mark.asyncio
-async def test_single_model_mode_evicts_idle_loaded_model_before_loading(small_mock_model_dir):
+async def test_single_model_mode_evicts_idle_loaded_model_before_loading(
+    small_mock_model_dir,
+):
     """When single_model_mode is True, loading model-b evicts idle model-a even under ceiling."""
     pool = _make_pool(ceiling=100 * 1024**3)
     pool.single_model_mode = True

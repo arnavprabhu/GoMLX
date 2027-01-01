@@ -76,7 +76,9 @@ def share_command_queue(stream) -> int | None:
 
 def extract_tensors_bytes(arrays: list[mx.array]) -> list[bytes]:
     """Evaluate ``arrays`` in one batch and copy raw bytes without the GIL."""
-    return _ext.extract_tensors_bytes(arrays)
+    if _ext is None:
+        raise RuntimeError("Native quant_matmul extension is not available")
+    return list(_ext.extract_tensors_bytes(arrays))
 
 
 # Extensions built before the NAX split reject the use_nax/nax_variant kwargs,

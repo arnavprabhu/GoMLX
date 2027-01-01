@@ -979,10 +979,14 @@ def _run_rounds(model: Model, cache_dir: str, rounds: list[list[int]], *, keep: 
         ),
     )
     rebuilds = []
+    assert sched.block_aware_cache is not None
     rebuild = sched.block_aware_cache.reconstruct_cache
-    sched.block_aware_cache.reconstruct_cache = lambda table, **kw: (
-        rebuilds.append(table.num_tokens) or rebuild(table, **kw)
-    )
+
+    def _record_rebuild(table, **kw):
+        rebuilds.append(table.num_tokens)
+        return rebuild(table, **kw)
+
+    sched.block_aware_cache.reconstruct_cache = _record_rebuild
     prompts = [
         [10 + (i % 100) for i in range(700)],
         [90 - (i % 70) for i in range(650)],

@@ -722,11 +722,14 @@ def _build_batch_class(tq_base):
             self._cached_state_offset = -1
 
         def _reserve_columns(self, needed: int) -> None:
-            if self.keys is None or _state_length(self.keys) >= needed:
+            state_length = globals()["_state_length"]
+            keys = getattr(self, "keys", None)
+            if keys is None or state_length(keys) >= needed:
                 return
+            reserve = globals()["_reserve_state_capacity"]
             used, step = self._phys_end, self.cache_step
-            self.keys = _reserve_state_capacity(self.keys, used, needed, step)
-            self.values = _reserve_state_capacity(self.values, used, needed, step)
+            self.keys = reserve(keys, used, needed, step)
+            self.values = reserve(getattr(self, "values", None), used, needed, step)
             self._cached_state = None
             self._cached_state_offset = -1
             mx.eval(self.keys, self.values)

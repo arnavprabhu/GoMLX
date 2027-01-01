@@ -3367,10 +3367,7 @@ class PagedSSDCacheManager:
         if not self._signature_bits_match(payload):
             return False
 
-        if not self._signature_numerics_match(payload):
-            return False
-
-        return True
+        return self._signature_numerics_match(payload)
 
     def _signature_numerics_match(self, signature_payload: dict) -> bool:
         """True when a block was computed with the live model's numerics."""
@@ -4973,11 +4970,13 @@ class PagedSSDCacheManager:
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
 
-            if skip_rotating:
+            if skip_rotating and isinstance(arrays, dict):
                 prefixes = self._rotating_prefixes(block_metadata.layer_cache_types)
-                for name, arr in arrays.items():
+                arrays_map: dict[str, Any] = dict(arrays)
+                for name, arr in list(arrays_map.items()):
                     if name.startswith(prefixes) and arr.shape != (1,):
-                        arrays[name] = None
+                        arrays_map[name] = None
+                arrays = arrays_map
 
             cache_data = self._reconstruct_cache_data(
                 arrays,
@@ -5715,13 +5714,15 @@ class PagedSSDCacheManager:
             if sidecar is not None and (
                 block is None or sidecar.last_access < block.last_access
             ):
-                source_index = self._gdn_sidecar_index
-                metadata = source_index.remove_key(sidecar.key)
+                source_index: Any = self._gdn_sidecar_index
+                metadata: Any = self._gdn_sidecar_index.remove_key(sidecar.key)
             else:
+                assert block is not None
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(block.block_hash)
-                metadata = source_index.remove(block.block_hash)
+                view = self._directory_index.view_of(block.block_hash)
+                source_index = view
+                metadata = view.remove(block.block_hash)
             if metadata is not None:
                 evicted.append((source_index, metadata))
 

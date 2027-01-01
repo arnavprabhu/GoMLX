@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+from omlx.cache.hybrid_cache import ModelCacheConfig
 from omlx.cache.paged_cache import (
     BlockTable,
     PagedCacheManager,
@@ -25,7 +26,6 @@ from omlx.cache.paged_ssd_cache import (
     _restore_tensor_from_bytes,
 )
 from omlx.cache.prefix_cache import BlockAwarePrefixCache, BlockCacheEntry
-from omlx.cache.hybrid_cache import ModelCacheConfig
 from omlx.cache.stats import PrefixCacheStats
 
 try:
@@ -5501,9 +5501,7 @@ def _assert_restored_windows(restored, tokens):
     assert mx.array_equal(restored[1].keys, _position_kv(tokens)[0]).item()
 
 
-@pytest.mark.parametrize(
-    "rotating", ["RotatingKVCache", "PrefillReadyRotatingKVCache"]
-)
+@pytest.mark.parametrize("rotating", ["RotatingKVCache", "PrefillReadyRotatingKVCache"])
 def test_hot_restore_converts_only_the_final_rotating_window(
     tmp_path, monkeypatch, rotating
 ):
@@ -5797,8 +5795,18 @@ def test_store_cache_hashes_once_per_block_caches_seq_len_and_batches_eval(
     v = k + 1
     mx.eval(k, v)
     cache_data = [
-        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)},
-        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)},
+        {
+            "state": (k, v),
+            "cache_type": "KVCache",
+            "class_name": "KVCache",
+            "meta_state": (total_tokens,),
+        },
+        {
+            "state": (k, v),
+            "cache_type": "KVCache",
+            "class_name": "KVCache",
+            "meta_state": (total_tokens,),
+        },
     ]
 
     hash_calls = 0
@@ -5867,7 +5875,12 @@ def test_store_cache_chunk_rollback_on_save_and_split_gdn_failure(
     v = mx.zeros((1, 2, total_tokens, 4), dtype=mx.float16)
     mx.eval(k, v)
     cache_data = [
-        {"state": (k, v), "cache_type": "KVCache", "class_name": "KVCache", "meta_state": (total_tokens,)}
+        {
+            "state": (k, v),
+            "cache_type": "KVCache",
+            "class_name": "KVCache",
+            "meta_state": (total_tokens,),
+        }
     ]
 
     # Case 1: save_blocks fails at index 2 of 5.
@@ -5954,7 +5967,10 @@ def test_store_cache_chunk_rollback_on_save_and_split_gdn_failure(
             tokens[: 4 * block_size],
             [
                 {
-                    "state": (k[:, :, : 4 * block_size, :], v[:, :, : 4 * block_size, :]),
+                    "state": (
+                        k[:, :, : 4 * block_size, :],
+                        v[:, :, : 4 * block_size, :],
+                    ),
                     "cache_type": "KVCache",
                     "class_name": "KVCache",
                     "meta_state": (4 * block_size,),
