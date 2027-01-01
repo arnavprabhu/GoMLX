@@ -5652,87 +5652,94 @@ function createDiffusionPayloadOverrides() {
             return payload;
         },
 
-            async saveModelSettings() {
-                if (this.savingModelSettings) return;
-                if (!this.selectedModel) return;
+        async saveModelSettings() {
+            if (this.savingModelSettings) return;
+            if (!this.selectedModel) return;
 
-                this.clearModelSettingsValidation();
+            this.clearModelSettingsValidation();
 
-                const a8PrefillValidationError = this.validateA8PrefillSettings();
-                if (a8PrefillValidationError) {
-                    const isConflict = !!this.modelSettings.qwen35_ane_prefill_enabled;
-                    this.setModelSettingsValidationError(
-                        'performance',
-                        isConflict ? 'a8_prefill_enabled' : 'a8_prefill_min_tokens',
-                        a8PrefillValidationError,
-                        isConflict ? 'ms-field-a8-prefill' : 'ms-field-a8-prefill-min-tokens',
+            const a8PrefillValidationError = this.validateA8PrefillSettings();
+            if (a8PrefillValidationError) {
+                const isConflict = !!this.modelSettings.qwen35_ane_prefill_enabled;
+                this.setModelSettingsValidationError(
+                    'performance',
+                    isConflict ? 'a8_prefill_enabled' : 'a8_prefill_min_tokens',
+                    a8PrefillValidationError,
+                    isConflict ? 'ms-field-a8-prefill' : 'ms-field-a8-prefill-min-tokens',
+                );
+                return;
+            }
+
+            const qwenAneValidationError = this.validateQwenAneSettings();
+            if (qwenAneValidationError) {
+                const target = this._qwenAneValidationTarget();
+                this.setModelSettingsValidationError(
+                    'experimental',
+                    target.field,
+                    qwenAneValidationError,
+                    target.elementId,
+                );
+                return;
+            }
+
+            const gpuPowerLimitError = this.validateGpuPowerLimit();
+            if (gpuPowerLimitError) {
+                this.setModelSettingsValidationError(
+                    'performance',
+                    'gpu_power_limit_w',
+                    gpuPowerLimitError,
+                    'ms-field-gpu-power-limit-w',
+                );
+                return;
+            }
+
+            this.savingModelSettings = true;
+            try {
+                const payload = this.buildModelSettingsPayload(this.modelSettings);
+                if (this._modelSettingsBaseline) {
+                    // Send only edited fields so a stale form does not overwrite other changes.
+                    // Always send mtp_fixed_depth: null to clear a legacy fixed depth.
+                    const initial = this.buildModelSettingsPayload(
+                        JSON.parse(this._modelSettingsBaseline),
                     );
-                    return;
-                }
-
-                const qwenAneValidationError = this.validateQwenAneSettings();
-                if (qwenAneValidationError) {
-                    const target = this._qwenAneValidationTarget();
-                    this.setModelSettingsValidationError(
-                        'experimental',
-                        target.field,
-                        qwenAneValidationError,
-                        target.elementId,
-                    );
-                    return;
-                }
-
-                const gpuPowerLimitError = this.validateGpuPowerLimit();
-                if (gpuPowerLimitError) {
-                    this.setModelSettingsValidationError(
-                        'performance',
-                        'gpu_power_limit_w',
-                        gpuPowerLimitError,
-                        'ms-field-gpu-power-limit-w',
-                    );
-                    return;
-                }
-
-                this.savingModelSettings = true;
-                try {
-                    const payload = this.buildModelSettingsPayload(this.modelSettings);
-                    if (this._modelSettingsBaseline) {
-                        // Send only edited fields so a stale form does not overwrite other changes.
-                        // Always send mtp_fixed_depth: null to clear a legacy fixed depth.
-                        const initial = this.buildModelSettingsPayload(
-                            JSON.parse(this._modelSettingsBaseline),
-                        );
-                        for (const key of Object.keys(payload)) {
-                            if (key !== 'mtp_fixed_depth'
-                                && JSON.stringify(payload[key]) === JSON.stringify(initial[key])) {
-                                delete payload[key];
-                            }
+                    for (const key of Object.keys(payload)) {
+                        if (
+                            key !== 'mtp_fixed_depth' &&
+                            JSON.stringify(payload[key]) === JSON.stringify(initial[key])
+                        ) {
+                            delete payload[key];
                         }
                     }
-                    const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`, {
+                }
+                const res = await this._apiJson(
+                    `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`,
+                    {
                         method: 'PUT',
                         body: payload,
                         fallbackErrorKey: 'js.error.save_model_settings_failed',
-                    });
-                    if (res.redirected) return;
-                    if (res.ok) {
-                        // Refresh the model list to update badges
-                        await this.loadModels();
-                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
-                        this.prefillHelper.applied = false;
-                        this.presetsDrawerOpen = false;
-                        this._presetsDrawerOpener = null;
-                        this.settingsApply.open = false;
-                        this.showModelSettingsModal = false;
-                        this.notifyModelReloadStatus(res.data, { inModal: false });
-                    } else {
-                        if (res.error) console.error('Failed to save model settings:', res.error);
-                        this.modelSettingsSaveError = res.error ? window.t('js.error.save_model_settings_failed') : res.errorMessage;
-                    }
-                } finally {
-                    this.savingModelSettings = false;
+                    },
+                );
+                if (res.redirected) return;
+                if (res.ok) {
+                    // Refresh the model list to update badges
+                    await this.loadModels();
+                    this._modelSettingsBaseline = null;
+                    this.prefillHelper.applied = false;
+                    this.presetsDrawerOpen = false;
+                    this._presetsDrawerOpener = null;
+                    this.settingsApply.open = false;
+                    this.showModelSettingsModal = false;
+                    this.notifyModelReloadStatus(res.data, { inModal: false });
+                } else {
+                    if (res.error) console.error('Failed to save model settings:', res.error);
+                    this.modelSettingsSaveError = res.error
+                        ? window.t('js.error.save_model_settings_failed')
+                        : res.errorMessage;
                 }
-            },
+            } finally {
+                this.savingModelSettings = false;
+            }
+        },
 
             // Snapshot actions inside the inline Presets & Snapshots drawer. All three go
             // through server endpoints that decode, validate and persist, so

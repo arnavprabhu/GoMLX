@@ -234,12 +234,12 @@ test('reconnectMcpServer and refreshMcpTools show success toasts only when HTTP 
     await app.reconnectMcpServer('filesystem');
     assert.equal(toasts.length, 1);
     assert.equal(toasts[0].type, 'success');
-    assert.equal(toasts[0].msg, 'Reconnected MCP server filesystem.');
+    assert.equal(toasts[0].msg, 'Reconnected filesystem (Connected).');
 
     await app.refreshMcpTools();
     assert.equal(toasts.length, 2);
     assert.equal(toasts[1].type, 'success');
-    assert.equal(toasts[1].msg, enJson['settings.mcp.refresh_tools_success']);
+    assert.equal(toasts[1].msg, 'MCP tools refreshed (4 tools).');
 
     // When last_error is present, do not show success toast
     mode = 'with_error';
