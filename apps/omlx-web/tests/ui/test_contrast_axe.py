@@ -290,9 +290,9 @@ def test_dashboard_placeholders_and_overrides_meet_contrast(
               return { found: true, expected, actual };
             }""")
         assert hex_check["found"]
-        assert hex_check["actual"] == hex_check["expected"], (
-            f"Theme editor hex placeholder mismatch ({theme_mode}): {hex_check}"
-        )
+        assert (
+            hex_check["actual"] == hex_check["expected"]
+        ), f"Theme editor hex placeholder mismatch ({theme_mode}): {hex_check}"
 
         # Enhanced Readability elevates placeholders to --text-primary
         er_check = page.evaluate("""() => {
