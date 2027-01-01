@@ -3295,12 +3295,12 @@ def test_cluster_ane_and_cache_observability_status_banners_render_persistent_li
     rendered_modal = _render_template("dashboard/_modal_model_settings.html")
     assert (
         '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
-        '    <div x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === \'error\'"'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\""
         ' x-cloak class="text-xs text-red-600" x-text="aneTuning.status?.termination_reason"></div>'
     ) in rendered_modal
     assert (
         '<div role="status" aria-live="polite" aria-atomic="true">\n'
-        '    <div x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== \'error\'"'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\""
         ' x-cloak class="text-xs text-amber-700" x-text="aneTuning.status?.termination_reason"></div>'
     ) in rendered_modal
     assert (
