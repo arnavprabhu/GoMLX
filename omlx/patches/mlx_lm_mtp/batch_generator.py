@@ -313,6 +313,9 @@ def apply() -> bool:
             return result
 
         def scoped_next(self, *args, **kwargs):
+            # mlx-lm: _next decodes before it joins, and asks again without tokens.
+            if self.__dict__.pop("_omlx_mtp_join_first", False):
+                return []
             realign_rows = getattr(self, "_omlx_realign_rows", None)
             if callable(realign_rows):
                 realign_rows()
@@ -1262,6 +1265,11 @@ def _make_row_batch(
     return row
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     if not row_caches:
         return []
@@ -1284,10 +1292,19 @@ def _replace_cache_rows(
     if not replacements:
         return
     row_caches = [
-        replacements.get(idx) or gen_batch.extract_cache(idx)
+        list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    gen_batch.prompt_cache = _merge_row_caches(row_caches)
+    keeps_old_rows = len(replacements) < len(row_caches)
+    if keeps_old_rows:
+        import mlx.core as mx
+    for layer_idx in range(len(row_caches[0])):
+        (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
+        if keeps_old_rows:
+            mx.eval(_live_cache_arrays(merged))
+        gen_batch.prompt_cache[layer_idx] = merged
+        for row in row_caches:
+            row[layer_idx] = None
 
 
 def _initial_batch_forward(gen_batch):

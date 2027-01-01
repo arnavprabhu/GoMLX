@@ -1016,7 +1016,9 @@ def _get_tq_state_types() -> tuple[dict[str, Any], Any]:
     return _TQ_STATE_TYPES, _TQ_MSE_STATE_CLS
 
 
-def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
+def _extract_tensor_bytes(
+    arr: mx.array, *, destination: memoryview | None = None
+) -> tuple[bytes | memoryview, str, list[int]]:
     """Extract raw bytes from an mx.array.
 
     Materialize the array at this last-mile boundary before touching the
@@ -1031,6 +1033,7 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
 
     Args:
         arr: MLX array to serialize.
+        destination: Optional writable byte buffer to copy into.
 
     Returns:
         Tuple of (raw_bytes, safetensors_dtype_string, shape_list).
@@ -1039,8 +1042,14 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     shape = list(arr.shape)
     buf_arr = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
     mx.eval(buf_arr)
-    raw = bytes(memoryview(buf_arr))
-    return raw, dtype_str, shape
+    source = memoryview(buf_arr)
+    if destination is None:
+        return bytes(source), dtype_str, shape
+    if source.nbytes and source.c_contiguous:
+        destination[:] = source.cast("B")
+    else:
+        destination[:] = source.tobytes()
+    return destination.toreadonly(), dtype_str, shape
 
 
 def _extract_tensors_bytes(
@@ -1111,7 +1120,7 @@ def _extract_tensors_bytes_multi_block(
 
 
 def _restore_tensor_from_bytes(
-    raw: bytes, dtype_str: str, shape: list[int]
+    raw: bytes | memoryview, dtype_str: str, shape: list[int]
 ) -> mx.array:
     """Restore an mx.array from raw bytes extracted by _extract_tensor_bytes.
 
@@ -1169,7 +1178,7 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 def _write_safetensors_no_mx(
     path: str,
-    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
     metadata: dict[str, str] | None = None,
 ) -> int:
     """Write a safetensors file without any mx/Metal API calls.
