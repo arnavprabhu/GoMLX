@@ -479,7 +479,7 @@ final class AskAIStore {
     @ObservationIgnored private let url: URL
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
-    init(url: URL = AppConfig.appSupportURL().appendingPathComponent("ask-ai.json")) {
+    init(url: URL = AppConfig.appSupportURL().appending(path: "ask-ai.json", directoryHint: .notDirectory)) {
         self.url = url
         if let prefs = Self.read(from: url) {
             self.prefs = prefs

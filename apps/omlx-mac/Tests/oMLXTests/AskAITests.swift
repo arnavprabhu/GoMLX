@@ -304,10 +304,10 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testStoreBacksUpUnreadableFile() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+            .appending(path: "AskAITests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("ask-ai.json")
+        let url = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
         try Data("{broken".utf8).write(to: url)
 
         let store = AskAIStore(url: url)
@@ -658,22 +658,22 @@ final class AskAITests: XCTestCase {
 
     func testAskAIFileValidationAndSizeCap() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIFileTests-\(UUID().uuidString)")
+            .appending(path: "AskAIFileTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let swiftURL = dir.appendingPathComponent("AskAIConversation.swift")
+        let swiftURL = dir.appending(path: "AskAIConversation.swift", directoryHint: .notDirectory)
         try Data("struct Demo {}".utf8).write(to: swiftURL)
         XCTAssertTrue(AskAIFile.isSupported(url: swiftURL))
         XCTAssertEqual(AskAIFile.kind(for: swiftURL.lastPathComponent), .code)
 
-        let pdfURL = dir.appendingPathComponent("architecture.pdf")
+        let pdfURL = dir.appending(path: "architecture.pdf", directoryHint: .notDirectory)
         try Data("%PDF-1.4".utf8).write(to: pdfURL)
         XCTAssertTrue(AskAIFile.isSupported(url: pdfURL))
         XCTAssertEqual(AskAIFile.kind(for: pdfURL.lastPathComponent), .document)
         XCTAssertEqual(AskAIFile.mimeType(for: pdfURL), "application/pdf")
 
-        let xlsxURL = dir.appendingPathComponent("sheet.xlsx")
+        let xlsxURL = dir.appending(path: "sheet.xlsx", directoryHint: .notDirectory)
         try Data("xlsx".utf8).write(to: xlsxURL)
         XCTAssertFalse(AskAIFile.isSupported(url: xlsxURL))
 
@@ -723,12 +723,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStorePersistsRestoresAndIdleResetArchives() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryTests-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let historyStore = AskAIHistoryStore(url: historyURL)
@@ -777,11 +777,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreMigratesLegacyJSONAndBacksUpUnreadableFile() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryMigration-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryMigration-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let image = try await makeTestAskAIImage()
         let fileData = Data(repeating: 0x42, count: 4096)
         let file = AskAIFile(filename: "quarterly-report.pdf", mimeType: "application/pdf", data: fileData)
@@ -834,13 +834,13 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(summary.turns.first?.images.first?.jpegData.count, 0)
 
         // Raw binary blobs exist on disk without base64 inflation.
-        let imageBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
-        let fileBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        let imageBlobURL = store.persistence.blobsDirectoryURL.appending(path: "\(image.id.uuidString).jpg", directoryHint: .notDirectory)
+        let fileBlobURL = store.persistence.blobsDirectoryURL.appending(path: "\(file.id.uuidString).bin", directoryHint: .notDirectory)
         XCTAssertEqual(try Data(contentsOf: imageBlobURL), image.jpegData)
         XCTAssertEqual(try Data(contentsOf: fileBlobURL), fileData)
 
         // Thread JSON is compact and omits inline base64 payloads.
-        let threadFileURL = store.persistence.threadsDirectoryURL.appendingPathComponent("\(threadID.uuidString).json")
+        let threadFileURL = store.persistence.threadsDirectoryURL.appending(path: "\(threadID.uuidString).json", directoryHint: .notDirectory)
         let threadJSON = try String(contentsOf: threadFileURL, encoding: .utf8)
         XCTAssertFalse(threadJSON.contains("\n  "))
         XCTAssertFalse(threadJSON.contains(fileData.base64EncodedString()))
@@ -854,9 +854,9 @@ final class AskAITests: XCTestCase {
         XCTAssertGreaterThan(hydrated.turns.first?.images.first?.thumbnail.width ?? 0, 0)
 
         // Unreadable legacy file is backed up to .bak.
-        let badDir = dir.appendingPathComponent("corrupt")
+        let badDir = dir.appending(path: "corrupt", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
-        let badURL = badDir.appendingPathComponent("ask-ai-history.json")
+        let badURL = badDir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let corruptBytes = Data("{ not valid json".utf8)
         try corruptBytes.write(to: badURL, options: [.atomic])
         let badStore = AskAIHistoryStore(url: badURL)
@@ -868,12 +868,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStorePerThreadSaveReloadWithImagesAndFiles() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryAttachments-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryAttachments-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let historyStore = AskAIHistoryStore(url: historyURL)
@@ -908,11 +908,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreEvictionAndDeleteGarbageCollectOrphanBlobs() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryGC-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryGC-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let historyStore = AskAIHistoryStore(url: historyURL)
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
         let baseDate = Date().addingTimeInterval(-10_000)
@@ -952,39 +952,39 @@ final class AskAITests: XCTestCase {
         // Thread 0 was evicted once count exceeded maxThreads = 50.
         XCTAssertEqual(historyStore.threads.count, AskAIHistoryStore.maxThreads)
         let evicted = created[0]
-        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(evicted.threadID.uuidString).json").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.imageID.uuidString).jpg").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.fileID.uuidString).bin").path))
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appending(path: "\(evicted.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(evicted.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(evicted.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Surviving thread 1 still has its thread file and blobs.
         let survivor = created[1]
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(survivor.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Explicit delete removes the thread file and garbage-collects its blobs.
         historyStore.delete(survivor.threadID)
         await historyStore.flushAsync()
-        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appending(path: "\(survivor.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Other surviving threads remain untouched.
         let kept = created[2]
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(kept.threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.imageID.uuidString).jpg").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(kept.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(kept.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(kept.fileID.uuidString).bin", directoryHint: .notDirectory).path))
     }
 
     @MainActor
     func testHistoryStoreLazyLoadDoesNotOverwriteUserStartedConversation() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryRace-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryRace-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
@@ -1023,11 +1023,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreIncrementalSaveDoesNotRewriteUntouchedThreadsOrBlobs() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryIncremental-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryIncremental-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let historyStore = AskAIHistoryStore(url: historyURL)
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
         let baseDate = Date().addingTimeInterval(-5000)
@@ -1076,10 +1076,10 @@ final class AskAITests: XCTestCase {
         var existingBlobInodes: [UUID: UInt64] = [:]
         for thread in threads {
             if thread.id != targetThread.id {
-                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appendingPathComponent("\(thread.id.uuidString).json"))
+                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appending(path: "\(thread.id.uuidString).json", directoryHint: .notDirectory))
             }
             let fileID = try XCTUnwrap(thread.turns.first?.files.first?.id)
-            existingBlobInodes[fileID] = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            existingBlobInodes[fileID] = try inode(of: blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory))
         }
 
         // Update only thread 0 (keeping its existing file attachment and adding a second turn).
@@ -1091,11 +1091,11 @@ final class AskAITests: XCTestCase {
 
         // Untouched thread files and all existing blob files (including thread 0's blob) must not be rewritten.
         for (id, expectedInode) in untouchedThreadInodes {
-            let currentInode = try inode(of: threadsDir.appendingPathComponent("\(id.uuidString).json"))
+            let currentInode = try inode(of: threadsDir.appending(path: "\(id.uuidString).json", directoryHint: .notDirectory))
             XCTAssertEqual(currentInode, expectedInode, "Untouched thread file \(id) was unexpectedly rewritten")
         }
         for (fileID, expectedInode) in existingBlobInodes {
-            let currentInode = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            let currentInode = try inode(of: blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory))
             XCTAssertEqual(currentInode, expectedInode, "Existing blob file \(fileID) was unexpectedly rewritten")
         }
 
@@ -1152,9 +1152,9 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testSessionModelOverrideAppliesToPlainPromptsAndResetsOnNewConversation() async {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+            .appending(path: "AskAITests-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        let store = AskAIStore(url: dir.appending(path: "ask-ai.json", directoryHint: .notDirectory))
         store.prefs.defaultModel = "default-llm"
         store.prefs.presets = [AskAIPreset(command: "tldr", model: "preset-llm")]
 
@@ -1475,12 +1475,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryDeletionStagesUndoPreservesDiskAndRestoresOrderAndActiveConversation() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryUndo-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryUndo-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .seconds(6))
         let controller = AskAIController(store: store, historyStore: historyStore)
@@ -1523,9 +1523,9 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
 
         let fm = FileManager.default
-        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appendingPathComponent("\(middleID.uuidString).json")
-        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
-        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appending(path: "\(middleID.uuidString).json", directoryHint: .notDirectory)
+        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appending(path: "\(image.id.uuidString).jpg", directoryHint: .notDirectory)
+        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appending(path: "\(file.id.uuidString).bin", directoryHint: .notDirectory)
         XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
         XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
         XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
@@ -1555,12 +1555,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryDeletionCommitsOnSecondDeletePopoverCloseAndTimerExpiry() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryUndoCommit-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryUndoCommit-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .milliseconds(80))
         let controller = AskAIController(store: store, historyStore: historyStore)
@@ -1597,8 +1597,8 @@ final class AskAITests: XCTestCase {
         let blobsDir = historyStore.persistence.blobsDirectoryURL
 
         func waitUntilDeleted(threadID: UUID, fileID: UUID) async throws {
-            let threadPath = threadsDir.appendingPathComponent("\(threadID.uuidString).json").path
-            let blobPath = blobsDir.appendingPathComponent("\(fileID.uuidString).bin").path
+            let threadPath = threadsDir.appending(path: "\(threadID.uuidString).json", directoryHint: .notDirectory).path
+            let blobPath = blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory).path
             let deadline = ContinuousClock.now + .seconds(3)
             while (fm.fileExists(atPath: threadPath) || fm.fileExists(atPath: blobPath)),
                   ContinuousClock.now < deadline {
@@ -1614,8 +1614,8 @@ final class AskAITests: XCTestCase {
         controller.deleteHistoryThread(entries[1].threadID)
         XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[1].threadID)
         try await waitUntilDeleted(threadID: entries[0].threadID, fileID: entries[0].fileID)
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[1].threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(entries[1].fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(entries[1].threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(entries[1].fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // 2. Closing the history popover immediately commits the staged deletion.
         controller.showsHistory = false
@@ -1625,7 +1625,7 @@ final class AskAITests: XCTestCase {
         // 3. Letting the undo grace timer expire commits the deletion and runs garbage collection.
         controller.deleteHistoryThread(entries[2].threadID)
         XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[2].threadID)
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[2].threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(entries[2].threadID.uuidString).json", directoryHint: .notDirectory).path))
         try await waitUntilDeleted(threadID: entries[2].threadID, fileID: entries[2].fileID)
         XCTAssertNil(historyStore.pendingDeletion)
     }
