@@ -3038,11 +3038,13 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
+        abt = enf_bal._get_abort_limit_bytes()
         assert res == 26 * GiB
+        assert abt == res
         assert fin == 12 * GiB
         assert fin == min(res, 12 * GiB) <= res
 
-    # Custom tier: residency == final (both include custom_ceiling and cpu_footprint)
+    # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
@@ -3052,6 +3054,7 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
         patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
+        assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
 
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
