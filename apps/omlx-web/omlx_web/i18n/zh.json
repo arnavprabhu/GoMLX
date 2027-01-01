@@ -584,6 +584,8 @@
   "settings.integrations.splash.max_concurrent_hint": "每个 Splash 模型同时处理的请求数。自动使用 Splash 的默认值 4；其余请求在 Splash 的队列中等待。需要 Splash 1.7.1 或更高版本，并在下次加载模型时生效。",
   "settings.integrations.splash.ane_prefill": "ANE 预填充",
   "settings.integrations.splash.ane_prefill_hint": "在速度更快时，让 Splash 把长提示词的一部分放到 ANE 上运行。",
+  "settings.integrations.splash.exact_cached_states": "精确缓存状态",
+  "settings.integrations.splash.exact_cached_states_hint": "逐位还原缓存的对话，而不是从 8 位编码还原；8 位编码可能会改变概率接近的 token 选择。每个缓存状态占用的内存和 SSD 空间约为原来的四倍，切换前缓存的提示词需要重新读取。需要 Splash 1.7.0 或更高版本，并在下次加载模型时生效。",
   "settings.integrations.splash.running": "运行中",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",

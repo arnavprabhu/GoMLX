@@ -568,7 +568,7 @@ test('templates wire sticky save bar, rail dots, Idle Timeout batching, and tran
     assert.doesNotMatch(settingsTemplate, /saveIntegrationSettings\(/);
     assert.doesNotMatch(applicationsTemplate, /saveIntegrationSettings\(/);
 
-    // All 17 _settings.html integration controls route through updateIntegrationSetting.
+    // All 18 _settings.html integration controls route through updateIntegrationSetting.
     const matches = settingsTemplate.match(/updateIntegrationSetting\(/g) || [];
-    assert.equal(matches.length, 17);
+    assert.equal(matches.length, 18);
 });

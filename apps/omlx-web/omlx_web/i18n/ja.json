@@ -372,6 +372,8 @@
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.max_concurrent": "同時リクエスト数",
   "settings.integrations.splash.max_concurrent_hint": "各 Splash モデルが同時に処理するリクエスト数。Auto では Splash の既定値 4 を使用し、それを超えるリクエストは Splash のキューで待機します。Splash 1.7.1 以降が必要で、次回モデルを読み込んだときに適用されます。",
+  "settings.integrations.splash.exact_cached_states": "完全一致キャッシュ状態",
+  "settings.integrations.splash.exact_cached_states_hint": "8ビット符号からではなくビット単位でキャッシュ済み会話を復元します（8ビット符号では僅差のトークン選択が変わる場合があります）。各キャッシュ状態は約4倍のメモリとSSD容量を消費し、切り替え前にキャッシュされたプロンプトは再読み込みされます。Splash 1.7.0以降が必要で、次回のモデル読み込み時に適用されます。",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",

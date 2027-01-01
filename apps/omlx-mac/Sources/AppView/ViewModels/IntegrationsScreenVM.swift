@@ -11,6 +11,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         case mcpConfig, mcpExposeTools
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests
+        case splashExactCachedStates
         case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
@@ -43,6 +44,7 @@ final class IntegrationsScreenVM: SettingsBindable {
     var splashKvFormat: String = "int8"
     var splashActivations: String = "bf16"
     var splashAnePrefill = true
+    var splashExactCachedStates = false
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
@@ -383,6 +385,7 @@ final class IntegrationsScreenVM: SettingsBindable {
                 self.splashKvFormat       = it.splashKvFormat ?? "int8"
                 self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
+                self.splashExactCachedStates = it.splashExactCachedStates ?? false
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
@@ -470,6 +473,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         case .splashKvFormat:       patch.splashKvFormat = splashKvFormat
         case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
+        case .splashExactCachedStates: patch.splashExactCachedStates = splashExactCachedStates
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
         case .transformersEngineEnabled:
