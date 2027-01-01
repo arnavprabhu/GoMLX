@@ -10,17 +10,37 @@ struct LogsScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ErrorBanner(
-                message: vm.lastError,
-                onRetry: { Task { await vm.reload() } },
-                onDismiss: { vm.lastError = nil }
-            )
+            if let error = vm.lastError {
+                ErrorBanner(
+                    message: error,
+                    onRetry: { Task { await vm.reload() } },
+                    onDismiss: { vm.lastError = nil }
+                )
+            } else if let offlineNotice = vm.offlineNoticeMessage {
+                ErrorBanner(
+                    message: offlineNotice,
+                    tone: .info,
+                    icon: "doc.text"
+                )
+            }
 
             SectionHeader(String(localized: "logs.section.title",
                                   defaultValue: "Server Logs",
                                   comment: "Section header above the log tail pane on the Logs screen"),
                           subtitle: vm.subtitle) {
                 HStack(spacing: 8) {
+                    Button {
+                        vm.revealInFinder()
+                    } label: {
+                        Label(
+                            String(localized: "logs.reveal_in_finder",
+                                   defaultValue: "Reveal in Finder",
+                                   comment: "Button label to reveal the active log file or logs folder in Finder"),
+                            systemImage: "folder"
+                        )
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+
                     Button(String(localized: "common.copy",
                                   defaultValue: "Copy",
                                   comment: "Button label to copy the visible log text to the pasteboard")) {
@@ -69,7 +89,15 @@ struct LogsScreen: View {
             }
         }
         .task(id: vm.refreshKey) {
-            await vm.start(client: services.client)
+            await vm.start(
+                client: services.client,
+                serverState: services.serverState,
+                logURL: services.serverLogURL,
+                config: services.config
+            )
+        }
+        .onChange(of: services.serverState) { _, newState in
+            vm.handleServerStateChange(newState)
         }
         .onChange(of: vm.lines) { _, _ in vm.bumpRefreshKey() }
         .onChange(of: vm.selectedFile) { _, _ in vm.bumpRefreshKey() }

@@ -80,6 +80,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
+from .admin.routes import LoadModelRequest, load_model_with_overrides
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -4680,32 +4681,24 @@ _MODEL_LOAD_STATUS: tuple[tuple[type[Exception], int], ...] = (
 
 
 @app.post("/v1/models/{model_id:path}/load")
-async def load_model_public(model_id: str, _: AdminApiKeyDep):
+async def load_model_public(
+    model_id: str,
+    request: LoadModelRequest | None = None,
+    *,
+    _: AdminApiKeyDep,
+):
     """Load a discovered model into memory. Blocks until loading completes."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
     resolved_id = resolve_model_id(model_id) or model_id
-    entry = _server_state.engine_pool.get_entry(resolved_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None and not entry.pending_unload_reason:
-        return {
-            "status": "ok",
-            "model_id": resolved_id,
-            "message": f"Already loaded: {resolved_id}",
-        }
-
-    try:
-        await _server_state.engine_pool.get_engine(resolved_id)
-    except Exception as e:
-        status_code = next(
-            (code for exc_cls, code in _MODEL_LOAD_STATUS if isinstance(e, exc_cls)),
-            500,
-        )
-        raise HTTPException(status_code=status_code, detail=str(e)) from e
-
-    return {"status": "ok", "model_id": resolved_id, "message": f"Loaded {resolved_id}"}
+    return await load_model_with_overrides(
+        engine_pool=_server_state.engine_pool,
+        settings_manager=_server_state.settings_manager,
+        resolved_id=resolved_id,
+        original_model_id=model_id,
+        request=request,
+    )
 
 
 # =============================================================================
@@ -5034,7 +5027,7 @@ async def create_systemone(
                 return (
                     result["answers"],
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -5149,7 +5142,7 @@ async def create_decisions(
                 return (
                     _lazy_import("from_systemone")(request, result["answers"]),
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 

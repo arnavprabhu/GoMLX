@@ -3457,7 +3457,7 @@ class TestCLIModelCommands:
                     "Hi",
                     "--quant",
                     "Q4_K_M",
-                    "--file",
+                    "--pull-file",
                     "Qwen3-8B-Q4_K_M.gguf",
                 ],
                 {
@@ -3465,6 +3465,24 @@ class TestCLIModelCommands:
                     "model_id": "bartowski/Qwen3-8B-GGUF",
                     "prompt": "Hi",
                     "quant": "Q4_K_M",
+                    "files": ["Qwen3-8B-Q4_K_M.gguf"],
+                },
+            ),
+            (
+                [
+                    "run",
+                    "bartowski/Qwen3-8B-GGUF",
+                    "Summarize",
+                    "--file",
+                    "doc.pdf",
+                    "--pull-file",
+                    "Qwen3-8B-Q4_K_M.gguf",
+                ],
+                {
+                    "command": "run",
+                    "model_id": "bartowski/Qwen3-8B-GGUF",
+                    "prompt": "Summarize",
+                    "file": ["doc.pdf"],
                     "files": ["Qwen3-8B-Q4_K_M.gguf"],
                 },
             ),
@@ -3730,6 +3748,90 @@ class TestCLIModelCommands:
         assert captured["args"].format == "json"
         assert captured["args"].schema == "schema.json"
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--help"],
+            ["serve", "--help"],
+            ["ls", "--help"],
+            ["pull", "--help"],
+            ["run", "--help"],
+            ["status", "--help"],
+        ],
+    )
+    def test_cli_help_startup_no_argument_conflict(self, argv, capsys):
+        from omlx import cli
+
+        with (
+            patch.object(sys, "argv", ["omlx", *argv]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        if argv == ["run", "--help"]:
+            assert "--file PATH" in out
+            assert "--pull-file PATH" in out
+        elif argv == ["pull", "--help"]:
+            assert "--file PATH" in out
+
+    def test_validate_pull_selectors_file_flag_messages(self):
+        from omlx.cli_models import CLIError, _validate_pull_selectors
+
+        # Default (omlx pull) references --file
+        with pytest.raises(CLIError, match="--file path cannot be empty"):
+            _validate_pull_selectors(
+                source="hf",
+                repo_quant=None,
+                flag_quant=None,
+                requested_files=["  "],
+                all_files=False,
+            )
+        with pytest.raises(CLIError, match="Cannot combine --file with --quant"):
+            _validate_pull_selectors(
+                source="hf",
+                repo_quant=None,
+                flag_quant="Q4_K_M",
+                requested_files=["model.gguf"],
+                all_files=False,
+            )
+        with pytest.raises(CLIError, match="and --file are only supported"):
+            _validate_pull_selectors(
+                source="ms",
+                repo_quant=None,
+                flag_quant=None,
+                requested_files=["model.gguf"],
+                all_files=False,
+            )
+
+        # Auto-pull on omlx run references --pull-file
+        with pytest.raises(CLIError, match="--pull-file path cannot be empty"):
+            _validate_pull_selectors(
+                source="hf",
+                repo_quant=None,
+                flag_quant=None,
+                requested_files=["  "],
+                all_files=False,
+                file_flag="--pull-file",
+            )
+        with pytest.raises(CLIError, match="Cannot combine --pull-file with --quant"):
+            _validate_pull_selectors(
+                source="hf",
+                repo_quant=None,
+                flag_quant="Q4_K_M",
+                requested_files=["model.gguf"],
+                all_files=False,
+                file_flag="--pull-file",
+            )
+        with pytest.raises(CLIError, match="and --pull-file are only supported"):
+            _validate_pull_selectors(
+                source="ms",
+                repo_quant=None,
+                flag_quant=None,
+                requested_files=["model.gguf"],
+                all_files=False,
+                file_flag="--pull-file",
+            )
 
 
 class TestCLIModelCommandsEndToEnd:
@@ -5933,7 +6035,7 @@ class TestCLIModelCommandsEndToEnd:
             },
         ) in state["requests"]
 
-        # omlx run owner/model --file exact.gguf sends only the requested file
+        # omlx run owner/model --pull-file exact.gguf sends only the requested file
         state["pull_polls"] = 0
         state["models"] = [m for m in state["models"] if m.get("id") != "Qwen3-8B-GGUF"]
         run_file_args = SimpleNamespace(
@@ -5958,6 +6060,28 @@ class TestCLIModelCommandsEndToEnd:
                 "files": ["Qwen3-8B-Q8_0.gguf"],
             },
         ) in state["requests"]
+
+        # Conflicting --pull-file selectors on run name --pull-file (not --file)
+        for bad_run in (
+            {"quant": "Q4_K_M", "files": ["Qwen3-8B-Q8_0.gguf"]},
+            {"source": "ms", "files": ["Qwen3-8B-Q8_0.gguf"]},
+        ):
+            bad_run_args = SimpleNamespace(
+                host="127.0.0.1",
+                port=port,
+                api_key="test-secret-key",
+                model_id="bartowski/Qwen3-8B-GGUF",
+                prompt="Hi",
+                system=None,
+                source=bad_run.get("source", "hf"),
+                token="",
+                no_pull=False,
+                quant=bad_run.get("quant"),
+                files=bad_run.get("files"),
+            )
+            assert run_command(bad_run_args, poll_interval=0.0) == 1
+            err = capsys.readouterr().err
+            assert "--pull-file" in err
 
     def test_show_gguf_table_and_unchanged_json(self, mock_server, capsys):
         from omlx.cli_models import show_command

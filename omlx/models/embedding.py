@@ -8,7 +8,7 @@ for XLMRoBERTa, BERT, and Qwen2-decoder embedding models, and mlx-vlm
 for embedding models that only mlx-vlm implements.
 """
 
-import gc
+import gc as gc
 import inspect
 import io
 import json
@@ -27,9 +27,9 @@ from ..model_discovery import JINA_OMNI_MODEL_TYPES
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
     apply_mlx_vlm_embedding_gemma2_compat_patch,
 )
-from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
 from ..utils.video import _decode_video_frames
+from ._encoder_common import BaseMLXEncoderModel
 from .base_model import (
     ENCODER_BATCH_TOKEN_BUDGET,
     check_media_input_length,
@@ -39,11 +39,7 @@ from .base_model import (
     token_budget_batches,
     uses_compiled_forward,
 )
-from .mlx_embeddings_compat import (
-    patch_qwen3_vl_position_ids_recompute,
-    patch_qwen3_vl_processor_for_torch_free_image_loading,
-    patch_siglip_single_tower_forward,
-)
+from .mlx_embeddings_compat import patch_siglip_single_tower_forward
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +197,7 @@ def sentence_transformers_dense_modules(
     return dense
 
 
-class MLXEmbeddingModel:
+class MLXEmbeddingModel(BaseMLXEncoderModel):
     """
     Wrapper around mlx-embeddings for generating text embeddings.
 
@@ -222,6 +218,12 @@ class MLXEmbeddingModel:
         >>> print(len(output.embeddings))  # 2
     """
 
+    _MODEL_ROLE = "embedding"
+    _IMPORT_ERROR_MESSAGE = (
+        "mlx-embeddings is required for embedding generation. "
+        "Install with: pip install mlx-embeddings"
+    )
+
     def __init__(
         self,
         model_name: str,
@@ -241,18 +243,12 @@ class MLXEmbeddingModel:
             audio_max_seconds: Longest audio item read before the waveform is
                 cut. None keeps the processor default (Gemma 4 audio: 30 s).
         """
-        self.model_name = model_name
-        self.trust_remote_code = trust_remote_code
+        super().__init__(model_name, trust_remote_code=trust_remote_code)
         self.audio_enabled = audio_enabled
         self.audio_max_seconds = audio_max_seconds
 
-        self.model = None
-        self.processor = None
-        self._loaded = False
         self._hidden_size: Optional[int] = None
         self._using_native = False
-        self._is_compiled = False
-        self._compiled_embed = None
         self._remap_input_ids_to_inputs = False
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
@@ -260,6 +256,14 @@ class MLXEmbeddingModel:
         self._media_processor: Any = None
         self._supports_audio = False
         self._video_processor = None
+
+    @property
+    def _compiled_embed(self) -> Any:
+        return self._compiled_fn
+
+    @_compiled_embed.setter
+    def _compiled_embed(self, value: Any) -> None:
+        self._compiled_fn = value
 
     # (hidden_size, num_hidden_layers) of Qwen3-Embedding-0.6B and -8B.
     _FP16_PROMOTE_SHAPES = {(1024, 28), (4096, 36)}
@@ -426,8 +430,6 @@ class MLXEmbeddingModel:
 
         Returns True if native loading succeeded, False otherwise.
         """
-        from transformers import AutoTokenizer
-
         model_path = Path(self.model_name)
         config_path = model_path / "config.json"
         if not config_path.exists():
@@ -462,48 +464,13 @@ class MLXEmbeddingModel:
             from importlib import import_module
 
             native_module = import_module(f"{__package__}.{module_name}")
-            Model = native_module.Model
-            ModelArgs = native_module.ModelArgs
-
-            known_fields = {f.name for f in ModelArgs.__dataclass_fields__.values()}
-            model_config = {
-                k: v for k, v in config_dict.items() if k in known_fields
-            }
-            model_config["architectures"] = architectures
-
-            config = ModelArgs(**model_config)
-            model_instance = Model(config)
-
-            weights = {}
-            weight_files = list(model_path.glob("*.safetensors"))
-            if not weight_files:
-                logger.debug(f"No safetensors files found in {model_path}")
-                return False
-
-            for wf in weight_files:
-                weights.update(mx.load(str(wf)))
-
-            weights = model_instance.sanitize(weights)
-            self._validate_native_weights(model_instance, weights)
-            model_instance.load_weights(list(weights.items()), strict=False)
-            mx.eval(model_instance.parameters())
-            # Embedding inference must be deterministic: put the model in eval
-            # mode so dropout (p>0 in XLM-RoBERTa/BERT) is disabled. Without this
-            # every /v1/embeddings call applies random dropout, producing
-            # non-deterministic, corrupted vectors.
-            model_instance.train(False)
-
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    str(model_path),
-                    use_fast=False,
-                    trust_remote_code=self.trust_remote_code,
-                )
-            except Exception:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    str(model_path),
-                    trust_remote_code=self.trust_remote_code,
-                )
+            model_instance, tokenizer, config = self._load_native_safetensors(
+                native_module.Model,
+                native_module.ModelArgs,
+                config_dict,
+                strict=False,
+                prefer_slow_tokenizer=True,
+            )
 
             self.model = model_instance
             self.processor = tokenizer
@@ -511,7 +478,7 @@ class MLXEmbeddingModel:
             self._loaded = True
             self._using_native = True
             self._is_compiled = False
-            self._compiled_embed = None
+            self._compiled_fn = None
             logger.info(
                 f"Embedding model loaded natively: {self.model_name} "
                 f"(arch={arch}, hidden_size={config.hidden_size})"
@@ -600,57 +567,35 @@ class MLXEmbeddingModel:
             return
 
         # 2. Fallback to mlx-embeddings
-        try:
-            patch_qwen3_vl_processor_for_torch_free_image_loading()
-            patch_qwen3_vl_position_ids_recompute()
-            patch_siglip_single_tower_forward()
-            from mlx_embeddings import load
+        logger.info(f"Loading embedding model via mlx-embeddings: {self.model_name}")
 
-            logger.info(f"Loading embedding model via mlx-embeddings: {self.model_name}")
-
-            self.model, self.processor = load(
-                self.model_name,
-                tokenizer_config={"trust_remote_code": self.trust_remote_code},
-            )
-            patch_modernbert_attention(self.model)
-            self._promote_bf16_to_fp16(self.model)
-
-            if hasattr(self.model, "config"):
-                config = self.model.config
+        def _post_load(model: Any, processor: Any) -> tuple[Any, Any]:
+            self._promote_bf16_to_fp16(model)
+            if hasattr(model, "config"):
+                config = model.config
                 self._hidden_size = getattr(config, "hidden_size", None)
                 if self._hidden_size is None and hasattr(config, "text_config"):
                     self._hidden_size = getattr(config.text_config, "hidden_size", None)
                 # SiglipProcessor.__call__ takes images as its first positional
                 # argument, so text and images get their own input builder.
                 if getattr(config, "model_type", None) == "siglip":
-                    self.processor = _SiglipEmbeddingInputs(
-                        self.processor, config.text_config.max_position_embeddings
+                    processor = _SiglipEmbeddingInputs(
+                        processor, config.text_config.max_position_embeddings
                     )
+            return model, processor
 
-            self._using_native = False
-            self._detect_input_key_remapping()
-            self._is_compiled = self._try_compile()
-            self._loaded = True
-            logger.info(
-                f"Embedding model loaded successfully: {self.model_name} "
-                f"(hidden_size={self._hidden_size}, compiled={self._is_compiled})"
-            )
-
-        except ImportError:
-            raise ImportError(
-                "mlx-embeddings is required for embedding generation. "
-                "Install with: pip install mlx-embeddings"
-            )
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                f"No safetensors weight files found for '{self.model_name}'. "
-                f"Embedding models require weights in safetensors format. "
-                f"If this is a PyTorch model, use an MLX-converted version "
-                f"(e.g., from mlx-community on HuggingFace)."
-            )
-        except Exception as e:
-            logger.error(f"Failed to load embedding model: {e}")
-            raise
+        self.model, self.processor = self._load_mlx_embeddings(
+            pre_load=patch_siglip_single_tower_forward,
+            post_load=_post_load,
+        )
+        self._using_native = False
+        self._detect_input_key_remapping()
+        self._is_compiled = self._try_compile()
+        self._loaded = True
+        logger.info(
+            f"Embedding model loaded successfully: {self.model_name} "
+            f"(hidden_size={self._hidden_size}, compiled={self._is_compiled})"
+        )
 
     def _extract_embeddings_array(self, outputs, attention_mask=None):
         """Extract embedding tensor from model outputs as a 2D (batch, hidden) array."""
@@ -700,47 +645,6 @@ class MLXEmbeddingModel:
         if embeddings.ndim == 3:
             embeddings = mx.mean(embeddings, axis=1)
         return embeddings
-
-    def _validate_native_weights(
-        self, model_instance, weights: Dict[str, Any]
-    ) -> None:
-        """Reject native checkpoints with missing or shape-incompatible core weights."""
-        expected_weights = dict(tree_flatten(model_instance.parameters()))
-        expected_weight_names = set(expected_weights.keys())
-        provided_weight_names = set(weights.keys())
-        missing_weight_names = expected_weight_names - provided_weight_names
-
-        optional_missing_prefixes = ("pooler.",)
-        required_missing = sorted(
-            name
-            for name in missing_weight_names
-            if not name.startswith(optional_missing_prefixes)
-        )
-        if required_missing:
-            preview = ", ".join(required_missing[:10])
-            suffix = "..." if len(required_missing) > 10 else ""
-            raise ValueError(
-                "Native embedding checkpoint is missing required weights: "
-                f"{preview}{suffix}"
-            )
-
-        shape_mismatches = []
-        for name in expected_weight_names & provided_weight_names:
-            expected_shape = tuple(expected_weights[name].shape)
-            provided_shape = tuple(weights[name].shape)
-            if expected_shape != provided_shape:
-                shape_mismatches.append((name, expected_shape, provided_shape))
-
-        if shape_mismatches:
-            preview = ", ".join(
-                f"{name}: expected {expected_shape}, got {provided_shape}"
-                for name, expected_shape, provided_shape in shape_mismatches[:5]
-            )
-            suffix = "..." if len(shape_mismatches) > 5 else ""
-            raise ValueError(
-                "Native embedding checkpoint has incompatible weight shapes: "
-                f"{preview}{suffix}"
-            )
 
     def _uses_custom_embedding_inputs(self, processor) -> bool:
         """Return True when processor exposes a custom embedding input API."""
@@ -976,64 +880,26 @@ class MLXEmbeddingModel:
           for some embedding/reranker models, causing eval() runtime errors.
         - We compile a narrower function that returns only the final embedding array.
         """
-        try:
-            self._compiled_embed = mx.compile(self._embed_forward)
+        return self._compile_forward(
+            self._embed_forward, path_label="primitive embedding path"
+        )
 
-            # Real requests arrive with a traced attention_mask (the tokenizer
-            # path always emits one). A mask-less probe lets a model whose
-            # forward branches on the mask pass here — its internally-built
-            # default mask is a tracing constant — and then the first real
-            # request trips the traced-mask branch and silently disables
-            # compile for the rest of the process (issue #2447). The reranker
-            # probe already includes the mask.
-            test_inputs = {
-                "input_ids": mx.zeros((1, 4), dtype=mx.int32),
-                "attention_mask": mx.ones((1, 4), dtype=mx.int32),
-            }
-            _ = self._compiled_embed(test_inputs)
-
-            logger.info(
-                f"mx.compile enabled for {self.model_name} "
-                f"(primitive embedding path)"
-            )
-            return True
-        except Exception as e:
-            logger.info(f"mx.compile unavailable for {self.model_name}: {e}")
-            self._compiled_embed = None
-            return False
-
-    def close(self) -> None:
-        """Release model, processor, and compiled embedding resources."""
-        if not self._loaded and self.model is None and self.processor is None:
-            self._compiled_embed = None
-            self._is_compiled = False
-            return
-
+    def _log_close(self) -> None:
         logger.info(
-            "Releasing embedding model resources: %s "
-            "(compiled=%s, native=%s)",
+            "Releasing embedding model resources: %s (compiled=%s, native=%s)",
             self.model_name,
             self._is_compiled,
             self._using_native,
         )
 
-        self._compiled_embed = None
-        self._is_compiled = False
-
-        self.model = None
-        self.processor = None
+    def _reset_subclass_state(self) -> None:
         self._media_processor = None
         self._supports_audio = False
+        self._video_processor = None
         self._hidden_size = None
         self._dense = nn.Sequential()
-        self._loaded = False
         self._using_native = False
         self._remap_input_ids_to_inputs = False
-
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        gc.collect()
 
     def embed(
         self,
@@ -1268,43 +1134,28 @@ class MLXEmbeddingModel:
                 {"attention_mask": attention_mask, "input_ids": input_ids}
             )
         else:
-            # Media batches stay eager: the media merge calls .item(), and a
-            # compile failure here would disable compile for text requests too.
-            if (
-                self._is_compiled
-                and self._compiled_embed is not None
-                and processor is not self._media_processor
-            ):
-                try:
-                    inputs = self._prepare_embedding_inputs(
-                        processor,
-                        normalized_inputs,
-                        max_length,
-                        padding,
-                        truncation,
-                    )
-                    if not isinstance(inputs, dict):
-                        inputs = dict(inputs)
-                    total_tokens = self._count_prepared_tokens(inputs)
-                    forward = (
-                        self._compiled_embed
-                        if uses_compiled_forward(inputs["input_ids"])
-                        else self._embed_forward
-                    )
-                    embeddings_array = forward(inputs)
-                except Exception as e:
-                    logger.warning(
-                        f"compiled embedding path failed for {self.model_name}: {e}; "
-                        "disabling compile and falling back to eager generate()"
-                    )
-                    self._is_compiled = False
-                    self._compiled_embed = None
-                    total_tokens = None
+            def _compiled() -> tuple[Any, int | None]:
+                inputs = self._prepare_embedding_inputs(
+                    processor,
+                    normalized_inputs,
+                    max_length,
+                    padding,
+                    truncation,
+                )
+                if not isinstance(inputs, dict):
+                    inputs = dict(inputs)
+                forward = (
+                    self._compiled_fn
+                    if uses_compiled_forward(inputs["input_ids"])
+                    else self._embed_forward
+                )
+                return forward(inputs), self._count_prepared_tokens(inputs)
 
-            if embeddings_array is None:
+            def _eager() -> tuple[Any, int | None]:
                 # Both eager paths must carry the prepared mask the compiled
                 # path passes: pooling is only correct with it.
                 eager_mask = None
+                eager_tokens: int | None = None
                 if uses_custom_embedding_inputs:
                     inputs = self._prepare_embedding_inputs(
                         processor,
@@ -1316,7 +1167,7 @@ class MLXEmbeddingModel:
                     if not isinstance(inputs, dict):
                         inputs = dict(inputs)
                     outputs = self.model(**self._adapt_model_inputs_for_call(inputs))
-                    total_tokens = self._count_prepared_tokens(inputs)
+                    eager_tokens = self._count_prepared_tokens(inputs)
                     eager_mask = inputs.get("attention_mask")
                 else:
                     outputs, eager_mask = self._eager_forward_with_mask(
@@ -1327,7 +1178,19 @@ class MLXEmbeddingModel:
                         padding,
                         truncation,
                     )
-                embeddings_array = self._extract_embeddings_array(outputs, eager_mask)
+                return (
+                    self._extract_embeddings_array(outputs, eager_mask),
+                    eager_tokens,
+                )
+
+            # Media batches stay eager: the media merge calls .item(), and a
+            # compile failure here would disable compile for text requests too.
+            embeddings_array, total_tokens = self._run_compiled_or_eager(
+                _compiled,
+                _eager,
+                allow_compiled=processor is not self._media_processor,
+                path_label="embedding",
+            )
 
         mx.eval(embeddings_array)
         return embeddings_array.tolist(), total_tokens
@@ -1404,31 +1267,15 @@ class MLXEmbeddingModel:
         """Get the embedding dimension."""
         return self._hidden_size
 
-    def get_model_info(self) -> dict:
-        """Get information about the loaded model."""
-        if not self._loaded:
-            return {"loaded": False, "model_name": self.model_name}
-
-        info = {
-            "loaded": True,
-            "model_name": self.model_name,
+    def _extra_model_info(self) -> dict[str, Any]:
+        return {
             "hidden_size": self._hidden_size,
             "native_implementation": self._using_native,
-            "compiled": self._is_compiled,
         }
 
-        if hasattr(self.model, "config"):
-            config = self.model.config
-            info.update(
-                {
-                    "model_type": getattr(config, "model_type", None),
-                    "vocab_size": getattr(config, "vocab_size", None),
-                    "max_position_embeddings": getattr(
-                        config, "max_position_embeddings", None
-                    ),
-                }
-            )
-
+    def _config_model_info(self, config: Any) -> dict[str, Any]:
+        info = super()._config_model_info(config)
+        info["vocab_size"] = getattr(config, "vocab_size", None)
         return info
 
     def __repr__(self) -> str:
