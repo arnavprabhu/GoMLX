@@ -3185,22 +3185,22 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert 'x-data="{ copied: false }"' in default_copy
     assert "min-w-6 min-h-6" in default_copy
     assert "text-green-500" in default_copy
-    assert "@click=\"copyToClipboard(apiModelName(row.model_id));" in default_copy
+    assert '@click="copyToClipboard(apiModelName(row.model_id));' in default_copy
     assert ":title=\"window.t('usage.copy_model_name_tooltip')\"" in default_copy
     assert ":aria-label=\"window.t('usage.copy_model_name_tooltip')\"" in default_copy
     assert default_copy.count('aria-hidden="true" focusable="false"') == 2
-    assert "x-show=\"model" not in default_copy
+    assert 'x-show="model' not in default_copy
 
     custom_copy = env.from_string(
         '{% import "components/ui.html" as ui %}'
         '{{ ui.copy_button("copyExpr", "window.t(\'models.queue.copy_model_name_tooltip\')", '
         'cls="p-1.5 rounded-lg", idle_cls="text-neutral-400", icon_cls="w-4 h-4", '
-        'click_stop=True, show_expr="task.status === \'completed\'", cloak=True) }}'
+        "click_stop=True, show_expr=\"task.status === 'completed'\", cloak=True) }}"
     ).render()
     assert 'type="button"' in custom_copy
     assert "min-w-6 min-h-6" in custom_copy
     assert "text-green-500" in custom_copy
-    assert "@click.stop=\"copyToClipboard(copyExpr);" in custom_copy
+    assert '@click.stop="copyToClipboard(copyExpr);' in custom_copy
     assert "x-show=\"task.status === 'completed'\"" in custom_copy
     assert " x-cloak" in custom_copy
     assert custom_copy.count('class="w-4 h-4"') == 2
@@ -3215,9 +3215,9 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     }
     for rel_path, expected_count in expected_call_counts.items():
         source = (ROOT / "omlx_web/templates" / rel_path).read_text(encoding="utf-8")
-        assert source.count("ui.copy_button(") == expected_count, (
-            f"Expected {expected_count} ui.copy_button() call(s) in {rel_path}"
-        )
+        assert (
+            source.count("ui.copy_button(") == expected_count
+        ), f"Expected {expected_count} ui.copy_button() call(s) in {rel_path}"
 
     assert "{% macro copy_button(" not in APPLICATIONS
     rendered_apps = _render_template("dashboard/blocks/_applications.html")
@@ -3236,7 +3236,10 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     rendered_if = inline_confirm_tpl.render(use_if=True)
     rendered_show = inline_confirm_tpl.render(use_if=False)
 
-    for mode_name, html in (("use_if=True", rendered_if), ("use_if=False", rendered_show)):
+    for mode_name, html in (
+        ("use_if=True", rendered_if),
+        ("use_if=False", rendered_show),
+    ):
         for marker in (
             "data-inline-confirm",
             "data-inline-confirm-trigger",
@@ -3246,14 +3249,14 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
         ):
             assert marker in html, f"Missing {marker} in inline_confirm ({mode_name})"
 
-    assert "<template x-if=\"!(confirming)\">" in rendered_if
-    assert "<template x-if=\"confirming\">" in rendered_if
+    assert '<template x-if="!(confirming)">' in rendered_if
+    assert '<template x-if="confirming">' in rendered_if
     assert "x-show=" not in rendered_if
     assert "x-cloak" not in rendered_if
 
     assert "<template x-if=" not in rendered_show
-    assert "x-show=\"!(confirming)\"" in rendered_show
-    assert "x-show=\"confirming\" x-cloak" in rendered_show
+    assert 'x-show="!(confirming)"' in rendered_show
+    assert 'x-show="confirming" x-cloak' in rendered_show
 
     # inline_confirm defines its trigger and confirm buttons once in ui.html
     inline_confirm_src = re.search(
@@ -3261,7 +3264,6 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     )
     assert inline_confirm_src is not None
     macro_body = inline_confirm_src.group(0)
-    assert macro_body.count("<button type=\"button\" data-inline-confirm-trigger") == 1
-    assert macro_body.count("<button type=\"button\" data-inline-confirm-yes") == 1
-    assert macro_body.count("<button type=\"button\" data-inline-confirm-cancel") == 1
-
+    assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
+    assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
+    assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
