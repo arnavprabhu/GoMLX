@@ -1843,8 +1843,7 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
             assert len(self.mgr.blocks) == self.mgr.max_blocks
             assert all(b.ref_count > 0 for b in self.mgr.blocks if not b.is_null)
             return
-        block.token_count = token_count
-        self.mgr.stats.total_tokens_cached += token_count
+        self.mgr.set_block_token_count(block, token_count)
         if register_hash:
             self.hash_seq += 1
             tokens = [
@@ -1854,6 +1853,14 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
                 self.hash_seq + 3,
             ]
             self.mgr.register_block_hash(block, tokens)
+
+    @rule(
+        idx=st.integers(min_value=0, max_value=7),
+        token_count=st.integers(min_value=0, max_value=4),
+    )
+    def set_token_count(self, idx: int, token_count: int) -> None:
+        if idx < len(self.mgr.blocks):
+            self.mgr.set_block_token_count(self.mgr.blocks[idx], token_count)
 
     @rule(idx=st.integers(min_value=0, max_value=9))
     def increment_ref(self, idx: int) -> None:
