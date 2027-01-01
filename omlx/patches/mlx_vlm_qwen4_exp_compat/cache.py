@@ -73,6 +73,7 @@ class QuantizedKVCache(_UpstreamQuantizedKVCache):
     @_UpstreamQuantizedKVCache.state.setter
     def state(self, v):
         self.keys, self.values = v
+        self.offset = 0 if self.keys is None else self.keys[0].shape[2]
         self._geometric_capacity_managed = False
 
 

@@ -55,7 +55,7 @@ struct AskAIStructuredOutput: Codable, Equatable, Sendable {
         var id: String { key }
     }
 
-    enum ValidationError: Equatable, Sendable {
+    enum ValidationError: Error, Equatable, Sendable {
         case empty
         case notObject
         case invalidJSON(String)
