@@ -86,7 +86,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
-from .adapter.gemma4 import blank_tool_call_whitespace, extract_gemma4_messages
 from .admin.routes import LoadModelRequest, load_model_with_overrides
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
@@ -9890,9 +9889,16 @@ async def create_response(
         if previous_messages:
             messages.extend(previous_messages)
         messages.extend(converted_input_messages)
-        if getattr(engine, "message_extractor", None) is extract_gemma4_messages:
-            for msg in messages:
-                blank_tool_call_whitespace(msg)
+        message_extractor = getattr(engine, "message_extractor", None)
+        if message_extractor is not None:
+            from .adapter.gemma4 import (
+                blank_tool_call_whitespace,
+                extract_gemma4_messages,
+            )
+
+            if message_extractor is extract_gemma4_messages:
+                for msg in messages:
+                    blank_tool_call_whitespace(msg)
 
         # Convert tools: flat → nested. namespace_aliases maps each expanded
         # namespace member's wire name back for the return path.
