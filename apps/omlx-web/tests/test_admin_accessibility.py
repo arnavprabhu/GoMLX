@@ -114,6 +114,42 @@ def test_focus_ring_contrasts_with_login_backgrounds():
     assert _contrast_ratio(dark_ring, dark_control) >= 3
 
 
+@pytest.mark.parametrize("mode", [r":root", r'\[data-theme="dark"\]'])
+def test_syntax_colours_contrast_with_the_code_background(mode):
+    hljs = (ROOT / "omlx_web/static/css/hljs-theme.css").read_text(encoding="utf-8")
+    code_bg = _css_color(THEME, mode, "--code-bg")
+    for token in set(re.findall(r"(?<![-\w])color:\s*var\(--([a-z-]+)\)", hljs)):
+        colour = _css_color(THEME, mode, f"--{token}")
+        assert _contrast_ratio(colour, code_bg) >= 4.3, token
+
+
+class _ColorStepParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.offenders = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = " ".join(v or "" for name, v in attrs if name in ("class", ":class"))
+        steps = set(re.findall(r"[\w:-]+", classes))
+        if (
+            ("text-red-500" in steps and tag not in ("i", "button", "svg"))
+            or {"bg-neutral-900", "hover:bg-neutral-700"} <= steps
+            or "hover:bg-neutral-150" in steps
+        ):
+            self.offenders.append(f"line {self.getpos()[0]}: <{tag}> {classes}")
+
+
+def test_error_text_and_hovers_use_a_readable_color_step():
+    offenders = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _ColorStepParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        offenders += [f"{page.relative_to(ROOT)} {item}" for item in parser.offenders]
+    assert not offenders, "\n".join(offenders)
+
+
 def test_no_low_contrast_important_focus_overrides():
     low_contrast_shadow = re.compile(
         r":focus[^{]*\{[^}]*box-shadow:[^;]*rgb\(var\(--palette-(?:white|black)\)\s*/\s*0\.1\)[^;]*!important",

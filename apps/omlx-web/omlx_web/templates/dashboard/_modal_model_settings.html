@@ -169,6 +169,26 @@
                                    :placeholder="selectedModel?.id"
                                    class="{{ ms_field }}">
                         </label>
+                        <div class="{{ ms_row }}">
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.additional_aliases') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.additional_aliases_hint') }}</span>
+                            </span>
+                            <div class="w-full sm:w-64 flex-shrink-0 space-y-2">
+                                <template x-for="(_, index) in modelSettings.additional_aliases" :key="index">
+                                    <div class="flex items-center gap-2">
+                                        <input type="text" x-model="modelSettings.additional_aliases[index]"
+                                               :aria-label="window.t('modal.model_settings.additional_aliases') + ' ' + (index + 1)"
+                                               class="min-w-0 {{ ms_field_compact }}">
+                                        <button type="button" class="px-2 py-1 text-neutral-500 hover:text-neutral-900"
+                                                :aria-label="window.t('modal.model_settings.remove_alias') + ' ' + (index + 1)"
+                                                @click="modelSettings.additional_aliases.splice(index, 1)">×</button>
+                                    </div>
+                                </template>
+                                <button type="button" class="text-sm font-medium text-neutral-600 hover:text-neutral-900"
+                                        @click="modelSettings.additional_aliases.push('')">{{ t('modal.model_settings.add_alias') }}</button>
+                            </div>
+                        </div>
                         <label class="{{ ms_row }}" x-show="!isGgufModel()">
                             <span class="{{ ms_row_label }}">{{ t('modal.model_settings.model_type') }}</span>
                             <select x-model="modelSettings.model_type_override" class="{{ ms_field_short }}">
@@ -328,7 +348,7 @@
                                             @click="importMtplxSidecar()"
                                             :disabled="importingMtplx"
                                             :class="importingMtplx ? 'opacity-40 cursor-not-allowed' : ''"
-                                            class="mt-2 px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-700 transition-colors"
+                                            class="mt-2 px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors"
                                             x-text="importingMtplx ? '{{ t('modal.model_settings.mtplx_importing')|replace('\\', '\\\\')|replace("'", "\\'") }}' : '{{ t('modal.model_settings.mtplx_import')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></button>
                                     <p x-show="modelSettings.mtp_compatible && modelSettings.dflash_enabled"
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.mtp_conflict_dflash') }}</p>
@@ -851,7 +871,7 @@
                                 <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.reasoning_parser_hint') }}</p>
                             </div>
                             <select id="mms-reasoning-parser" x-model="modelSettings.reasoning_parser" class="{{ ms_field }}">
-                                <option value="">{{ t('modal.model_settings.reasoning_parser_none') }}</option>
+                                <option value="">{{ t('modal.model_settings.reasoning_parser_auto') }}</option>
                                 <template x-for="p in reasoningParsers" :key="p.value">
                                     <option :value="p.value" x-text="p.label + ' (' + p.models.join(', ') + ')'"></option>
                                 </template>
@@ -1194,7 +1214,7 @@
                                                     x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.recommendation"
                                                     @click="applyANETuningRecommendation()"
                                                     :disabled="aneTuning.applying || aneTuning.applied"
-                                                    class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-700 transition-colors disabled:opacity-40"
+                                                    class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors disabled:opacity-40"
                                                     x-text="aneTuning.applied
                                                         ? '{{ t('modal.model_settings.qwen_ane_tune_applied')|replace('\\', '\\\\')|replace("'", "\\'") }}'
                                                         : (aneTuning.applying
