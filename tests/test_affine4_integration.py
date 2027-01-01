@@ -683,3 +683,78 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         scheduler._turboquant_kv_bits = bits
         scheduler._apply_turboquant_kv_convert(restored)
         assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def _attend_packed(inputs, cache):
+    embed = mx.random.normal((32, 2, 1, 64), key=mx.random.key(7))
+    head = mx.random.normal((128, 32), key=mx.random.key(8))
+    hidden = embed[inputs[:, 0]]
+    for layer in cache:
+        mask = layer.make_mask(1)
+        keys, values = layer.update_and_fetch(hidden, hidden)
+        hidden = layer.attention(hidden, keys, values, scale=0.125, mask=mask)
+    return hidden.reshape(hidden.shape[0], 1, -1) @ head
+
+
+def _append_zeros(inputs, cache):
+    token = mx.zeros((inputs.shape[0], 2, 1, 64), mx.float16)
+    for layer in cache:
+        layer.update_and_fetch(token, token)
+    states = [part for layer in cache for state in layer.state for part in state]
+    return mx.depends(mx.zeros((inputs.shape[0], 1, 32)), states)
+
+
+def _three_row_batch(model, length, leavers, steps):
+    from mlx_lm.generate import GenerationBatch, StopSequences
+
+    lengths = [
+        length if row == leavers[0] else length - 16 - 8 * row for row in range(3)
+    ]
+    layers = [
+        BatchAffine8KVCache.merge(
+            [_affine8_cache(n, 10 * i + row) for row, n in enumerate(lengths)]
+        )
+        for i in range(4)
+    ]
+    return GenerationBatch(
+        model,
+        [0, 1, 2],
+        mx.array([1, 2, 3]),
+        layers,
+        [[], [], []],
+        [None] * 3,
+        lambda logprobs: mx.argmax(logprobs, axis=-1),
+        [[], [], []],
+        [StopSequences()] * 3,
+        [steps if row in leavers else 100 for row in range(3)],
+    )
+
+
+def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(4096, row) for row in range(2)])
+        for _ in range(4)
+    ]
+    bank = layers[0].nbytes
+    capacity = layers[0].keys.norms.shape[2]
+    while layers[0].keys.norms.shape[2] == capacity:
+        mx.clear_cache()
+        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    mx.synchronize()
+    assert mx.get_cache_memory() < 1.5 * bank
+
+
+def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
+    from mlx_lm.generate import BatchGenerator
+
+    batch = _three_row_batch(_append_zeros, 300, [0], steps=2)
+    batch.next()
+    generator = BatchGenerator(_append_zeros)
+    generator._generation_batch = batch
+    snapshot, _ = generator.extract_cache([1])[1]
+    keys = snapshot[0].keys
+    batch.next()
+    assert batch.uids == [2, 1]
+    assert snapshot[0].keys is keys
+    generator.close()

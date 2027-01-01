@@ -1,5 +1,6 @@
 """Tests for TurboQuant KV cache (mlx-vlm backend + omlx BatchTurboQuantKVCache)."""
 
+import io
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2457,4 +2458,67 @@ def test_dequantize_restored_tq_prefix_preserves_cache_on_eval_failure(restored_
     for idx in range(4, 8):
         assert cache[idx] is originals[idx]
     assert cache[-1] is originals[-1]
+
+
+def test_batch_tq_unread_offset_does_not_pile_up():
+    batch = BatchTurboQuantKVCache([0, 0], bits=4.0)
+    for _ in range(8):
+        x = mx.random.normal((2, 4, 1, 32))
+        batch.update_and_fetch(x, x)
+        mx.eval(batch.keys, batch.values)
+        batch.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, batch.offset)
+    assert graph.getvalue().count("Add") <= 1
+
+
+@pytest.mark.parametrize(("dim", "bits"), [(257, 3.5), (320, 4.0)])
+def test_fused_kv_quantize_norm_reduction_matches_reference(dim, bits):
+    from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
+
+    apply_turboquant_attention_patch()
+    cache = TurboQuantKVCache(bits=bits, seed=0)
+    k = mx.concatenate([mx.zeros((1, 2, 1, dim - 32)), mx.ones((1, 2, 1, 32))], axis=-1)
+    k = k.astype(mx.float16)
+    v = k * 2.0
+    cache.update_and_fetch(k, v)
+
+    got_k, got_v = cache.state
+    ref_k = cache.key_codec.quantize(k)
+    ref_v = cache.value_codec.quantize(v)
+    assert mx.array_equal(got_k.norms, ref_k.norms).item()
+    assert mx.array_equal(got_v.norms, ref_v.norms).item()
+    assert mx.array_equal(got_k.indices, ref_k.indices).item()
+    assert mx.array_equal(got_v.indices, ref_v.indices).item()
+
+
+def test_tq_decode_matches_single_rows_and_preserves_custom_masks(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Requires Metal backend for TurboQuant MMA/fused kernels")
+    from mlx_lm.models import base as mlx_base
+
+    from omlx.patches import turboquant_attention as tq_attention
+
+    tq_attention.apply_turboquant_attention_patch()
+    batch, q, ks, vs, mask = _left_padded_tq_batch([0, 7], 96, 1, D=64)
+    scale = 64**-0.5
+
+    def decode(mask):
+        return mlx_base.scaled_dot_product_attention(
+            q, ks, vs, batch, scale=scale, mask=mask
+        )
+
+    actual = decode(mask)
+    for i in range(2):
+        row = batch.extract(i)
+        expected = mlx_base.scaled_dot_product_attention(
+            q[i : i + 1], *row.state, row, scale=scale, mask=None
+        )
+        assert mx.array_equal(actual[i : i + 1], expected).item()
+
+    fallback = MagicMock(return_value=q)
+    monkeypatch.setattr(batch, "decode_attention", fallback)
+    decode(mask & (mx.arange(mask.shape[-1]) != 50))
+    decode(batch.make_mask(1, window_size=8))
+    assert fallback.call_count == 2
 
