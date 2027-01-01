@@ -745,6 +745,7 @@ def _validate_pull_selectors(
     flag_quant: str | None,
     requested_files: list[str] | None,
     all_files: bool,
+    file_flag: str = "--file",
 ) -> tuple[str | None, list[str] | None]:
     cleaned_flag_quant: str | None = None
     if flag_quant is not None:
@@ -758,7 +759,7 @@ def _validate_pull_selectors(
         for raw_path in requested_files:
             path = raw_path.strip()
             if not path:
-                raise CLIError("--file path cannot be empty.")
+                raise CLIError(f"{file_flag} path cannot be empty.")
             if path not in deduped:
                 deduped.append(path)
         cleaned_files = deduped
@@ -772,12 +773,14 @@ def _validate_pull_selectors(
 
     if source == "ms" and (quant is not None or cleaned_files):
         raise CLIError(
-            "--quant, ':QUANT', and --file are only supported for HuggingFace (--source hf) downloads."
+            f"--quant, ':QUANT', and {file_flag} are only supported for HuggingFace (--source hf) downloads."
         )
     if cleaned_files and quant is not None:
-        raise CLIError("Cannot combine --file with --quant or ':QUANT'.")
+        raise CLIError(f"Cannot combine {file_flag} with --quant or ':QUANT'.")
     if all_files and (quant is not None or cleaned_files):
-        raise CLIError("Cannot combine --all-files with --quant, ':QUANT', or --file.")
+        raise CLIError(
+            f"Cannot combine --all-files with --quant, ':QUANT', or {file_flag}."
+        )
 
     return quant, cleaned_files
 
@@ -2137,6 +2140,7 @@ def _ensure_model_available(
         flag_quant=flag_quant,
         requested_files=requested_files,
         all_files=False,
+        file_flag="--pull-file",
     )
 
     _, data = client.request_json("GET", "/admin/api/models")
