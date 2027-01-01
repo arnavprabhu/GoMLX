@@ -267,6 +267,7 @@
     --text-secondary: rgb(var(--palette-slate-600));
     --text-tertiary: rgb(var(--palette-slate-550));
     --text-muted: rgb(var(--palette-slate-550));
+    --text-placeholder: var(--text-muted);
     --border-faint: rgb(var(--palette-slate-200));
     --border-normal: rgb(var(--palette-slate-300));
     --border-control: rgb(var(--palette-neutral-500));
@@ -441,6 +442,16 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
 }
 
 /* === Shared form controls === */
+:root input::placeholder,
+:root textarea::placeholder {
+    color: var(--text-placeholder);
+    opacity: 1;
+}
+:root input::-moz-placeholder,
+:root textarea::-moz-placeholder {
+    color: var(--text-placeholder);
+    opacity: 1;
+}
 input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
 select:not(.border-0):not([aria-invalid="true"]),
 textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
