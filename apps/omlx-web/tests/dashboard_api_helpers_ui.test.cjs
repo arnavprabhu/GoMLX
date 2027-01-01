@@ -667,7 +667,6 @@ test('static regression guard: no non-exempt raw fetch() calls remain in dashboa
         '_downloadAdminBlob',
         // Special non-JSON endpoints
         'loadPresets',
-        'closeModelSettings',
         '_restartServerPoll',
         'logout',
         // HF/MS hub helpers (outside scope / PR #384)

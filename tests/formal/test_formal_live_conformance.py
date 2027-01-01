@@ -641,6 +641,7 @@ def test_live_bug_q2_turboquant_infer_head_dim():
     assert empty_batch.extract(0).offset == 3
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
 def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
     """BUG-Q3 live: oq_a8_qmm_t must reject layout=0 [M, G] metadata when M>1, G>1."""
@@ -3038,11 +3039,13 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
+        abt = enf_bal._get_abort_limit_bytes()
         assert res == 26 * GiB
+        assert abt == res
         assert fin == 12 * GiB
         assert fin == min(res, 12 * GiB) <= res
 
-    # Custom tier: residency == final (both include custom_ceiling and cpu_footprint)
+    # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
@@ -3052,6 +3055,7 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
         patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
+        assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
 
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
@@ -3722,6 +3726,7 @@ def test_live_inv_q12_oq_packed_linear_metadata_alignment():
     assert expected_bytes == actual_bytes
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
     """Live conformance for INV-Q15: sorted expert runs & tile bounds via quant_matmul/fast.py."""
     rng = np.random.default_rng(15)
@@ -3817,6 +3822,7 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
             )
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
     """Live conformance for INV-Q16: NAX kwargs/dispatch guards and 5-bit affine packing roundtrip."""
     rng = np.random.default_rng(16)
@@ -3862,6 +3868,7 @@ def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
             qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q18_split_n_affine_nax_tile_bounds():
     """Live conformance for INV-Q18: NAX availability/tile matching and split-N tile bounds."""
     rng = np.random.default_rng(18)
