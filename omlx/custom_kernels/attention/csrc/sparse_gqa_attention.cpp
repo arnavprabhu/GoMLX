@@ -2,6 +2,7 @@
 
 #include "sparse_gqa_attention.h"
 #include "omlx/binary_dir.h"
+#include "sparse_attention_common.h"
 
 #include <dlfcn.h>
 #include <filesystem>
@@ -18,8 +19,6 @@ namespace omlx::attention {
 namespace {
 
 using namespace mlx::core;
-
-bool last_dim_contiguous(const array &arr) { return arr.strides(-1) == 1; }
 
 struct Qwen4QSASparseGQAParams {
   int B;

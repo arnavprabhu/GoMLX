@@ -172,6 +172,32 @@ final class AskAIConversation {
         )
     }
 
+    /// Captures the active conversation with its already-hydrated images and
+    /// files in memory so an undone deletion can restore it immediately.
+    func hydratedSnapshot() -> AskAIHydratedThread? {
+        guard let thread = snapshot() else { return nil }
+        let hydratedTurns = turns.map { turn in
+            AskAIHydratedTurn(
+                id: turn.id,
+                question: turn.question,
+                images: turn.images,
+                files: turn.files,
+                answer: turn.answer,
+                reasoning: turn.reasoning,
+                error: turn.error,
+                wasStopped: turn.wasStopped,
+                activities: turn.activities.map {
+                    var copy = $0
+                    copy.isRunning = false
+                    return copy
+                },
+                exchanges: turn.exchanges,
+                replyStart: turn.replyStart
+            )
+        }
+        return AskAIHydratedThread(thread: thread, turns: hydratedTurns)
+    }
+
     /// Restores a previously saved thread whose attachments were hydrated off the main actor.
     func restore(from hydrated: AskAIHydratedThread) {
         let thread = hydrated.thread

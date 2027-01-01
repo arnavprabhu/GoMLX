@@ -179,7 +179,7 @@ Build the GoMLX macOS menu-bar app directly from source with `make app`, or chec
 </p>
 
 - **Models:** LLMs (`mlx-lm`), VLMs & video/OCR (`mlx-vlm`), embeddings, rerankers, speech transcription, decision models, and GGUF via [Splash](docs/Splash.md).
-- **Tiered KV Cache (RAM + SSD):** Prefix sharing and Copy-on-Write persist KV blocks to SSD across restarts, plus optional [Affine4](docs/affine4.md) / [Affine8](docs/affine8.md) KV compression.
+- **Tiered KV Cache (RAM + SSD):** Prefix sharing and Copy-on-Write persist KV blocks to SSD across restarts, plus optional [Affine4](docs/affine4.md) / [Affine8](docs/affine8.md) KV compression. While the cache is enabled, decision models (Clef, OpenJev) also reuse repeated `/v1/systemone` prompt prefixes in memory (up to 1 GB per model).
 - **Multi-Model & Memory Guard:** Continuous batching, LRU eviction, pinning, per-model TTL/profiles, and hard RAM ceilings.
 - **Admin Dashboard & Menubar App:** Offline web UI at `/admin` (chat, PDF/DOCX attachments, HuggingFace downloader, benchmark tool) + native SwiftUI macOS menubar app.
 - **One-Click Tool Integrations:** Claude Code, Codex (`omlx launch codex`), Copilot CLI (`omlx launch copilot`), Mistral Vibe (`omlx launch vibe`), OpenCode, OpenClaw, and MCP tools.
