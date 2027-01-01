@@ -3783,8 +3783,8 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
     def snap_grid(v):
         return (v / grid) * grid
 
-    def build_model(*, enforce_finish_only_skip: bool):
-        tag = "good" if enforce_finish_only_skip else "mut"
+    def build_model(*, branch: str, enforce_finish_only_skip: bool):
+        tag = f"{branch}_{'good' if enforce_finish_only_skip else 'mut'}"
         cap = z3.Int(f"cap_{tag}")
         row_min = z3.Int(f"row_min_{tag}")
         head_rem = z3.Int(f"head_rem_{tag}")
@@ -3836,24 +3836,23 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
             snapped = z3.If(raw_share < head_want, snap_grid(raw_share), raw_share)
             return floor + snapped, budget - snapped
 
-        h1, b1a = alloc_head(budget0)
-        s1_1, b1b = alloc_companion(c1_rem, b1a)
-        s2_1, _ = alloc_companion(c2_rem, b1b)
-
-        s1_2, b2a = alloc_companion(c1_rem, budget0)
-        h2, b2b = alloc_head(b2a)
-        s2_2, _ = alloc_companion(c2_rem, b2b)
-
-        s1_3, b3a = alloc_companion(c1_rem, budget0)
-        s2_3, b3b = alloc_companion(c2_rem, b3a)
-        h3, _ = alloc_head(b3b)
-
-        ord1 = head_rem <= c1_rem
-        ord2 = z3.And(head_rem > c1_rem, head_rem <= c2_rem)
-
-        lim_h = z3.If(ord1, h1, z3.If(ord2, h2, h3))
-        lim_1 = z3.If(ord1, s1_1, z3.If(ord2, s1_2, s1_3))
-        lim_2 = z3.If(ord1, s2_1, z3.If(ord2, s2_2, s2_3))
+        if branch == "head_first":
+            premises.append(head_rem <= c1_rem)
+            lim_h, b1 = alloc_head(budget0)
+            lim_1, b2 = alloc_companion(c1_rem, b1)
+            lim_2, _ = alloc_companion(c2_rem, b2)
+        elif branch == "head_middle":
+            premises.append(z3.And(head_rem > c1_rem, head_rem <= c2_rem))
+            lim_1, b1 = alloc_companion(c1_rem, budget0)
+            lim_h, b2 = alloc_head(b1)
+            lim_2, _ = alloc_companion(c2_rem, b2)
+        elif branch == "head_last":
+            premises.append(head_rem > c2_rem)
+            lim_1, b1 = alloc_companion(c1_rem, budget0)
+            lim_2, b2 = alloc_companion(c2_rem, b1)
+            lim_h, _ = alloc_head(b2)
+        else:
+            raise ValueError(f"Unknown ordering branch: {branch}")
 
         fin_tokens = z3.If(lim_1 == c1_rem, lim_1, 0) + z3.If(lim_2 == c2_rem, lim_2, 0)
         lim_h_final = z3.If(
@@ -3874,15 +3873,18 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
         )
         return premises, violation
 
-    premises, violation = build_model(enforce_finish_only_skip=True)
-    mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
-    assert_proven_invariant(
-        name="INV-SCH-15",
-        premises=premises,
-        violation=violation,
-        mutated_premises=mut_premises,
-        mutated_violation=mut_violation,
-    )
+    for branch in ("head_first", "head_middle", "head_last"):
+        premises, violation = build_model(branch=branch, enforce_finish_only_skip=True)
+        mut_premises, mut_violation = build_model(
+            branch=branch, enforce_finish_only_skip=False
+        )
+        assert_proven_invariant(
+            name=f"INV-SCH-15[{branch}]",
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
 
 
 def test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate():

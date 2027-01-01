@@ -17,3 +17,11 @@ GoMLX is a performance-focused fork of `jundot/omlx` for faster, smaller local A
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - PR body template: [.github/pull_request_template.md](.github/pull_request_template.md)
 - Commit message template: [.gitmessage](.gitmessage)
+
+## Formal Verification
+
+Run the formal registry gate and Z3 proof suite locally with the same flags as CI:
+
+```bash
+python -m pytest -o addopts="" --noconftest -v --timeout=60 --durations=25 --junitxml=formal-test-results.xml tests/formal --ignore=tests/formal/test_formal_live_conformance.py
+```
