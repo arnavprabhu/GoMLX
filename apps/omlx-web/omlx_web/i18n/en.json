@@ -2464,6 +2464,7 @@
   "chat.shortcut_shift_enter": "Shift + Enter",
   "chat.shortcut_key_enter": "Enter",
   "chat.shortcut_key_esc": "Esc",
+  "chat.shortcut_cmd_slash": "Cmd/Ctrl + /",
   "chat.shortcut_cmd_k": "Cmd/Ctrl + K",
   "chat.shortcut_cmd_shift_o": "Cmd/Ctrl + Shift + O",
   "chat.shortcut_cmd_b": "Cmd/Ctrl + B",

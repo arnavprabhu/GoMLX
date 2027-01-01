@@ -3537,7 +3537,7 @@
                 </div>
                 <div class="flex items-center justify-between gap-4">
                     <span>{{ t('chat.shortcut_help') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
+                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_cmd_slash') }}</kbd>
                 </div>
                 <div class="flex items-center justify-between gap-4">
                     <span>{{ t('chat.shortcut_search') }}</span>
@@ -10605,6 +10605,11 @@
                 this.exportChatAsMarkdown(chatToExport);
                 return;
             }
+            if (!e.shiftKey && (key === '/' || e.code === 'Slash')) {
+                e.preventDefault();
+                this.showShortcutsHelp = !this.showShortcutsHelp;
+                return;
+            }
         }
         if (e.key === 'Escape') {
             if (this.showShortcutsHelp) { this.showShortcutsHelp = false; return; }
@@ -10621,11 +10626,6 @@
                 this.stopStreaming();
             }
             return;
-        }
-        // "?" opens shortcuts help (only when not typing)
-        if (e.key === '?' && !this._isTypingTarget(e) && !mod) {
-            e.preventDefault();
-            this.showShortcutsHelp = true;
         }
     },
 
