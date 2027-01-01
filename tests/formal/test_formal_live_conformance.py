@@ -641,6 +641,7 @@ def test_live_bug_q2_turboquant_infer_head_dim():
     assert empty_batch.extract(0).offset == 3
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
 def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
     """BUG-Q3 live: oq_a8_qmm_t must reject layout=0 [M, G] metadata when M>1, G>1."""
@@ -2446,8 +2447,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
 
     # evict_block_permanently rejects negative IDs and decrements total_tokens_cached.
-    b2.token_count = 4
-    mgr.stats.total_tokens_cached += 4
+    mgr.set_block_token_count(b2, 4)
     assert mgr.release_for_eviction([b2.block_id]) == 1
     assert mgr.evict_block_permanently(-1) is False
     assert mgr.evict_block_permanently(b2.block_id) is True
@@ -2485,8 +2485,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
 
     for idx, blk in enumerate((a, b, c), start=1):
         mgr_lru.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
-        blk.token_count = 4
-        mgr_lru.stats.total_tokens_cached += 4
+        mgr_lru.set_block_token_count(blk, 4)
     h_a, h_b, h_c = a.block_hash, b.block_hash, c.block_hash
     a.last_access = 20.0
     b.last_access = 10.0
@@ -3038,11 +3037,13 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
+        abt = enf_bal._get_abort_limit_bytes()
         assert res == 26 * GiB
+        assert abt == res
         assert fin == 12 * GiB
         assert fin == min(res, 12 * GiB) <= res
 
-    # Custom tier: residency == final (both include custom_ceiling and cpu_footprint)
+    # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
@@ -3052,6 +3053,7 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
         patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
+        assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
 
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
@@ -3722,6 +3724,7 @@ def test_live_inv_q12_oq_packed_linear_metadata_alignment():
     assert expected_bytes == actual_bytes
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
     """Live conformance for INV-Q15: sorted expert runs & tile bounds via quant_matmul/fast.py."""
     rng = np.random.default_rng(15)
@@ -3817,6 +3820,7 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
             )
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
     """Live conformance for INV-Q16: NAX kwargs/dispatch guards and 5-bit affine packing roundtrip."""
     rng = np.random.default_rng(16)
@@ -3862,6 +3866,7 @@ def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
             qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q18_split_n_affine_nax_tile_bounds():
     """Live conformance for INV-Q18: NAX availability/tile matching and split-N tile bounds."""
     rng = np.random.default_rng(18)
@@ -9764,3 +9769,94 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+# ---------------------------------------------------------------------------
+# SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_dec_01_prefix_cache_byte_budget_bounds():
+    """INV-DEC-01 live: PrefixCache.put preserves 0 <= nbytes <= max_bytes."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=100)
+    cache.put("a", _PrefixEntry([], None, None, 60))
+    cache.put("b", _PrefixEntry([], None, None, 40))
+    assert 0 <= cache.nbytes <= 100
+    cache.put("a", _PrefixEntry([], None, None, 80))
+    assert 0 <= cache.nbytes <= 100
+    assert cache.nbytes == 80
+
+
+def test_live_inv_dec_02_prefix_cache_oversize_entry_rejection():
+    """INV-DEC-02 live: PrefixCache.put ignores oversize entries without mutating cache."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=64)
+    cache.put("ok", _PrefixEntry([], None, None, 32))
+    cache.put("too_big", _PrefixEntry([], None, None, 65))
+    assert cache.nbytes == 32
+    assert cache.get("ok") is not None
+    assert cache.get("too_big") is None
+
+
+def test_live_inv_dec_03_prefix_cache_lru_eviction_monotonicity():
+    """INV-DEC-03 live: get() promotes recency so oldest untouched entry is evicted first."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=100)
+    cache.put("a", _PrefixEntry([], None, None, 40))
+    cache.put("b", _PrefixEntry([], None, None, 40))
+    assert cache.get("a") is not None
+    cache.put("c", _PrefixEntry([], None, None, 40))
+    assert cache.get("b") is None
+    assert cache.get("a") is not None
+    assert cache.get("c") is not None
+    assert cache.nbytes == 80
+
+
+def test_live_inv_dec_04_nemotron_max_input_tokens_context_capping(tmp_path):
+    """INV-DEC-04 live: _read_model_context_length caps Nemotron context by max_input_tokens."""
+    from omlx.model_discovery import _read_model_context_length
+
+    cfg = {
+        "model_type": "ministral3",
+        "architectures": ["NemotronForDecision"],
+        "max_position_embeddings": 262144,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "decision.json").write_text(json.dumps({"max_input_tokens": 131072}))
+    (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+    assert _read_model_context_length(tmp_path) == 131072
+    assert _read_model_context_length(tmp_path, config=cfg) == 131072
+
+
+def test_live_inv_dec_05_nemotron_readout_separator_distinctness(tmp_path):
+    """INV-DEC-05 live: load_decision_config rejects state_end_token_id == readout_token_id."""
+    from omlx.models.nemotron_decision import load_decision_config
+
+    bad_cfg = {
+        "labels": {"choice": ["A", "B"], "score": ["A", "B"], "noul": ["A", "B"]},
+        "temperature": {"choice": 1.0, "score": 1.0, "noul": 1.0},
+        "noul_options": ["false", "true"],
+        "max_candidates_per_read": 2,
+        "max_questions": 4,
+        "max_input_tokens": 1024,
+        "readout_token_id": 100,
+        "state_end_token_id": 100,
+    }
+    (tmp_path / "decision.json").write_text(json.dumps(bad_cfg))
+    (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+    with pytest.raises(ValueError, match="state_end_token_id"):
+        load_decision_config(tmp_path)
+
+
+def test_live_inv_dec_06_hindsight_softmax_probability_bounds():
+    """INV-DEC-06 live: hindsight.softmax produces strictly positive probabilities summing to 1."""
+    from omlx.models.hindsight import softmax
+
+    probs = softmax([-100.0, 0.0, 50.0])
+    assert all(0.0 <= p <= 1.0 for p in probs)
+    assert math.isclose(sum(probs), 1.0, rel_tol=1e-9, abs_tol=1e-9)
+    assert probs[2] > probs[1] >= probs[0]

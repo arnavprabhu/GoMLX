@@ -1582,3 +1582,171 @@ class TestCausalLMScorePrecision:
         assert result.scores == pytest.approx(
             [0.11920292, 0.5, 0.95257413, 0.99752738], abs=1e-7
         )
+
+
+class TestSharedEncoderAlignment:
+    """Tests for shared BaseMLXEncoderModel and EncoderEngineDispatchMixin behaviors."""
+
+    def test_get_model_info_reports_compiled_flag(self):
+        """MLXRerankerModel.get_model_info() must include the compiled flag."""
+        from types import SimpleNamespace
+
+        model = MLXRerankerModel("test-reranker")
+        assert model.get_model_info() == {
+            "loaded": False,
+            "model_name": "test-reranker",
+        }
+
+        model._loaded = True
+        model._is_compiled = True
+        model._num_labels = 1
+        model.model = SimpleNamespace(
+            config=SimpleNamespace(
+                model_type="modernbert",
+                hidden_size=768,
+                max_position_embeddings=8192,
+            )
+        )
+        info = model.get_model_info()
+        assert info == {
+            "loaded": True,
+            "model_name": "test-reranker",
+            "compiled": True,
+            "num_labels": 1,
+            "model_type": "modernbert",
+            "hidden_size": 768,
+            "max_position_embeddings": 8192,
+        }
+
+    def test_close_is_idempotent(self):
+        """Calling close() on an already-closed reranker must not re-run teardown."""
+        model = MLXRerankerModel("test-reranker")
+        model.model = MagicMock()
+        model.processor = MagicMock()
+        model._loaded = True
+        model._is_compiled = True
+        model._compiled_seq_logits = MagicMock()
+
+        with (
+            patch("omlx.models.reranker.gc.collect") as collect,
+            patch("omlx.models.reranker.mx") as mock_mx,
+        ):
+            model.close()
+            assert collect.call_count == 2
+            mock_mx.synchronize.assert_called_once()
+            mock_mx.clear_cache.assert_called_once()
+
+            collect.reset_mock()
+            mock_mx.reset_mock()
+
+            model.close()
+            collect.assert_not_called()
+            mock_mx.synchronize.assert_not_called()
+            mock_mx.clear_cache.assert_not_called()
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_load_xlm_roberta_rejects_empty_safetensors_dir(self, tmp_path):
+        """_load_xlm_roberta() must reject directories with no safetensors files."""
+        config = {
+            "model_type": "xlm-roberta",
+            "architectures": ["XLMRobertaForSequenceClassification"],
+            "hidden_size": 4,
+            "num_hidden_layers": 1,
+            "vocab_size": 16,
+            "num_attention_heads": 1,
+            "intermediate_size": 8,
+            "max_position_embeddings": 8,
+            "num_labels": 1,
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+
+        loader = MLXRerankerModel(str(tmp_path))
+        with pytest.raises(FileNotFoundError, match="No safetensors"):
+            loader._load_xlm_roberta()
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_load_xlm_roberta_validates_native_weights(self, tmp_path):
+        """_load_xlm_roberta() must reject checkpoints missing required weights."""
+        config = {
+            "model_type": "xlm-roberta",
+            "architectures": ["XLMRobertaForSequenceClassification"],
+            "hidden_size": 4,
+            "num_hidden_layers": 1,
+            "vocab_size": 16,
+            "num_attention_heads": 1,
+            "intermediate_size": 8,
+            "max_position_embeddings": 8,
+            "num_labels": 1,
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {"embeddings.word_embeddings.weight": mx.zeros((16, 4))},
+        )
+
+        loader = MLXRerankerModel(str(tmp_path))
+        with pytest.raises(ValueError, match="missing required weights"):
+            loader._load_xlm_roberta()
+
+    def test_causal_lm_and_jina_delegate_to_load_lm_with_tokenizer(self, tmp_path):
+        """Both _load_causal_lm and _load_jina_reranker must use _load_lm_with_tokenizer."""
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+        model = MLXRerankerModel(str(tmp_path))
+        fake_model = MagicMock()
+        fake_tokenizer = MagicMock()
+
+        with (
+            patch.object(
+                model,
+                "_load_lm_with_tokenizer",
+                return_value=(fake_model, fake_tokenizer),
+            ) as mock_loader,
+            patch.object(model, "_init_causal_lm_prompt") as mock_init_prompt,
+        ):
+            loaded_model, loaded_tok = model._load_causal_lm()
+            assert (loaded_model, loaded_tok) == (fake_model, fake_tokenizer)
+            mock_loader.assert_called_once()
+            mock_init_prompt.assert_called_once_with(fake_tokenizer)
+
+        with (
+            patch.object(
+                model,
+                "_load_lm_with_tokenizer",
+                return_value=(fake_model, fake_tokenizer),
+            ) as mock_loader,
+            patch.object(model, "_resolve_token_id", side_effect=[100, 101]),
+            patch.object(model, "_load_jina_projector", return_value=MagicMock()),
+        ):
+            loaded_model, loaded_tok = model._load_jina_reranker()
+            assert (loaded_model, loaded_tok) == (fake_model, fake_tokenizer)
+            mock_loader.assert_called_once()
+
+    def test_reranker_engine_uses_dispatch_mixin(self):
+        """RerankerEngine delegates _executor, processor, get_model_info, and start."""
+        import asyncio
+
+        from omlx.engine._encoder_engine_mixin import EncoderEngineDispatchMixin
+        from omlx.engine.reranker import RerankerEngine
+
+        assert issubclass(RerankerEngine, EncoderEngineDispatchMixin)
+        engine = RerankerEngine("test-reranker")
+        assert engine.processor is None
+        assert engine.get_model_info() == {
+            "loaded": False,
+            "model_name": "test-reranker",
+        }
+
+        mock_model = MagicMock()
+        mock_model.processor = "tok"
+        mock_model.get_model_info.return_value = {
+            "loaded": True,
+            "model_name": "test-reranker",
+            "compiled": True,
+        }
+        with patch("omlx.engine.reranker.MLXRerankerModel", return_value=mock_model):
+            asyncio.run(engine.start())
+
+        assert engine.processor == "tok"
+        assert engine.get_model_info()["compiled"] is True
+        mock_model.load.assert_called_once()
+
