@@ -53,6 +53,14 @@ enum AskAIStrings {
         String(localized: "askai.history.delete", defaultValue: "Delete conversation",
                comment: "Tooltip and menu item for deleting a saved Ask AI conversation")
     }
+    static var threadDeleted: String {
+        String(localized: "askai.history.deleted_notice", defaultValue: "Conversation deleted",
+               comment: "Inline banner label in the Ask AI History popover after deleting a conversation")
+    }
+    static var undoDelete: String {
+        String(localized: "askai.history.undo", defaultValue: "Undo",
+               comment: "Button in the Ask AI History popover inline banner that restores a deleted conversation")
+    }
     static var modelsLoaded: String {
         String(localized: "askai.models.section.loaded", defaultValue: "Loaded",
                comment: "Section header in the Ask AI footer model menu for loaded models")
@@ -949,9 +957,42 @@ private struct AskAIHistoryPopoverView: View {
                 }
                 .frame(maxHeight: 280)
             }
+
+            if let pending = controller.historyStore.pendingDeletion {
+                Rectangle().fill(theme.separator).frame(height: 0.5)
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(AskAIStrings.threadDeleted)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        Text(pending.thread.title)
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                    Button(AskAIStrings.undoDelete) {
+                        controller.undoHistoryDeletion()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(theme.accentSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(theme.hoverBg)
+            }
         }
         .frame(width: 272)
         .omlxThemed()
+        .onDisappear {
+            controller.commitPendingHistoryDeletion()
+        }
     }
 }
 

@@ -5,38 +5,9 @@
 
 #include "mlx/backend/metal/kernels/steel/attn/attn.h"
 #include "attn_params.h"
+#include "steel_sparse_common.h"
 
 using namespace mlx::steel;
-
-struct Qwen4SparseMaxOp {
-  template <typename T> METAL_FUNC static constexpr T apply(T x, T y) {
-    return metal::max(x, y);
-  }
-};
-
-struct Qwen4SparseSumOp {
-  template <typename T> METAL_FUNC static constexpr T apply(T x, T y) {
-    return x + y;
-  }
-};
-
-struct Qwen4SparseMulOp {
-  template <typename T> METAL_FUNC static constexpr T apply(T x, T y) {
-    return x * y;
-  }
-};
-
-struct Qwen4SparseExpSubOp {
-  template <typename T> METAL_FUNC static constexpr T apply(T x, T y) {
-    return fast::exp2(x - y);
-  }
-};
-
-struct Qwen4SparseDivOp {
-  template <typename T> METAL_FUNC static constexpr T apply(T x, T y) {
-    return x / y;
-  }
-};
 
 // Exact Qwen4 QSA main attention over query-specific selected four-token
 // blocks.
@@ -229,28 +200,7 @@ qwen4_qsa_sparse_gqa_attention(
     for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
       Stile.elems()[i] *= scale;
     }
-    {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      // Early first-chunk rows can have no complete block, so entire leading
-      // tiles are invalid before the causal tail in the final tile. True
-      // -INFINITY makes those tiles contribute exp2(-inf - finite_max) == 0;
-      // finite_min would incorrectly add one to the softmax denominator.
-      constexpr auto neg_inf = selem_t(-INFINITY);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; ++i) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; ++j) {
-          const short col_pos = sn + j * stile_t::kFragCols;
-          STEEL_PRAGMA_UNROLL
-          for (short e = 0; e < stile_t::MMAFrag_t::kElemCols; ++e) {
-            if (selected[col_pos + e] < 0) {
-              Stile.frag_at(i, j)[e] = neg_inf;
-            }
-          }
-        }
-      }
-    }
+    omlx::steel::mask_invalid_keys(Stile, selected, sn);
 
     AccumType new_max[rows_per_thread];
     AccumType factor[rows_per_thread];
@@ -258,20 +208,20 @@ qwen4_qsa_sparse_gqa_attention(
     for (short i = 0; i < rows_per_thread; ++i) {
       new_max[i] = max_score[i];
     }
-    Stile.template row_reduce<Qwen4SparseMaxOp>(new_max);
-    Stile.template row_bin_op<Qwen4SparseExpSubOp>(new_max);
+    Stile.template row_reduce<omlx::steel::SparseMaxOp>(new_max);
+    Stile.template row_bin_op<omlx::steel::SparseExpSubOp<true>>(new_max);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
       factor[i] = fast::exp2(max_score[i] - new_max[i]);
       max_score[i] = new_max[i];
     }
     AccumType sum_score_tmp[rows_per_thread] = {0};
-    Stile.template row_reduce<Qwen4SparseSumOp>(sum_score_tmp);
+    Stile.template row_reduce<omlx::steel::SparseSumOp>(sum_score_tmp);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
       sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
     }
-    Otile.template row_bin_op<Qwen4SparseMulOp>(factor);
+    Otile.template row_bin_op<omlx::steel::SparseMulOp>(factor);
 
     STEEL_PRAGMA_UNROLL
     for (short vchunk = 0; vchunk < D_CHUNKS; ++vchunk) {
@@ -310,7 +260,7 @@ qwen4_qsa_sparse_gqa_attention(
     }
   }
 
-  Otile.template row_bin_op<Qwen4SparseDivOp>(sum_score);
+  Otile.template row_bin_op<omlx::steel::SparseDivOp>(sum_score);
   device T *out = O + size_t(b) * params->O_strides[0] +
                   size_t(query_head_base + tm + sm) * params->O_strides[1] +
                   size_t(q_pos) * params->O_strides[2] + sn;
