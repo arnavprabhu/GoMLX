@@ -684,6 +684,29 @@ class PagedCacheManager:
 
         return False
 
+    def set_block_token_count(self, block: CacheBlock, token_count: int) -> None:
+        """Set a block's cached token count and keep total_tokens_cached in sync.
+
+        Args:
+            block: Allocated cache block to update.
+            token_count: Non-negative number of tokens stored in the block.
+
+        Raises:
+            ValueError: If token_count is negative.
+        """
+        if token_count < 0:
+            raise ValueError(f"token_count must be non-negative, got {token_count}")
+
+        with self._lock:
+            if block.is_null or self.allocated_blocks.get(block.block_id) is not block:
+                return
+
+            delta = token_count - block.token_count
+            block.token_count = token_count
+            self.stats.total_tokens_cached = max(
+                0, self.stats.total_tokens_cached + delta
+            )
+
     def free_block(self, block_id: int) -> bool:
         """
         Free a cache block (decrements ref_count, frees if 0).
@@ -710,10 +733,7 @@ class PagedCacheManager:
 
                 # Free-queue blocks carry no hash or token count.
                 block.reset_hash()
-                self.stats.total_tokens_cached = max(
-                    0, self.stats.total_tokens_cached - block.token_count
-                )
-                block.token_count = 0
+                self.set_block_token_count(block, 0)
 
                 # Remove from allocated
                 del self.allocated_blocks[block_id]
@@ -906,8 +926,7 @@ class PagedCacheManager:
                         block = self.allocate_block()
                         if block is not None:
                             block.block_hash = block_hash
-                            block.token_count = self.block_size
-                            self.stats.total_tokens_cached += self.block_size
+                            self.set_block_token_count(block, self.block_size)
                             # Hold the temporary ref_count == 1 until lookup finishes
                             # so later restores in this lookup cannot evict this block.
                             pinned_blocks.append(block)
@@ -1121,8 +1140,7 @@ class PagedCacheManager:
                 if block is None:
                     return None
                 block.block_hash = expected
-                block.token_count = length
-                self.stats.total_tokens_cached += length
+                self.set_block_token_count(block, length)
                 block.ref_count = 0
                 self.cached_block_hash_to_block.insert(expected, block)
             tails.move_to_end(expected)
@@ -1343,10 +1361,7 @@ class PagedCacheManager:
 
             # Clear metadata
             block.reset_hash()
-            self.stats.total_tokens_cached = max(
-                0, self.stats.total_tokens_cached - block.token_count
-            )
-            block.token_count = 0
+            self.set_block_token_count(block, 0)
 
             # Remove from allocated_blocks and add to free queue
             if block_id in self.allocated_blocks:

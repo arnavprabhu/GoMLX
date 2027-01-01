@@ -641,6 +641,7 @@ def test_live_bug_q2_turboquant_infer_head_dim():
     assert empty_batch.extract(0).offset == 3
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason="oq_a8 kernels unavailable")
 def test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata():
     """BUG-Q3 live: oq_a8_qmm_t must reject layout=0 [M, G] metadata when M>1, G>1."""
@@ -2466,8 +2467,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
 
     # evict_block_permanently rejects negative IDs and decrements total_tokens_cached.
-    b2.token_count = 4
-    mgr.stats.total_tokens_cached += 4
+    mgr.set_block_token_count(b2, 4)
     assert mgr.release_for_eviction([b2.block_id]) == 1
     assert mgr.evict_block_permanently(-1) is False
     assert mgr.evict_block_permanently(b2.block_id) is True
@@ -2505,8 +2505,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
 
     for idx, blk in enumerate((a, b, c), start=1):
         mgr_lru.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
-        blk.token_count = 4
-        mgr_lru.stats.total_tokens_cached += 4
+        mgr_lru.set_block_token_count(blk, 4)
     h_a, h_b, h_c = a.block_hash, b.block_hash, c.block_hash
     a.last_access = 20.0
     b.last_access = 10.0
@@ -3058,11 +3057,13 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
+        abt = enf_bal._get_abort_limit_bytes()
         assert res == 26 * GiB
+        assert abt == res
         assert fin == 12 * GiB
         assert fin == min(res, 12 * GiB) <= res
 
-    # Custom tier: residency == final (both include custom_ceiling and cpu_footprint)
+    # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
@@ -3072,6 +3073,7 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
         patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
+        assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
 
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
@@ -3742,6 +3744,7 @@ def test_live_inv_q12_oq_packed_linear_metadata_alignment():
     assert expected_bytes == actual_bytes
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
     """Live conformance for INV-Q15: sorted expert runs & tile bounds via quant_matmul/fast.py."""
     rng = np.random.default_rng(15)
@@ -3837,6 +3840,7 @@ def test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles():
             )
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
     """Live conformance for INV-Q16: NAX kwargs/dispatch guards and 5-bit affine packing roundtrip."""
     rng = np.random.default_rng(16)
@@ -3882,6 +3886,7 @@ def test_live_inv_q16_skinny_nax_split_and_5bit_packing():
             qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=gs)
 
 
+@pytest.mark.native_kernel
 def test_live_inv_q18_split_n_affine_nax_tile_bounds():
     """Live conformance for INV-Q18: NAX availability/tile matching and split-N tile bounds."""
     rng = np.random.default_rng(18)
@@ -8984,6 +8989,143 @@ def test_live_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
     mx.eval(scores)
     assert scores.shape == (2, 3, 10)
     assert mx.all(mx.isfinite(scores)).item()
+
+
+def test_live_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
+    """INV-QSA-03 live: QuantizedKVCache.state restores offset from keys[0].shape[2] and update_and_fetch appends without overwrite."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat.cache import QuantizedKVCache
+
+    s = z3.Solver()
+    restored_len = z3.Int("restored_len")
+    append_len = z3.Int("append_len")
+    s.add(restored_len >= 2, restored_len <= 16, append_len >= 1, append_len <= 8)
+    m = assert_sat_counterexample(s, "INV-QSA-03-live-synth")
+    n_init, n_add = eval_int(m, restored_len), eval_int(m, append_len)
+
+    for geometric in (False, True):
+        src = QuantizedKVCache(group_size=64, bits=4)
+        src.geometric_growth = geometric
+        k_init = mx.ones((1, 2, n_init, 64), dtype=mx.bfloat16) * 2.0
+        v_init = mx.ones((1, 2, n_init, 64), dtype=mx.bfloat16) * 3.0
+        src.update_and_fetch(k_init, v_init)
+        saved_state = src.state
+
+        dst = QuantizedKVCache(group_size=64, bits=4)
+        dst.geometric_growth = geometric
+        dst.state = saved_state
+        assert dst.offset == n_init
+        assert dst._geometric_capacity_managed is False
+
+        k_add = mx.ones((1, 2, n_add, 64), dtype=mx.bfloat16) * -5.0
+        v_add = mx.ones((1, 2, n_add, 64), dtype=mx.bfloat16) * -7.0
+        k_out, v_out = dst.update_and_fetch(k_add, v_add)
+        assert dst.offset == n_init + n_add
+        assert k_out[0].shape[2] == n_init + n_add
+        for saved_k, out_k in zip(saved_state[0], k_out):
+            assert mx.array_equal(saved_k, out_k[..., :n_init, :]).item()
+        for saved_v, out_v in zip(saved_state[1], v_out):
+            assert mx.array_equal(saved_v, out_v[..., :n_init, :]).item()
+
+        dst.state = (None, None)
+        assert dst.offset == 0
+        assert dst._geometric_capacity_managed is False
+
+
+def test_live_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds(monkeypatch):
+    """INV-QSA-04 live: long_batch_attention rejects window == 0, pad < 0, and out-of-bounds earlier ends before Metal dispatch."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_nax, qsa_verify
+
+    min_long_len = (qsa_nax.TOPK + 2) * qsa_nax.COMPRESS
+    s = z3.Solver()
+    key_len = z3.Int("key_len")
+    pad = z3.Int("pad")
+    end_early = z3.Int("end_early")
+    end_last = z3.Int("end_last")
+    s.add(
+        key_len >= min_long_len,
+        key_len <= min_long_len + 64,
+        pad >= 4,
+        pad <= 16,
+        end_last >= min_long_len - pad,
+        pad + end_last <= key_len,
+        end_early > key_len - pad,
+        end_early <= key_len,
+    )
+    m = assert_sat_counterexample(s, "INV-QSA-04-live-synth")
+    klen = eval_int(m, key_len)
+    pad_val = eval_int(m, pad)
+    early_val = eval_int(m, end_early)
+    last_val = eval_int(m, end_last)
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("Metal dispatch must not run when bounds checks fail")
+
+    monkeypatch.setattr(qsa_verify, "_select_blocks", _forbid)
+    monkeypatch.setattr(qsa_verify, "_attend", _forbid)
+    monkeypatch.setattr(qsa_nax, "nax_available", lambda: True)
+
+    batch = 2
+    n_blocks = (max(early_val, last_val) // qsa_nax.COMPRESS) + 4
+    pooled = mx.zeros((batch, n_blocks, 128), dtype=mx.bfloat16)
+    keys = mx.zeros((batch, 2, klen, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    values = mx.zeros((batch, 2, klen, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+
+    # Case 1: window == 0 with empty ends must return None rather than raising ValueError on min([]).
+    iq_empty = mx.zeros((batch, 4, 0, 128), dtype=mx.bfloat16)
+    q_empty = mx.zeros((batch, 16, 0, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_empty,
+            pooled,
+            q_empty,
+            keys,
+            values,
+            [0, 0],
+            [],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+    # Case 2: out-of-bounds end at earlier window slot 0 while last slot is in-bounds must return None.
+    iq_two = mx.zeros((batch, 4, 2, 128), dtype=mx.bfloat16)
+    q_two = mx.zeros((batch, 16, 2, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_two,
+            pooled,
+            q_two,
+            keys,
+            values,
+            [pad_val, 0],
+            [early_val, last_val, last_val, last_val],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+    # Case 3: negative padding must return None.
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_two,
+            pooled,
+            q_two,
+            keys,
+            values,
+            [-1, 0],
+            [last_val, last_val, last_val, last_val],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+
 def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
     from omlx.oqh import targets as oqh_targets
@@ -9784,3 +9926,256 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+# ---------------------------------------------------------------------------
+# SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_dec_01_prefix_cache_byte_budget_bounds():
+    """INV-DEC-01 live: PrefixCache.put preserves 0 <= nbytes <= max_bytes."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=100)
+    cache.put("a", _PrefixEntry([], None, None, 60))
+    cache.put("b", _PrefixEntry([], None, None, 40))
+    assert 0 <= cache.nbytes <= 100
+    cache.put("a", _PrefixEntry([], None, None, 80))
+    assert 0 <= cache.nbytes <= 100
+    assert cache.nbytes == 80
+
+
+def test_live_inv_dec_02_prefix_cache_oversize_entry_rejection():
+    """INV-DEC-02 live: PrefixCache.put ignores oversize entries without mutating cache."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=64)
+    cache.put("ok", _PrefixEntry([], None, None, 32))
+    cache.put("too_big", _PrefixEntry([], None, None, 65))
+    assert cache.nbytes == 32
+    assert cache.get("ok") is not None
+    assert cache.get("too_big") is None
+
+
+def test_live_inv_dec_03_prefix_cache_lru_eviction_monotonicity():
+    """INV-DEC-03 live: get() promotes recency so oldest untouched entry is evicted first."""
+    from omlx.models.decision import PrefixCache, _PrefixEntry
+
+    cache = PrefixCache(max_bytes=100)
+    cache.put("a", _PrefixEntry([], None, None, 40))
+    cache.put("b", _PrefixEntry([], None, None, 40))
+    assert cache.get("a") is not None
+    cache.put("c", _PrefixEntry([], None, None, 40))
+    assert cache.get("b") is None
+    assert cache.get("a") is not None
+    assert cache.get("c") is not None
+    assert cache.nbytes == 80
+
+
+def test_live_inv_dec_04_nemotron_max_input_tokens_context_capping(tmp_path):
+    """INV-DEC-04 live: _read_model_context_length caps Nemotron context by max_input_tokens."""
+    from omlx.model_discovery import _read_model_context_length
+
+    cfg = {
+        "model_type": "ministral3",
+        "architectures": ["NemotronForDecision"],
+        "max_position_embeddings": 262144,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "decision.json").write_text(json.dumps({"max_input_tokens": 131072}))
+    (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+    assert _read_model_context_length(tmp_path) == 131072
+    assert _read_model_context_length(tmp_path, config=cfg) == 131072
+
+
+def test_live_inv_dec_05_nemotron_readout_separator_distinctness(tmp_path):
+    """INV-DEC-05 live: load_decision_config rejects state_end_token_id == readout_token_id."""
+    from omlx.models.nemotron_decision import load_decision_config
+
+    bad_cfg = {
+        "labels": {"choice": ["A", "B"], "score": ["A", "B"], "noul": ["A", "B"]},
+        "temperature": {"choice": 1.0, "score": 1.0, "noul": 1.0},
+        "noul_options": ["false", "true"],
+        "max_candidates_per_read": 2,
+        "max_questions": 4,
+        "max_input_tokens": 1024,
+        "readout_token_id": 100,
+        "state_end_token_id": 100,
+    }
+    (tmp_path / "decision.json").write_text(json.dumps(bad_cfg))
+    (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+    with pytest.raises(ValueError, match="state_end_token_id"):
+        load_decision_config(tmp_path)
+
+
+def test_live_inv_dec_06_hindsight_softmax_probability_bounds():
+    """INV-DEC-06 live: hindsight.softmax produces strictly positive probabilities summing to 1."""
+    from omlx.models.hindsight import softmax
+
+    probs = softmax([-100.0, 0.0, 50.0])
+    assert all(0.0 <= p <= 1.0 for p in probs)
+    assert math.isclose(sum(probs), 1.0, rel_tol=1e-9, abs_tol=1e-9)
+    assert probs[2] > probs[1] >= probs[0]
+
+
+def test_live_inv_eng_08_moe_offload_admission_non_negativity():
+    """Live conformance for INV-ENG-08: clamped MoE offload admission and zero-count savings."""
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.patches import moe_expert_offload as moe_offload_mod
+    from omlx.patches.deepseek_v41.moe_offload import ExpertSavingsSummary
+    from omlx.patches.moe_expert_offload import OffloadAdmissionSummary
+
+    # Synthesize a counterexample where saved > full_size and current > ceiling
+    # would bypass ceiling if admission_bytes were unclamped.
+    s = z3.Solver()
+    full_sz, expert_bytes, current, ceiling = z3.Ints(
+        "full_sz expert_bytes current ceiling"
+    )
+    # With 64 experts, minimum_experts=8, resident_fraction=0.25 -> capacity=16, saved=0.75*expert_bytes.
+    saved_num = expert_bytes * 3
+    s.add(
+        full_sz >= 1024,
+        full_sz <= 64 * 1024,
+        expert_bytes >= 4096,
+        expert_bytes <= 256 * 1024,
+        saved_num > full_sz * 4,
+        ceiling > 0,
+        ceiling <= 128 * 1024,
+        current > ceiling,
+        current * 4 + (full_sz * 4 - saved_num) <= ceiling * 4,
+    )
+    m = assert_sat_counterexample(s, "INV-ENG-08-live-synth")
+    full_val = m[full_sz].as_long()
+    expert_val = m[expert_bytes].as_long()
+    current_val = m[current].as_long()
+    ceiling_val = m[ceiling].as_long()
+
+    # 1. OffloadAdmissionSummary.admission_bytes clamps saved > full_size to 0.
+    summary = OffloadAdmissionSummary(minimum_experts=8, containers=((expert_val, 64),))
+    admitted = summary.admission_bytes(full_val, resident_fraction=0.25)
+    assert admitted == 0
+    assert current_val + admitted > ceiling_val
+
+    # Negative full_size inputs are also clamped to 0 on all return paths.
+    assert summary.admission_bytes(-full_val, resident_fraction=0.25) == 0
+    empty_summary = OffloadAdmissionSummary(minimum_experts=8, containers=())
+    assert empty_summary.admission_bytes(-full_val, resident_fraction=0.25) == 0
+
+    # 2. EnginePool._entry_runtime_resident_size clamps even a negative monkeypatched estimator.
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="moe-clamp",
+        model_path="/tmp/fake/moe-clamp",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=full_val,
+    )
+    settings = SimpleNamespace(
+        moe_expert_offload_enabled=True,
+        moe_expert_offload_resident_fraction=0.25,
+        mtp_enabled=False,
+    )
+    with patch.object(
+        moe_offload_mod,
+        "estimate_offload_admission_bytes",
+        return_value=-full_val,
+    ):
+        resident = pool._entry_runtime_resident_size(
+            entry, settings, log_decision=False
+        )
+    assert resident >= 0
+
+    # 3. DeepSeek V4.1 ExpertSavingsSummary.savings guards count <= 0.
+    zero_summary = ExpertSavingsSummary(
+        count=0,
+        floor=4,
+        full_bytes=full_val,
+        layer_bytes=(expert_val,),
+        draft_bytes=1024,
+    )
+    assert zero_summary.savings(0.25, mtp_resident=False) == 0
+    assert zero_summary.savings(0.25, mtp_resident=True) == 0
+
+
+def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
+    """Live conformance for INV-ENG-09: _EntryResidencyCache key separation and invalidation."""
+    from omlx import engine_pool as engine_pool_mod
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.patches import moe_expert_offload as moe_offload_mod
+    from omlx.patches.moe_expert_offload import OffloadAdmissionSummary
+
+    # Synthesize distinct container sizes for mtp=False, mtp=True, and post-clear generation.
+    s = z3.Solver()
+    full_sz, b_false, b_true, b_next = z3.Ints("full_sz b_false b_true b_next")
+    s.add(
+        full_sz == 100_000,
+        b_false >= 4_000,
+        b_false <= 20_000,
+        b_true >= b_false + 64,
+        b_true <= 30_000,
+        b_next >= b_true + 64,
+        b_next <= 40_000,
+    )
+    m = assert_sat_counterexample(s, "INV-ENG-09-live-synth")
+    full_val = m[full_sz].as_long()
+    bytes_false = m[b_false].as_long()
+    bytes_true = m[b_true].as_long()
+    bytes_next = m[b_next].as_long()
+
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="res-cache",
+        model_path="/tmp/fake/res-cache",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=full_val,
+    )
+
+    gen = {"version": 0}
+    calls: list[bool] = []
+
+    def fake_summarize(_path, *, mtp_resident=False):
+        calls.append(bool(mtp_resident))
+        if gen["version"] == 0:
+            total = bytes_true if mtp_resident else bytes_false
+        else:
+            total = bytes_next
+        return OffloadAdmissionSummary(minimum_experts=8, containers=((total, 64),))
+
+    with patch.object(
+        moe_offload_mod,
+        "summarize_offload_admission",
+        side_effect=fake_summarize,
+    ):
+        val_f1 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        assert isinstance(entry._residency_cache, engine_pool_mod._EntryResidencyCache)
+        val_f2 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        val_t1 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=True
+        )
+        val_t2 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=True
+        )
+        assert val_f1 == val_f2
+        assert val_t1 == val_t2
+        assert val_f1 != val_t1
+        assert calls == [False, True]
+
+        # Simulate checkpoint update + clear_residency_cache() invalidation.
+        gen["version"] = 1
+        entry.clear_residency_cache()
+        assert entry._residency_cache is None
+
+        val_after = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        assert calls == [False, True, False]
+        assert val_after == OffloadAdmissionSummary(
+            minimum_experts=8, containers=((bytes_next, 64),)
+        ).admission_bytes(full_val, 0.25)
+        assert val_after != val_f1

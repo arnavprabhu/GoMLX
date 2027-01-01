@@ -2578,7 +2578,7 @@ Example directory structure:
         help="GGUF quantization to download when auto-pulling (e.g. Q4_K_M)",
     )
     run_parser.add_argument(
-        "--file",
+        "--pull-file",
         action="append",
         dest="files",
         default=None,

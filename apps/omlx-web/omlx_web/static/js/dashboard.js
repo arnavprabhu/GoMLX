@@ -613,6 +613,8 @@
 
             // Model settings modal
             showModelSettingsModal: false,
+            _modelSettingsBaseline: null,
+            _closingModelSettings: false,
             selectedModel: null,
             moeOffloadFit: null,
             moeOffloadFitUrl: null,
@@ -1276,7 +1278,7 @@
                 window.addEventListener('focus', () => this.refreshOpenModelSettings());
 
                 this._handleBeforeUnload = (event) => {
-                    if (!this.globalSettingsDirty) return;
+                    if (!this.globalSettingsDirty && !(this.showModelSettingsModal && this.modelSettingsDirty)) return;
                     event.preventDefault();
                     event.returnValue = '';
                 };
@@ -2306,7 +2308,7 @@
                     this.closePresetsDrawer();
                     return;
                 }
-                this.closeModelSettings();
+                return this.closeModelSettings();
             },
 
             modelSettingsPerformanceActiveCount() {
@@ -2921,7 +2923,6 @@
                     const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
-                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
                     if (ok) {
                         const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
@@ -2947,7 +2948,6 @@
                 try {
                     const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
-                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
                     if (ok && !this.mcpError) {
                         const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
@@ -4678,6 +4678,7 @@
                         return;
                     }
                     Object.assign(this.modelSettings, patch);
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                     const model = this.models.find(item => item.id === this.selectedModel.id);
                     if (model && res.data.settings) {
                         model.settings = { ...res.data.settings };
@@ -4921,24 +4922,64 @@
                 }
             },
 
+            get modelSettingsDirty() {
+                if (this.prefillHelper?.applied) return true;
+                if (!this._modelSettingsBaseline) return false;
+                return JSON.stringify(this.modelSettings) !== this._modelSettingsBaseline;
+            },
+
+            async confirmDiscardModelSettings() {
+                if (typeof window.omlxConfirm !== 'function') return true;
+                return Boolean(await window.omlxConfirm({
+                    title: window.t('modal.model_settings.unsaved_dialog_title'),
+                    message: window.t('modal.model_settings.unsaved_dialog_message'),
+                    confirmLabel: window.t('modal.model_settings.discard_changes'),
+                    cancelLabel: window.t('modal.model_settings.keep_editing'),
+                    variant: 'danger',
+                }));
+            },
+
             // Cancel undoes an applied helper choice; Save keeps it.
-            closeModelSettings() {
+            async closeModelSettings() {
+                if (this._closingModelSettings) return false;
+                if (this.modelSettingsDirty) {
+                    const confirmed = await this.confirmDiscardModelSettings();
+                    if (!confirmed) return false;
+                }
+                const model = this.selectedModel;
+                const body = this.prefillHelper.original;
+                if (this.prefillHelper.applied && model && body) {
+                    this._closingModelSettings = true;
+                    this.modelSettingsSaveError = '';
+                    try {
+                        const res = await this._apiJson(
+                            `/admin/api/models/${encodeURIComponent(model.id)}/settings`,
+                            {
+                                method: 'PUT',
+                                body,
+                                fallbackErrorKey: 'js.error.save_model_settings_failed',
+                            },
+                        );
+                        if (res.redirected) return false;
+                        if (!res.ok) {
+                            if (res.error) console.error('Failed to roll back prefill helper:', res.error);
+                            this.modelSettingsSaveError = res.errorMessage || window.t('js.error.save_model_settings_failed');
+                            return false;
+                        }
+                        model.settings = { ...(model.settings || {}), ...body };
+                        this.prefillHelper.applied = false;
+                    } finally {
+                        this._closingModelSettings = false;
+                    }
+                } else {
+                    this.prefillHelper.applied = false;
+                }
                 this.showModelSettingsModal = false;
                 this.clearModelSettingsSearch();
                 this.presetsDrawerOpen = false;
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
-                const model = this.selectedModel;
-                const body = this.prefillHelper.original;
-                if (!this.prefillHelper.applied || !model || !body) return;
-                this.prefillHelper.applied = false;
-                fetch(`/admin/api/models/${encodeURIComponent(model.id)}/settings`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                }).then((resp) => {
-                    if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
-                }).catch(() => { /* network error */ });
+                return true;
             },
 
             prefillHelperTakeoverText(device) {
@@ -5523,6 +5564,7 @@
                     if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
+                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;
@@ -5687,6 +5729,7 @@
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                 }
                 await this.loadModels();
                 if (this.selectedModel) {
