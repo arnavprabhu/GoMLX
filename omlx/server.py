@@ -4921,6 +4921,93 @@ async def _encode_decision_plan(engine, payload, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+async def _run_decision_endpoint(
+    request: SystemOneRequest | DecisionRequest,
+    http_request: FastAPIRequest,
+    *,
+    log_label: str,
+    encode_payload: Callable[[], dict[str, Any]],
+    encode_kwargs: dict[str, Any] | None = None,
+    format_decision_answers: Callable[[Any], Any] | None = None,
+    to_chat_request: Callable[[], DecisionRequest] | None = None,
+    format_chat_answers: Callable[[Any], Any] | None = None,
+    require_answer: bool = True,
+    require_d1: bool = False,
+    object_name: str | None = None,
+):
+    _require_not_quantizing()
+    _reject_lone_surrogates(request)
+
+    # Tokenize and preprocess images before the keepalive response starts, so
+    # request errors keep their real status codes.
+    # The lease keeps the model loaded from encode() to the response.
+    lease = _LLMEngineLease()
+    try:
+        if _is_decision_model(request.model):
+            engine = await get_decision_engine(request.model, lease)
+            if require_d1 and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
+            plan = await _encode_decision_plan(
+                engine, encode_payload(), **(encode_kwargs or {})
+            )
+
+            async def _decide():
+                start_time = time.perf_counter()
+                result = await engine.systemone(plan)
+                answers = result["answers"]
+                if format_decision_answers is not None:
+                    answers = format_decision_answers(answers)
+                return (
+                    answers,
+                    result["input_tokens"],
+                    result.get("cached_tokens", 0),
+                    time.perf_counter() - start_time,
+                )
+
+        else:
+            if require_d1:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
+            if to_chat_request is not None:
+                try:
+                    chat_request = to_chat_request()
+                except _lazy_import("DecisionsRequestError") as e:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
+            elif isinstance(request, DecisionRequest):
+                chat_request = request
+            else:
+                raise TypeError(f"Unsupported decision request type: {type(request)!r}")
+            readouts = await _chat_model_decisions(
+                chat_request, lease, require_answer=require_answer
+            )
+            if format_chat_answers is not None:
+
+                async def _decide():
+                    answers, *usage = await readouts()
+                    try:
+                        return format_chat_answers(answers), *usage
+                    except _lazy_import("DecisionsRequestError") as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
+
+            else:
+                _decide = readouts
+
+        return await _json_response_or_keepalive(
+            http_request,
+            _decision_json_body(
+                log_label,
+                request.model,
+                len(request.questions),
+                _decide(),
+                lease,
+                object_name=object_name,
+            ),
+            lease=lease,
+        )
+    except BaseException:
+        await lease.release()
+        raise
+
+
 @app.post("/v1/systemone")
 async def create_systemone(
     request: SystemOneRequest,
@@ -4946,58 +5033,21 @@ async def create_systemone(
     }
     ```
     """
-    _require_not_quantizing()
-    _reject_lone_surrogates(request)
-
-    # Tokenize and preprocess images before the keepalive response starts, so
-    # request errors keep their real status codes.
-    # The lease keeps the model loaded from encode() to the response.
     reads_text = any(question.type == "text" for question in request.questions.values())
-    lease = _LLMEngineLease()
-    try:
-        if _is_decision_model(request.model):
-            engine = await get_decision_engine(request.model, lease)
-            if reads_text and engine.kind != "d1":
-                raise HTTPException(400, detail="Text questions require a d1 model.")
-            plan = await _encode_decision_plan(
-                engine, request.model_dump(), truncate=request.truncate
-            )
-
-            async def _decide():
-                start_time = time.perf_counter()
-                result = await engine.systemone(plan)
-                return (
-                    result["answers"],
-                    result["input_tokens"],
-                    result.get("cached_tokens", 0),
-                    time.perf_counter() - start_time,
-                )
-
-        else:
-            if reads_text:
-                raise HTTPException(400, detail="Text questions require a d1 model.")
-            try:
-                decision_request = _lazy_import("decisions_request")(request)
-            except _lazy_import("DecisionsRequestError") as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            # System One has no refusal answer.
-            readouts = await _chat_model_decisions(
-                decision_request, lease, require_answer=False
-            )
-
-            async def _decide():
-                answers, *usage = await readouts()
-                try:
-                    return _lazy_import("systemone_answers")(request, answers), *usage
-                except _lazy_import("DecisionsRequestError") as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
-
-        return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
-        )
-    except BaseException:
-        await lease.release()
-        raise
+    return await _run_decision_endpoint(
+        request,
+        http_request,
+        log_label="SystemOne",
+        encode_payload=request.model_dump,
+        encode_kwargs={"truncate": request.truncate},
+        to_chat_request=lambda: _lazy_import("decisions_request")(request),
+        format_chat_answers=lambda answers: _lazy_import("systemone_answers")(
+            request, answers
+        ),
+        # System One has no refusal answer.
+        require_answer=False,
+        require_d1=reads_text,
+    )
 
 
 async def _decision_json_body(
@@ -5006,7 +5056,6 @@ async def _decision_json_body(
     question_count: int,
     run,
     lease: _LLMEngineLease,
-    payload: dict,
     *,
     object_name: str | None = None,
 ) -> str:
@@ -5022,18 +5071,14 @@ async def _decision_json_body(
         resolved_model or model,
         cached_tokens=cached_tokens,
     )
-    body = {"model": model, "answers": answers, "usage": {"input_tokens": input_tokens, "output_tokens": 0}}
+    body = {
+        "model": model,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
     if object_name is not None:
         body = {"object": object_name, **body}
     return json.dumps(body, ensure_ascii=False)
-
-
-async def _systemone_body(
-    request: SystemOneRequest, run, lease: _LLMEngineLease
-) -> str:
-    return await _decision_json_body(
-        "SystemOne", request.model, len(request.questions), run, lease, {}
-    )
 
 
 def _is_decision_model(model: str) -> bool:
@@ -5066,37 +5111,16 @@ async def create_decisions(
     }
     ```
     """
-    _require_not_quantizing()
-    _reject_lone_surrogates(request)
-
-    # The lease keeps the model loaded until the response is sent.
-    lease = _LLMEngineLease()
-    try:
-        if _is_decision_model(request.model):
-            engine = await get_decision_engine(request.model, lease)
-            plan = await _encode_decision_plan(
-                engine, _lazy_import("to_systemone")(request)
-            )
-
-            async def _decide():
-                start_time = time.perf_counter()
-                result = await engine.systemone(plan)
-                return (
-                    _lazy_import("from_systemone")(request, result["answers"]),
-                    result["input_tokens"],
-                    result.get("cached_tokens", 0),
-                    time.perf_counter() - start_time,
-                )
-
-        else:
-            _decide = await _chat_model_decisions(request, lease)
-
-        return await _json_response_or_keepalive(
-            http_request, _decisions_body(request, _decide(), lease), lease=lease
-        )
-    except BaseException:
-        await lease.release()
-        raise
+    return await _run_decision_endpoint(
+        request,
+        http_request,
+        log_label="Decisions",
+        encode_payload=lambda: _lazy_import("to_systemone")(request),
+        format_decision_answers=lambda answers: _lazy_import("from_systemone")(
+            request, answers
+        ),
+        object_name="decision",
+    )
 
 
 async def _chat_model_decisions(
@@ -5154,20 +5178,6 @@ async def _chat_model_decisions(
         )
 
     return _decide
-
-
-async def _decisions_body(
-    request: DecisionRequest, run, lease: _LLMEngineLease
-) -> str:
-    return await _decision_json_body(
-        "Decisions",
-        request.model,
-        len(request.questions),
-        run,
-        lease,
-        {},
-        object_name="decision",
-    )
 
 
 def _require_not_quantizing() -> None:
