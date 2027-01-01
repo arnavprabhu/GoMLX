@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,11 @@ import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint, tensors
+from ...streaming import Arrays, LayerwiseStage
 from ...wire import HostArray
 from .._stage_base import (
-    BaseStage,
     capture_window,
     device_name,
-    load_embed_parts,
-    materialize_layer,
     two_pass_warm,
 )
 from . import checks, kernels, root
@@ -66,7 +65,7 @@ def _canonical(found: dict[str, mx.array], config: Config) -> dict[str, mx.array
     return out
 
 
-class Stage(BaseStage):
+class Stage(LayerwiseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
         raw = checkpoint.load_config(model_dir)
         config = Config.from_dict(raw.get("text_config") or raw)
@@ -83,30 +82,19 @@ class Stage(BaseStage):
             def quant(module: str) -> dict[str, Any] | None:
                 return _quantization(raw, index, module)
 
-            return materialize_layer(
-                lambda: Layer(
-                    _canonical(tensors_under(f"layers.{index}."), config), quant, config
-                ),
-                clear_cache=False,
-            )
+            found = _canonical(tensors_under(f"layers.{index}."), config)
+            return Layer(found, quant, config)
 
         self.config = config
         self.first, self.last = first, last
-        self._load_layer = load_layer
-        self.layers = [load_layer(index) for index in range(first, last)]
-        self.embedding: list[mx.array] | None = None
-        self.embedding_quant: dict[str, Any] | None = None
+        self.load_layers(load_layer)
+        self.embedding: tensors.Embedding | None = None
         if first == 0:
             table = raw.get("quantization") or raw.get("quantization_config") or {}
             paths = [prefix + "embed_tokens", "model.embed_tokens"]
             path = next((p for p in paths if isinstance(table.get(p), dict)), paths[0])
-            embed_prefix = prefix + "embed_tokens"
-            wanted = [n for n in names if n.startswith(embed_prefix + ".")]
-            self.embedding = load_embed_parts(
-                tensors.load(model_dir, wanted), embed_prefix
-            )
-            self.embedding_quant = checkpoint.quantization(raw, path)
-            mx.eval(self.embedding)
+            quant = checkpoint.quantization(raw, path)
+            self.embedding = tensors.Embedding(model_dir, prefix + "embed_tokens", quant)
         self.device = device_name()
         # A later stage makes its own input for the warm run in this dtype.
         self.dtype = self.layers[0].attn_norm.weight.dtype
@@ -136,7 +124,7 @@ class Stage(BaseStage):
     def check_kernels(self) -> None:
         """Compare each kernel with its op chain, once per layer kind."""
         if kernels.active():
-            for layer in self.layers:
+            for layer in self.in_turn(len(self.layers)):
                 kinds = (type(layer.attn).__name__, type(layer.mlp).__name__)
                 if not self._checked.issuperset(kinds):
                     checks.layer(layer)
@@ -156,7 +144,7 @@ class Stage(BaseStage):
             self.layers[index].attn.load_state(job[index], layer_slots)
         mx.eval([list(layer_slots.values()) for layer_slots in slots.values()])
 
-    def run(
+    def steps(
         self,
         job: list[Any],
         *,
@@ -166,9 +154,9 @@ class Stage(BaseStage):
         inputs: dict[str, HostArray],
         following: int,
         capture: dict[str, Any] | None,
-    ) -> tuple[dict[str, HostArray], dict[str, HostArray]]:
+    ) -> Iterator[tuple[Arrays, Arrays] | None]:
         if boundary is None:
-            h = self._embed(mx.array(tokens)[None])
+            h = self.embedding(tokens[None])
             streams = (*h.shape[:2], self.config.hc_mult, h.shape[-1])
             h = mx.contiguous(mx.broadcast_to(h[:, :, None, :], streams))
         else:
@@ -184,8 +172,9 @@ class Stage(BaseStage):
                 out[f"cap.{index}"] = h.mean(axis=2)[:, keep[index] :]
             mx.eval(h, list(arrays.values()), list(out.values()))
             state.update(arrays)
+            yield
         out["h"] = h
-        return (
+        yield (
             {name: tensors.to_host(value) for name, value in out.items()},
             {name: tensors.to_host(value) for name, value in state.items()},
         )

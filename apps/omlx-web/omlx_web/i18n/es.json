@@ -1473,5 +1473,7 @@
   "settings.search.status_many": "{count} ajustes coincidentes.",
   "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
   "settings.search.status_switched_tab": "Cambiado a {tab}.",
-  "settings.search.status_cleared": "Búsqueda borrada."
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "cluster.accelerator.version_update_helper": "Hay que actualizar el ayudante",
+  "modal.model_settings.prefill_helper_update_required": "Hay que actualizar el ayudante. Este ayudante usa la versión {version}; este {product_name} necesita la {needed} para ir a toda velocidad. Ejecuta docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, elimina el contenedor omlx-helper y vuelve a iniciarlo con el mismo comando docker run."
 }

@@ -669,6 +669,7 @@
   "cluster.accelerator.link_fast": "Thunderbolt",
   "cluster.accelerator.link_slow_helper": "{kind}: 링크 속도 때문에 가속 효과가 제한됩니다. 5 Gb 이상의 이더넷을 사용하세요.",
   "cluster.accelerator.version_ok_helper": "{version}, 이 {product_name} 버전과 호환됨",
+  "cluster.accelerator.version_update_helper": "헬퍼 업데이트가 필요합니다",
   "cluster.accelerator.version_mismatch_helper": "{version}, 이 {product_name} 버전과 호환되지 않음",
   "cluster.accelerator.memory_detail_helper": "{size} 여유 (GPU {n}개)",
   "cluster.accelerator.copies_delete": "Delete",
@@ -1697,5 +1698,6 @@
   "settings.search.status_many": "일치하는 설정 {count}개.",
   "settings.search.status_empty": "\"{query}\"와 일치하는 설정이 없습니다.",
   "settings.search.status_switched_tab": "{tab} 탭으로 전환되었습니다.",
-  "settings.search.status_cleared": "검색어가 지워졌습니다."
+  "settings.search.status_cleared": "검색어가 지워졌습니다.",
+  "modal.model_settings.prefill_helper_update_required": "헬퍼 업데이트가 필요합니다. 이 헬퍼는 {version} 버전이며, 이 {product_name}에서 최고 속도를 내려면 {needed} 버전이 필요합니다. docker pull ghcr.io/arnavprabhu/omlx-cuda-helper 명령을 실행하고 omlx-helper 컨테이너를 삭제한 뒤, 같은 docker run 명령으로 다시 시작하세요."
 }

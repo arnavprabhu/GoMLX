@@ -1453,5 +1453,7 @@
   "settings.search.status_many": "{count} 件の設定が一致しました。",
   "settings.search.status_empty": "「{query}」に一致する設定はありません。",
   "settings.search.status_switched_tab": "{tab}に切り替えました。",
-  "settings.search.status_cleared": "検索をクリアしました。"
+  "settings.search.status_cleared": "検索をクリアしました。",
+  "cluster.accelerator.version_update_helper": "ヘルパーの更新が必要です",
+  "modal.model_settings.prefill_helper_update_required": "ヘルパーの更新が必要です。このヘルパーは {version} で動作していますが、この {product_name} が最大速度を出すには {needed} が必要です。docker pull ghcr.io/arnavprabhu/omlx-cuda-helper を実行し、omlx-helper コンテナを削除してから、同じ docker run コマンドで起動し直してください。"
 }

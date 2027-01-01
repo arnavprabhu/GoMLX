@@ -1551,5 +1551,7 @@
   "settings.search.status_many": "{count} configurações correspondentes.",
   "settings.search.status_empty": "Nenhuma configuração corresponde a \"{query}\".",
   "settings.search.status_switched_tab": "Alternado para {tab}.",
-  "settings.search.status_cleared": "Pesquisa limpa."
+  "settings.search.status_cleared": "Pesquisa limpa.",
+  "cluster.accelerator.version_update_helper": "É preciso atualizar o auxiliar",
+  "modal.model_settings.prefill_helper_update_required": "É preciso atualizar o auxiliar. Este auxiliar usa a versão {version}; este {product_name} precisa da {needed} para a velocidade máxima. Execute docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, remova o contêiner omlx-helper e inicie-o novamente com o mesmo comando docker run."
 }

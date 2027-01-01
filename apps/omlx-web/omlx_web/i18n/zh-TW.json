@@ -1653,5 +1653,7 @@
   "settings.search.status_many": "找到 {count} 項符合的設定。",
   "settings.search.status_empty": "找不到符合「{query}」的設定。",
   "settings.search.status_switched_tab": "已切換至{tab}。",
-  "settings.search.status_cleared": "已清除搜尋。"
+  "settings.search.status_cleared": "已清除搜尋。",
+  "cluster.accelerator.version_update_helper": "需要更新輔助裝置",
+  "modal.model_settings.prefill_helper_update_required": "需要更新輔助裝置。此輔助裝置執行 {version}；此 {product_name} 需要 {needed} 才能達到全速。請執行 docker pull ghcr.io/arnavprabhu/omlx-cuda-helper，刪除 omlx-helper 容器，然後用相同的 docker run 指令重新啟動。"
 }

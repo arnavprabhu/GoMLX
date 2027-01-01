@@ -1649,5 +1649,7 @@
   "settings.search.status_many": "Найдено настроек: {count}.",
   "settings.search.status_empty": "Нет настроек, соответствующих «{query}».",
   "settings.search.status_switched_tab": "Переключено на «{tab}».",
-  "settings.search.status_cleared": "Поиск очищен."
+  "settings.search.status_cleared": "Поиск очищен.",
+  "cluster.accelerator.version_update_helper": "Требуется обновить помощника",
+  "modal.model_settings.prefill_helper_update_required": "Требуется обновить помощника. На этом помощнике версия {version}; для полной скорости этой версии {product_name} нужна {needed}. Выполните docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
 }

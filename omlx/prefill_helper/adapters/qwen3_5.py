@@ -15,7 +15,8 @@ from __future__ import annotations
 import json
 import struct
 import sys
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -118,41 +119,37 @@ def _run_layers(
     first: int = 0,
     capture: Capture | None = None,
     frequencies: mx.array | None = None,
-) -> mx.array:
+) -> Iterator[mx.array]:
     """``layers`` (global ids from ``first``) on the hidden state, with the
     masks and positions of the model-level forward. ``frequencies`` replace
     the rotary frequencies of the attention layers."""
     language = _language(lm)
-    pairs = list(zip(layers, cache))
     if frequencies is not None:
         for layer in layers:
             if not layer.is_linear:
                 layer.self_attn.rotary_emb._inv_freq = frequencies
-    attention = next(((layer, c) for layer, c in pairs if not layer.is_linear), None)
-    linear = next((c for layer, c in pairs if layer.is_linear), None)
-    fa_mask = ssm_mask = positions = embeddings = None
-    if linear is not None:
-        ssm_mask = language._create_qwen3_5_ssm_mask(h, linear)
-    if attention is not None:
-        layer, item = attention
-        fa_mask = language._create_qwen3_5_attention_mask(h, item)
-        # Text-only prefill: positions continue from the cache offset.
-        positions = mx.arange(item.offset, item.offset + h.shape[1], dtype=mx.int32)
-        positions = mx.broadcast_to(positions[None, None], (3, *h.shape[:2]))
-        rotary = layer.self_attn.rotary_emb
-        if not rotary.fused_apply:
-            embeddings = rotary(h, positions)
-    for i, (layer, c) in enumerate(pairs, first):
+    masks: dict[bool, Any] = {}
+    positions = embeddings = None
+    for i, (layer, c) in enumerate(zip(layers, cache), first):
+        if layer.is_linear and True not in masks:
+            masks[True] = language._create_qwen3_5_ssm_mask(h, c)
+        elif not layer.is_linear and False not in masks:
+            masks[False] = language._create_qwen3_5_attention_mask(h, c)
+            positions = mx.arange(c.offset, c.offset + h.shape[1], dtype=mx.int32)
+            positions = mx.broadcast_to(positions[None, None], (3, *h.shape[:2]))
+            rotary = layer.self_attn.rotary_emb
+            if not rotary.fused_apply:
+                embeddings = rotary(h, positions)
         h = layer(
             h,
-            mask=ssm_mask if layer.is_linear else fa_mask,
+            mask=masks[layer.is_linear],
             cache=c,
             position_ids=positions,
             position_embeddings=embeddings,
         )
         if capture is not None:
             capture.take(i, h)
-    return h
+        yield h
 
 
 def _cache_state(i: int, item: Any, since: int) -> Arrays:
@@ -169,6 +166,7 @@ def _cache_state(i: int, item: Any, since: int) -> Arrays:
 class Qwen35Adapter(StageAdapter):
     model_types = ("qwen3_5",)
     contract = 1
+    streams_layers = True
     captures_layers = True
 
     def serves(self, engine_type: str | None, model_path: str | Path | None) -> bool:
@@ -189,7 +187,9 @@ class Qwen35Adapter(StageAdapter):
             if name in lm:
                 del lm[name]
 
-    def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
+    def load_first(
+        self, path: str, k: int, a8_min_tokens: int | None = None, stream: Any = None
+    ) -> Any:
         if _custom_loader(path):
             raise ValueError(
                 "this checkpoint needs the server's own loader (ParoQuant or "
@@ -197,6 +197,8 @@ class Qwen35Adapter(StageAdapter):
             )
 
         def before_eval(model: Any, lm: Any) -> None:
+            if stream is not None:
+                stream.attach(lm.model.layers)
             raise_for_missing_parameters(_missing(lm, path, self.resident))
             # The server's engine start installs these prefill kernels.
             apply_qwen35_prefill_patches(model, a8_min_tokens=a8_min_tokens)
@@ -219,7 +221,7 @@ class Qwen35Adapter(StageAdapter):
         frequencies = np.asarray(attention.self_attn.rotary_emb.inv_freq)
         return lambda index: {"rope": (frequencies, "float32")}
 
-    def run_first(
+    def first_layers(
         self,
         lm: Any,
         cache: list,
@@ -227,13 +229,13 @@ class Qwen35Adapter(StageAdapter):
         next_tokens: int,
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
-    ) -> tuple[Arrays, Arrays]:
-        before = [getattr(c, "offset", 0) for c in cache]
+    ) -> Iterator[tuple[Arrays, Arrays]]:
         # The host's frequencies rotate this Mac's attention layers too: its
         # GPU may round its own another way.
         rope = inputs.get("rope") if inputs else None
         frequencies = None if rope is None else wire.from_host(*rope)
-        h = _run_layers(
+        onward = {} if frequencies is None else {"rope": frequencies}
+        run = _run_layers(
             lm,
             lm.model.embed_tokens(tokens),
             lm.model.layers,
@@ -241,15 +243,10 @@ class Qwen35Adapter(StageAdapter):
             capture=capture,
             frequencies=frequencies,
         )
-        state: Arrays = {}
         for i, c in enumerate(cache):
-            state.update(_cache_state(i, c, before[i]))
-        boundary = {"h": h}
-        if frequencies is not None:
-            # They travel on with the hidden state for a helper's next stage.
-            boundary["rope"] = frequencies
-        mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
-        return boundary, state
+            before = getattr(c, "offset", 0)
+            h = next(run)
+            yield {"h": h, **onward}, _cache_state(i, c, before)
 
     def _run_rest(
         self,
@@ -260,7 +257,8 @@ class Qwen35Adapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        h = _run_layers(lm, boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
+        run = _run_layers(lm, boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
+        (h,) = deque(run, maxlen=1)
         if not prompt_priming.capture_eligible(lm, cache):
             return None
         # Lightning MTP primes its head from the normed hidden of every chunk.
