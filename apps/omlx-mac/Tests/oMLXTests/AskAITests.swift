@@ -1433,6 +1433,354 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(turn.reply, "Clean working tree.")
     }
 
+    func testChatCompletionBodyOmitsUnsetSamplingAndEncodesSamplingAndResponseFormat() throws {
+        let messages = [ChatMessage(role: .user, content: "Extract entities")]
+
+        // Unset sampling and `text` response_format must be omitted from the JSON body.
+        let textFormat = AskAIStructuredOutput(mode: .text).chatResponseFormat()
+        XCTAssertNil(textFormat)
+        let defaultBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                responseFormat: textFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertNil(defaultBody["temperature"])
+        XCTAssertNil(defaultBody["top_p"])
+        XCTAssertNil(defaultBody["max_tokens"])
+        XCTAssertNil(defaultBody["response_format"])
+
+        // Configured sampling and json_object encode with exact snake_case keys.
+        let jsonObjectBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: false,
+                temperature: 0.2,
+                topP: 0.9,
+                maxTokens: 512,
+                responseFormat: AskAIStructuredOutput(mode: .jsonObject).chatResponseFormat()
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(jsonObjectBody["temperature"] as? Double, 0.2)
+        XCTAssertEqual(jsonObjectBody["top_p"] as? Double, 0.9)
+        XCTAssertEqual(jsonObjectBody["max_tokens"] as? Int, 512)
+        let jsonObjFmt = try XCTUnwrap(jsonObjectBody["response_format"] as? [String: Any])
+        XCTAssertEqual(jsonObjFmt["type"] as? String, "json_object")
+        XCTAssertNil(jsonObjFmt["json_schema"])
+
+        // Out-of-range sampling values are clamped.
+        let clampedBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 5.0,
+                topP: -0.5,
+                maxTokens: 0
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(clampedBody["temperature"] as? Double, 2.0)
+        XCTAssertEqual(clampedBody["top_p"] as? Double, 0.0)
+        XCTAssertEqual(clampedBody["max_tokens"] as? Int, 1)
+
+        // json_schema encodes name, strict, and nested JSON Schema object with preserved keys.
+        let schemaOutput = AskAIStructuredOutput(
+            mode: .jsonSchema,
+            schemaName: "extract_result",
+            schemaText: #"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#,
+            strict: true
+        )
+        let schemaFormat = try XCTUnwrap(schemaOutput.chatResponseFormat())
+        let schemaBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 0.0,
+                responseFormat: schemaFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(schemaBody["temperature"] as? Double, 0.0)
+        let rf = try XCTUnwrap(schemaBody["response_format"] as? [String: Any])
+        XCTAssertEqual(rf["type"] as? String, "json_schema")
+        let js = try XCTUnwrap(rf["json_schema"] as? [String: Any])
+        XCTAssertEqual(js["name"] as? String, "extract_result")
+        XCTAssertEqual(js["strict"] as? Bool, true)
+        let schema = try XCTUnwrap(js["schema"] as? [String: Any])
+        XCTAssertEqual(schema["type"] as? String, "object")
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+        XCTAssertEqual(schema["required"] as? [String], ["title"])
+    }
+
+    func testLegacySettingsPresetsAndHistoryDecodeWithUnsetSamplingAndTextFormat() throws {
+        // Legacy AskAIPrefs and AskAIPreset without sampling or structuredOutput keys.
+        let legacyPrefsJSON = #"""
+        {
+          "enabled": true,
+          "defaultModel": "qwen-32b",
+          "defaultSystemPrompt": "Be concise.",
+          "defaultAllowThinking": true,
+          "defaultAutoCopy": false,
+          "presets": [
+            {"command": "tldr", "model": "qwen-8b", "systemPrompt": "Summarize.", "allowThinking": false, "autoCopy": true}
+          ]
+        }
+        """#
+        let prefs = try JSONDecoder().decode(AskAIPrefs.self, from: Data(legacyPrefsJSON.utf8))
+        XCTAssertEqual(prefs.defaultModel, "qwen-32b")
+        XCTAssertNil(prefs.defaultTemperature)
+        XCTAssertNil(prefs.defaultTopP)
+        XCTAssertNil(prefs.defaultMaxTokens)
+        XCTAssertEqual(prefs.defaultStructuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(prefs.defaultProfile.structuredOutput.mode, .text)
+
+        let preset = try XCTUnwrap(prefs.presets.first)
+        XCTAssertEqual(preset.command, "tldr")
+        XCTAssertEqual(preset.model, "qwen-8b")
+        XCTAssertNil(preset.temperature)
+        XCTAssertNil(preset.topP)
+        XCTAssertNil(preset.maxTokens)
+        XCTAssertEqual(preset.structuredOutput, AskAIStructuredOutput())
+        XCTAssertTrue(preset.parameterBadges.isEmpty)
+
+        // Malformed and out-of-range fields decode leniently without losing sibling fields.
+        let malformedJSON = #"""
+        {
+          "enabled": true,
+          "defaultTemperature": 9.5,
+          "defaultTopP": "bad",
+          "defaultMaxTokens": -10,
+          "defaultStructuredOutput": {"mode": "unknown_mode", "strict": "yes"}
+        }
+        """#
+        let malformed = try JSONDecoder().decode(AskAIPrefs.self, from: Data(malformedJSON.utf8))
+        XCTAssertTrue(malformed.enabled)
+        XCTAssertEqual(malformed.defaultTemperature, 2.0)
+        XCTAssertNil(malformed.defaultTopP)
+        XCTAssertEqual(malformed.defaultMaxTokens, 1)
+        XCTAssertEqual(malformed.defaultStructuredOutput.mode, .text)
+        XCTAssertTrue(malformed.defaultStructuredOutput.strict)
+
+        // Legacy AskAIHistoryThread with an old AskAIProfile shape decodes cleanly.
+        let threadID = UUID()
+        let turnID = UUID()
+        let legacyThreadJSON = """
+        {
+          "id": "\(threadID.uuidString)",
+          "title": "Legacy thread",
+          "createdAt": "2026-01-01T12:00:00Z",
+          "updatedAt": "2026-01-01T12:05:00Z",
+          "profile": {
+            "model": "legacy-model",
+            "systemPrompt": "Hi",
+            "allowThinking": false,
+            "autoCopy": false
+          },
+          "command": null,
+          "turns": [
+            {
+              "id": "\(turnID.uuidString)",
+              "question": "Hello",
+              "images": [],
+              "files": [],
+              "answer": "World",
+              "reasoning": "",
+              "wasStopped": false,
+              "activities": [],
+              "exchanges": [],
+              "replyStart": 0
+            }
+          ]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let thread = try decoder.decode(AskAIHistoryThread.self, from: Data(legacyThreadJSON.utf8))
+        XCTAssertEqual(thread.id, threadID)
+        XCTAssertEqual(thread.title, "Legacy thread")
+        XCTAssertEqual(thread.profile.model, "legacy-model")
+        XCTAssertNil(thread.profile.temperature)
+        XCTAssertNil(thread.profile.topP)
+        XCTAssertNil(thread.profile.maxTokens)
+        XCTAssertEqual(thread.profile.structuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(thread.turns.first?.answer, "World")
+    }
+
+    func testStructuredOutputValidationTemplatesAndPresetValidation() {
+        // Starter templates are all valid JSON objects.
+        for template in AskAIStructuredOutput.starterTemplates {
+            var output = AskAIStructuredOutput(mode: .jsonSchema)
+            output.applyTemplate(template)
+            XCTAssertTrue(output.isValid, "Template \(template.key) should be valid")
+            XCTAssertEqual(output.schemaName, template.name)
+            XCTAssertNotNil(output.chatResponseFormat())
+        }
+
+        // Applying a template preserves a custom schema name.
+        var customNamed = AskAIStructuredOutput(mode: .jsonSchema, schemaName: "my_custom_schema")
+        customNamed.applyTemplate(AskAIStructuredOutput.starterTemplates[0])
+        XCTAssertEqual(customNamed.schemaName, "my_custom_schema")
+
+        // Validation rejects empty, malformed JSON, and non-object roots.
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "   ").validationError, .empty)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "[1, 2]").validationError, .notObject)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "\"text\"").validationError, .notObject)
+        if case .invalidJSON = AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken").validationError {
+            // Expected.
+        } else {
+            XCTFail("Expected invalidJSON validation error")
+        }
+
+        // Preset validation blocks broken JSON schemas and allows valid ones.
+        let brokenPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            structuredOutput: AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken")
+        )
+        if case .invalidSchema = AskAIPresetValidation.check(brokenPreset, among: []) {
+            // Expected.
+        } else {
+            XCTFail("Expected preset validation to reject invalid schema")
+        }
+
+        let validPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            topP: 0.9,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract",
+                schemaText: #"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#,
+                strict: true
+            )
+        )
+        XCTAssertNil(AskAIPresetValidation.check(validPreset, among: []))
+        XCTAssertEqual(validPreset.parameterBadges, ["T 0.0", "top_p 0.9", "max 256", "Schema"])
+    }
+
+    @MainActor
+    func testControllerPresetSamplingSessionOverridesFollowUpRetryRegenerateAndReset() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        store.prefs.defaultModel = "default-llm"
+        let extractPreset = AskAIPreset(
+            command: "extract",
+            model: "extract-llm",
+            systemPrompt: "Extract fields.",
+            temperature: 0.0,
+            topP: 0.85,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract_fields",
+                schemaText: #"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+                strict: true
+            )
+        )
+        store.prefs.presets = [extractPreset]
+
+        let chat = ScriptedChat([
+            [.content(#"{"name":"Alice"}"#)],
+            [.content(#"{"name":"Bob"}"#)],
+            [.content(#"{"name":"Carol"}"#)],
+        ])
+        let controller = AskAIController(store: store)
+        controller.endpointOverride = AskAIEndpoint(remoteAddress: "127.0.0.1:8000", apiKey: nil)
+        controller.chatClientFactory = { _, _ in chat }
+
+        // Popover presentation suppresses auto-hide, and Escape closes popover first.
+        XCTAssertFalse(controller.suppressesAutoHide)
+        controller.toggleParameters()
+        XCTAssertTrue(controller.showsParameters)
+        XCTAssertTrue(controller.suppressesAutoHide)
+        controller.handle(.escape)
+        XCTAssertFalse(controller.showsParameters)
+        XCTAssertFalse(controller.suppressesAutoHide)
+
+        // 1. `/extract` applies preset sampling and JSON Schema settings.
+        controller.draft = "/extract Alice is here"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 1)
+        XCTAssertEqual(chat.bodies[0]["model"] as? String, "extract-llm")
+        XCTAssertEqual(chat.bodies[0]["temperature"] as? Double, 0.0)
+        XCTAssertEqual(chat.bodies[0]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[0]["max_tokens"] as? Int, 256)
+        let firstRF = try XCTUnwrap(chat.bodies[0]["response_format"] as? [String: Any])
+        XCTAssertEqual(firstRF["type"] as? String, "json_schema")
+        XCTAssertEqual((firstRF["json_schema"] as? [String: Any])?["name"] as? String, "extract_fields")
+
+        // 2. Per-session overrides apply to follow-up without mutating saved preset/prefs.
+        controller.setSessionTemperature(0.4)
+        controller.setSessionMaxTokens(128)
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        XCTAssertTrue(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(store.prefs.presets[0].temperature, 0.0)
+
+        controller.draft = "Now extract Bob"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 2)
+        XCTAssertEqual(chat.bodies[1]["temperature"] as? Double, 0.4)
+        XCTAssertEqual(chat.bodies[1]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[1]["max_tokens"] as? Int, 128)
+        XCTAssertEqual((chat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 3. Regenerate uses updated per-session overrides.
+        controller.setSessionTemperature(0.7)
+        let secondTurnID = try XCTUnwrap(controller.conversation.turns.last?.id)
+        controller.regenerateTurn(secondTurnID)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertEqual(chat.bodies[2]["temperature"] as? Double, 0.7)
+        XCTAssertEqual(chat.bodies[2]["max_tokens"] as? Int, 128)
+
+        // 4. Invalid JSON Schema blocks sending and surfaces a notice.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{invalid"))
+        controller.draft = "Blocked follow-up"
+        controller.submit()
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertNotNil(controller.notice)
+
+        // 5. Retry after a failed turn applies per-session overrides.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        let failingChat = FailingOnceChat(
+            error: ChatStreamError.http(status: 400, message: "response_format cannot be combined with tools"),
+            reply: [.content(#"{"retried":true}"#)]
+        )
+        controller.chatClientFactory = { _, _ in failingChat }
+        controller.draft = "Trigger failure"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        let failedTurn = try XCTUnwrap(controller.conversation.turns.last)
+        XCTAssertEqual(failedTurn.error, "response_format cannot be combined with tools")
+
+        controller.setSessionTemperature(0.1)
+        controller.retryTurn(failedTurn.id)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(failingChat.bodies.count, 2)
+        XCTAssertEqual(failingChat.bodies[1]["temperature"] as? Double, 0.1)
+        XCTAssertEqual((failingChat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 6. Conversation reset clears per-session overrides.
+        controller.handle(.newConversation)
+        XCTAssertFalse(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(controller.sessionParameterOverrides, AskAISessionParameterOverrides())
+    }
+
     private func makeTestModel(
         _ id: String,
         displayName: String? = nil,

@@ -5,6 +5,248 @@
 import Foundation
 import Observation
 
+/// Sampling parameter bounds and formatting helpers for Ask AI chat requests.
+enum AskAISampling {
+    static let temperatureRange: ClosedRange<Double> = 0.0...2.0
+    static let topPRange: ClosedRange<Double> = 0.0...1.0
+    static let minMaxTokens = 1
+
+    static func clampedTemperature(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(max(value, temperatureRange.lowerBound), temperatureRange.upperBound)
+    }
+
+    static func clampedTopP(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(max(value, topPRange.lowerBound), topPRange.upperBound)
+    }
+
+    static func clampedMaxTokens(_ value: Int?) -> Int? {
+        guard let value else { return nil }
+        return max(value, minMaxTokens)
+    }
+
+    static func formatDecimal(_ value: Double) -> String {
+        let rounded = (value * 100).rounded() / 100
+        if rounded == rounded.rounded() {
+            return String(format: "%.1f", rounded)
+        }
+        return String(format: "%g", rounded)
+    }
+}
+
+/// Output format mode for `/v1/chat/completions` `response_format`.
+enum AskAIResponseFormatMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case text
+    case jsonObject = "json_object"
+    case jsonSchema = "json_schema"
+}
+
+/// Structured output configuration matching Web Chat's `response_format` options.
+struct AskAIStructuredOutput: Codable, Equatable, Sendable {
+    static let defaultSchemaName = "response"
+
+    struct Template: Identifiable, Equatable, Sendable {
+        let key: String
+        let label: String
+        let name: String
+        let schemaText: String
+
+        var id: String { key }
+    }
+
+    enum ValidationError: Equatable, Sendable {
+        case empty
+        case notObject
+        case invalidJSON(String)
+
+        var message: String {
+            switch self {
+            case .empty:
+                return String(
+                    localized: "askai.structured_output.error.empty",
+                    defaultValue: "Enter a JSON Schema object.",
+                    comment: "Validation error when JSON Schema mode has an empty schema"
+                )
+            case .notObject:
+                return String(
+                    localized: "askai.structured_output.error.not_object",
+                    defaultValue: "JSON Schema must be a JSON object (starting with {).",
+                    comment: "Validation error when the root JSON Schema value is not an object"
+                )
+            case .invalidJSON(let detail):
+                return String(
+                    localized: "askai.structured_output.error.invalid_json",
+                    defaultValue: "Invalid JSON: \(detail)",
+                    comment: "Validation error when the JSON Schema text cannot be parsed"
+                )
+            }
+        }
+    }
+
+    var mode: AskAIResponseFormatMode = .text
+    var schemaName: String = AskAIStructuredOutput.defaultSchemaName
+    var schemaText: String = ""
+    var strict: Bool = true
+
+    init(
+        mode: AskAIResponseFormatMode = .text,
+        schemaName: String = AskAIStructuredOutput.defaultSchemaName,
+        schemaText: String = "",
+        strict: Bool = true
+    ) {
+        self.mode = mode
+        self.schemaName = schemaName
+        self.schemaText = schemaText
+        self.strict = strict
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = AskAIStructuredOutput()
+        mode = c.lenient(AskAIResponseFormatMode.self, .mode) ?? fallback.mode
+        schemaName = c.lenient(String.self, .schemaName) ?? fallback.schemaName
+        schemaText = c.lenient(String.self, .schemaText) ?? fallback.schemaText
+        strict = c.lenient(Bool.self, .strict) ?? fallback.strict
+    }
+
+    var isActive: Bool { mode != .text }
+
+    var resolvedSchemaName: String {
+        let trimmed = schemaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultSchemaName : trimmed
+    }
+
+    func validateSchema() -> Result<[String: JSONValue], ValidationError> {
+        let trimmed = schemaText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        let decoded: JSONValue
+        do {
+            decoded = try JSONDecoder().decode(JSONValue.self, from: Data(trimmed.utf8))
+        } catch {
+            return .failure(.invalidJSON(error.localizedDescription))
+        }
+        guard case .object(let schema) = decoded else {
+            return .failure(.notObject)
+        }
+        return .success(schema)
+    }
+
+    var validationError: ValidationError? {
+        guard mode == .jsonSchema else { return nil }
+        if case .failure(let error) = validateSchema() {
+            return error
+        }
+        return nil
+    }
+
+    var isValid: Bool { validationError == nil }
+
+    /// Converts to the `/v1/chat/completions` payload, or `nil` for `text` or an invalid schema.
+    func chatResponseFormat() -> ChatResponseFormat? {
+        switch mode {
+        case .text:
+            return nil
+        case .jsonObject:
+            return .jsonObject
+        case .jsonSchema:
+            guard case .success(let schema) = validateSchema() else { return nil }
+            return .jsonSchema(name: resolvedSchemaName, schema: schema, strict: strict)
+        }
+    }
+
+    /// Starter templates matching GoMLX Web Chat (`chat.html`).
+    static var starterTemplates: [Template] {
+        [
+            Template(
+                key: "key_value",
+                label: String(
+                    localized: "askai.structured_output.template.key_value",
+                    defaultValue: "Key-Value Summary",
+                    comment: "Starter JSON Schema template label for key-value extraction"
+                ),
+                name: "key_value_extraction",
+                schemaText: """
+                {
+                  "type": "object",
+                  "properties": {
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "key_points": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  },
+                  "required": ["title", "summary", "key_points"],
+                  "additionalProperties": false
+                }
+                """
+            ),
+            Template(
+                key: "classification",
+                label: String(
+                    localized: "askai.structured_output.template.classification",
+                    defaultValue: "Classification",
+                    comment: "Starter JSON Schema template label for classification"
+                ),
+                name: "classification",
+                schemaText: """
+                {
+                  "type": "object",
+                  "properties": {
+                    "category": { "type": "string" },
+                    "confidence": { "type": "number" },
+                    "reasoning": { "type": "string" }
+                  },
+                  "required": ["category", "confidence", "reasoning"],
+                  "additionalProperties": false
+                }
+                """
+            ),
+            Template(
+                key: "entity_list",
+                label: String(
+                    localized: "askai.structured_output.template.entity_list",
+                    defaultValue: "Entity List",
+                    comment: "Starter JSON Schema template label for entity list extraction"
+                ),
+                name: "entity_list",
+                schemaText: """
+                {
+                  "type": "object",
+                  "properties": {
+                    "entities": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": { "type": "string" },
+                          "type": { "type": "string" }
+                        },
+                        "required": ["name", "type"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["entities"],
+                  "additionalProperties": false
+                }
+                """
+            ),
+        ]
+    }
+
+    /// Applies a starter template, updating `schemaName` only when it is still a default/template name.
+    mutating func applyTemplate(_ template: Template) {
+        schemaText = template.schemaText
+        let currentName = schemaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let templateNames = Set(["", Self.defaultSchemaName] + Self.starterTemplates.map(\.name))
+        if templateNames.contains(currentName) {
+            schemaName = template.name
+        }
+    }
+}
+
 /// Model, prompt, and output options used for one conversation.
 struct AskAIProfile: Codable, Equatable, Sendable {
     var model: String
@@ -12,19 +254,31 @@ struct AskAIProfile: Codable, Equatable, Sendable {
     var allowThinking: Bool
     var autoCopy: Bool
     var tools = AskAIToolPrefs()
+    var temperature: Double? = nil
+    var topP: Double? = nil
+    var maxTokens: Int? = nil
+    var structuredOutput = AskAIStructuredOutput()
 
     init(
         model: String,
         systemPrompt: String,
         allowThinking: Bool,
         autoCopy: Bool,
-        tools: AskAIToolPrefs = AskAIToolPrefs()
+        tools: AskAIToolPrefs = AskAIToolPrefs(),
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        maxTokens: Int? = nil,
+        structuredOutput: AskAIStructuredOutput = AskAIStructuredOutput()
     ) {
         self.model = model
         self.systemPrompt = systemPrompt
         self.allowThinking = allowThinking
         self.autoCopy = autoCopy
         self.tools = tools
+        self.temperature = AskAISampling.clampedTemperature(temperature)
+        self.topP = AskAISampling.clampedTopP(topP)
+        self.maxTokens = AskAISampling.clampedMaxTokens(maxTokens)
+        self.structuredOutput = structuredOutput
     }
 
     init(from decoder: Decoder) throws {
@@ -34,6 +288,10 @@ struct AskAIProfile: Codable, Equatable, Sendable {
         allowThinking = c.lenient(Bool.self, .allowThinking) ?? false
         autoCopy = c.lenient(Bool.self, .autoCopy) ?? false
         tools = c.lenient(AskAIToolPrefs.self, .tools) ?? AskAIToolPrefs()
+        temperature = AskAISampling.clampedTemperature(c.lenient(Double.self, .temperature))
+        topP = AskAISampling.clampedTopP(c.lenient(Double.self, .topP))
+        maxTokens = AskAISampling.clampedMaxTokens(c.lenient(Int.self, .maxTokens))
+        structuredOutput = c.lenient(AskAIStructuredOutput.self, .structuredOutput) ?? AskAIStructuredOutput()
     }
 }
 
@@ -67,6 +325,10 @@ struct AskAIPreset: Codable, Equatable, Identifiable, Sendable {
     var allowThinking: Bool
     var autoCopy: Bool
     var tools: AskAIToolPrefs
+    var temperature: Double?
+    var topP: Double?
+    var maxTokens: Int?
+    var structuredOutput: AskAIStructuredOutput
 
     init(
         id: UUID = UUID(),
@@ -75,7 +337,11 @@ struct AskAIPreset: Codable, Equatable, Identifiable, Sendable {
         systemPrompt: String = "",
         allowThinking: Bool = false,
         autoCopy: Bool = false,
-        tools: AskAIToolPrefs = AskAIToolPrefs()
+        tools: AskAIToolPrefs = AskAIToolPrefs(),
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        maxTokens: Int? = nil,
+        structuredOutput: AskAIStructuredOutput = AskAIStructuredOutput()
     ) {
         self.id = id
         self.command = command
@@ -84,6 +350,10 @@ struct AskAIPreset: Codable, Equatable, Identifiable, Sendable {
         self.allowThinking = allowThinking
         self.autoCopy = autoCopy
         self.tools = tools
+        self.temperature = AskAISampling.clampedTemperature(temperature)
+        self.topP = AskAISampling.clampedTopP(topP)
+        self.maxTokens = AskAISampling.clampedMaxTokens(maxTokens)
+        self.structuredOutput = structuredOutput
     }
 
     init(from decoder: Decoder) throws {
@@ -95,11 +365,47 @@ struct AskAIPreset: Codable, Equatable, Identifiable, Sendable {
         allowThinking = c.lenient(Bool.self, .allowThinking) ?? false
         autoCopy = c.lenient(Bool.self, .autoCopy) ?? false
         tools = c.lenient(AskAIToolPrefs.self, .tools) ?? AskAIToolPrefs()
+        temperature = AskAISampling.clampedTemperature(c.lenient(Double.self, .temperature))
+        topP = AskAISampling.clampedTopP(c.lenient(Double.self, .topP))
+        maxTokens = AskAISampling.clampedMaxTokens(c.lenient(Int.self, .maxTokens))
+        structuredOutput = c.lenient(AskAIStructuredOutput.self, .structuredOutput) ?? AskAIStructuredOutput()
     }
 
     var profile: AskAIProfile {
-        AskAIProfile(model: model, systemPrompt: systemPrompt,
-                     allowThinking: allowThinking, autoCopy: autoCopy, tools: tools)
+        AskAIProfile(
+            model: model,
+            systemPrompt: systemPrompt,
+            allowThinking: allowThinking,
+            autoCopy: autoCopy,
+            tools: tools,
+            temperature: temperature,
+            topP: topP,
+            maxTokens: maxTokens,
+            structuredOutput: structuredOutput
+        )
+    }
+
+    /// Concise badges shown on preset rows when sampling or structured output is configured.
+    var parameterBadges: [String] {
+        var badges: [String] = []
+        if let temperature {
+            badges.append("T \(AskAISampling.formatDecimal(temperature))")
+        }
+        if let topP {
+            badges.append("top_p \(AskAISampling.formatDecimal(topP))")
+        }
+        if let maxTokens {
+            badges.append("max \(maxTokens)")
+        }
+        switch structuredOutput.mode {
+        case .text:
+            break
+        case .jsonObject:
+            badges.append("JSON")
+        case .jsonSchema:
+            badges.append("Schema")
+        }
+        return badges
     }
 
     /// First non-blank line of the prompt, capped for one-line previews.
@@ -270,6 +576,10 @@ struct AskAIPrefs: Codable, Equatable, Sendable {
     var defaultAllowThinking = false
     var defaultAutoCopy = false
     var defaultTools = AskAIToolPrefs()
+    var defaultTemperature: Double? = nil
+    var defaultTopP: Double? = nil
+    var defaultMaxTokens: Int? = nil
+    var defaultStructuredOutput = AskAIStructuredOutput()
     /// Idle time after which reopening the panel starts a new conversation.
     var newConversationAfter: TimeInterval = 300
     var presets: [AskAIPreset] = []
@@ -306,6 +616,10 @@ struct AskAIPrefs: Codable, Equatable, Sendable {
         defaultAllowThinking = c.lenient(Bool.self, .defaultAllowThinking) ?? fallback.defaultAllowThinking
         defaultAutoCopy = c.lenient(Bool.self, .defaultAutoCopy) ?? fallback.defaultAutoCopy
         defaultTools = c.lenient(AskAIToolPrefs.self, .defaultTools) ?? fallback.defaultTools
+        defaultTemperature = AskAISampling.clampedTemperature(c.lenient(Double.self, .defaultTemperature))
+        defaultTopP = AskAISampling.clampedTopP(c.lenient(Double.self, .defaultTopP))
+        defaultMaxTokens = AskAISampling.clampedMaxTokens(c.lenient(Int.self, .defaultMaxTokens))
+        defaultStructuredOutput = c.lenient(AskAIStructuredOutput.self, .defaultStructuredOutput) ?? fallback.defaultStructuredOutput
         newConversationAfter = c.lenient(TimeInterval.self, .newConversationAfter)
             ?? fallback.newConversationAfter
         presets = c.lenient([Lossy<AskAIPreset>].self, .presets)?.compactMap(\.value) ?? fallback.presets
@@ -335,9 +649,17 @@ struct AskAIPrefs: Codable, Equatable, Sendable {
     }
 
     var defaultProfile: AskAIProfile {
-        AskAIProfile(model: defaultModel, systemPrompt: defaultSystemPrompt,
-                     allowThinking: defaultAllowThinking, autoCopy: defaultAutoCopy,
-                     tools: defaultTools)
+        AskAIProfile(
+            model: defaultModel,
+            systemPrompt: defaultSystemPrompt,
+            allowThinking: defaultAllowThinking,
+            autoCopy: defaultAutoCopy,
+            tools: defaultTools,
+            temperature: defaultTemperature,
+            topP: defaultTopP,
+            maxTokens: defaultMaxTokens,
+            structuredOutput: defaultStructuredOutput
+        )
     }
 
     /// The server Ask AI should use, or nil when "another server" is chosen
@@ -423,6 +745,7 @@ enum AskAIPresetValidation: Equatable {
     case invalidCommand
     case duplicateCommand
     case missingModel
+    case invalidSchema(AskAIStructuredOutput.ValidationError)
 
     static func check(_ preset: AskAIPreset, among presets: [AskAIPreset]) -> AskAIPresetValidation? {
         let command = preset.command
@@ -435,6 +758,9 @@ enum AskAIPresetValidation: Equatable {
             return .duplicateCommand
         }
         if preset.model.isEmpty { return .missingModel }
+        if let schemaError = preset.structuredOutput.validationError {
+            return .invalidSchema(schemaError)
+        }
         return nil
     }
 
@@ -456,6 +782,8 @@ enum AskAIPresetValidation: Equatable {
             return String(localized: "askai.preset.error.missing_model",
                           defaultValue: "Choose a model.",
                           comment: "Validation error when a preset has no model")
+        case .invalidSchema(let error):
+            return error.message
         }
     }
 }

@@ -233,7 +233,7 @@ final class AskAIConversation {
     @discardableResult
     func send(_ question: String, images: [AskAIImage] = [], files: [AskAIFile] = [],
               gpuPowerLimitW: Int? = nil,
-              tools: [ChatTool] = [], using client: some ChatStreaming,
+              tools: [ChatTool] = [], using client: any ChatStreaming,
               runner: (any AskAIToolRunning)? = nil) -> Bool {
         guard let profile, !isStreaming else { return false }
         let base = Self.messages(profile: profile, history: turns, question: question,
@@ -257,7 +257,7 @@ final class AskAIConversation {
         _ turnID: UUID,
         gpuPowerLimitW: Int? = nil,
         tools: [ChatTool] = [],
-        using client: some ChatStreaming,
+        using client: any ChatStreaming,
         runner: (any AskAIToolRunning)? = nil
     ) -> Bool {
         guard profile != nil, !isStreaming,
@@ -283,7 +283,7 @@ final class AskAIConversation {
         _ turnID: UUID,
         gpuPowerLimitW: Int? = nil,
         tools: [ChatTool] = [],
-        using client: some ChatStreaming,
+        using client: any ChatStreaming,
         runner: (any AskAIToolRunning)? = nil
     ) -> Bool {
         guard let profile, !isStreaming,
@@ -312,18 +312,23 @@ final class AskAIConversation {
         return true
     }
 
+    /// Streams chat completion rounds, including any tool calls. Sampling
+    /// parameters and `response_format` are forwarded from `profile` only when
+    /// configured; if a model rejects `response_format` alongside active
+    /// `tools`, the server error surfaces cleanly via `ChatStreamError`.
     private func startStreaming(
         turnID: UUID,
         base: [ChatMessage],
         profile: AskAIProfile,
         gpuPowerLimitW: Int?,
         tools: [ChatTool],
-        using client: some ChatStreaming,
+        using client: any ChatStreaming,
         runner: (any AskAIToolRunning)?
     ) {
         generation += 1
         let gen = generation
         let tools = runner == nil ? [] : tools
+        let responseFormat = profile.structuredOutput.chatResponseFormat()
         streamTask = Task { [weak self] in
             var exchanges: [ChatMessage] = []
             do {
@@ -333,7 +338,11 @@ final class AskAIConversation {
                         messages: base + exchanges,
                         allowThinking: profile.allowThinking,
                         gpuPowerLimitW: gpuPowerLimitW,
-                        tools: round < Self.maxToolRounds ? tools : []
+                        tools: round < Self.maxToolRounds ? tools : [],
+                        temperature: profile.temperature,
+                        topP: profile.topP,
+                        maxTokens: profile.maxTokens,
+                        responseFormat: responseFormat
                     )
                     guard let result = try await self?.streamRound(client.stream(body), turn: turnID,
                                                                    generation: gen),
