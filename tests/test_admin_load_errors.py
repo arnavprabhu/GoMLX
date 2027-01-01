@@ -452,3 +452,209 @@ async def test_request_residency_zero_drains_concurrent_leases_and_respects_pin(
     assert pinned_entry.pending_unload_reason is None
     await pool.release_engine("pinned-m")
     assert pinned_entry.engine is pinned_engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "eviction_reason",
+    ["memory pressure eviction", "hard memory pressure"],
+)
+@pytest.mark.parametrize("followup_residency", [300, -1])
+async def test_request_residency_cannot_clobber_memory_pressure_eviction_or_orphan_abort(
+    eviction_reason: str,
+    followup_residency: int,
+):
+    """keep_alive=0 then keep_alive>0/-1 must not cancel eviction or orphan abort_requested."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    pool = EnginePool()
+    engine = MagicMock(spec=["has_active_requests", "stop"])
+    engine.has_active_requests.return_value = False
+    engine.stop = AsyncMock()
+    entry = EngineEntry(
+        model_id="busy-evict",
+        model_path="/models/busy-evict",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=engine,
+        last_access=time.time(),
+        is_pinned=False,
+        in_use=1,
+    )
+    pool._entries["busy-evict"] = entry
+
+    async with pool._lock:
+        assert pool._mark_pending_unload_locked(
+            "busy-evict",
+            eviction_reason,
+            abort_requested=True,
+            allow_pinned=False,
+        )
+
+    await pool.apply_request_residency("busy-evict", 0)
+    assert entry.pending_unload_reason == eviction_reason
+    assert entry.abort_requested is True
+    assert pool.get_abort_requested_reason("busy-evict") == eviction_reason
+
+    await pool.apply_request_residency("busy-evict", followup_residency)
+    assert entry.pending_unload_reason == eviction_reason
+    assert entry.abort_requested is True
+    assert pool.get_abort_requested_reason("busy-evict") == eviction_reason
+
+    with (
+        patch("omlx.engine_pool.mx.synchronize", lambda: None),
+        patch("omlx.engine_pool.mx.clear_cache", lambda: None),
+        patch("omlx.engine_pool.mx.get_active_memory", lambda: 0),
+        patch("omlx.engine_pool.get_phys_footprint", lambda: 0),
+    ):
+        await pool.release_engine("busy-evict")
+
+    assert entry.engine is None
+    assert entry.pending_unload_reason is None
+    assert entry.abort_requested is False
+    assert pool.get_abort_requested_reason("busy-evict") is None
+
+
+@pytest.mark.asyncio
+async def test_request_residency_zero_preserves_manual_admin_unload_allow_pinned():
+    """keep_alive=0 must not downgrade manual admin unload priority or allow_pinned=True."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from omlx.engine_pool import EngineEntry, EnginePool
+
+    pool = EnginePool()
+    engine = MagicMock(spec=["has_active_requests", "stop"])
+    engine.has_active_requests.return_value = False
+    engine.stop = AsyncMock()
+    entry = EngineEntry(
+        model_id="busy-admin",
+        model_path="/models/busy-admin",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=engine,
+        last_access=time.time(),
+        is_pinned=False,
+        in_use=1,
+    )
+    pool._entries["busy-admin"] = entry
+
+    async with pool._lock:
+        assert pool._mark_pending_unload_locked(
+            "busy-admin",
+            "manual admin unload",
+            abort_requested=True,
+            allow_pinned=True,
+        )
+
+    await pool.apply_request_residency("busy-admin", 0)
+    assert entry.pending_unload_reason == "manual admin unload"
+    assert entry.pending_unload_allow_pinned is True
+    assert entry.abort_requested is True
+
+    # Pinning before active lease drains must not block teardown.
+    entry.is_pinned = True
+    async with pool._lock:
+        entry.in_use = 0
+        assert pool._can_claim_pending_unload_locked("busy-admin") is True
+        entry.in_use = 1
+
+    with (
+        patch("omlx.engine_pool.mx.synchronize", lambda: None),
+        patch("omlx.engine_pool.mx.clear_cache", lambda: None),
+        patch("omlx.engine_pool.mx.get_active_memory", lambda: 0),
+        patch("omlx.engine_pool.get_phys_footprint", lambda: 0),
+    ):
+        await pool.release_engine("busy-admin")
+
+    assert entry.engine is None
+    assert entry.pending_unload_reason is None
+    assert entry.pending_unload_allow_pinned is False
+    assert entry.abort_requested is False
+
+
+@pytest.mark.asyncio
+async def test_enforcer_recovery_clears_only_eviction_and_preserves_keep_alive_zero():
+    """Failed eviction recovery resets abort_requested and preserves lower-priority keep_alive=0."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.process_memory_enforcer import ProcessMemoryEnforcer
+
+    pool = EnginePool()
+    engine = MagicMock()
+    engine.has_active_requests.return_value = False
+    engine.abort_all_requests = AsyncMock(return_value=0)
+    engine.stop = AsyncMock()
+    entry = EngineEntry(
+        model_id="victim-recover",
+        model_path="/models/victim-recover",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=4 * 1024**3,
+        engine=engine,
+        last_access=1.0,
+        is_pinned=False,
+        in_use=0,
+    )
+    pool._entries["victim-recover"] = entry
+    pool._current_model_memory = entry.estimated_size
+
+    async def _failing_unload(model_id: str) -> None:
+        # Simulate concurrent keep_alive=0 arriving while eviction is in-flight.
+        async with pool._lock:
+            entry.in_use = 1
+        await pool.apply_request_residency(model_id, 0)
+        assert entry.pending_unload_reason == "memory pressure eviction"
+        assert entry.abort_requested is True
+        raise RuntimeError("simulated unload failure")
+
+    pool._unload_engine = AsyncMock(side_effect=_failing_unload)
+
+    ceiling = 10 * 1024**3
+    enforcer = ProcessMemoryEnforcer(
+        engine_pool=pool,
+        memory_guard_tier="standard",
+        poll_interval=60.0,
+        soft_threshold=1.0,
+        hard_threshold=1.0,
+    )
+    enforcer._soft_threshold = 1.0
+    enforcer._get_hard_limit_bytes = lambda: ceiling
+    enforcer._get_abort_limit_bytes = lambda: ceiling
+    enforcer._get_ceiling_breakdown = lambda: {
+        "static": ceiling,
+        "dynamic": ceiling,
+        "metal_cap": ceiling,
+        "hard_limit": ceiling,
+    }
+    enforcer_mx = SimpleNamespace(
+        get_active_memory=lambda: 12 * 1024**3,
+        get_cache_memory=lambda: 0,
+        clear_cache=lambda: None,
+    )
+
+    with (
+        patch("omlx.process_memory_enforcer.mx", enforcer_mx),
+        patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=0),
+        pytest.raises(RuntimeError, match="simulated unload failure"),
+    ):
+        await enforcer._check_and_enforce()
+
+    # Eviction marker cleared and abort_requested reset, while keep_alive=0 remains active.
+    assert entry.pending_unload_reason == pool._REQUEST_UNLOAD_REASON
+    assert entry.abort_requested is False
+    assert entry.pending_unload_allow_pinned is False
+    assert pool.get_abort_requested_reason("victim-recover") is None
+
+    # A subsequent positive keep_alive clears the remaining keep_alive=0 marker cleanly.
+    await pool.apply_request_residency("victim-recover", 300)
+    assert entry.pending_unload_reason is None
+    assert entry.abort_requested is False
+    assert entry.pending_unload_allow_pinned is False
