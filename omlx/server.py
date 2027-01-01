@@ -260,7 +260,6 @@ from .exceptions import (
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
-    PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
     SchedulerQueueFullError,
