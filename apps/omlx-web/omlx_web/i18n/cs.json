@@ -1217,6 +1217,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "Uložit nastavení",
+  "settings.save.retry": "Zkusit uložit znovu",
   "settings.save.saving": "Ukládání…",
   "settings.save.saves_immediately": "Ukládá se ihned",
   "settings.search.placeholder": "Filtrovat nastavení...",

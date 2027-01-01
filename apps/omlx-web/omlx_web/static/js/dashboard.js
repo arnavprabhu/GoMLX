@@ -3088,8 +3088,6 @@
                     } else {
                         if (res.error) console.error('Failed to save global settings:', res.error);
                         this.saveError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
-                        // Reload settings to revert to server values
-                        await this.loadGlobalSettings();
                     }
                 } finally {
                     this.saving = false;
@@ -3115,18 +3113,28 @@
                     this.subKeyError = window.t('js.error.api_key_no_whitespace');
                     return;
                 }
+                const keyVal = this.newSubKeyValue;
+                const keyName = this.newSubKeyName;
                 const res = await this._apiJson('/admin/api/sub-keys', {
                     method: 'POST',
-                    body: { key: this.newSubKeyValue, name: this.newSubKeyName },
+                    body: { key: keyVal, name: keyName },
                     fallbackErrorKey: 'js.error.save_settings_failed',
                 });
                 if (res.redirected) return;
                 if (res.ok) {
+                    const createdSubKey = res.data?.sub_key || {
+                        key: keyVal,
+                        name: keyName || '',
+                        created_at: new Date().toISOString(),
+                    };
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = [...currentKeys, createdSubKey];
                     this.newSubKeyValue = '';
                     this.newSubKeyName = '';
                     this.showNewSubKeyForm = false;
                     this.showNewSubKey = false;
-                    await this.loadGlobalSettings();
                 } else {
                     this.subKeyError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                 }
@@ -3146,7 +3154,13 @@
                     alertError: true,
                 });
                 if (res.ok) {
-                    await this.loadGlobalSettings();
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = currentKeys.filter(sk => sk?.key !== key);
+                    if (this.showSubKeys && Object.hasOwn(this.showSubKeys, key)) {
+                        delete this.showSubKeys[key];
+                    }
                     window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                 } else if (res.error) {
                     console.error('Failed to delete sub key:', res.error);
