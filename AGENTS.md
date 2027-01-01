@@ -12,6 +12,12 @@ GoMLX is a performance-focused fork of `jundot/omlx` for faster, smaller local A
 - You **MUST** state clearly in the pull request that it was **written by Claude**.
 - Double-check all changes, edge cases, and validation claims before opening the PR.
 
+## Local Checks
+
+- **Python:** `make lint && make format-check && make typecheck && make check-guardrails`
+- **JavaScript (`apps/omlx-web/`):** `make lint-js && make format-check-js`
+- **Swift (`apps/omlx-mac/`):** `make lint-swift && make format-check-swift` (runs `scripts/check_swift.py` with `.swiftlint.yml` and `.swift-format` matching macOS CI)
+
 ## Templates & Guidelines
 
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
