@@ -6,7 +6,9 @@ from __future__ import annotations
 import errno
 import http.server
 import json
+import math
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -27,6 +29,48 @@ from omlx.admin.local_import import (
 from omlx.cli_models import _is_loopback_server_url, import_command
 from omlx.model_discovery import discover_models
 from omlx.settings import GlobalSettings
+
+
+def _gguf_value(value) -> bytes:
+    if isinstance(value, int):
+        return struct.pack("<II", 4, value)
+    if isinstance(value, float):
+        return struct.pack("<If", 6, value)
+    if isinstance(value, str):
+        data = value.encode()
+        return struct.pack("<IQ", 8, len(data)) + data
+    if all(isinstance(item, str) for item in value):
+        items = b"".join(
+            struct.pack("<Q", len(item.encode())) + item.encode() for item in value
+        )
+        return struct.pack("<IIQ", 9, 8, len(value)) + items
+    if value and all(isinstance(item, bool) for item in value):
+        items = b"".join(struct.pack("<?", item) for item in value)
+        return struct.pack("<IIQ", 9, 7, len(value)) + items
+    items = b"".join(struct.pack("<i", item) for item in value)
+    return struct.pack("<IIQ", 9, 5, len(value)) + items
+
+
+@pytest.fixture
+def write_gguf():
+    def write(path: Path, metadata: dict, size: int = 0, tensors=()) -> Path:
+        header = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(metadata))
+        for key, value in metadata.items():
+            header += struct.pack("<Q", len(key)) + key.encode() + _gguf_value(value)
+        data = b""
+        for name, shape in tensors:
+            header += struct.pack("<Q", len(name)) + name.encode()
+            header += struct.pack(f"<I{len(shape)}QI", len(shape), *shape, 0)
+            header += struct.pack("<Q", len(data))
+            data += b"\0" * (4 * math.prod(shape))
+        if tensors:
+            header += b"\0" * (-len(header) % 32)
+        header += data
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(header + b"\0" * max(0, size - len(header)))
+        return path
+
+    return write
 
 
 def _make_mlx_dir(path: Path, *, model_type: str = "llama") -> Path:
