@@ -127,6 +127,32 @@ def test_per_model_hidden_excluded(tmp_path):
     assert "chat-b" not in ids
 
 
+def test_additional_aliases_listed_once_each(tmp_path):
+    state = _state([_model("chat-a"), _model("chat-b")], tmp_path)
+    state.settings_manager.set_settings(
+        "chat-a",
+        ModelSettings(model_alias="main", additional_aliases=["coder", "review"]),
+    )
+    state.settings_manager.set_settings(
+        "chat-b", ModelSettings(additional_aliases=["embed"])
+    )
+    state.settings_manager.save_profile(
+        "chat-a", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
+    )
+    ids = _list_ids(state)
+    assert sorted(ids) == sorted(
+        ["main", "coder", "review", "chat-b", "embed", "main:fast"]
+    )
+
+
+def test_hidden_model_hides_additional_aliases(tmp_path):
+    state = _state([_model("chat-a")], tmp_path)
+    state.settings_manager.set_settings(
+        "chat-a", ModelSettings(is_hidden=True, additional_aliases=["coder"])
+    )
+    assert _list_ids(state) == []
+
+
 def test_hidden_source_profile_excluded(tmp_path):
     state = _state([_model("chat-a")], tmp_path)
     state.settings_manager.set_settings("chat-a", ModelSettings(is_hidden=True))
@@ -283,7 +309,7 @@ def test_public_load_and_unload_accept_path_ids_and_resolve_aliases(tmp_path):
 
     with patch("omlx.server._server_state", state):
         client = TestClient(app, raise_server_exceptions=False)
-        for identifier in ("org/a", "org%2Fa", "omlx/chat-a", "org/a:fast"):
+        for identifier in ("org/a", "org%2Fa"):
             load_resp = client.post(f"/v1/models/{identifier}/load")
             assert load_resp.status_code == 200, identifier
             assert load_resp.json() == {
@@ -295,6 +321,10 @@ def test_public_load_and_unload_accept_path_ids_and_resolve_aliases(tmp_path):
             unload_resp = client.post(f"/v1/models/{identifier}/unload")
             assert unload_resp.status_code == 200, identifier
             assert unload_resp.json() == {"status": "ok", "model_id": "chat-a"}
+
+        for rejected in ("omlx/chat-a", "org/a:fast"):
+            assert client.post(f"/v1/models/{rejected}/load").status_code == 404
+            assert client.post(f"/v1/models/{rejected}/unload").status_code == 404
 
         missing_load = client.post("/v1/models/org/missing/load")
         missing_unload = client.post("/v1/models/org/missing/unload")

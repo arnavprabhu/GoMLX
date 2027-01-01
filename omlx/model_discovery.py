@@ -28,6 +28,7 @@ from typing import Any, Literal
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .settings import create_model_dir
 from .utils.formatting import format_bytes
 
 logger = logging.getLogger(__name__)
@@ -1217,6 +1218,18 @@ def detect_reasoning_effort(
     return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 
+def _exclude_consolidated_duplicate(entries: list[Any]) -> list[Any]:
+    if any(entry.name.startswith("model") for entry in entries):
+        return [
+            entry for entry in entries if entry.name != "consolidated.safetensors"
+        ]
+    return entries
+
+
+def _safetensors_without_consolidated_copy(model_path: Path) -> list[Path]:
+    return _exclude_consolidated_duplicate(list(model_path.glob("*.safetensors")))
+
+
 def estimate_model_size(
     model_path: Path,
     *,
@@ -1238,10 +1251,10 @@ def estimate_model_size(
 
     # Primary: safetensors files
     if safetensors_entries is _MISSING:
-        for f in model_path.glob("*.safetensors"):
+        for f in _safetensors_without_consolidated_copy(model_path):
             total_size += f.stat().st_size
     else:
-        for entry in safetensors_entries:
+        for entry in _exclude_consolidated_duplicate(list(safetensors_entries)):
             total_size += entry.stat(follow_symlinks=True).st_size
 
     # Fallback: .bin files (older PyTorch format)
@@ -1309,9 +1322,9 @@ def _vision_weight_bytes(
 
     total = 0
     shards = (
-        model_path.glob("*.safetensors")
+        _safetensors_without_consolidated_copy(model_path)
         if safetensors_paths is _MISSING
-        else safetensors_paths
+        else _exclude_consolidated_duplicate(list(safetensors_paths))
     )
     for shard in shards:
         try:
@@ -1569,11 +1582,10 @@ def model_directory_access_error(path: Path) -> str | None:
 def model_directory_write_error(path: Path, *, create: bool = False) -> str | None:
     """Return a user-facing error if a model directory cannot be written."""
     try:
-        if not path.exists():
-            if create:
-                path.mkdir(parents=True, exist_ok=True)
-            else:
-                return f"Model directory does not exist: {path}"
+        if create:
+            create_model_dir(path)
+        elif not path.exists():
+            return f"Model directory does not exist: {path}"
         if not path.is_dir():
             return f"Model directory is not a directory: {path}"
     except OSError as e:
