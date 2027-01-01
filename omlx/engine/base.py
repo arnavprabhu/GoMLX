@@ -1184,6 +1184,9 @@ class _BatchedEngineBase(BaseEngine):
             return
         await asyncio.to_thread(self._prepare_k2_tool_grammar, tools, kwargs)
 
+    def _repetition_context_size(self, kwargs: dict[str, Any]) -> int | None:
+        return kwargs.get("repetition_context_size")
+
     def _build_sampling_params(
         self,
         *,
@@ -1209,7 +1212,7 @@ class _BatchedEngineBase(BaseEngine):
             "xtc_probability": kwargs.get("xtc_probability", 0.0),
             "xtc_threshold": kwargs.get("xtc_threshold", 0.1),
             "repetition_penalty": repetition_penalty,
-            "repetition_context_size": kwargs.get("repetition_context_size"),
+            "repetition_context_size": self._repetition_context_size(kwargs),
             "no_repeat_ngram_size": kwargs.get("no_repeat_ngram_size", 0),
             "ngram_window": kwargs.get("ngram_window", 0),
             "presence_penalty": presence_penalty,

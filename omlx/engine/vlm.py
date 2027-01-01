@@ -224,6 +224,7 @@ OCR_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -238,6 +239,10 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
     "paddleocr_vl": "OCR:",
+    "nemotron_parse_v3_5": (
+        "</s><s><predict_bbox><predict_classes><output_markdown>"
+        "<predict_text_in_pic>"
+    ),
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -299,6 +304,13 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.0,
         "max_tokens": 8192,
     },
+    "nemotron_parse_v3_5": {
+        # mlx-lm: repetition_context_size 0 slices the whole token history.
+        "temperature": 0.0,
+        "repetition_penalty": 1.1,
+        "repetition_context_size": 0,
+        "max_tokens": 8744,
+    },
 }
 
 _KEEPS_LITERAL_MEDIA_TOKENS: frozenset[str] = frozenset(INKLING2_MODEL_TYPES)
@@ -358,6 +370,7 @@ def _compile_literal_media_token_re(
     processor: object,
     vlm_model: object = None,
     tokenizer: object = None,
+    model_type: str | None = None,
 ) -> re.Pattern[str] | None:
     tokens: set[str] = set()
     proc_tokenizer = getattr(processor, "tokenizer", None)
@@ -388,8 +401,13 @@ def _compile_literal_media_token_re(
 
     if not tokens:
         return None
-    ordered = sorted(tokens, key=len, reverse=True)
-    return re.compile("|".join(re.escape(tok_str) for tok_str in ordered))
+    patterns = [
+        re.escape(tok_str) for tok_str in sorted(tokens, key=len, reverse=True)
+    ]
+    effective_model_type = model_type or getattr(config, "model_type", None)
+    if effective_model_type == "locateanything":
+        patterns.append(r"<image-\d+>")
+    return re.compile("|".join(patterns))
 
 
 def _read_config_model_type(model_path: str | Path) -> str | None:
@@ -1905,6 +1923,7 @@ def _audio_feature_cache_key_ranges(
     input_features_mask: Any,
     audio_token_id: int | None,
     image_ranges: list[tuple[int, str]],
+    feature_lens: list[list[int]] | None = None,
 ) -> list[tuple[int, str]]:
     """Extend image cache boundaries with cumulative audio-clip identities.
 
@@ -1935,6 +1954,8 @@ def _audio_feature_cache_key_ranges(
             position += 1
 
     audio_hash = hashlib.sha256()
+    if feature_lens is not None:
+        audio_hash.update(str(feature_lens).encode())
     audio_events = []
     if features.ndim >= 2 and len(runs) == features.shape[0]:
         for i, start in enumerate(runs):
@@ -2112,6 +2133,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
     @property
     def is_ocr_model(self) -> bool:
         return (self.model_type or "") in OCR_MODEL_TYPES
+
+    def _repetition_context_size(self, kwargs: Dict[str, Any]) -> Optional[int]:
+        value = kwargs.get("repetition_context_size")
+        if value is not None:
+            return value
+        return OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
+            "repetition_context_size"
+        )
 
     @property
     def is_diffusion_model(self) -> bool:
@@ -2465,12 +2494,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # Initialize vision feature cache
         vision_ssd_dir = None
         if not self.is_diffusion_model:
-            if self._scheduler_config and getattr(
-                self._scheduler_config, "paged_ssd_cache_dir", None
+            ssd_cache_dir = getattr(self._scheduler_config, "paged_ssd_cache_dir", None)
+            if ssd_cache_dir and not getattr(
+                self._scheduler_config, "hot_cache_only", False
             ):
-                vision_ssd_dir = (
-                    Path(self._scheduler_config.paged_ssd_cache_dir) / "vision_features"
-                )
+                vision_ssd_dir = Path(ssd_cache_dir) / "vision_features"
             numerics = numerics_revision_for_model(self._vlm_model)
             self._vision_cache = await asyncio.to_thread(
                 VisionFeatureSSDCache,
@@ -4290,6 +4318,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 "boi_token" if model_type == "gemma3" else "image_token",
                 None,
             )
+            if model_type == "locateanything":
+                image_token = "<image-1>"
             texts = [item for item in prompts if isinstance(item, str)]
             if (
                 num_images
@@ -4455,7 +4485,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # ``input_features``; MiMo's tokenizer produces discrete
         # ``audio_codes``, and Nemotron-3 Nano Omni passes raw waveforms as
         # ``sound_clips``.
-        has_audio = any(
+        # mlx-vlm: MiniCPM-o returns empty ``audio_features`` without audio
+        audio_features = extra_model_inputs.get("audio_features")
+        has_audio_features = audio_features is not None and audio_features.size > 0
+        has_audio = has_audio_features or any(
             key in extra_model_inputs
             for key in ("input_features", "audio_codes", "sound_clips")
         )
@@ -4761,6 +4794,20 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     extra_model_inputs.get("input_features_mask"),
                     audio_token_id,
                     image_ranges,
+                )
+                image_cache_key_start = image_cache_key_ranges[0][0]
+                image_hash = image_cache_key_ranges[-1][1]
+            elif has_audio_features:
+                image_ranges = image_cache_key_ranges
+                if image_hash is not None and not image_ranges:
+                    image_ranges = [(0, image_hash)]
+                image_cache_key_ranges = _audio_feature_cache_key_ranges(
+                    token_ids,
+                    audio_features,
+                    None,
+                    self._processor.tokenizer.audio_start_id,
+                    image_ranges,
+                    extra_model_inputs["audio_feature_lens"],
                 )
                 image_cache_key_start = image_cache_key_ranges[0][0]
                 image_hash = image_cache_key_ranges[-1][1]
