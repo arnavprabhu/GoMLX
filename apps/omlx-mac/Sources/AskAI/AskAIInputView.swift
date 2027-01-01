@@ -41,9 +41,12 @@ struct AskAIInputView: NSViewRepresentable {
     let onCommand: (AskAIInputCommand) -> Void
     /// Returns true when the paste was taken as image or file attachments.
     let onPasteAttachments: (NSPasteboard) -> Bool
+    var fontSize: CGFloat = 15
 
     static let font = NSFont.systemFont(ofSize: 15)
     static let maxLines: CGFloat = 8
+
+    private var resolvedFont: NSFont { NSFont.systemFont(ofSize: fontSize) }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -52,7 +55,7 @@ struct AskAIInputView: NSViewRepresentable {
         let textView = AskAITextView(usingTextLayoutManager: false)
         textView.delegate = context.coordinator
         textView.coordinator = context.coordinator
-        textView.font = Self.font
+        textView.font = resolvedFont
         textView.textColor = .labelColor
         textView.insertionPointColor = .controlAccentColor
         textView.drawsBackground = false
@@ -111,7 +114,7 @@ struct AskAIInputView: NSViewRepresentable {
         func measure(_ textView: NSTextView) {
             guard let layout = textView.layoutManager, let container = textView.textContainer else { return }
             layout.ensureLayout(for: container)
-            let lineHeight = layout.defaultLineHeight(for: AskAIInputView.font)
+            let lineHeight = layout.defaultLineHeight(for: parent.resolvedFont)
             let used = max(layout.usedRect(for: container).height, lineHeight)
             let inset = textView.textContainerInset.height * 2
             let next = min(used, lineHeight * AskAIInputView.maxLines) + inset
