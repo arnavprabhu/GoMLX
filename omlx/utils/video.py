@@ -478,7 +478,7 @@ def native_video_token_count(info: VideoInfo, video_processor: Any) -> int:
     """
     if isinstance(video_processor, GlimmerVideoProcessor):
         groups, height, width = video_processor.layout(info)
-        return groups * (height * width // video_processor.merge_size**2 + 12)
+        return int(groups * (height * width // video_processor.merge_size**2 + 12))
 
     from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import _smart_resize_video
     from mlx_vlm.utils import resolve_video_sampling

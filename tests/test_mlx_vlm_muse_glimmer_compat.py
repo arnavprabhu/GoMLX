@@ -1324,3 +1324,157 @@ def test_muse_glimmer_streamed_calibration_embed_mask_and_head():
     assert m_sliding is m_sliding_2
     assert m_sliding is not walk["mask"]
     assert m_full is walk["mask"]
+
+
+def test_muse_glimmer_wave_c_runtime_language_sdpa_and_logits_to_keep(applied):
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.cache import KVCache, RotatingKVCache
+    from mlx_vlm.models.muse_glimmer import language as muse_language
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        _attention_sdpa,
+        norm_kernels,
+        span_attention,
+    )
+
+    assert hasattr(muse_language, "_attention_sdpa")
+    assert hasattr(muse_language, "_rescale")
+    assert muse_language.LanguageModel.prefills_last_token is True
+    assert norm_kernels.fits(mx.zeros((1, 8), dtype=mx.float32)) is False
+
+    cfg = TextConfig(
+        model_type="muse_glimmer",
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0.0],
+    )
+    lm = muse_language.LanguageModel(cfg)
+    assert lm.model.layers[0].self_attn.sliding_window == 4
+    assert lm.model.layers[0].self_attn.rope_base == 10000.0
+    assert lm.model.layers[1].self_attn.sliding_window is None
+    assert lm.model.layers[1].self_attn.rope_base is None
+
+    # RotatingKVCache skips dense bool sliding mask so native window_size SDPA is used.
+    cache = [RotatingKVCache(max_size=4), KVCache()]
+    tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    out_full = lm(tokens, cache=cache)
+    mx.eval(out_full.logits)
+    assert out_full.logits.shape == (1, 4, 64)
+
+    cache2 = [RotatingKVCache(max_size=4), KVCache()]
+    out_last = lm(tokens, cache=cache2, logits_to_keep=1)
+    mx.eval(out_last.logits)
+    assert out_last.logits.shape == (1, 1, 64)
+    assert mx.allclose(out_full.logits[:, -1:, :], out_last.logits, atol=1e-4).item()
+
+    # Windowed SDPA helper agrees with explicit causal+window mask.
+    q = mx.random.normal((1, 4, 4, 8), dtype=mx.float32)
+    k = mx.random.normal((1, 2, 4, 8), dtype=mx.float32)
+    v = mx.random.normal((1, 2, 4, 8), dtype=mx.float32)
+    y_win = _attention_sdpa(
+        q, k, v, cache=None, scale=8**-0.5, mask=None, sliding_window=2
+    )
+    mx.eval(y_win)
+    assert y_win.shape == (1, 4, 4, 8)
+    assert mx.all(mx.isfinite(y_win)).item()
+
+    # span_attention.query_spans produces 4-column [start, end, bank, 0] spans.
+    spans = span_attention.query_spans(((0, 6), (2, 8)), 3, 4)
+    mx.eval(spans)
+    assert spans.shape == (2, 3, 4)
+    assert spans[0, 0].tolist() == [0, 4, 0, 0]
+    assert spans[0, 2].tolist() == [2, 6, 0, 0]
+    assert spans[1, 0].tolist() == [2, 6, 1, 0]
+    assert spans[1, 2].tolist() == [4, 8, 1, 0]
+
+    # packs_rows reflects open_rows presence.
+    assert muse_language.LanguageModel.packs_rows([SimpleNamespace()]) is False
+
+
+def test_muse_glimmer_wave_c_packed_rows_and_affine4_rows():
+    from omlx.affine4 import Affine4KVCache, BatchAffine4KVCache
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    # RowLayout pack/spread/spans/seen/leads & KeptPath.close_up.
+    req = mx.array([0, 0, 1], dtype=mx.int32)
+    depth = mx.array([0, 1, 0], dtype=mx.int32)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=2)
+    spans = layout.spans((0, 1), (4, 5), window=3)
+    mx.eval(spans)
+    assert spans.shape == (3, 4)
+    assert spans[0].tolist() == [2, 5, 0, 0]
+    assert spans[1].tolist() == [3, 6, 0, 0]
+    assert spans[2].tolist() == [3, 6, 1, 0]
+
+    # Hide the immediate predecessor of row 1 (bit 1 -> column 4).
+    spans_hidden = mx.array([[2, 5, 0, 0], [3, 6, 0, 0b10], [3, 6, 1, 0]])
+    seen = packed_rows.RowLayout.seen(spans_hidden, 7)
+    mx.eval(seen)
+    assert seen[1].tolist() == [False, False, False, True, False, True, False]
+
+    # Single-request Affine4KVCache open_rows -> append_rows -> attend_rows -> commit_rows.
+    cache = Affine4KVCache(seed=0)
+    k0 = mx.random.normal((1, 2, 4, 16), dtype=mx.float32)
+    v0 = mx.random.normal((1, 2, 4, 16), dtype=mx.float32)
+    cache.update_and_fetch(k0, v0)
+    starts, ends = cache.open_rows(2)
+    assert (starts, ends) == ((0,), (4,))
+
+    single_layout = packed_rows.RowLayout(
+        mx.array([0, 0], dtype=mx.int32),
+        mx.array([0, 1], dtype=mx.int32),
+        requests=1,
+        cap=2,
+    )
+    k_rows = mx.random.normal((2, 2, 16), dtype=mx.float32)
+    v_rows = mx.random.normal((2, 2, 16), dtype=mx.float32)
+    k_proxy, v_proxy = cache.append_rows(k_rows, v_rows, single_layout)
+    q_rows = mx.random.normal((2, 4, 1, 16), dtype=mx.float32)
+    row_spans = single_layout.spans(starts, ends, None)
+    out = cache.attend_rows(
+        q_rows, k_proxy, v_proxy, 16**-0.5, row_spans, single_layout
+    )
+    mx.eval(out)
+    assert out.shape == (2, 4, 1, 16)
+    assert mx.all(mx.isfinite(out)).item()
+    cache.commit_rows([1], path=packed_rows.KeptPath([1]))
+    assert cache.offset == 5
+
+    # BatchAffine4KVCache open_rows and commit_rows.
+    bcache = BatchAffine4KVCache(left_padding=[0, 1], seed=0)
+    bk = mx.random.normal((2, 2, 4, 16), dtype=mx.float32)
+    bv = mx.random.normal((2, 2, 4, 16), dtype=mx.float32)
+    bcache.update_and_fetch(bk, bv)
+    b_starts, b_ends = bcache.open_rows(2)
+    assert b_starts == (0, 1)
+    assert b_ends == (4, 4)
+    bcache.commit_rows([2, 1])
+    assert bcache._ends() == [6, 5]
+
+
+def test_muse_glimmer_a8_patch_applies_q4_prefill_before_a8(applied, monkeypatch):
+    from omlx.patches import qwen35_oq_a8, qwen35_q4_mlp
+
+    calls: list[str] = []
+    monkeypatch.setattr(qwen35_oq_a8, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(
+        qwen35_q4_mlp,
+        "apply_muse_glimmer_q4_prefill_patch",
+        lambda: calls.append("q4") or True,
+    )
+    monkeypatch.setattr(
+        qwen35_oq_a8,
+        "_patch_mlp_class",
+        lambda mod, cls: calls.append("a8_mlp") or True,
+    )
+    assert qwen35_oq_a8._patch_muse_glimmer_a8() is True
+    assert calls[:2] == ["q4", "a8_mlp"]

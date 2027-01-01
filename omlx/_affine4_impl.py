@@ -13,6 +13,7 @@ from mlx_vlm.turboquant import (
     _rht_inverse,
     _rht_sign_vector,
     _rotation_matrix,
+    _slice_state,
     _state_length,
     _state_nbytes,
     _unpack_lowbit,
@@ -34,7 +35,7 @@ from .affine4 import (
     _float_bits,
     _padded_rows,
 )
-from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
+from .turboquant_kv import BatchTurboQuantKVCache, _growth_step, quantize_kv
 from .utils.fatal import is_command_buffer_error
 
 logger = logging.getLogger(__name__)
@@ -118,14 +119,9 @@ class Affine4Codec:
                 [(0, 0)] * (encoded.ndim - 1)
                 + [(0, width * self.values_per_word - self.dim)],
             )
-            words = encoded.reshape(
-                *encoded.shape[:-1], width, self.values_per_word
-            )
+            words = encoded.reshape(*encoded.shape[:-1], width, self.values_per_word)
             packed = mx.sum(
-                words
-                << (
-                    mx.arange(self.values_per_word, dtype=mx.uint32) * self.bits
-                ),
+                words << (mx.arange(self.values_per_word, dtype=mx.uint32) * self.bits),
                 axis=-1,
             )
         else:
@@ -137,16 +133,13 @@ class Affine4Codec:
             dimensions = mx.arange(self.dim, dtype=mx.uint32)
             words = mx.take(state.indices, dimensions // self.values_per_word, axis=-1)
             encoded = (
-                (
-                    words
-                    >> ((dimensions % self.values_per_word) * self.bits)
-                )
+                (words >> ((dimensions % self.values_per_word) * self.bits))
                 & ((1 << self.bits) - 1)
             ).astype(mx.int16)
         else:
-            encoded = _unpack_lowbit(
-                state.indices, self.bits, self.dim
-            ).astype(mx.int16)
+            encoded = _unpack_lowbit(state.indices, self.bits, self.dim).astype(
+                mx.int16
+            )
         sign = 1 << (self.bits - 1)
         return ((encoded ^ sign) - sign).astype(mx.float32)
 
@@ -219,6 +212,7 @@ def _native_attention(
     mask,
     sinks: mx.array | None = None,
     rows_kernel: bool | None = None,
+    spans: mx.array | None = None,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
@@ -245,7 +239,8 @@ def _native_attention(
         dim != cache.key_codec.dim
         or dim != cache.value_codec.dim
         or kv_heads <= 0
-        or keys_state.norms.shape[:2] != (batch, kv_heads)
+        or (spans is None and keys_state.norms.shape[0] != batch)
+        or keys_state.norms.shape[1] != kv_heads
         or values_state.norms.shape != keys_state.norms.shape
         or keys_state.indices.shape[:3] != keys_state.norms.shape
         or values_state.indices.shape != keys_state.indices.shape
@@ -308,6 +303,10 @@ def _native_attention(
         valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
+    banks = mx.array(list(range(batch)), dtype=mx.int32)
+    hidden = mx.array([0] * batch, dtype=mx.int32)
+    if spans is not None:
+        valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
     blocks = (
         min(
@@ -362,6 +361,7 @@ def _native_attention(
                 "causal" if causal else mask if has_mask else None,
                 sinks,
                 rows_kernel=False,
+                spans=spans,
             )
         return None
 
@@ -380,6 +380,8 @@ def _native_attention(
                 values_state.norms,
                 valid_starts,
                 valid_ends,
+                banks,
+                hidden,
                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
                 params,
             ],
@@ -469,6 +471,7 @@ def _native_attention(
                 "causal" if causal else mask if has_mask else None,
                 sinks,
                 rows_kernel=False,
+                spans=spans,
             )
         logger.warning(
             "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d; "
@@ -733,7 +736,9 @@ class Affine4KVCache(TurboQuantKVCache):
         flat_keys = keys.reshape(-1, dim)
         flat_values = values.reshape(-1, dim)
         rows = flat_keys.shape[0]
-        packed_width = (dim + self.key_codec.values_per_word - 1) // self.key_codec.values_per_word
+        packed_width = (
+            dim + self.key_codec.values_per_word - 1
+        ) // self.key_codec.values_per_word
         try:
             outputs = kernel(
                 inputs=[
@@ -791,9 +796,7 @@ class Affine4KVCache(TurboQuantKVCache):
             )
         return mask
 
-    def _mlx_fused_attention_available(
-        self, queries, keys_state, values_state
-    ) -> bool:
+    def _mlx_fused_attention_available(self, queries, keys_state, values_state) -> bool:
         query_length = queries.shape[-2]
         query_dim = queries.shape[-1]
         value_dim = self.value_codec.dim
@@ -985,6 +988,62 @@ class Affine4KVCache(TurboQuantKVCache):
         _retire_transient(output, unpacked_bytes)
         return output
 
+    @staticmethod
+    def attends_rows() -> bool:
+        """Whether the native kernels run here. Without them, rows cost more than a block."""
+        return False not in _affine4._NATIVE_LAUNCHABLE.values()
+
+    def _ends(self) -> list[int]:
+        return [self.offset]
+
+    def open_rows(self, rows: int) -> tuple:
+        """Make room for ``rows`` tokens per request; return each one's columns."""
+        self.reserve_prefill_capacity(self.offset + rows)
+        self._cached_state, self._cached_state_offset = None, -1
+        return (0,), (self.offset,)
+
+    def append_rows(self, keys, values, layout) -> tuple:
+        """Write a packed step's rows, each behind its own request's last token."""
+        ends = tuple(self._ends())
+        states = quantize_kv(self, keys[:, :, None], values[:, :, None])
+        width = max(ends) + layout.cap
+        proxies = []
+        for bank, state in zip((self.keys, self.values), states):
+            for field, rows in zip(bank, state):
+                layout.write(field, rows[:, :, 0], ends)
+            live = _slice_state(bank, width)
+            proxies.append(_QuantizedStateProxy(live, width, keys.shape[1]))
+        return tuple(proxies)
+
+    def commit_rows(self, kept, path=None) -> None:
+        """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``.
+
+        ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
+        """
+        if path is not None:
+            path.close_up(self.offset, *self.keys, *self.values)
+        self.offset += kept[0]
+
+    def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
+        """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
+        output = _native_attention(
+            self,
+            queries,
+            self._unwrap(keys),
+            self._unwrap(values),
+            scale,
+            None,
+            spans=spans,
+        )
+        if output is not None:
+            return output
+        block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
+        mask = layout.spread(layout.seen(spans, keys.shape[2]))[:, None]
+        single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()
+        single.key_codec, single.value_codec = self.key_codec, self.value_codec
+        output = single.attention(block, keys, values, scale, mask)
+        return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
+
     decode_attention = attention
     prefill_attention = attention
     quantized_attention = attention
@@ -1012,9 +1071,11 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
         super().__init__(left_padding, bits=bits, seed=seed)
         self._set_offset(
             -self.left_padding,
-            [-lp for lp in self._left_padding_host]
-            if self._left_padding_host is not None
-            else None,
+            (
+                [-lp for lp in self._left_padding_host]
+                if self._left_padding_host is not None
+                else None
+            ),
         )
 
     @BatchTurboQuantKVCache.state.setter
@@ -1024,9 +1085,11 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
         self._phys_end = self.offset
         self._set_offset(
             self._phys_end - self.left_padding,
-            [int(self._phys_end) - lp for lp in self._left_padding_host]
-            if self._left_padding_host is not None
-            else None,
+            (
+                [int(self._phys_end) - lp for lp in self._left_padding_host]
+                if self._left_padding_host is not None
+                else None
+            ),
         )
 
     @classmethod
@@ -1056,6 +1119,27 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
         cache_class = Affine8KVCache if self.bits == 8 else Affine4KVCache
         return cache_class(bits=self.bits, seed=self.seed)
 
+    def open_rows(self, rows: int) -> tuple:
+        self._reserve_columns(self._phys_end + rows)
+        return tuple(self.left_padding.tolist()), tuple(self._ends())
+
+    def commit_rows(self, kept, path=None) -> None:
+        ends = self._ends()
+        if path is not None:
+            path.close_up(ends[0], *self.keys, *self.values)
+        new_host = (
+            [o + k for o, k in zip(self._offset_host, kept)]
+            if self._offset_host is not None
+            else None
+        )
+        if isinstance(self.offset, int):
+            self._set_offset(self.offset + int(kept[0]), new_host)
+        else:
+            self._set_offset(
+                self.offset + mx.array(kept, dtype=self.offset.dtype), new_host
+            )
+        self._set_ends([end + count for end, count in zip(ends, kept)])
+
     def _attention_mask(self, mask, query_length, tokens):
         causal = isinstance(mask, str) and mask == "causal"
         if isinstance(mask, str) and not causal:
@@ -1070,11 +1154,7 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
                 ends = mx.array([min(int(e), tokens) for e in row_ends])
         # Without left padding the plain mask is exact; keeping it a string lets the
         # bf16 prefill use the fused kernel instead of a (query x cache) mask array.
-        if (
-            (mask is None or causal)
-            and ends is None
-            and not self._has_left_padding()
-        ):
+        if (mask is None or causal) and ends is None and not self._has_left_padding():
             return mask
         columns = mx.arange(tokens)
         allowed = columns[None, None, None, :] >= self.left_padding[:, None, None, None]
@@ -1085,7 +1165,9 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
                 last = ends[:, None] - query_length + mx.arange(query_length)[None, :]
             allowed = allowed & (columns[None, None, None, :] <= last[:, None, :, None])
         elif ends is not None:
-            allowed = allowed & (columns[None, None, None, :] < ends[:, None, None, None])
+            allowed = allowed & (
+                columns[None, None, None, :] < ends[:, None, None, None]
+            )
         if mask is None or isinstance(mask, str):
             return allowed
         if mask.dtype == mx.bool_:
@@ -1103,7 +1185,9 @@ class BatchAffine8KVCache(BatchAffine4KVCache, Affine8KVCache):
         self._phys_end = self.offset
         self._set_offset(
             self._phys_end - self.left_padding,
-            [int(self._phys_end) - lp for lp in self._left_padding_host]
-            if self._left_padding_host is not None
-            else None,
+            (
+                [int(self._phys_end) - lp for lp in self._left_padding_host]
+                if self._left_padding_host is not None
+                else None
+            ),
         )

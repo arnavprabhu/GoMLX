@@ -145,11 +145,15 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
 
     # universal_quant_predicate skips MoE router, vision, audio, and SSM dt_bias tensors
     assert (
-        universal_quant_predicate("model.layers.0.mlp.gate", object(), {"num_experts": 8}, oq_level=oq_level)
+        universal_quant_predicate(
+            "model.layers.0.mlp.gate", object(), {"num_experts": 8}, oq_level=oq_level
+        )
         is False
     )
     assert (
-        universal_quant_predicate("vision_tower.encoder.layers.0.fc1", object(), {}, oq_level=oq_level)
+        universal_quant_predicate(
+            "vision_tower.encoder.layers.0.fc1", object(), {}, oq_level=oq_level
+        )
         is False
     )
     # validate_gemma4_assistant_pair accepts matching hidden_size and rejects mismatch
@@ -161,7 +165,9 @@ def test_oqh_quantize_dequantize_and_pack_sym_weights_invariants(
     }
     validate_gemma4_assistant_pair(base_cfg, asst_cfg)
     try:
-        validate_gemma4_assistant_pair(base_cfg, {**asst_cfg, "backbone_hidden_size": 999})
+        validate_gemma4_assistant_pair(
+            base_cfg, {**asst_cfg, "backbone_hidden_size": 999}
+        )
         raise AssertionError("Expected ValueError on mismatched backbone_hidden_size")
     except ValueError:
         pass
@@ -966,10 +972,14 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     x = mx.random.normal((m, k), dtype=mx.bfloat16) * 0.25
     fwht_twice = fast.sym_fwht_128(fast.sym_fwht_128(x))
     mx.eval(x, fwht_twice)
-    inv_diff = float(mx.max(mx.abs(x.astype(mx.float32) - fwht_twice.astype(mx.float32))).item())
+    inv_diff = float(
+        mx.max(mx.abs(x.astype(mx.float32) - fwht_twice.astype(mx.float32))).item()
+    )
     assert inv_diff < 0.05
 
-    layer = SymBlockLinear(k, n, bits=bits, hadamard=True, dtype=mx.bfloat16, a8_min_tokens=16)
+    layer = SymBlockLinear(
+        k, n, bits=bits, hadamard=True, dtype=mx.bfloat16, a8_min_tokens=16
+    )
     w = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.1
     packed, scales = pack_sym_weights(w, bits=bits, hadamard=True, mse_clip=True)
     layer.weight = packed
@@ -984,8 +994,10 @@ def test_sym_fwht_involution_and_sym_block_linear_row_exactness(
     assert bool(mx.all(mx.isfinite(y_serial)).item())
 
     diff = y_batch.astype(mx.float32) - y_serial.astype(mx.float32)
-    ref_rms = mx.maximum(mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6))
-    rel_rmse = float((mx.sqrt(mx.mean(diff ** 2)) / ref_rms).item())
+    ref_rms = mx.maximum(
+        mx.sqrt(mx.mean(y_serial.astype(mx.float32) ** 2)), mx.array(1e-6)
+    )
+    rel_rmse = float((mx.sqrt(mx.mean(diff**2)) / ref_rms).item())
     if m < layer.a8_min_tokens:
         max_abs = float(mx.max(mx.abs(diff)).item())
         assert max_abs < 0.05
@@ -1044,16 +1056,25 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     rot, plain = fast.sym_rmsnorm_fwht_128(x2d, nw, 1e-6)
     ref_rot = fast.sym_fwht_128(mx.fast.rms_norm(x2d, nw, 1e-6))
     mx.eval(rot, plain, ref_rot)
-    assert float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32)))) < 0.04
+    assert (
+        float(mx.max(mx.abs(rot.astype(mx.float32) - ref_rot.astype(mx.float32))))
+        < 0.04
+    )
 
     # Hessian coordinate descent never worsens quadratic error
     w0 = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.05
-    H = compute_block_hessian(mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True)
+    H = compute_block_hessian(
+        mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True
+    )
     p0, s0 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False)
     p1, s1 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False, hessian=H)
     w_rot = fast.sym_fwht_128(w0).astype(mx.float32).reshape(n, k // 128, 128)
-    e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(n, k // 128, 128)
-    e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(n, k // 128, 128)
+    e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(
+        n, k // 128, 128
+    )
+    e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(
+        n, k // 128, 128
+    )
     obj0 = sum(float(mx.sum(e0[:, g] * (e0[:, g] @ H[g]))) for g in range(k // 128))
     obj1 = sum(float(mx.sum(e1[:, g] * (e1[:, g] @ H[g]))) for g in range(k // 128))
     assert obj1 <= obj0 + 1e-4
@@ -1087,7 +1108,8 @@ def test_oq_imatrix_additivity_and_tracked_tensor_algebra(
     )
     entry_split = OQImatrixEntry(
         in_sum2=(xa * xa).sum(axis=0) + (xb * xb).sum(axis=0),
-        counts=np.full((dim,), rows_a, dtype=np.int64) + np.full((dim,), rows_b, dtype=np.int64),
+        counts=np.full((dim,), rows_a, dtype=np.int64)
+        + np.full((dim,), rows_b, dtype=np.int64),
     )
     assert np.allclose(entry_full.in_sum2, entry_split.in_sum2, rtol=1e-5, atol=1e-5)
     assert np.array_equal(entry_full.counts, entry_split.counts)
@@ -1141,7 +1163,9 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
 
     fake_vlm_module = SimpleNamespace(ModelConfig=_FakeModelConfig, Model=_FakeModel)
 
-    def _fake_vlm_get_model_and_args(cfg: dict[str, object]) -> tuple[SimpleNamespace, dict[str, object]]:
+    def _fake_vlm_get_model_and_args(
+        cfg: dict[str, object],
+    ) -> tuple[SimpleNamespace, dict[str, object]]:
         called_vlm.append(cfg)
         return fake_vlm_module, cfg
 
@@ -1149,8 +1173,13 @@ def test_qwen4_exp_text_only_sanitizer_and_model_type_invariants(
         raise AssertionError("Qwen4-Exp must not fall back to mlx-lm sanitizer")
 
     with (
-        patch("omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch", return_value=True),
-        patch("mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args),
+        patch(
+            "omlx.patches.mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch",
+            return_value=True,
+        ),
+        patch(
+            "mlx_vlm.utils.get_model_and_args", side_effect=_fake_vlm_get_model_and_args
+        ),
         patch("mlx_lm.utils._get_classes", side_effect=_forbid_mlx_lm),
     ):
         sanitizer = oq._build_model_sanitizer(config, text_only=text_only)
@@ -1231,7 +1260,9 @@ def test_qwen4_exp_imatrix_signature_and_final_mixer_capture_invariants(
 
     stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0, "quantized": 0}
     with patch.object(oq, "_refine_captured", side_effect=_record_refine):
-        oq._refine_head(root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats)
+        oq._refine_head(
+            root, root.language_model.model.layers, [hidden], _MixerOnlyWriter(), stats
+        )
     assert captured_modules == [{mixer_key}]
 
 
@@ -1420,7 +1451,13 @@ def test_resident_refine_shared_module_refcount_release_invariants(
 
 @given(
     strings=st.lists(
-        st.text(alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127), min_size=1, max_size=12),
+        st.text(
+            alphabet=st.characters(
+                whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127
+            ),
+            min_size=1,
+            max_size=12,
+        ),
         min_size=1,
         max_size=8,
     ),
@@ -1743,7 +1780,14 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         assert plain.shape == plain_ref.shape
         assert qa.shape == qa_ref.shape
         assert sa.shape == sa_ref.shape
-        assert float(mx.max(mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))).item()) < 0.05
+        assert (
+            float(
+                mx.max(
+                    mx.abs(plain.astype(mx.float32) - plain_ref.astype(mx.float32))
+                ).item()
+            )
+            < 0.05
+        )
         assert float(mx.min(sa).item()) >= 0.0
         assert bool(mx.all(mx.isfinite(sa)).item())
         deq = qa.reshape(m_tok, K // 128, 128).astype(mx.float32) * sa.T[
@@ -1755,7 +1799,7 @@ def test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties(
         a8_rel = float(
             (
                 mx.sqrt(mx.mean((deq - deq_ref) ** 2))
-                / mx.maximum(mx.sqrt(mx.mean(deq_ref ** 2)), mx.array(1e-6))
+                / mx.maximum(mx.sqrt(mx.mean(deq_ref**2)), mx.array(1e-6))
             ).item()
         )
         assert a8_rel < 0.03
@@ -4221,3 +4265,56 @@ def test_muse_glimmer_oqe_output_head_eps_and_weighted_chunk_invariants(
             assert sig["layer_walk"] != "muse_glimmer_lm_head_v1"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    r0_len=st.integers(min_value=1, max_value=4),
+    r1_len=st.integers(min_value=1, max_value=4),
+    end0=st.integers(min_value=2, max_value=12),
+    end1=st.integers(min_value=2, max_value=12),
+    window=st.one_of(st.none(), st.integers(min_value=1, max_value=8)),
+    hide_bit=st.integers(min_value=1, max_value=4),
+)
+def test_muse_glimmer_packed_rows_spans_and_hidden_bitmask_invariants(
+    r0_len: int,
+    r1_len: int,
+    end0: int,
+    end1: int,
+    window: int | None,
+    hide_bit: int,
+) -> None:
+    """Property (07aede4c / 858e033f / f16d82bd / 5b51fe5e): RowLayout spans, hidden bitmask, and query_spans bounds."""
+    from omlx.patches.mlx_lm_mtp import packed_rows
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+
+    req = mx.array([0] * r0_len + [1] * r1_len, dtype=mx.int32)
+    depth = mx.array(list(range(r0_len)) + list(range(r1_len)), dtype=mx.int32)
+    cap = max(r0_len, r1_len)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=cap)
+    layout.hidden = mx.full((layout.total,), 1 << hide_bit, dtype=mx.int32)
+
+    spans = layout.spans((0, 1), (end0, end1), window)
+    total = max(end0, end1) + cap + 2
+    seen = packed_rows.RowLayout.seen(spans, total)
+    mx.eval(spans, seen)
+
+    for row_idx in range(layout.total):
+        lo, hi, bank, hid = [int(v) for v in spans[row_idx].tolist()]
+        assert bank in (0, 1)
+        assert lo <= hi
+        if window is not None:
+            assert hi - lo <= window
+        seen_row = seen[row_idx].tolist()
+        for col in range(total):
+            expected = (lo <= col < hi) and (
+                ((hid >> min(max(hi - 1 - col, 0), 31)) & 1) == 0
+            )
+            assert seen_row[col] is expected
+
+    # span_attention.query_spans matches [max(start, e - window), e, bank, 0]
+    q_spans = span_attention.query_spans(((0, end0), (1, end1)), 1, window)
+    mx.eval(q_spans)
+    assert q_spans.shape == (2, 1, 4)
+    assert int(q_spans[0, 0, 3].item()) == 0
+    assert int(q_spans[1, 0, 3].item()) == 0
+    assert norm_kernels.fits(mx.zeros((1, 16), dtype=mx.float32)) is False

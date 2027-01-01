@@ -5791,3 +5791,46 @@ def test_inv_a31_optional_thinking_budget_channel_guard():
         violation=build_violation(honor_factory_optional=True),
         mutated_violation=build_violation(honor_factory_optional=False),
     )
+
+
+def test_inv_q52_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
+    """INV-Q52: Packed-row spans enforce sliding-window lower bounds, causality, and hidden sibling masking."""
+    base_start, end, slot, window, col, hidden_dist = z3.Ints(
+        "base_start_q52 end_q52 slot_q52 window_q52 col_q52 hidden_dist_q52"
+    )
+    premises = [
+        base_start >= 0,
+        end >= base_start,
+        slot >= 0,
+        slot <= 31,
+        window >= 1,
+        col >= 0,
+        hidden_dist >= 1,
+        hidden_dist <= 31,
+    ]
+    end_at = end + slot + 1
+    start_at = z3_max(base_start, end_at - window)
+    behind = z3_clamp(end_at - 1 - col, 0, 31)
+    is_hidden_col = z3.And(end_at - 1 - col == hidden_dist, hidden_dist <= 31)
+
+    def build_violation(enforce_hidden_mask: bool) -> z3.BoolRef:
+        inside = z3.And(col >= start_at, col < end_at)
+        seen = (
+            z3.And(inside, z3.Not(behind == hidden_dist))
+            if enforce_hidden_mask
+            else inside
+        )
+        return z3.Or(
+            start_at < base_start,
+            end_at - start_at > window,
+            z3.And(seen, col >= end_at),
+            z3.And(seen, col < start_at),
+            z3.And(seen, is_hidden_col),
+        )
+
+    assert_proven_invariant(
+        name="INV-Q52-packed-rows-span-hidden-bitmask",
+        premises=premises,
+        violation=build_violation(enforce_hidden_mask=True),
+        mutated_violation=build_violation(enforce_hidden_mask=False),
+    )
