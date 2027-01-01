@@ -12,6 +12,16 @@ GoMLX is a performance-focused fork of `jundot/omlx` for faster, smaller local A
 - You **MUST** state clearly in the pull request that it was **written by Claude**.
 - Double-check all changes, edge cases, and validation claims before opening the PR.
 
+## Workflow Linting
+
+When modifying `.github/workflows/*.yml`, run both semantic and schema workflow checks locally (requires `pre-commit` and `shellcheck` on `PATH`):
+
+```bash
+pre-commit run actionlint --all-files
+pre-commit run check-github-workflows --all-files
+python3 .github/scripts/check_guardrails.py
+```
+
 ## Templates & Guidelines
 
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
