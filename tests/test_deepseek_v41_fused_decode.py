@@ -1558,3 +1558,219 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
         rtol=2e-2,
         atol=1e-2,
     )
+
+
+def test_compress_block_remainder_carryover_and_verify_state():
+    rng = np.random.default_rng(123)
+    c = replace(config(), dim=64, head_dim=32, index_head_dim=32)
+    comp = Compressor(c, ratio=4)
+    x = mx.array(rng.normal(0, 0.5, (1, 8, 64)).astype(np.float32)).astype(mx.bfloat16)
+
+    cache_fused = DeepseekV41Cache(compress_ratio=4)
+    cache_ref = DeepseekV41Cache(compress_ratio=4)
+    cache_fused._mtp_verify_state = {}
+    cache_ref._mtp_verify_state = {}
+
+    for start, end, expected_len, expected_rem in (
+        (0, 2, None, 2),
+        (2, 5, 1, 1),
+        (5, 8, 1, 0),
+    ):
+        chunk = x[:, start:end]
+        got = decode_fused._compress_block(comp, chunk, cache_fused, start)
+        ref = comp(chunk, cache_ref, start)
+        if expected_len is None:
+            assert got is None and ref is None
+        else:
+            assert got is not None and ref is not None
+            assert got.shape == (1, expected_len, 32)
+            assert got.dtype == x.dtype
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref.astype(mx.float32)),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+        assert cache_fused[4].shape == (1, expected_rem, 32)
+        assert cache_fused[5].shape == (1, expected_rem, 32)
+        for slot in (4, 5):
+            np.testing.assert_allclose(
+                np.asarray(cache_fused[slot]),
+                np.asarray(cache_ref[slot]),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+        got_kv, got_gate = cache_fused._mtp_verify_state["compressor"]
+        ref_kv, ref_gate = cache_ref._mtp_verify_state["compressor"]
+        np.testing.assert_allclose(
+            np.asarray(got_kv), np.asarray(ref_kv), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_gate), np.asarray(ref_gate), rtol=1e-5, atol=1e-5
+        )
+
+    comp1 = Compressor(c, ratio=1)
+    cache1 = DeepseekV41Cache(compress_ratio=1)
+    cache1._mtp_verify_state = {}
+    out1 = decode_fused._compress_block(comp1, x[:, :3], cache1, 0)
+    ref1 = comp1(x[:, :3], cache1, 0)
+    np.testing.assert_allclose(
+        np.asarray(out1.astype(mx.float32)),
+        np.asarray(ref1.astype(mx.float32)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert cache1[4] is None and cache1[5] is None
+    assert "compressor" not in cache1._mtp_verify_state
+
+
+@pytest.mark.parametrize("start,old_len", [(5, 4), (2, 2)])
+def test_verify_prepare_assembles_compressor_rollback_state(
+    monkeypatch, start, old_len
+):
+    rng = np.random.default_rng(456 + start)
+    ratio = 4
+    r_n = 3
+    c = replace(
+        config(),
+        dim=64,
+        head_dim=32,
+        index_head_dim=32,
+        window_size=4,
+        compress_ratios=(ratio, 0, 0, 0, 0),
+        kv_source_layers=(0,),
+    )
+    comp = Compressor(c, ratio=ratio)
+    att = SimpleNamespace(_layer=0, compressor=comp)
+
+    x = mx.array(rng.normal(0, 0.5, (r_n, 64)).astype(np.float32)).astype(mx.bfloat16)
+    qr = mx.zeros((r_n, 16), mx.bfloat16)
+    q = mx.zeros((r_n, 32), mx.bfloat16)
+    packed = mx.array(rng.integers(0, 255, (r_n, 18), dtype=np.uint8))
+    cos = mx.zeros((r_n, 16), mx.float32)
+    sin = mx.zeros((r_n, 16), mx.float32)
+
+    rem = start % ratio
+    # Include extra trailing entries beyond `rem` to confirm remainder slicing.
+    init_kv = mx.array(rng.normal(0, 0.5, (1, rem + 2, 32)).astype(np.float32))
+    init_gate = mx.array(rng.normal(0, 0.5, (1, rem + 2, 32)).astype(np.float32))
+    init_win = mx.array(rng.integers(0, 255, (1, old_len, 18), dtype=np.uint8))
+
+    cache = DeepseekV41Cache(compress_ratio=ratio)
+    cache[1] = init_win
+    cache[4] = init_kv
+    cache[5] = init_gate
+    cache._mtp_verify_state = {}
+
+    ref_cache = DeepseekV41Cache(compress_ratio=ratio)
+    ref_cache[4] = init_kv
+    ref_cache[5] = init_gate
+    ref_cache._mtp_verify_state = {}
+    comp(x[None], ref_cache, start)
+
+    def fake_compress_index(a, x_tok, _qr_tok, cch, _tok, pos, _cfg):
+        decode_fused._compress_block(a.compressor, x_tok.reshape(1, 1, -1), cch, pos)
+        return ("part", pos)
+
+    def fake_attention_core(
+        a, x_tok, _qr_tok, _q_tok, _pk_tok, cch, _tok, pos, _cs, _sn, _cfg
+    ):
+        decode_fused._compress_block(a.compressor, x_tok.reshape(1, 1, -1), cch, pos)
+        return mx.zeros((32,), mx.bfloat16)
+
+    monkeypatch.setattr(decode_fused, "block_index_ok", lambda _cfg, _s: False)
+    monkeypatch.setattr(decode_fused, "compress_index", fake_compress_index)
+    monkeypatch.setattr(decode_fused, "attention_core", fake_attention_core)
+
+    result = decode_fused._verify_prepare(
+        att, x, qr, q, packed, cos, sin, cache, {}, start, c
+    )
+    assert result[0] == ("bq" if old_len == c.window_size else "done")
+    assert cache._mtp_verify_state["window"].shape == (1, old_len + r_n, 18)
+
+    got_kv, got_gate = cache._mtp_verify_state["compressor"]
+    ref_kv, ref_gate = ref_cache._mtp_verify_state["compressor"]
+    assert got_kv.shape == (1, rem + r_n, 32)
+    assert got_gate.shape == (1, rem + r_n, 32)
+    np.testing.assert_allclose(
+        np.asarray(got_kv), np.asarray(ref_kv), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(got_gate), np.asarray(ref_gate), rtol=1e-5, atol=1e-5
+    )
+
+
+def test_update_index_keys_delegates_wk_and_latent_start(monkeypatch):
+    rng = np.random.default_rng(789)
+    c = replace(
+        config(),
+        dim=64,
+        head_dim=32,
+        rope_head_dim=32,
+        index_head_dim=64,
+        kv_source_layers=(0,),
+    )
+    idx = Indexer(c, 0)
+
+    wk_calls = []
+    orig_index_wk = decode_fused._index_wk
+
+    def spy_index_wk(indexer, lat):
+        wk_calls.append(lat.shape)
+        return orig_index_wk(indexer, lat)
+
+    monkeypatch.setattr(decode_fused, "_index_wk", spy_index_wk)
+
+    init_latent = mx.array(rng.normal(0, 0.5, (1, 4, 32)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    ced_latent = mx.array(rng.normal(0, 0.5, (1, 4, 32)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+
+    cache_fused = DeepseekV41Cache(compress_ratio=1)
+    cache_ref = DeepseekV41Cache(compress_ratio=1)
+    shared_fused, shared_ref = {}, {}
+
+    decode_fused._update_index_keys(
+        idx,
+        init_latent,
+        cache_fused,
+        shared_fused,
+        0,
+        4,
+        1,
+        mx.bfloat16,
+        key_name="block_index_k",
+    )
+    idx.update_keys(init_latent, cache_ref, shared_ref, 0, 4, 1, mx.bfloat16)
+    assert mx.array_equal(shared_fused["block_index_k"], shared_ref["index_k"]).item()
+    assert mx.array_equal(cache_fused[3], cache_ref[3]).item()
+
+    # CED update: queries start at 6..8, while compressed keys start at latent_start=4.
+    decode_fused._update_index_keys(
+        idx,
+        ced_latent,
+        cache_fused,
+        shared_fused,
+        start=6,
+        end=8,
+        ratio=1,
+        dtype=mx.bfloat16,
+        key_name="ced_index_k",
+        latent_start=4,
+    )
+    idx.update_keys(
+        ced_latent,
+        cache_ref,
+        shared_ref,
+        start=6,
+        end=8,
+        ratio=1,
+        dtype=mx.bfloat16,
+        latent_start=4,
+    )
+    assert wk_calls == [(1, 4, 32), (1, 4, 32)]
+    assert cache_fused[3].shape[1] == 8
+    assert mx.array_equal(shared_fused["ced_index_k"], shared_ref["index_k"]).item()
+    assert mx.array_equal(cache_fused[3], cache_ref[3]).item()

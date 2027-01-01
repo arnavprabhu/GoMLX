@@ -1433,6 +1433,542 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(turn.reply, "Clean working tree.")
     }
 
+    func testChatCompletionBodyOmitsUnsetSamplingAndEncodesSamplingAndResponseFormat() throws {
+        let messages = [ChatMessage(role: .user, content: "Extract entities")]
+
+        // Unset sampling and `text` response_format must be omitted from the JSON body.
+        let textFormat = AskAIStructuredOutput(mode: .text).chatResponseFormat()
+        XCTAssertNil(textFormat)
+        let defaultBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                responseFormat: textFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertNil(defaultBody["temperature"])
+        XCTAssertNil(defaultBody["top_p"])
+        XCTAssertNil(defaultBody["max_tokens"])
+        XCTAssertNil(defaultBody["response_format"])
+
+        // Configured sampling and json_object encode with exact snake_case keys.
+        let jsonObjectBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: false,
+                temperature: 0.2,
+                topP: 0.9,
+                maxTokens: 512,
+                responseFormat: AskAIStructuredOutput(mode: .jsonObject).chatResponseFormat()
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(jsonObjectBody["temperature"] as? Double, 0.2)
+        XCTAssertEqual(jsonObjectBody["top_p"] as? Double, 0.9)
+        XCTAssertEqual(jsonObjectBody["max_tokens"] as? Int, 512)
+        let jsonObjFmt = try XCTUnwrap(jsonObjectBody["response_format"] as? [String: Any])
+        XCTAssertEqual(jsonObjFmt["type"] as? String, "json_object")
+        XCTAssertNil(jsonObjFmt["json_schema"])
+
+        // Out-of-range sampling values are clamped.
+        let clampedBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 5.0,
+                topP: -0.5,
+                maxTokens: 0
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(clampedBody["temperature"] as? Double, 2.0)
+        XCTAssertEqual(clampedBody["top_p"] as? Double, 0.0)
+        XCTAssertEqual(clampedBody["max_tokens"] as? Int, 1)
+
+        // json_schema encodes name, strict, and nested JSON Schema object with preserved keys.
+        let schemaOutput = AskAIStructuredOutput(
+            mode: .jsonSchema,
+            schemaName: "extract_result",
+            schemaText: #"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#,
+            strict: true
+        )
+        let schemaFormat = try XCTUnwrap(schemaOutput.chatResponseFormat())
+        let schemaBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 0.0,
+                responseFormat: schemaFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(schemaBody["temperature"] as? Double, 0.0)
+        let rf = try XCTUnwrap(schemaBody["response_format"] as? [String: Any])
+        XCTAssertEqual(rf["type"] as? String, "json_schema")
+        let js = try XCTUnwrap(rf["json_schema"] as? [String: Any])
+        XCTAssertEqual(js["name"] as? String, "extract_result")
+        XCTAssertEqual(js["strict"] as? Bool, true)
+        let schema = try XCTUnwrap(js["schema"] as? [String: Any])
+        XCTAssertEqual(schema["type"] as? String, "object")
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+        XCTAssertEqual(schema["required"] as? [String], ["title"])
+    }
+
+    func testLegacySettingsPresetsAndHistoryDecodeWithUnsetSamplingAndTextFormat() throws {
+        // Legacy AskAIPrefs and AskAIPreset without sampling or structuredOutput keys.
+        let legacyPrefsJSON = #"""
+        {
+          "enabled": true,
+          "defaultModel": "qwen-32b",
+          "defaultSystemPrompt": "Be concise.",
+          "defaultAllowThinking": true,
+          "defaultAutoCopy": false,
+          "presets": [
+            {"command": "tldr", "model": "qwen-8b", "systemPrompt": "Summarize.", "allowThinking": false, "autoCopy": true}
+          ]
+        }
+        """#
+        let prefs = try JSONDecoder().decode(AskAIPrefs.self, from: Data(legacyPrefsJSON.utf8))
+        XCTAssertEqual(prefs.defaultModel, "qwen-32b")
+        XCTAssertNil(prefs.defaultTemperature)
+        XCTAssertNil(prefs.defaultTopP)
+        XCTAssertNil(prefs.defaultMaxTokens)
+        XCTAssertEqual(prefs.defaultStructuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(prefs.defaultProfile.structuredOutput.mode, .text)
+
+        let preset = try XCTUnwrap(prefs.presets.first)
+        XCTAssertEqual(preset.command, "tldr")
+        XCTAssertEqual(preset.model, "qwen-8b")
+        XCTAssertNil(preset.temperature)
+        XCTAssertNil(preset.topP)
+        XCTAssertNil(preset.maxTokens)
+        XCTAssertEqual(preset.structuredOutput, AskAIStructuredOutput())
+        XCTAssertTrue(preset.parameterBadges.isEmpty)
+
+        // Malformed and out-of-range fields decode leniently without losing sibling fields.
+        let malformedJSON = #"""
+        {
+          "enabled": true,
+          "defaultTemperature": 9.5,
+          "defaultTopP": "bad",
+          "defaultMaxTokens": -10,
+          "defaultStructuredOutput": {"mode": "unknown_mode", "strict": "yes"}
+        }
+        """#
+        let malformed = try JSONDecoder().decode(AskAIPrefs.self, from: Data(malformedJSON.utf8))
+        XCTAssertTrue(malformed.enabled)
+        XCTAssertEqual(malformed.defaultTemperature, 2.0)
+        XCTAssertNil(malformed.defaultTopP)
+        XCTAssertEqual(malformed.defaultMaxTokens, 1)
+        XCTAssertEqual(malformed.defaultStructuredOutput.mode, .text)
+        XCTAssertTrue(malformed.defaultStructuredOutput.strict)
+
+        // Legacy AskAIHistoryThread with an old AskAIProfile shape decodes cleanly.
+        let threadID = UUID()
+        let turnID = UUID()
+        let legacyThreadJSON = """
+        {
+          "id": "\(threadID.uuidString)",
+          "title": "Legacy thread",
+          "createdAt": "2026-01-01T12:00:00Z",
+          "updatedAt": "2026-01-01T12:05:00Z",
+          "profile": {
+            "model": "legacy-model",
+            "systemPrompt": "Hi",
+            "allowThinking": false,
+            "autoCopy": false
+          },
+          "command": null,
+          "turns": [
+            {
+              "id": "\(turnID.uuidString)",
+              "question": "Hello",
+              "images": [],
+              "files": [],
+              "answer": "World",
+              "reasoning": "",
+              "wasStopped": false,
+              "activities": [],
+              "exchanges": [],
+              "replyStart": 0
+            }
+          ]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let thread = try decoder.decode(AskAIHistoryThread.self, from: Data(legacyThreadJSON.utf8))
+        XCTAssertEqual(thread.id, threadID)
+        XCTAssertEqual(thread.title, "Legacy thread")
+        XCTAssertEqual(thread.profile.model, "legacy-model")
+        XCTAssertNil(thread.profile.temperature)
+        XCTAssertNil(thread.profile.topP)
+        XCTAssertNil(thread.profile.maxTokens)
+        XCTAssertEqual(thread.profile.structuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(thread.turns.first?.answer, "World")
+    }
+
+    func testStructuredOutputValidationTemplatesAndPresetValidation() {
+        // Starter templates are all valid JSON objects.
+        for template in AskAIStructuredOutput.starterTemplates {
+            var output = AskAIStructuredOutput(mode: .jsonSchema)
+            output.applyTemplate(template)
+            XCTAssertTrue(output.isValid, "Template \(template.key) should be valid")
+            XCTAssertEqual(output.schemaName, template.name)
+            XCTAssertNotNil(output.chatResponseFormat())
+        }
+
+        // Applying a template preserves a custom schema name.
+        var customNamed = AskAIStructuredOutput(mode: .jsonSchema, schemaName: "my_custom_schema")
+        customNamed.applyTemplate(AskAIStructuredOutput.starterTemplates[0])
+        XCTAssertEqual(customNamed.schemaName, "my_custom_schema")
+
+        // Validation rejects empty, malformed JSON, and non-object roots.
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "   ").validationError, .empty)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "[1, 2]").validationError, .notObject)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "\"text\"").validationError, .notObject)
+        if case .invalidJSON = AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken").validationError {
+            // Expected.
+        } else {
+            XCTFail("Expected invalidJSON validation error")
+        }
+
+        // Preset validation blocks broken JSON schemas and allows valid ones.
+        let brokenPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            structuredOutput: AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken")
+        )
+        if case .invalidSchema = AskAIPresetValidation.check(brokenPreset, among: []) {
+            // Expected.
+        } else {
+            XCTFail("Expected preset validation to reject invalid schema")
+        }
+
+        let validPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            topP: 0.9,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract",
+                schemaText: #"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#,
+                strict: true
+            )
+        )
+        XCTAssertNil(AskAIPresetValidation.check(validPreset, among: []))
+        XCTAssertEqual(validPreset.parameterBadges, ["T 0.0", "top_p 0.9", "max 256", "Schema"])
+    }
+
+    @MainActor
+    func testControllerPresetSamplingSessionOverridesFollowUpRetryRegenerateAndReset() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        store.prefs.defaultModel = "default-llm"
+        let extractPreset = AskAIPreset(
+            command: "extract",
+            model: "extract-llm",
+            systemPrompt: "Extract fields.",
+            temperature: 0.0,
+            topP: 0.85,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract_fields",
+                schemaText: #"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+                strict: true
+            )
+        )
+        store.prefs.presets = [extractPreset]
+
+        let chat = ScriptedChat([
+            [.content(#"{"name":"Alice"}"#)],
+            [.content(#"{"name":"Bob"}"#)],
+            [.content(#"{"name":"Carol"}"#)],
+        ])
+        let controller = AskAIController(store: store)
+        controller.endpointOverride = AskAIEndpoint(remoteAddress: "127.0.0.1:8000", apiKey: nil)
+        controller.chatClientFactory = { _, _ in chat }
+
+        // Popover presentation suppresses auto-hide, and Escape closes popover first.
+        XCTAssertFalse(controller.suppressesAutoHide)
+        controller.toggleParameters()
+        XCTAssertTrue(controller.showsParameters)
+        XCTAssertTrue(controller.suppressesAutoHide)
+        controller.handle(.escape)
+        XCTAssertFalse(controller.showsParameters)
+        XCTAssertFalse(controller.suppressesAutoHide)
+
+        // 1. `/extract` applies preset sampling and JSON Schema settings.
+        controller.draft = "/extract Alice is here"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 1)
+        XCTAssertEqual(chat.bodies[0]["model"] as? String, "extract-llm")
+        XCTAssertEqual(chat.bodies[0]["temperature"] as? Double, 0.0)
+        XCTAssertEqual(chat.bodies[0]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[0]["max_tokens"] as? Int, 256)
+        let firstRF = try XCTUnwrap(chat.bodies[0]["response_format"] as? [String: Any])
+        XCTAssertEqual(firstRF["type"] as? String, "json_schema")
+        XCTAssertEqual((firstRF["json_schema"] as? [String: Any])?["name"] as? String, "extract_fields")
+
+        // 2. Per-session overrides apply to follow-up without mutating saved preset/prefs.
+        controller.setSessionTemperature(0.4)
+        controller.setSessionMaxTokens(128)
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        XCTAssertTrue(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(store.prefs.presets[0].temperature, 0.0)
+
+        controller.draft = "Now extract Bob"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 2)
+        XCTAssertEqual(chat.bodies[1]["temperature"] as? Double, 0.4)
+        XCTAssertEqual(chat.bodies[1]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[1]["max_tokens"] as? Int, 128)
+        XCTAssertEqual((chat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 3. Regenerate uses updated per-session overrides.
+        controller.setSessionTemperature(0.7)
+        let secondTurnID = try XCTUnwrap(controller.conversation.turns.last?.id)
+        controller.regenerateTurn(secondTurnID)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertEqual(chat.bodies[2]["temperature"] as? Double, 0.7)
+        XCTAssertEqual(chat.bodies[2]["max_tokens"] as? Int, 128)
+
+        // 4. Invalid JSON Schema blocks sending and surfaces a notice.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{invalid"))
+        controller.draft = "Blocked follow-up"
+        controller.submit()
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertNotNil(controller.notice)
+
+        // 5. Retry after a failed turn applies per-session overrides.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        let failingChat = FailingOnceChat(
+            error: ChatStreamError.http(status: 400, message: "response_format cannot be combined with tools"),
+            reply: [.content(#"{"retried":true}"#)]
+        )
+        controller.chatClientFactory = { _, _ in failingChat }
+        controller.draft = "Trigger failure"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        let failedTurn = try XCTUnwrap(controller.conversation.turns.last)
+        XCTAssertEqual(failedTurn.error, "response_format cannot be combined with tools")
+
+        controller.setSessionTemperature(0.1)
+        controller.retryTurn(failedTurn.id)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(failingChat.bodies.count, 2)
+        XCTAssertEqual(failingChat.bodies[1]["temperature"] as? Double, 0.1)
+        XCTAssertEqual((failingChat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 6. Conversation reset clears per-session overrides.
+        controller.handle(.newConversation)
+        XCTAssertFalse(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(controller.sessionParameterOverrides, AskAISessionParameterOverrides())
+    }
+
+    @MainActor
+    func testConversationEditTruncatesLaterTurnsAndPreservesAttachments() async throws {
+        let chat = ScriptedChat([
+            [.content("Answer 1.")],
+            [.content("Answer 2.")],
+            [.content("Answer 3.")],
+            [.content("Updated answer 1.")],
+            [.content("Attachment-only answer 1.")],
+        ])
+        let profile = AskAIProfile(model: "vlm", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "notes.md", mimeType: "text/markdown", data: Data("# Notes".utf8))
+
+        XCTAssertTrue(conversation.send("First prompt", images: [image], files: [file], using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Second prompt", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Third prompt", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.count, 3)
+
+        let turn1ID = conversation.turns[0].id
+        let turn2ID = conversation.turns[1].id
+
+        // Empty text with no attachments is rejected without mutating turns.
+        XCTAssertFalse(conversation.edit(turn2ID, question: "   \n  ", using: chat))
+        XCTAssertEqual(conversation.turns.count, 3)
+        XCTAssertEqual(conversation.turns[1].question, "Second prompt")
+
+        // Editing turn 1 truncates turns 2 and 3 and preserves turn 1's image and file.
+        XCTAssertTrue(conversation.edit(turn1ID, question: "  Refined prompt  ", using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        let edited = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(edited.id, turn1ID)
+        XCTAssertEqual(edited.question, "Refined prompt")
+        XCTAssertEqual(edited.images, [image])
+        XCTAssertEqual(edited.files, [file])
+        XCTAssertEqual(edited.reply, "Updated answer 1.")
+
+        let editedMessages = chat.bodies[3]["messages"] as! [[String: Any]]
+        XCTAssertEqual(editedMessages.count, 1)
+        let editedParts = editedMessages[0]["content"] as! [[String: Any]]
+        XCTAssertEqual(editedParts.map { $0["type"] as? String }, ["image_url", "file", "text"])
+        XCTAssertEqual(editedParts[2]["text"] as? String, "Refined prompt")
+
+        // Editing a turn that has attachments allows clearing its text.
+        XCTAssertTrue(conversation.edit(turn1ID, question: "   ", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.first?.question, "")
+        XCTAssertEqual(conversation.turns.first?.images, [image])
+        XCTAssertEqual(conversation.turns.first?.files, [file])
+        XCTAssertEqual(conversation.turns.first?.reply, "Attachment-only answer 1.")
+    }
+
+    @MainActor
+    func testConversationRegenerateTruncatesLaterTurns() async throws {
+        let chat = ScriptedChat([
+            [.content("Answer 1.")],
+            [.content("Answer 2.")],
+            [.content("Answer 3.")],
+            [.content("Fresh answer 1.")],
+        ])
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        XCTAssertTrue(conversation.send("Q1", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Q2", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Q3", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.count, 3)
+
+        let turn1ID = conversation.turns[0].id
+        XCTAssertTrue(conversation.regenerate(turn1ID, using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        XCTAssertEqual(conversation.turns[0].id, turn1ID)
+        XCTAssertEqual(conversation.turns[0].question, "Q1")
+        XCTAssertEqual(conversation.turns[0].reply, "Fresh answer 1.")
+
+        let regenMessages = chat.bodies[3]["messages"] as! [[String: Any]]
+        XCTAssertEqual(regenMessages.count, 1)
+        XCTAssertEqual(regenMessages[0]["role"] as? String, "user")
+        XCTAssertEqual(regenMessages[0]["content"] as? String, "Q1")
+    }
+
+    @MainActor
+    func testEditingFirstTurnUpdatesHistoryTitleAndGarbageCollectsDroppedBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIEditHistoryGC-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let image1 = try await makeTestAskAIImage()
+        let file1 = AskAIFile(filename: "keep.txt", mimeType: "text/plain", data: Data("keep".utf8))
+        let image2 = try await makeTestAskAIImage()
+        let file2 = AskAIFile(filename: "drop.txt", mimeType: "text/plain", data: Data("drop".utf8))
+
+        let chat = ScriptedChat([
+            [.content("Reply 1.")],
+            [.content("Reply 2.")],
+            [.content("Updated reply 1.")],
+        ])
+        let profile = AskAIProfile(model: "vlm", systemPrompt: "", allowThinking: false, autoCopy: false)
+        controller.conversation.begin(profile: profile, command: nil)
+
+        XCTAssertTrue(controller.conversation.send("Original title", images: [image1], files: [file1], using: chat))
+        try await waitUntilDone(controller.conversation)
+        XCTAssertTrue(controller.conversation.send("Follow-up with blobs", images: [image2], files: [file2], using: chat))
+        try await waitUntilDone(controller.conversation)
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+        let keepImagePath = blobsDir.appendingPathComponent("\(image1.id.uuidString).jpg").path
+        let keepFilePath = blobsDir.appendingPathComponent("\(file1.id.uuidString).bin").path
+        let dropImagePath = blobsDir.appendingPathComponent("\(image2.id.uuidString).jpg").path
+        let dropFilePath = blobsDir.appendingPathComponent("\(file2.id.uuidString).bin").path
+
+        XCTAssertEqual(historyStore.threads.first?.title, "Original title")
+        XCTAssertTrue(fm.fileExists(atPath: keepImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: keepFilePath))
+        XCTAssertTrue(fm.fileExists(atPath: dropImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: dropFilePath))
+
+        let firstTurnID = try XCTUnwrap(controller.conversation.turns.first?.id)
+        XCTAssertTrue(controller.conversation.edit(firstTurnID, question: "Updated title after edit", using: chat))
+        try await waitUntilDone(controller.conversation)
+        await historyStore.flushAsync()
+
+        XCTAssertEqual(historyStore.threads.first?.title, "Updated title after edit")
+        XCTAssertTrue(fm.fileExists(atPath: keepImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: keepFilePath))
+        XCTAssertFalse(fm.fileExists(atPath: dropImagePath))
+        XCTAssertFalse(fm.fileExists(atPath: dropFilePath))
+
+        let reloaded = AskAIHistoryStore(url: historyURL)
+        await reloaded.loadIfNeeded()
+        XCTAssertEqual(reloaded.threads.first?.title, "Updated title after edit")
+        XCTAssertEqual(reloaded.threads.first?.turns.count, 1)
+    }
+
+    @MainActor
+    func testControllerInlineEditEscapeCancelsEdit() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIEditEscape-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        let historyStore = AskAIHistoryStore(url: dir.appendingPathComponent("ask-ai-history.json"))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let chat = ScriptedChat([[.content("Answer.")]])
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Original question", using: chat))
+        try await waitUntilDone(controller.conversation)
+
+        let turnID = try XCTUnwrap(controller.conversation.turns.first?.id)
+        controller.beginEditingTurn(turnID)
+        XCTAssertTrue(controller.isEditingTurn)
+        XCTAssertEqual(controller.editingTurnID, turnID)
+        XCTAssertEqual(controller.editingText, "Original question")
+
+        controller.editingText = "Modified draft"
+        controller.handle(.escape)
+
+        XCTAssertFalse(controller.isEditingTurn)
+        XCTAssertNil(controller.editingTurnID)
+        XCTAssertEqual(controller.editingText, "")
+        XCTAssertEqual(controller.conversation.turns.first?.question, "Original question")
+    }
+
     private func makeTestModel(
         _ id: String,
         displayName: String? = nil,
@@ -1470,6 +2006,164 @@ final class AskAITests: XCTestCase {
             virtual: virtual,
             settings: nil
         )
+    }
+
+    @MainActor
+    func testHistoryDeletionStagesUndoPreservesDiskAndRestoresOrderAndActiveConversation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryUndo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .seconds(6))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let profile = AskAIProfile(model: "vision-model", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-300)
+
+        let oldestID = UUID()
+        historyStore.upsert(AskAIHistoryThread(
+            id: oldestID,
+            title: "Oldest thread",
+            createdAt: baseDate,
+            updatedAt: baseDate,
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Oldest", answer: "Oldest answer")]
+        ))
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "notes.txt", mimeType: "text/plain", data: Data("important".utf8))
+        let chat = ScriptedChat([[.content("Middle answer")]])
+        controller.selectSessionModel("vision-model")
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Middle question", images: [image], files: [file], using: chat))
+        try await waitUntilDone(controller.conversation)
+        let middleID = controller.conversation.id
+
+        let newestID = UUID()
+        historyStore.upsert(AskAIHistoryThread(
+            id: newestID,
+            title: "Newest thread",
+            createdAt: Date().addingTimeInterval(60),
+            updatedAt: Date().addingTimeInterval(60),
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Newest", answer: "Newest answer")]
+        ))
+        await historyStore.flushAsync()
+
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
+
+        let fm = FileManager.default
+        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appendingPathComponent("\(middleID.uuidString).json")
+        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
+        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
+
+        // Deleting hides the thread and resets active conversation, but keeps files on disk during undo window.
+        controller.deleteHistoryThread(middleID)
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, oldestID])
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, middleID)
+        XCTAssertTrue(controller.conversation.isEmpty)
+        XCTAssertNil(controller.sessionModelOverride)
+        XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
+
+        // Clicking Undo restores original order and active conversation state with attachments.
+        controller.undoHistoryDeletion()
+        XCTAssertNil(historyStore.pendingDeletion)
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
+        XCTAssertEqual(controller.conversation.id, middleID)
+        XCTAssertEqual(controller.sessionModelOverride, "vision-model")
+        let restoredTurn = try XCTUnwrap(controller.conversation.turns.first)
+        XCTAssertEqual(restoredTurn.reply, "Middle answer")
+        XCTAssertEqual(restoredTurn.files, [file])
+        XCTAssertEqual(restoredTurn.images.first?.id, image.id)
+    }
+
+    @MainActor
+    func testHistoryDeletionCommitsOnSecondDeletePopoverCloseAndTimerExpiry() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryUndoCommit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .milliseconds(80))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-300)
+
+        var entries: [(threadID: UUID, fileID: UUID)] = []
+        for i in 0..<3 {
+            let threadID = UUID()
+            let fileID = UUID()
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            historyStore.upsert(AskAIHistoryThread(
+                id: threadID,
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [
+                    AskAIHistoryTurn(
+                        id: UUID(),
+                        question: "Q \(i)",
+                        files: [AskAIFile(id: fileID, filename: "doc-\(i).txt", mimeType: "text/plain", data: Data("data-\(i)".utf8))],
+                        answer: "A \(i)"
+                    ),
+                ]
+            ))
+            entries.append((threadID, fileID))
+        }
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let threadsDir = historyStore.persistence.threadsDirectoryURL
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+
+        func waitUntilDeleted(threadID: UUID, fileID: UUID) async throws {
+            let threadPath = threadsDir.appendingPathComponent("\(threadID.uuidString).json").path
+            let blobPath = blobsDir.appendingPathComponent("\(fileID.uuidString).bin").path
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (fm.fileExists(atPath: threadPath) || fm.fileExists(atPath: blobPath)),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(fm.fileExists(atPath: threadPath))
+            XCTAssertFalse(fm.fileExists(atPath: blobPath))
+        }
+
+        // 1. Deleting a second thread immediately commits the first staged deletion while keeping the second on disk.
+        controller.showsHistory = true
+        controller.deleteHistoryThread(entries[0].threadID)
+        controller.deleteHistoryThread(entries[1].threadID)
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[1].threadID)
+        try await waitUntilDeleted(threadID: entries[0].threadID, fileID: entries[0].fileID)
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[1].threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(entries[1].fileID.uuidString).bin").path))
+
+        // 2. Closing the history popover immediately commits the staged deletion.
+        controller.showsHistory = false
+        XCTAssertNil(historyStore.pendingDeletion)
+        try await waitUntilDeleted(threadID: entries[1].threadID, fileID: entries[1].fileID)
+
+        // 3. Letting the undo grace timer expire commits the deletion and runs garbage collection.
+        controller.deleteHistoryThread(entries[2].threadID)
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[2].threadID)
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[2].threadID.uuidString).json").path))
+        try await waitUntilDeleted(threadID: entries[2].threadID, fileID: entries[2].fileID)
+        XCTAssertNil(historyStore.pendingDeletion)
     }
 
     @MainActor
