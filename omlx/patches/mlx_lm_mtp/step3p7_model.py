@@ -101,18 +101,20 @@ import sys
 from typing import Any
 
 from ._model_patch import (
+    configure_mtp_instance,
     delegate_outer_mtp_wrapper,
-    mtp_clamp_accept as _shared_clamp_accept,
-    mtp_partial_rollback as _shared_partial_rollback,
+    is_our_method,
+    mtp_logits_tail,
     wrap_args_from_dict,
+)
+from ._model_patch import (
+    mtp_clamp_accept as _shared_clamp_accept,
+)
+from ._model_patch import (
+    mtp_partial_rollback as _shared_partial_rollback,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
-    existing = cls.__dict__.get(attr)
-    return getattr(existing, marker, False)
 
 
 def apply() -> bool:
@@ -215,7 +217,7 @@ def _register_mtp_block(step3p5: Any) -> None:
 def _patch_step3p5_model(step3p5: Any) -> None:
     cls = step3p5.Model
     init_wrapped = getattr(cls, "_omlx_mtp_init_wrapped", False)
-    call_owned = _is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
+    call_owned = is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
     if init_wrapped and call_owned:
         return
 
@@ -230,15 +232,18 @@ def _patch_step3p5_model(step3p5: Any) -> None:
         from . import is_mtp_active  # patches/mlx_lm_mtp package
 
         mtp_decode_enabled = bool(n_mtp > 0 and is_mtp_active())
-        self._omlx_mtp_decode_enabled = mtp_decode_enabled
         if mtp_decode_enabled:
             n_main = args.num_hidden_layers
             self.mtp = step3p5.MTPBlock(args, n_main)
-            # StepFun's own runtime is depth-1 (see module docstring) --
-            # no chaining, unlike GLM's depth-k path.
-            self._omlx_mtp_chain = False
-            self._omlx_mtp_depth = 1
-            self._omlx_mtp_head_clone = False
+        # StepFun's own runtime is depth-1 (see module docstring) --
+        # no chaining, unlike GLM's depth-k path.
+        configure_mtp_instance(
+            self,
+            enabled=mtp_decode_enabled,
+            chain=False,
+            depth=1,
+            head_clone=False,
+        )
 
     def patched_call(
         self,
@@ -299,13 +304,12 @@ def _patch_step3p5_model(step3p5: Any) -> None:
 
         out = self.mtp(h, self.model.embed_tokens, input_ids, mask, layer_cache)
 
-        logits_source = out
-        if logits_keep and logits_source.shape[1] > logits_keep:
-            logits_source = logits_source[:, -logits_keep:]
-        logits = self.mtp.head(logits_source)
-        if return_hidden:
-            return logits, out
-        return logits
+        return mtp_logits_tail(
+            out,
+            self.mtp.head,
+            logits_keep=logits_keep,
+            return_hidden=return_hidden,
+        )
 
     def mtp_clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
         return _shared_clamp_accept(cache, accepted, num_drafts)

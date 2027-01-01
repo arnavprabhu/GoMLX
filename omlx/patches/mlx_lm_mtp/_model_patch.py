@@ -4,7 +4,13 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Any, Callable, Optional
+
+
+def is_our_method(cls: Any, attr: str, marker: str) -> bool:
+    """True iff ``cls.<attr>`` defined directly on ``cls`` carries ``marker``."""
+    return bool(getattr(cls.__dict__.get(attr), marker, False))
 
 
 def wrap_args_from_dict(
@@ -14,6 +20,7 @@ def wrap_args_from_dict(
     marker: str = "_omlx_mtp_args_patched",
     attr_name: Optional[str] = "num_nextn_predict_layers",
     preserve_existing: bool = False,
+    pre_fn: Callable[[dict], None] | None = None,
 ) -> None:
     """Wrap ``ModelArgs.from_dict`` once to surface MTP config fields."""
     if marker in args_cls.__dict__ or getattr(args_cls, marker, False):
@@ -22,19 +29,155 @@ def wrap_args_from_dict(
     original_from_dict = args_cls.from_dict.__func__
 
     def patched_from_dict(cls, params):
+        if pre_fn is not None:
+            pre_fn(params if params is not None else {})
         args = original_from_dict(cls, params)
-        if attr_name is not None and not (preserve_existing and hasattr(args, attr_name)):
+        if attr_name is not None and not (
+            preserve_existing and hasattr(args, attr_name)
+        ):
             try:
                 val = int((params or {}).get(attr_name, 0) or 0)
             except (AttributeError, TypeError, ValueError):
                 val = 0
             setattr(args, attr_name, val)
         if extend_fn is not None:
-            extend_fn(args, params or {})
+            extend_fn(args, params if params is not None else {})
         return args
 
     args_cls.from_dict = classmethod(patched_from_dict)
     setattr(args_cls, marker, True)
+
+
+def configure_mtp_instance(
+    model: Any,
+    *,
+    enabled: bool,
+    chain: bool | None = None,
+    depth: int | None = None,
+    depth_fixed: bool | None = None,
+    max_depth: int | None = None,
+    head_clone: bool | None = None,
+    batch_rollback: bool | None = None,
+    marginal_ms: float | None = None,
+    prime_host_target: Any = None,
+    cap_log: logging.Logger | None = None,
+    cap_label: str | None = None,
+    cap_reason: str | None = None,
+) -> int:
+    """Configure per-instance Native-MTP flags and optional depth cap on ``model``."""
+    decode_enabled = bool(enabled)
+    model._omlx_mtp_decode_enabled = decode_enabled
+    if not decode_enabled:
+        return 0
+    if chain is not None:
+        model._omlx_mtp_chain = bool(chain)
+    effective_depth = 0
+    if depth is not None:
+        requested_depth = int(depth)
+        effective_depth = requested_depth
+        if max_depth is not None:
+            cap = int(max_depth)
+            effective_depth = min(requested_depth, cap)
+            if requested_depth > cap and cap_log is not None:
+                label = cap_label or "MTP"
+                if cap_reason:
+                    cap_log.info(
+                        "%s MTP chain depth capped at %d (requested %d): %s",
+                        label,
+                        cap,
+                        requested_depth,
+                        cap_reason,
+                    )
+                else:
+                    cap_log.info(
+                        "%s MTP chain depth capped at %d (requested %d)",
+                        label,
+                        cap,
+                        requested_depth,
+                    )
+        model._omlx_mtp_depth = effective_depth
+    if depth_fixed is not None:
+        model._omlx_mtp_depth_fixed = bool(depth_fixed)
+    if head_clone is not None:
+        model._omlx_mtp_head_clone = bool(head_clone)
+    if batch_rollback is not None:
+        model._omlx_mtp_batch_rollback = bool(batch_rollback)
+    if marginal_ms is not None:
+        model._omlx_mtp_marginal_ms = float(marginal_ms)
+    if prime_host_target is not None:
+        prime_host_target._omlx_mtp_prime_host = weakref.ref(model)
+    return effective_depth
+
+
+def patch_inner_model_capture(
+    cls: Any,
+    *,
+    predicate: Callable[[Any, tuple[Any, ...], dict[str, Any]], bool],
+    capture_fn: Callable[[Any, Any, tuple[Any, ...], dict[str, Any]], None],
+    log: logging.Logger,
+    error_message: str = "MTP prompt-priming capture failed",
+    marker: str = "_omlx_mtp_prime_capture_patched",
+) -> bool:
+    """Wrap ``cls.__call__`` once to dispatch prompt-priming capture."""
+    if marker in cls.__dict__ or getattr(cls, marker, False):
+        return False
+
+    original_call = cls.__call__
+
+    def patched_call(self, *args, **kwargs):
+        out = original_call(self, *args, **kwargs)
+        if predicate(self, args, kwargs):
+            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
+            host = host_ref() if callable(host_ref) else host_ref
+            if host is not None:
+                try:
+                    capture_fn(host, out, args, kwargs)
+                except Exception:
+                    log.debug(error_message, exc_info=True)
+        return out
+
+    cls.__call__ = patched_call
+    setattr(cls, marker, True)
+    return True
+
+
+def mtp_logits_tail(
+    h: Any,
+    head_fn: Callable[[Any], Any],
+    *,
+    logits_keep: int = 0,
+    return_hidden: bool = False,
+) -> Any:
+    """Project the last ``logits_keep`` positions of ``h`` via ``head_fn``."""
+    logits_source = h
+    if logits_keep and logits_source.shape[1] > logits_keep:
+        logits_source = logits_source[:, -logits_keep:]
+    logits = head_fn(logits_source)
+    if return_hidden:
+        return logits, h
+    return logits
+
+
+def run_paired_cache_mtp_blocks(
+    mtp_blocks: Any,
+    h: Any,
+    embed_tokens: Any,
+    input_ids: Any,
+    mask: Any,
+    cache: Any,
+) -> tuple[Any, Any]:
+    """Run ``mtp_blocks`` sequentially with a 2-cache pair sliced per block."""
+    if cache is None:
+        cache = [None] * (2 * len(mtp_blocks))
+
+    last_block = None
+    for i, block in enumerate(mtp_blocks):
+        pair = cache[2 * i : 2 * i + 2]
+        if not pair or pair[0] is None:
+            pair = None
+        h = block(h, embed_tokens, input_ids, mask, pair)
+        last_block = block
+    return h, last_block
 
 
 def cache_can_trim(c: Any, n: int) -> bool:

@@ -28,21 +28,15 @@ from typing import Any
 
 from . import deepseek_v4_dspark, prompt_priming
 from ._model_patch import (
+    configure_mtp_instance,
+    is_our_method,
     mtp_clamp_accept,
+    mtp_logits_tail,
     mtp_partial_rollback,
     wrap_args_from_dict,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
-    """True iff ``cls.<attr>`` carries our marker. Mirror of the helper
-    in qwen35_model — used for self-healing idempotency so a dflash
-    overwrite of ``__call__`` in between two Native-MTP loads doesn't
-    leave the class stuck on dflash's signature (issue #1388)."""
-    existing = cls.__dict__.get(attr)
-    return getattr(existing, marker, False)
 
 
 def apply() -> bool:
@@ -167,7 +161,7 @@ def _register_mtp_block(dsv4: Any) -> None:
 def _patch_deepseek_v4_model_call(dsv4: Any) -> None:
     """Ensure ``DeepseekV4Model.__call__`` exposes hidden-state tap flags."""
     cls = dsv4.DeepseekV4Model
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
     if not getattr(cls, "_omlx_native_raw_hidden", False):
         raise RuntimeError(
@@ -185,7 +179,7 @@ def _patch_deepseek_v4_model_call(dsv4: Any) -> None:
 def _patch_model(dsv4: Any) -> None:
     cls = dsv4.Model
     init_wrapped = getattr(cls, "_omlx_mtp_init_wrapped", False)
-    call_owned = _is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
+    call_owned = is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
     if init_wrapped and call_owned:
         return
 
@@ -215,10 +209,9 @@ def _patch_model(dsv4: Any) -> None:
         )
         # See qwen35_model._patch_model: gated on the MTP active-flag so
         # mtp_enabled=False produces a model indistinguishable from stock.
-        from . import is_mtp_active
+        from . import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 
         mtp_decode_enabled = bool(n_mtp > 0 and is_mtp_active())
-        self._omlx_mtp_decode_enabled = mtp_decode_enabled
         self._omlx_dspark_decode_enabled = bool(mtp_decode_enabled and is_dspark)
         if mtp_decode_enabled:
             n_main = config.num_hidden_layers
@@ -228,31 +221,29 @@ def _patch_model(dsv4: Any) -> None:
                 ]
             else:
                 self.mtp = [dsv4.MTPBlock(config, n_main + i) for i in range(n_mtp)]
-            # Depth-k chained drafting is available: mtp_forward supports
-            # return_hidden below, backbone rollback goes through
-            # mtp_partial_rollback, and the head cache is a RotatingKVCache
-            # (not exactly trimmable once rotated) so the chain runs its
-            # speculative head steps on a per-cycle clone.
-            from . import get_mtp_depth, is_mtp_depth_fixed
-
-            self._omlx_mtp_chain = True
-            depth = get_mtp_depth()
-            if is_dspark:
-                depth = min(depth, int(config.dspark_block_size))
-                self._omlx_mtp_head_clone = False
-                # DSpark context caches are singleton and committed-only. The
-                # existing row-wise extract/merge path does not model them.
-                self._omlx_mtp_rowwise_unsupported = True
-                logger.info(
-                    "DeepSeek speculative backend selected: embedded DSpark "
-                    "(%d stages, draft width %d)",
-                    n_mtp,
-                    depth,
-                )
-            else:
-                self._omlx_mtp_head_clone = True
-            self._omlx_mtp_depth = depth
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+        depth = configure_mtp_instance(
+            self,
+            enabled=mtp_decode_enabled,
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+            max_depth=(
+                int(config.dspark_block_size)
+                if (mtp_decode_enabled and is_dspark)
+                else None
+            ),
+            head_clone=not is_dspark,
+        )
+        if mtp_decode_enabled and is_dspark:
+            # DSpark context caches are singleton and committed-only. The
+            # existing row-wise extract/merge path does not model them.
+            self._omlx_mtp_rowwise_unsupported = True
+            logger.info(
+                "DeepSeek speculative backend selected: embedded DSpark "
+                "(%d stages, draft width %d)",
+                n_mtp,
+                depth,
+            )
 
     def __call__(
         self,
@@ -488,22 +479,19 @@ def _patch_model(dsv4: Any) -> None:
             return_array=True,
         )
 
-        last_block = None
+        last_block: Any = None
         for mtp_block, layer_cache in zip(self.mtp, cache):
             h = mtp_block(h, self.model.embed_tokens, input_ids, mask, layer_cache)
             last_block = mtp_block
 
         materialize_cache_arrays(cache)
 
-        logits_source = h
-        if logits_keep and logits_source.shape[1] > logits_keep:
-            logits_source = logits_source[:, -logits_keep:]
-        out = last_block.hc_head(logits_source)
-        out = last_block.norm(out)
-        logits = self.lm_head(out)
-        if return_hidden:
-            return logits, h
-        return logits
+        return mtp_logits_tail(
+            h,
+            lambda x: self.lm_head(last_block.norm(last_block.hc_head(x))),
+            logits_keep=logits_keep,
+            return_hidden=return_hidden,
+        )
 
     def _clamp_accept(self, cache, accepted: int, num_drafts: int) -> int:
         return mtp_clamp_accept(cache, accepted, num_drafts)

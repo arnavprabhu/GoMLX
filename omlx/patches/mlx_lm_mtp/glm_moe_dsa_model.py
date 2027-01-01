@@ -45,16 +45,17 @@ from typing import Any, Dict
 
 from . import prompt_priming
 from ._model_patch import (
-    mtp_partial_rollback as _shared_partial_rollback,
+    configure_mtp_instance,
+    is_our_method,
+    mtp_logits_tail,
+    run_paired_cache_mtp_blocks,
     wrap_args_from_dict,
+)
+from ._model_patch import (
+    mtp_partial_rollback as _shared_partial_rollback,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
-    existing = cls.__dict__.get(attr)
-    return getattr(existing, marker, False)
 
 
 def apply() -> bool:
@@ -257,7 +258,7 @@ def _register_mtp_block(glm: Any) -> None:
 def _patch_glm_model_call(glm: Any) -> None:
     """Ensure ``GlmMoeDsaModel.__call__`` accepts ``return_raw_hidden``."""
     cls = glm.GlmMoeDsaModel
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
     if getattr(cls, "_omlx_native_raw_hidden", False):
         cls.__call__._omlx_mtp_call_marker = True
@@ -273,7 +274,7 @@ def _patch_glm_model_call(glm: Any) -> None:
 def _patch_model(glm: Any) -> None:
     cls = glm.Model
     init_wrapped = getattr(cls, "_omlx_mtp_init_wrapped", False)
-    call_owned = _is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
+    call_owned = is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
     if init_wrapped and call_owned:
         return
 
@@ -294,24 +295,25 @@ def _patch_model(glm: Any) -> None:
         # Gated on the MTP active-flag so mtp_enabled=False produces a
         # model indistinguishable from stock (same pattern as qwen35 /
         # deepseek_v4).
-        from . import is_mtp_active
+        from . import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 
         mtp_decode_enabled = bool(n_mtp > 0 and is_mtp_active())
-        self._omlx_mtp_decode_enabled = mtp_decode_enabled
         if mtp_decode_enabled:
             n_main = config.num_hidden_layers
             self.mtp = [glm.GlmMTPBlock(config, n_main + i) for i in range(n_mtp)]
-            from . import get_mtp_depth, is_mtp_depth_fixed
-
-            self._omlx_mtp_chain = True
-            self._omlx_mtp_depth = get_mtp_depth()
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-            self._omlx_mtp_head_clone = False
-            # Marginal cost prior for the adaptive depth controller: with
-            # 8-of-256 routing each extra verify row pulls an almost
-            # disjoint expert set (~55% of step bytes), measured ~35 ms
-            # per row on GLM-5.2 vs the dense-backbone 7 ms default.
-            self._omlx_mtp_marginal_ms = 35.0
+        # Marginal cost prior for the adaptive depth controller: with
+        # 8-of-256 routing each extra verify row pulls an almost
+        # disjoint expert set (~55% of step bytes), measured ~35 ms
+        # per row on GLM-5.2 vs the dense-backbone 7 ms default.
+        configure_mtp_instance(
+            self,
+            enabled=mtp_decode_enabled,
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+            head_clone=False,
+            marginal_ms=35.0,
+        )
 
     def __call__(
         self,
@@ -368,28 +370,17 @@ def _patch_model(glm: Any) -> None:
         ``logits_keep`` limits the norm+lm_head tail to the last N
         positions (0 = all).
         """
-        if cache is None:
-            cache = [None] * (2 * len(self.mtp))
-
-        mask = create_attention_mask(h, cache[0], return_array=True)
-
-        last_block = None
-        for i, mtp_block in enumerate(self.mtp):
-            layer_cache = cache[2 * i : 2 * i + 2]
-            if layer_cache[0] is None:
-                layer_cache = None
-            h = mtp_block(
-                h, self.model.embed_tokens, input_ids, mask, layer_cache
-            )
-            last_block = mtp_block
-
-        logits_source = h
-        if logits_keep and logits_source.shape[1] > logits_keep:
-            logits_source = logits_source[:, -logits_keep:]
-        logits = self.lm_head(last_block.norm(logits_source))
-        if return_hidden:
-            return logits, h
-        return logits
+        first_cache = cache[0] if cache else None
+        mask = create_attention_mask(h, first_cache, return_array=True)
+        h, last_block = run_paired_cache_mtp_blocks(
+            self.mtp, h, self.model.embed_tokens, input_ids, mask, cache
+        )
+        return mtp_logits_tail(
+            h,
+            lambda x: self.lm_head(last_block.norm(x)),
+            logits_keep=logits_keep,
+            return_hidden=return_hidden,
+        )
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Trim the verify window back to ``accepted`` drafts on every layer."""

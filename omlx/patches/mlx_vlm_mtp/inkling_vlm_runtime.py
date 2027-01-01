@@ -66,6 +66,12 @@ from typing import Any, List, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..mlx_lm_mtp._model_patch import (
+    configure_mtp_instance,
+    patch_inner_model_capture,
+    wrap_args_from_dict,
+)
+
 logger = logging.getLogger(__name__)
 
 _APPLIED = False
@@ -291,42 +297,35 @@ def _patch_model_config(inkling_pkg: Any) -> None:
     injects the flattened keys into the raw ``text_config`` dict (the
     same object update_module_configs reads), and the TextConfig wrap
     lifts them onto every rebuilt instance."""
-    cls = inkling_pkg.ModelConfig
-    if not getattr(cls, "_omlx_mtp_from_dict_patched", False):
-        original_from_dict = cls.from_dict.__func__
-
-        def patched_from_dict(cls_inner, params):
-            mtp_cfg = (params or {}).get("mtp_config") or {}
-            depth = int(
-                mtp_cfg.get("num_nextn_predict_layers")
-                or mtp_cfg.get("num_mtp_layers")
-                or 0
+    def _inject_mtp_into_text_config(params: dict) -> None:
+        mtp_cfg = params.get("mtp_config") or {}
+        depth = int(
+            mtp_cfg.get("num_nextn_predict_layers")
+            or mtp_cfg.get("num_mtp_layers")
+            or 0
+        )
+        if depth and isinstance(params.get("text_config"), dict):
+            params["text_config"].setdefault("mtp_num_hidden_layers", depth)
+            params["text_config"].setdefault(
+                "mtp_local_layer_ids", mtp_cfg.get("local_layer_ids")
             )
-            if depth and isinstance(params.get("text_config"), dict):
-                params["text_config"].setdefault("mtp_num_hidden_layers", depth)
-                params["text_config"].setdefault(
-                    "mtp_local_layer_ids", mtp_cfg.get("local_layer_ids")
-                )
-            return original_from_dict(cls_inner, params)
 
-        cls.from_dict = classmethod(patched_from_dict)
-        cls._omlx_mtp_from_dict_patched = True
+    wrap_args_from_dict(
+        inkling_pkg.ModelConfig,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name=None,
+        pre_fn=_inject_mtp_into_text_config,
+    )
 
-    text_cls = inkling_pkg.TextConfig
-    if not getattr(text_cls, "_omlx_mtp_from_dict_patched", False):
-        original_text_from_dict = text_cls.from_dict.__func__
+    def _attach_local_layer_ids(instance: Any, params: dict) -> None:
+        instance.mtp_local_layer_ids = params.get("mtp_local_layer_ids")
 
-        def patched_text_from_dict(cls_inner, params):
-            instance = original_text_from_dict(cls_inner, params)
-            params = params or {}
-            instance.mtp_num_hidden_layers = int(
-                params.get("mtp_num_hidden_layers", 0) or 0
-            )
-            instance.mtp_local_layer_ids = params.get("mtp_local_layer_ids")
-            return instance
-
-        text_cls.from_dict = classmethod(patched_text_from_dict)
-        text_cls._omlx_mtp_from_dict_patched = True
+    wrap_args_from_dict(
+        inkling_pkg.TextConfig,
+        extend_fn=_attach_local_layer_ids,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name="mtp_num_hidden_layers",
+    )
 
 
 def _register_mtp_classes(inkling_lang: Any) -> None:
@@ -411,42 +410,32 @@ def _patch_language_model(inkling_lang: Any) -> None:
     original_call = cls.__call__
 
     def __init__(self, config):
+        from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
         from . import is_mtp_attach_enabled
-        from ..mlx_lm_mtp import is_mtp_active
 
         original_init(self, config)
         n_mtp = int(getattr(config, "mtp_num_hidden_layers", 0) or 0)
         attach_enabled = bool(is_mtp_attach_enabled())
-        self._omlx_mtp_decode_enabled = bool(
-            n_mtp > 0 and attach_enabled and is_mtp_active()
-        )
+        decode_enabled = bool(n_mtp > 0 and attach_enabled and is_mtp_active())
         if n_mtp > 0 and attach_enabled:
             self.mtp = inkling_lang.InklingMTPModule(config)
-        if self._omlx_mtp_decode_enabled:
-            import weakref
-
-            from ..mlx_lm_mtp import get_mtp_depth, is_mtp_depth_fixed
-
-            self._omlx_mtp_chain = True
-            self._omlx_mtp_depth = min(int(get_mtp_depth()), n_mtp)
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-            # No per-cycle clone: provisional draft rows append to the
-            # persistent per-block caches and the next fold trims them
-            # (vLLM re-prefill equivalent). The generator's
-            # _mtp_head_trim_to no-ops on CacheList entries (no .offset).
-            self._omlx_mtp_head_clone = False
+        configure_mtp_instance(
+            self,
+            enabled=decode_enabled,
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+            max_depth=n_mtp,
+            head_clone=False,
+            prime_host_target=self.model,
+        )
+        if decode_enabled:
             # Row-wise batch MTP threads per-row extract/merge state the
             # multi-block window bookkeeping does not model.
             self._omlx_mtp_rowwise_unsupported = True
             # The head normalizes its hidden input per block
             # (chain_hidden_post_norm=false) — fold must NOT trunk-norm.
             self._omlx_mtp_head_prenorm = True
-            # Prompt-priming capture runs inside InklingModel.__call__,
-            # which has no reference back to this LanguageModel; without
-            # priming the head enters decode cold (its block-0 cache never
-            # saw the prompt) and the adaptive controller parks the
-            # request at depth 0 before the fold can warm it up.
-            self.model._omlx_mtp_prime_host = weakref.ref(self)
 
     def __call__(self, inputs=None, cache=None, **kwargs):
         # Prompt-priming capture must only see prefill forwards. Verify /
@@ -876,6 +865,14 @@ def _inkling_prime_capture(host, inputs, hidden, cache) -> None:
     mx.async_eval([hid_chunk, ctx.pending_hidden])
 
 
+def _extract_inkling_call_args(args: tuple[Any, ...], kwargs: dict[str, Any]):
+    inputs = args[0] if len(args) > 0 else kwargs.get("inputs")
+    cache = args[1] if len(args) > 1 else kwargs.get("cache")
+    input_embeddings = args[2] if len(args) > 2 else kwargs.get("input_embeddings")
+    skip_final_norm = args[3] if len(args) > 3 else kwargs.get("skip_final_norm", False)
+    return inputs, cache, input_embeddings, skip_final_norm
+
+
 def _patch_inner_model_capture(inkling_lang: Any) -> None:
     """Wrap ``InklingModel.__call__`` to capture prompt chunks for priming.
 
@@ -886,48 +883,34 @@ def _patch_inner_model_capture(inkling_lang: Any) -> None:
     real gating lives in ``_inkling_prime_capture`` and fails safe to an
     unprimed entry.
     """
-    cls = inkling_lang.InklingModel
-    if getattr(cls, "_omlx_mtp_prime_capture_patched", False):
-        return
 
-    original_call = cls.__call__
-
-    def __call__(
-        self,
-        inputs,
-        cache=None,
-        input_embeddings=None,
-        skip_final_norm=False,
-        **kwargs,
-    ):
-        out = original_call(
-            self,
-            inputs,
-            cache=cache,
-            input_embeddings=input_embeddings,
-            skip_final_norm=skip_final_norm,
-            **kwargs,
+    def _should_capture(
+        model: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> bool:
+        inputs, cache, input_embeddings, skip_final_norm = _extract_inkling_call_args(
+            args, kwargs
         )
-        if (
+        return bool(
             input_embeddings is None
             and cache is not None
             and skip_final_norm
             and inputs is not None
-            and getattr(self, "_omlx_prime_capture_ok", False)
-        ):
-            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
-            host = host_ref() if host_ref is not None else None
-            if host is not None:
-                try:
-                    _inkling_prime_capture(host, inputs, out, cache)
-                except Exception:
-                    logger.debug(
-                        "Inkling MTP prompt-priming capture failed", exc_info=True
-                    )
-        return out
+            and getattr(model, "_omlx_prime_capture_ok", False)
+        )
 
-    cls.__call__ = __call__
-    cls._omlx_mtp_prime_capture_patched = True
+    def _capture(
+        host: Any, out: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> None:
+        inputs, cache, _, _ = _extract_inkling_call_args(args, kwargs)
+        _inkling_prime_capture(host, inputs, out, cache)
+
+    patch_inner_model_capture(
+        inkling_lang.InklingModel,
+        predicate=_should_capture,
+        capture_fn=_capture,
+        log=logger,
+        error_message="Inkling MTP prompt-priming capture failed",
+    )
 
 
 __all__ = ["apply", "apply_sanitize"]

@@ -54,25 +54,15 @@ from typing import Any, Optional
 
 from mlx_lm.models.base import gather_last_axis
 
+from . import prompt_priming
 from ._model_patch import (
+    configure_mtp_instance,
     delegate_outer_mtp_wrapper,
+    is_our_method,
     wrap_args_from_dict,
 )
-from . import prompt_priming
 
 logger = logging.getLogger(__name__)
-
-def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
-    """True iff ``cls.<attr>`` is the function we previously installed.
-
-    Used as a self-healing idempotency check: when another patch overwrites
-    ``__call__`` between two Lightning MTP loads in the same process, the
-    marker disappears and the caller knows to re-apply. Reading from ``cls.__dict__`` instead of
-    ``getattr`` avoids resolving inherited attributes — only what is
-    actually defined on this class counts.
-    """
-    existing = cls.__dict__.get(attr)
-    return getattr(existing, marker, False)
 
 
 def apply() -> bool:
@@ -160,7 +150,7 @@ def _patch_gated_delta_net(q35: Any) -> None:
     between for rollback on draft rejection.
     """
     cls = q35.GatedDeltaNet
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
 
     import mlx.core as mx
@@ -288,7 +278,7 @@ def _patch_gated_delta_net(q35: Any) -> None:
 
 def _patch_decoder_layer(q35: Any) -> None:
     cls = q35.DecoderLayer
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
 
     def __call__(self, x, mask=None, cache=None, n_confirmed: int = 0):
@@ -318,7 +308,7 @@ def _patch_decoder_layer(q35: Any) -> None:
 
 def _patch_qwen3_5_text_model(q35: Any) -> None:
     cls = q35.Qwen3_5TextModel
-    if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
         return
 
     create_attention_mask = q35.create_attention_mask
@@ -417,7 +407,7 @@ def _patch_text_model(q35: Any) -> None:
     # original_init in a closure), so re-wrapping after another patch would
     # chain wraps and cause double-init. Gate them separately:
     init_wrapped = getattr(cls, "_omlx_mtp_init_wrapped", False)
-    call_owned = _is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
+    call_owned = is_our_method(cls, "__call__", "_omlx_mtp_call_marker")
     if init_wrapped and call_owned:
         return
 
@@ -433,19 +423,20 @@ def _patch_text_model(q35: Any) -> None:
         # build: ``hasattr(self, "mtp")`` is False, sanitize strips
         # ``mtp.*`` weights, and BatchGenerator's _is_mtp_eligible bails
         # out because the inner ``language_model`` has no ``mtp``.
-        from . import is_mtp_active
+        from . import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 
         mtp_decode_enabled = bool(n_mtp > 0 and is_mtp_active())
-        self._omlx_mtp_decode_enabled = mtp_decode_enabled
         if mtp_decode_enabled:
             self.mtp = q35.MTPModule(args)
-            # Depth-k chained drafting is available on this model: the qwen
-            # patch supports return_hidden mtp_forward + partial rollback.
-            from . import get_mtp_depth, is_mtp_depth_fixed
-
-            self._omlx_mtp_chain = True
-            self._omlx_mtp_depth = get_mtp_depth()
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+        # Depth-k chained drafting is available on this model: the qwen
+        # patch supports return_hidden mtp_forward + partial rollback.
+        configure_mtp_instance(
+            self,
+            enabled=mtp_decode_enabled,
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+        )
 
     def __call__(
         self,
@@ -729,7 +720,7 @@ def _patch_qwen3_5_moe() -> None:
         return
 
     cls = moe.Model
-    if _is_our_method(cls, "sanitize", "_omlx_mtp_call_marker"):
+    if is_our_method(cls, "sanitize", "_omlx_mtp_call_marker"):
         return
 
     from ..mlx_vlm_mtp._qwen35_vlm_shared import (

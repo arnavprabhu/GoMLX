@@ -47,6 +47,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from ..mlx_lm_mtp._model_patch import configure_mtp_instance, wrap_args_from_dict
+
 logger = logging.getLogger(__name__)
 
 _APPLIED = False
@@ -122,22 +124,18 @@ def _patch_text_config(g4_config: Any) -> None:
     signature, dropping the embedded assistant config dict. Without it the
     patched ``LanguageModel.__init__`` cannot size or attach the head.
     """
-    cls = g4_config.TextConfig
-    if getattr(cls, "_omlx_mtp_from_dict_patched", False):
-        return
 
-    original_from_dict = cls.from_dict.__func__  # unwrap classmethod
+    def _attach_assistant_config(instance: Any, params: dict) -> None:
+        instance.mtp_assistant_config = (
+            params.get("mtp_assistant_config") if params else None
+        )
 
-    def patched_from_dict(cls_inner, params):
-        instance = original_from_dict(cls_inner, params)
-        if params:
-            instance.mtp_assistant_config = params.get("mtp_assistant_config")
-        else:
-            instance.mtp_assistant_config = None
-        return instance
-
-    cls.from_dict = classmethod(patched_from_dict)
-    cls._omlx_mtp_from_dict_patched = True
+    wrap_args_from_dict(
+        g4_config.TextConfig,
+        extend_fn=_attach_assistant_config,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name=None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -188,18 +186,20 @@ def _patch_vlm_language_model(g4_lang: Any) -> None:
         self._omlx_drafter_single_row = True
         asst_cfg = getattr(config, "mtp_assistant_config", None)
         attach = bool(asst_cfg) and bool(is_mtp_attach_enabled())
-        self._omlx_mtp_decode_enabled = bool(attach and is_mtp_active())
         if attach:
             drafter_config = Gemma4AssistantConfig.from_dict(asst_cfg)
             self.mtp = Gemma4AssistantDraftModel(drafter_config)
             # Defer binding until quantization replaces the initial embedding.
-        if self._omlx_mtp_decode_enabled:
-            # The chain cycle applies the backbone's final RMSNorm to the
-            # verify hidden rows (HEAD_HIDDEN_POST_NORM) — exactly the
-            # ``speculative_draft_hidden`` variant this drafter consumes.
-            self._omlx_mtp_chain = True
-            self._omlx_mtp_depth = get_mtp_depth()
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+        # The chain cycle applies the backbone's final RMSNorm to the
+        # verify hidden rows (HEAD_HIDDEN_POST_NORM) — exactly the
+        # ``speculative_draft_hidden`` variant this drafter consumes.
+        configure_mtp_instance(
+            self,
+            enabled=bool(attach and is_mtp_active()),
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+        )
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
         """Backbone forward with MTP-cycle shared-K/V capture.

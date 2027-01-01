@@ -39,10 +39,18 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..mlx_lm_mtp import prompt_priming
-from .glm5_next_batch_rollback import rollback_rows
-
-from ..mlx_lm_mtp._model_patch import cache_can_trim, mtp_clamp_accept as _shared_clamp_accept
+from ..mlx_lm_mtp._model_patch import (
+    cache_can_trim,
+    configure_mtp_instance,
+    mtp_logits_tail,
+    run_paired_cache_mtp_blocks,
+    wrap_args_from_dict,
+)
+from ..mlx_lm_mtp._model_patch import (
+    mtp_clamp_accept as _shared_clamp_accept,
+)
 from ._qwen35_vlm_shared import patch_vlm_model_adapter as _patch_vlm_model_adapter
+from .glm5_next_batch_rollback import rollback_rows
 
 logger = logging.getLogger(__name__)
 
@@ -129,14 +137,8 @@ def _patch_text_config(g5_config: Any) -> None:
     (config.py:63, default 0), so unlike the Qwen3.5 case this is only a
     belt-and-braces re-read for checkpoints that nest it oddly.
     """
-    cls = g5_config.TextConfig
-    if getattr(cls, "_omlx_mtp_from_dict_patched", False):
-        return
 
-    original_from_dict = cls.from_dict.__func__
-
-    def patched_from_dict(cls_inner, params):
-        instance = original_from_dict(cls_inner, params)
+    def _read_nextn_layers(instance: Any, params: dict) -> None:
         if params:
             n = params.get("num_nextn_predict_layers")
             if n is None:
@@ -144,10 +146,13 @@ def _patch_text_config(g5_config: Any) -> None:
                     "num_nextn_predict_layers", 0
                 )
             instance.num_nextn_predict_layers = int(n or 0)
-        return instance
 
-    cls.from_dict = classmethod(patched_from_dict)
-    cls._omlx_mtp_from_dict_patched = True
+    wrap_args_from_dict(
+        g5_config.TextConfig,
+        extend_fn=_read_nextn_layers,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name=None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +257,8 @@ def _patch_language_model(g5_lang: Any) -> None:
     original_sanitize = cls.sanitize
 
     def __init__(self, args, config=None):
-        from . import is_mtp_attach_enabled
         from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
+        from . import is_mtp_attach_enabled
 
         original_init(self, args, config)
         self._omlx_mtp_multi_request = True
@@ -263,44 +268,32 @@ def _patch_language_model(g5_lang: Any) -> None:
 
         n_mtp = int(getattr(args, "num_nextn_predict_layers", 0) or 0)
         attach_enabled = bool(is_mtp_attach_enabled())
-        self._omlx_mtp_decode_enabled = bool(
-            n_mtp > 0 and attach_enabled and is_mtp_active()
-        )
         if n_mtp > 0 and attach_enabled:
             # A list (not a submodule attr) so weight paths are mtp.<i>.*,
             # matching how glm_moe_dsa binds its head.
             self.mtp = [g5_lang.Glm5NextMTPBlock(args) for _ in range(n_mtp)]
-        if self._omlx_mtp_decode_enabled:
-            self._omlx_mtp_chain = True
-            # PoolingCache stashes its undo log only for updates of 8 rows or
-            # fewer, and a depth-k chain verifies k+1 rows, so at the admin
-            # setting's maximum of 8 the indexer pool holds no log at all and
-            # a full rejection cannot be undone. Cap the chain one below it.
-            requested_depth = get_mtp_depth()
-            self._omlx_mtp_depth = min(_MAX_CHAIN_DEPTH, requested_depth)
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-            if requested_depth > _MAX_CHAIN_DEPTH:
-                logger.info(
-                    "glm5_next MTP chain depth capped at %d (requested %d): the "
-                    "indexer PoolingCache cannot undo a %d-row verify block",
-                    _MAX_CHAIN_DEPTH, requested_depth, requested_depth + 1,
-                )
-            # ``make_mtp_cache`` pairs each block with a PoolingCache, whose
-            # ``offset`` is the pooled row count and not a token count. The
-            # chain's ``_mtp_head_trim_to`` compares that offset against a
-            # token history offset, so with head_clone False the paired
-            # KVCache rewinds every cycle while the indexer pool keeps the
-            # rejected draft rows; a pool trim could not undo them anyway,
-            # since the undo log only ever covers one update and the chain
-            # appends its drafts one token at a time. Keep the persistent
-            # head cache committed-only and run the speculative steps on a
-            # per-cycle clone, as DeepSeek-V4 does for its own head cache.
-            self._omlx_mtp_head_clone = True
-            self._omlx_mtp_batch_rollback = True
-            # Same 8-of-N routing economics as GLM-5.2: each extra verify row
-            # pulls a nearly disjoint expert set, so the adaptive depth
-            # controller needs a high marginal-cost prior or it over-drafts.
-            self._omlx_mtp_marginal_ms = 35.0
+        # PoolingCache stashes its undo log only for updates of 8 rows or
+        # fewer, and a depth-k chain verifies k+1 rows, so cap at
+        # _MAX_CHAIN_DEPTH. Keep the persistent head cache committed-only
+        # (head_clone=True) and use the GLM 8-of-N 35 ms marginal-cost prior.
+        requested_depth = get_mtp_depth()
+        configure_mtp_instance(
+            self,
+            enabled=bool(n_mtp > 0 and attach_enabled and is_mtp_active()),
+            chain=True,
+            depth=requested_depth,
+            depth_fixed=is_mtp_depth_fixed(),
+            max_depth=_MAX_CHAIN_DEPTH,
+            head_clone=True,
+            batch_rollback=True,
+            marginal_ms=35.0,
+            cap_log=logger,
+            cap_label="glm5_next",
+            cap_reason=(
+                f"the indexer PoolingCache cannot undo a "
+                f"{requested_depth + 1}-row verify block"
+            ),
+        )
 
     def __call__(self, inputs=None, inputs_embeds=None, cache=None, mask=None,
                  **kwargs):
@@ -531,30 +524,24 @@ def _patch_language_model(g5_lang: Any) -> None:
         """
         if not hasattr(self, "mtp"):
             raise RuntimeError("mtp_forward called on a model with no MTP head")
-        if cache is None:
-            cache = [None] * (2 * len(self.mtp))
+        first_cache = cache[0] if cache else None
+        mask = create_attention_mask(h, first_cache, return_array=True)
+        h, last = run_paired_cache_mtp_blocks(
+            self.mtp, h, self.model.embed_tokens, input_ids, mask, cache
+        )
 
-        mask = create_attention_mask(h, cache[0], return_array=True)
+        def _project(x: Any) -> Any:
+            normed = last.norm(x)
+            if self.args.tie_word_embeddings:
+                return self.model.embed_tokens.as_linear(normed)
+            return g5_lang.linear_forward(self.lm_head, normed)
 
-        last = None
-        for i, blk in enumerate(self.mtp):
-            pair = cache[2 * i : 2 * i + 2]
-            if pair and pair[0] is None:
-                pair = None
-            h = blk(h, self.model.embed_tokens, input_ids, mask, pair)
-            last = blk
-
-        logits_source = h
-        if logits_keep and logits_source.shape[1] > logits_keep:
-            logits_source = logits_source[:, -logits_keep:]
-        normed = last.norm(logits_source)
-        if self.args.tie_word_embeddings:
-            logits = self.model.embed_tokens.as_linear(normed)
-        else:
-            logits = g5_lang.linear_forward(self.lm_head, normed)
-        if return_hidden:
-            return logits, h
-        return logits
+        return mtp_logits_tail(
+            h,
+            _project,
+            logits_keep=logits_keep,
+            return_hidden=return_hidden,
+        )
 
     def sanitize(self, weights):
         """Preserve the nextn MTP layer and rebind it under ``mtp.<i>.*``.

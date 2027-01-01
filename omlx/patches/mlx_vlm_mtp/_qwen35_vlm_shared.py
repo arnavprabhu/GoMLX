@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import copy
 import logging
-import weakref
 from typing import Any, Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from ..mlx_lm_mtp._model_patch import (
+    configure_mtp_instance,
+    mtp_logits_tail,
+    wrap_args_from_dict,
+)
 
 try:
     from mlx_vlm.models.switch_layers import EXPERT_WEIGHT_SUFFIXES
@@ -61,21 +66,12 @@ def make_mtp_mlp(args: Any, sparse_moe_cls: Any, dense_mlp_cls: Any) -> nn.Modul
 
 
 def patch_text_config(config_mod: Any) -> None:
-    cls = config_mod.TextConfig
-    if getattr(cls, "_omlx_mtp_from_dict_patched", False):
-        return
-    original_from_dict = cls.from_dict.__func__
-
-    def patched_from_dict(cls_inner, params):
-        instance = original_from_dict(cls_inner, params)
-        instance.mtp_num_hidden_layers = (
-            int(params.get("mtp_num_hidden_layers", 0) or 0) if params else 0
-        )
-        set_mtp_expert_attrs(instance, params)
-        return instance
-
-    cls.from_dict = classmethod(patched_from_dict)
-    cls._omlx_mtp_from_dict_patched = True
+    wrap_args_from_dict(
+        config_mod.TextConfig,
+        extend_fn=set_mtp_expert_attrs,
+        marker="_omlx_mtp_from_dict_patched",
+        attr_name="mtp_num_hidden_layers",
+    )
 
 
 def register_mtp_classes(
@@ -163,16 +159,17 @@ def mtp_forward_impl(
     mtp_out = model.mtp(
         hidden_states, next_token_ids, model.model.embed_tokens, mtp_cache
     )
-    logits_source = mtp_out
-    if logits_keep and logits_source.shape[1] > logits_keep:
-        logits_source = logits_source[:, -logits_keep:, :]
-    if model.args.tie_word_embeddings:
-        logits = model.model.embed_tokens.as_linear(logits_source)
-    else:
-        logits = model.lm_head(logits_source)
-    if return_hidden:
-        return logits, mtp_out
-    return logits
+    head_fn = (
+        model.model.embed_tokens.as_linear
+        if model.args.tie_word_embeddings
+        else model.lm_head
+    )
+    return mtp_logits_tail(
+        mtp_out,
+        head_fn,
+        logits_keep=logits_keep,
+        return_hidden=return_hidden,
+    )
 
 
 def patch_vlm_language_model(
@@ -188,8 +185,8 @@ def patch_vlm_language_model(
     original_call = cls.__call__
 
     def __init__(self, args, config=None):
+        from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
         from . import is_mtp_attach_enabled
-        from ..mlx_lm_mtp import is_mtp_active
 
         if guard_subclass and type(self) is not cls:
             return original_init(self, args, config)
@@ -197,19 +194,17 @@ def patch_vlm_language_model(
         n_mtp = int(getattr(args, "mtp_num_hidden_layers", 0) or 0)
         self._omlx_mtp_multi_request = True
         attach_enabled = bool(is_mtp_attach_enabled())
-        self._omlx_mtp_decode_enabled = bool(
-            n_mtp > 0 and attach_enabled and is_mtp_active()
-        )
         if n_mtp > 0 and attach_enabled:
             self.mtp = lang_mod.MTPModule(args)
-        if self._omlx_mtp_decode_enabled:
-            from ..mlx_lm_mtp import get_mtp_depth, is_mtp_depth_fixed
-
-            self._omlx_mtp_chain = True
-            self._omlx_mtp_batch_rollback = True
-            self._omlx_mtp_depth = get_mtp_depth()
-            self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-            self.model._omlx_mtp_prime_host = weakref.ref(self)
+        configure_mtp_instance(
+            self,
+            enabled=bool(n_mtp > 0 and attach_enabled and is_mtp_active()),
+            chain=True,
+            depth=get_mtp_depth(),
+            depth_fixed=is_mtp_depth_fixed(),
+            batch_rollback=True,
+            prime_host_target=self.model,
+        )
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
         if guard_subclass and type(self) is not cls:

@@ -25,7 +25,11 @@ import logging
 import mlx.core as mx
 import mlx.nn as nn
 
-from ._model_patch import wrap_args_from_dict
+from ._model_patch import (
+    configure_mtp_instance,
+    is_our_method,
+    wrap_args_from_dict,
+)
 
 logger = logging.getLogger("omlx.mtp.nemotron_h")
 _MARKER = "_omlx_nh_mtp"
@@ -48,10 +52,6 @@ def _is_active() -> bool:
         return _MTP_ACTIVE_STANDALONE
 
 
-def _is_ours(cls, attr):
-    return getattr(cls.__dict__.get(attr, None), _MARKER, False)
-
-
 def apply() -> bool:
     try:
         from mlx_lm.models import nemotron_h as nh
@@ -59,7 +59,9 @@ def apply() -> bool:
         logger.debug("nemotron_h not importable; skipping MTP patch: %s", e)
         return False
     # Upstream may eventually ship mtp_forward; defer to it.
-    if hasattr(nh.Model, "mtp_forward") and not _is_ours(nh.Model, "mtp_forward"):
+    if hasattr(nh.Model, "mtp_forward") and not is_our_method(
+        nh.Model, "mtp_forward", _MARKER
+    ):
         return True
     _patch_args(nh)
     _register_mtp_module(nh)
@@ -139,7 +141,7 @@ def _register_mtp_module(nh):
 # --------------------------------------------------------------------------- #
 def _patch_mamba_mixer(nh):
     Mixer = nh.NemotronHMamba2Mixer
-    if _is_ours(Mixer, "__call__"):
+    if is_our_method(Mixer, "__call__", _MARKER):
         return
     orig = Mixer.__call__  # processes a full chunk, chaining state via cache[0]/cache[1]
 
@@ -161,7 +163,7 @@ def _patch_mamba_mixer(nh):
 
 def _patch_block(nh):
     Block = nh.NemotronHBlock
-    if _is_ours(Block, "__call__"):
+    if is_our_method(Block, "__call__", _MARKER):
         return
 
     def __call__(self, x, mask=None, cache=None, n_confirmed=0):
@@ -180,7 +182,7 @@ def _patch_block(nh):
 
 def _patch_backbone(nh):
     NemotronHModel = nh.NemotronHModel
-    if _is_ours(NemotronHModel, "__call__"):
+    if is_our_method(NemotronHModel, "__call__", _MARKER):
         return
     create_attention_mask = nh.create_attention_mask
     create_ssm_mask = nh.create_ssm_mask
@@ -227,7 +229,7 @@ def _patch_model(nh):
             # omlx >= 0.5 batch_generator gates the whole MTP decode path on
             # this per-instance marker (see set_mtp_active docstring); without
             # it drafting is silently skipped even with the head attached.
-            self._omlx_mtp_decode_enabled = active
+            configure_mtp_instance(self, enabled=active)
             if active:
                 self.mtp = nh.MTPModule(args)
 
@@ -235,7 +237,7 @@ def _patch_model(nh):
         Model._omlx_nh_mtp_init = True
 
     # --- __call__: return_hidden + n_confirmed ---
-    if not _is_ours(Model, "__call__"):
+    if not is_our_method(Model, "__call__", _MARKER):
         def __call__(self, inputs, cache=None, return_hidden=False, n_confirmed=0):
             hidden = self.backbone(inputs, cache=cache, n_confirmed=n_confirmed)  # post-norm_f
             logits = self.lm_head(hidden)
@@ -259,7 +261,7 @@ def _patch_model(nh):
     Model.make_mtp_cache = make_mtp_cache
 
     # --- sanitize: keep + remap + stack mtp.* when .mtp present ---
-    if not _is_ours(Model, "sanitize"):
+    if not is_our_method(Model, "sanitize", _MARKER):
         orig_sanitize = Model.sanitize
 
         def sanitize(self, weights):

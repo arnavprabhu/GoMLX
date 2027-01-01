@@ -7,11 +7,16 @@ import logging
 from typing import Any
 
 from ..mlx_lm_mtp import prompt_priming
+from ..mlx_lm_mtp._model_patch import patch_inner_model_capture
 from ._qwen35_vlm_shared import (
     patch_text_config as _patch_text_config,
-    patch_vlm_model_adapter as _patch_vlm_model_adapter,
-    register_mtp_classes,
+)
+from ._qwen35_vlm_shared import (
     patch_vlm_language_model,
+    register_mtp_classes,
+)
+from ._qwen35_vlm_shared import (
+    patch_vlm_model_adapter as _patch_vlm_model_adapter,
 )
 
 logger = logging.getLogger(__name__)
@@ -123,37 +128,39 @@ def _remap_root_mtp_weights(model: Any, weights: Any) -> Any:
     return remapped
 
 
+def _extract_qwen35_call_args(args: tuple[Any, ...], kwargs: dict[str, Any]):
+    inputs = args[0] if len(args) > 0 else kwargs.get("inputs")
+    inputs_embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
+    cache = args[3] if len(args) > 3 else kwargs.get("cache")
+    extra_positional = len(args) > 4
+    return inputs, inputs_embeds, cache, extra_positional
+
+
 def _patch_inner_model_capture(q35_lang: Any) -> None:
-    cls = q35_lang.Qwen3_5Model
-    if getattr(cls, "_omlx_mtp_prime_capture_patched", False):
-        return
-
-    original_call = cls.__call__
-
-    def __call__(
-        self, inputs, inputs_embeds=None, mask=None, cache=None, *args, **kwargs
-    ):
-        out = original_call(
-            self, inputs, inputs_embeds, mask, cache, *args, **kwargs
+    def _should_capture(
+        _model: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> bool:
+        _, inputs_embeds, cache, extra_positional = _extract_qwen35_call_args(
+            args, kwargs
         )
-        if (
+        return (
             inputs_embeds is None
             and cache is not None
-            and not args
+            and not extra_positional
             and kwargs.get("capture_layer_ids") is None
             and kwargs.get("hidden_sink") is None
             and kwargs.get("gdn_sink") is None
-        ):
-            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
-            host = host_ref() if host_ref is not None else None
-            if host is not None:
-                try:
-                    prompt_priming.maybe_capture(host, inputs, out, cache)
-                except Exception:
-                    logger.debug(
-                        "MTP prompt-priming capture failed", exc_info=True
-                    )
-        return out
+        )
 
-    cls.__call__ = __call__
-    cls._omlx_mtp_prime_capture_patched = True
+    def _capture(
+        host: Any, out: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> None:
+        inputs, _, cache, _ = _extract_qwen35_call_args(args, kwargs)
+        prompt_priming.maybe_capture(host, inputs, out, cache)
+
+    patch_inner_model_capture(
+        q35_lang.Qwen3_5Model,
+        predicate=_should_capture,
+        capture_fn=_capture,
+        log=logger,
+    )
