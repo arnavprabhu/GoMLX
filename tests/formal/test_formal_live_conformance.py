@@ -2446,8 +2446,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
     assert mgr.get_stats().allocated_blocks + mgr.get_stats().free_blocks == total
 
     # evict_block_permanently rejects negative IDs and decrements total_tokens_cached.
-    b2.token_count = 4
-    mgr.stats.total_tokens_cached += 4
+    mgr.set_block_token_count(b2, 4)
     assert mgr.release_for_eviction([b2.block_id]) == 1
     assert mgr.evict_block_permanently(-1) is False
     assert mgr.evict_block_permanently(b2.block_id) is True
@@ -2485,8 +2484,7 @@ def test_live_inv_cac_03_block_refcount_and_pool_conservation():
 
     for idx, blk in enumerate((a, b, c), start=1):
         mgr_lru.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
-        blk.token_count = 4
-        mgr_lru.stats.total_tokens_cached += 4
+        mgr_lru.set_block_token_count(blk, 4)
     h_a, h_b, h_c = a.block_hash, b.block_hash, c.block_hash
     a.last_access = 20.0
     b.last_access = 10.0
