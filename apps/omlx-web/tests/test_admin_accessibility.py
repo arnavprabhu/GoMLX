@@ -3317,4 +3317,3 @@ def test_cluster_ane_and_cache_observability_status_banners_render_persistent_li
     assert (
         '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
     ) in rendered_cache
-
