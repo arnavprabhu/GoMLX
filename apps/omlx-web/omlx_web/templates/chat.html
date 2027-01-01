@@ -1655,6 +1655,7 @@
                     <template x-if="renamingChatId !== chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
                             <button type="button" @click="loadChat(chat.id)"
+                                :id="'chat-history-select-' + chat.id"
                                 :aria-current="currentChatId === chat.id ? 'page' : null"
                                 class="flex items-center gap-0 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
                                 <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
@@ -1843,6 +1844,7 @@
                                         <i data-lucide="copy" class="w-4 h-4"></i>
                                     </button>
                                     <button type="button" @click="startEdit(index)" class="user-message-action-btn"
+                                        :data-message-edit-trigger="index"
                                         title="{{ t('chat.edit_tooltip') }}" aria-label="{{ t('chat.edit_tooltip') }}">
                                         <i data-lucide="pencil" class="w-4 h-4"></i>
                                     </button>
@@ -2114,6 +2116,7 @@
                                                     class="response-tab-streaming-dot ml-1"
                                                     title="{{ t('chat.generating_tooltip') }}"></span>
                                                 <button type="button" class="response-tab text-xs"
+                                                    :data-variant-tab="variant.id"
                                                     :class="{ 'response-tab--active': isActiveVariantForUser(index, variant.id) }"
                                                     :aria-pressed="isActiveVariantForUser(index, variant.id) ? 'true' : 'false'"
                                                     @click="selectVariant(index, variant.id)"
@@ -2510,7 +2513,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2525,7 +2528,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]") %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2540,7 +2543,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="chatLoadError = ''; chatLoadFailedId = null", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2548,19 +2551,14 @@
                             <span class="opacity-90 truncate" x-text="chatLoadError"></span>
                         </div>
                     </div>
-                    <div class="flex items-center gap-1.5 flex-shrink-0">
-                        <button type="button" x-show="chatLoadFailedId" @click="retryLoadChat()"
+                    <div x-show="chatLoadFailedId" class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLoadChat()"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.error.retry') }}
                         </button>
-                        <button type="button" @click="chatLoadError = ''; chatLoadFailedId = null"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
-                        </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="legacyMigrationError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2572,11 +2570,6 @@
                         <button type="button" @click="retryLegacyMigration()" :disabled="legacyMigrationRetrying"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
                             {{ t('chat.error.retry') }}
-                        </button>
-                        <button type="button" @click="legacyMigrationError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -2613,6 +2606,7 @@
                                     :alt="imagePreviewAlt(img, idx)"
                                     class="h-16 w-16 object-cover rounded-lg border border-line">
                                 <button type="button" @click="removeImage(idx)"
+                                    data-attachment-remove="image"
                                     class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                     :title="window.t('chat.remove_image')"
                                     :aria-label="window.t('chat.remove_image')">
@@ -2644,6 +2638,7 @@
                                     x-text="formatAttachmentSize(doc.size)"></span>
                                 <span x-show="!doc.base64" class="text-caption" style="color: var(--text-tertiary);">...</span>
                                 <button type="button" @click="removeDocument(idx)"
+                                    data-attachment-remove="document"
                                     class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                     :title="window.t('chat.remove_document')"
                                     :aria-label="window.t('chat.remove_document') + ' ' + doc.filename">
@@ -2662,6 +2657,7 @@
                             <span class="truncate max-w-48" x-text="uploadAudio?.filename"></span>
                             <span class="text-caption" style="color: var(--text-tertiary);" x-text="formatAudioSize(uploadAudio?.size)"></span>
                             <button type="button" @click="removeAudio()"
+                                data-attachment-remove="audio"
                                 class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                 :title="window.t('chat.remove_audio')"
                                 :aria-label="window.t('chat.remove_audio')">
@@ -3097,7 +3093,7 @@
                 <!-- Profile list -->
                 <div data-prompt-profile-list class="space-y-0.5">
                     <template x-for="p in promptProfiles" :key="p.name">
-                        <div data-prompt-profile-row>
+                        <div data-prompt-profile-row :data-prompt-profile-name="p.name">
                             <!-- Normal row -->
                             <template x-if="!(editingPromptProfileName && activePromptProfile === p.name)">
                                 <div class="flex items-center gap-2 px-3 py-2 rounded-lg group transition-colors"
@@ -3157,7 +3153,7 @@
                                         class="flex-1 min-w-0 px-2 py-1 text-xs border border-line rounded-md bg-surface-muted"
                                         style="color: var(--text-primary);"
                                         placeholder="{{ t('chat.profile_name_placeholder') }}"
-                                        autofocus>
+                                        x-init="$nextTick(() => { $el.focus(); $el.select(); })">
                                     <button type="button" @click.stop="commitRenamingPromptProfile()"
                                         aria-label="{{ t('chat.system_prompt.save') }}"
                                         class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-green-600 hover:bg-surface-muted rounded">
@@ -6146,8 +6142,44 @@
         return window.t('chat.image_preview_numbered').replace('{index}', String((idx ?? 0) + 1));
     },
 
+    _restoreChatFocus(candidates) {
+        window.omlxRestoreFocus?.(candidates, {
+            nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+        });
+    },
+
+    _restoreAttachmentFocus(kind, removedIndex = 0) {
+        this._restoreChatFocus([
+            () => {
+                const buttons = Array.from(document.querySelectorAll(`[data-attachment-remove="${kind}"]`));
+                if (!buttons.length) return null;
+                const idx = Math.max(0, Math.min(removedIndex, buttons.length - 1));
+                return buttons[idx] || null;
+            },
+            () => {
+                const buttons = Array.from(document.querySelectorAll('[data-attachment-remove]'));
+                return buttons[0] || null;
+            },
+            '#chat-attach-trigger',
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
+    },
+
+    _findMessageActionButtons(startIndex) {
+        const result = [];
+        for (let i = startIndex; i >= 0; i--) {
+            const buttons = document.querySelectorAll(`[data-msg-index="${i}"] button`);
+            if (buttons.length) {
+                result.push(...Array.from(buttons));
+            }
+        }
+        return result;
+    },
+
     removeImage(index) {
         this.uploadImages.splice(index, 1);
+        this._restoreAttachmentFocus('image', index);
     },
 
     handleDocumentSelect(event) {
@@ -6367,6 +6399,7 @@
 
     removeDocument(index) {
         this.uploadDocuments.splice(index, 1);
+        this._restoreAttachmentFocus('document', index);
     },
 
     isSupportedAudioFile(file) {
@@ -6388,6 +6421,7 @@
 
     removeAudio() {
         this.uploadAudio = null;
+        this._restoreAttachmentFocus('audio', 0);
     },
 
     handleAudioSelect(event) {
@@ -7397,6 +7431,22 @@
         this.editingPromptProfileName = true;
     },
 
+    _restorePromptProfileRowFocus(profileName) {
+        this._restoreChatFocus([
+            () => {
+                const listEl = document.querySelector('[data-prompt-profile-list]');
+                if (!listEl) return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-prompt-profile-row]'));
+                const match = profileName
+                    ? rows.find(row => row.getAttribute?.('data-prompt-profile-name') === profileName)
+                    : null;
+                return (match || rows[0])?.querySelector('button') || null;
+            },
+            () => document.querySelector('[data-prompt-profile-row] button'),
+            '#main-content',
+        ]);
+    },
+
     commitRenamingPromptProfile() {
         const trimmed = this.newProfileNameDraft.trim();
         if (!trimmed || !this.activePromptProfile) {
@@ -7416,11 +7466,14 @@
         }
         this.editingPromptProfileName = false;
         this.newProfileNameDraft = '';
+        this._restorePromptProfileRowFocus(this.activePromptProfile);
     },
 
     cancelRenamingPromptProfile() {
+        const targetProfile = this.activePromptProfile;
         this.editingPromptProfileName = false;
         this.newProfileNameDraft = '';
+        this._restorePromptProfileRowFocus(targetProfile);
     },
 
     // ===== PROFILE Tab: Add New Profile =====
@@ -8250,9 +8303,16 @@
         });
     },
 
-    cancelRenamingChat() {
+    cancelRenamingChat(chatId = null) {
+        const targetChatId = chatId || this.renamingChatId;
         this.renamingChatId = null;
         this.renameDraft = '';
+        if (!targetChatId) return;
+        this._restoreChatFocus([
+            () => document.getElementById('chat-history-select-' + targetChatId),
+            () => document.getElementById('chat-history-menu-trigger-' + targetChatId),
+            '#main-content',
+        ]);
     },
 
     openChatMenu(chatId, button, focusPos = false) {
@@ -8306,7 +8366,7 @@
         chat.title = nextTitle;
         chat.manualTitle = true;
         chat.updatedAt = nextUpdatedAt;
-        this.cancelRenamingChat();
+        this.cancelRenamingChat(chatId);
 
         const shouldSync = !this.isTemporaryChat(chatId)
             && !this.chatHistoryPending
@@ -9568,6 +9628,12 @@
         this.syncFooterStatsFromMessages(session.messages);
         this.saveCurrentChat(this.currentChatId);
         this.scheduleEnhanceMessages();
+        const fallbackIdx = userIdx >= 0 ? userIdx : Math.min(index - 1, session.messages.length - 1);
+        this._restoreChatFocus([
+            () => fallbackIdx >= 0 ? this._findMessageActionButtons(fallbackIdx) : null,
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     async retryFailedMessage(index) {
@@ -9670,13 +9736,24 @@
         const chatId = this.currentChatId;
         session.messages = this.sliceBeforeMessage(session.messages, index);
         if (session.messages.length === 0) {
-            this.deleteChat(chatId, { skipConfirm: true });
+            Promise.resolve(this.deleteChat(chatId, { skipConfirm: true })).then(() => {
+                this._restoreChatFocus([
+                    () => this.$refs?.messageInput,
+                    '#main-content',
+                ]);
+            });
             return;
         }
         this.messages = session.messages;
         this.syncFooterStatsFromMessages(session.messages);
         this.saveCurrentChat(chatId);
         this.scheduleEnhanceMessages();
+        const fallbackIdx = session.messages.length - 1;
+        this._restoreChatFocus([
+            () => this._findMessageActionButtons(fallbackIdx),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     deleteVariant(userIndex, variantId, event) {
@@ -9700,10 +9777,12 @@
 
         const user = session.messages[userIndex];
         const remaining = this.getTurnVariantsAt(session.messages, userIndex);
+        let activeVariantId = null;
         if (remaining.length) {
             const activeId = user._activeVariantId;
             const next = remaining.find(v => v.id === activeId) || remaining[remaining.length - 1];
             user._activeVariantId = next.id;
+            activeVariantId = next.id;
             this.applyVariantStats(next);
         } else {
             delete user._activeVariantId;
@@ -9713,6 +9792,17 @@
         this.messages = session.messages;
         this.saveCurrentChat(this.currentChatId);
         this.scheduleEnhanceMessages();
+        this._restoreChatFocus([
+            () => {
+                if (!activeVariantId) return null;
+                const tabs = Array.from(document.querySelectorAll(`[data-msg-index="${userIndex}"] [data-variant-tab]`));
+                return tabs.find(tab => tab.getAttribute?.('data-variant-tab') === activeVariantId) || null;
+            },
+            () => document.querySelector(`[data-msg-index="${userIndex}"] .response-tab--active`),
+            () => this._findMessageActionButtons(userIndex),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     _setActiveVariant(session, assistantId, userIndex = null) {
@@ -9910,9 +10000,16 @@
     },
 
     cancelEdit() {
+        const targetIndex = this.editingIndex;
         this.editingIndex = null;
         this.editContent = '';
         this.editImages = [];
+        this._restoreChatFocus([
+            () => targetIndex !== null ? document.querySelector(`[data-msg-index="${targetIndex}"] [data-message-edit-trigger]`) : null,
+            () => targetIndex !== null ? this._findMessageActionButtons(targetIndex) : null,
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
             async saveEdit(index) {
@@ -9959,6 +10056,12 @@
         const lastAsstBeforeEdit = [...session.messages.slice(0, index)].reverse().find(m => m.role === 'assistant' && m._ui !== false);
         const editProfile = lastAsstBeforeEdit?._profile ?? this.activePromptProfile ?? null;
         const variantUserIndex = session.messages.length - 1;
+        this._restoreChatFocus([
+            () => document.querySelector(`[data-msg-index="${variantUserIndex}"] [data-message-edit-trigger]`),
+            () => this._findMessageActionButtons(variantUserIndex),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
         try {
             await this.streamResponse({
                 chatId: this.currentChatId,
