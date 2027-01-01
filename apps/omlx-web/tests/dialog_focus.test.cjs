@@ -342,17 +342,20 @@ function makeDetails(name, { open = false, parentElement = null, children = [] }
     return details;
 }
 
-function makeRichControl(name, {
-    tagName = 'BUTTON',
-    tabIndex = 0,
-    disabled = false,
-    disabledProp = false,
-    inert = false,
-    visible = true,
-    connected = true,
-    parentElement = null,
-    docOrder = 0,
-} = {}) {
+function makeRichControl(
+    name,
+    {
+        tagName = 'BUTTON',
+        tabIndex = 0,
+        disabled = false,
+        disabledProp = false,
+        inert = false,
+        visible = true,
+        connected = true,
+        parentElement = null,
+        docOrder = 0,
+    } = {},
+) {
     const el = {
         name,
         tagName,
@@ -437,7 +440,12 @@ test('getTabbableControls includes details > summary:first-of-type and filters c
         disabledProp: true,
         parentElement: openDetails,
     });
-    openDetails.children = [openSummary, enabledCheckbox, disabledAttrCheckbox, disabledPropCheckbox];
+    openDetails.children = [
+        openSummary,
+        enabledCheckbox,
+        disabledAttrCheckbox,
+        disabledPropCheckbox,
+    ];
 
     const inertBtn = makeRichControl('inert-btn', { inert: true });
     const negTabBtn = makeRichControl('neg-tab-btn', { tabIndex: -1 });
@@ -485,12 +493,22 @@ test('getTabbableControls includes details > summary:first-of-type and filters c
 
     // Toggling closedDetails open exposes its child input, while keeping second summary excluded when closed again.
     closedDetails.open = true;
-    assert.deepEqual(
-        getTabbableControls(container),
-        [firstSummary, secondSummary, closedChildInput, nestedSummary, openSummary, enabledCheckbox, visibleBtn],
-    );
+    assert.deepEqual(getTabbableControls(container), [
+        firstSummary,
+        secondSummary,
+        closedChildInput,
+        nestedSummary,
+        openSummary,
+        enabledCheckbox,
+        visibleBtn,
+    ]);
     closedDetails.open = false;
-    assert.deepEqual(getTabbableControls(container), [firstSummary, openSummary, enabledCheckbox, visibleBtn]);
+    assert.deepEqual(getTabbableControls(container), [
+        firstSummary,
+        openSummary,
+        enabledCheckbox,
+        visibleBtn,
+    ]);
 });
 
 test('trapDialogFocus allows Tab past summary disclosures and traverses open checkboxes while skipping disabled ones', () => {
@@ -528,29 +546,59 @@ test('trapDialogFocus allows Tab past summary disclosures and traverses open che
     // Collapsed: Tab and Shift+Tab on summary are not hijacked.
     summary.focus();
     let prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, summary);
 
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, summary);
 
     // Expanded: enabled checkboxes are included, disabled checkbox is excluded.
     details.open = true;
-    assert.deepEqual(getTabbableControls(dialog), [firstBtn, summary, cbAllowCpu, cbAllowAneGdn, saveBtn]);
+    assert.deepEqual(getTabbableControls(dialog), [
+        firstBtn,
+        summary,
+        cbAllowCpu,
+        cbAllowAneGdn,
+        saveBtn,
+    ]);
 
     cbAllowCpu.focus();
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, cbAllowCpu);
 
     // Wrapping still works at dialog boundaries.
     saveBtn.focus();
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, true);
     assert.equal(global.document.activeElement, firstBtn);
 });
@@ -559,9 +607,17 @@ test('trapDialogFocus hardens boundary checks when activeElement is inside conta
     const body = setupDom();
     const heading = makeRichControl('modal-title', { tagName: 'H2', tabIndex: -1, docOrder: 1 });
     const first = makeRichControl('first-btn', { docOrder: 2 });
-    const customWidget = makeRichControl('custom-widget', { tagName: 'DIV', tabIndex: -1, docOrder: 3 });
+    const customWidget = makeRichControl('custom-widget', {
+        tagName: 'DIV',
+        tabIndex: -1,
+        docOrder: 3,
+    });
     const last = makeRichControl('last-btn', { docOrder: 4 });
-    const footerNote = makeRichControl('footer-note', { tagName: 'DIV', tabIndex: -1, docOrder: 5 });
+    const footerNote = makeRichControl('footer-note', {
+        tagName: 'DIV',
+        tabIndex: -1,
+        docOrder: 5,
+    });
 
     const containedNodes = [heading, first, customWidget, last, footerNote];
     const dialog = {
@@ -574,49 +630,97 @@ test('trapDialogFocus hardens boundary checks when activeElement is inside conta
     // Focus inside container between first and last: neither Tab nor Shift+Tab snaps focus.
     customWidget.focus();
     let prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, customWidget);
 
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, customWidget);
 
     // Focus inside container BEFORE first control: Shift+Tab wraps to last, Tab lets native advance.
     heading.focus();
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, heading);
 
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, true);
     assert.equal(global.document.activeElement, last);
 
     // Focus inside container AFTER last control: Tab wraps to first, Shift+Tab lets native retreat.
     footerNote.focus();
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, false);
     assert.equal(global.document.activeElement, footerNote);
 
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, true);
     assert.equal(global.document.activeElement, first);
 
     // Focus outside container: snaps to first on Tab and last on Shift+Tab.
     global.document.activeElement = body;
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: false, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, true);
     assert.equal(global.document.activeElement, first);
 
     global.document.activeElement = body;
     prevented = false;
-    trapDialogFocus({ currentTarget: dialog, shiftKey: true, preventDefault() { prevented = true; } });
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
     assert.equal(prevented, true);
     assert.equal(global.document.activeElement, last);
 });
@@ -647,7 +751,9 @@ test('createDisclosureFocusManager.focusPanel reuses getTabbableControls for sum
     const attrs = {};
     const emptyPanel = {
         ...makeDialog('empty-panel', { controls: [disabledBtn, hiddenChild] }),
-        setAttribute(k, v) { attrs[k] = v; },
+        setAttribute(k, v) {
+            attrs[k] = v;
+        },
     };
     const fallbackFocused = mgr.focusPanel(emptyPanel);
     assert.equal(fallbackFocused, emptyPanel);

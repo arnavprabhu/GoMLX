@@ -29,9 +29,8 @@
         if (details.children && typeof details.children.length === 'number') {
             for (let i = 0; i < details.children.length; i += 1) {
                 const child = details.children[i];
-                const childTag = child && typeof child.tagName === 'string'
-                    ? child.tagName.toUpperCase()
-                    : '';
+                const childTag =
+                    child && typeof child.tagName === 'string' ? child.tagName.toUpperCase() : '';
                 if (childTag === 'SUMMARY') {
                     return child === el;
                 }
@@ -47,8 +46,9 @@
         if (closedDetails === el || isDirectFirstSummary(el, closedDetails)) {
             const parent = closedDetails.parentElement;
             return Boolean(
-                parent && typeof parent.closest === 'function'
-                    && parent.closest('details:not([open])')
+                parent &&
+                    typeof parent.closest === 'function' &&
+                    parent.closest('details:not([open])'),
             );
         }
         return true;
@@ -64,7 +64,8 @@
         if (typeof getComputedStyle === 'function') {
             try {
                 const style = getComputedStyle(el);
-                if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+                if (style && (style.visibility === 'hidden' || style.display === 'none'))
+                    return false;
             } catch (_err) {
                 // Ignore non-Element mocks in unit tests.
             }
@@ -74,8 +75,9 @@
 
     function getTabbableControls(container) {
         if (!container || typeof container.querySelectorAll !== 'function') return [];
-        return Array.from(container.querySelectorAll(TABBABLE_SELECTOR))
-            .filter((el) => (el.tabIndex === undefined || el.tabIndex >= 0) && isElementFocusable(el));
+        return Array.from(container.querySelectorAll(TABBABLE_SELECTOR)).filter(
+            (el) => (el.tabIndex === undefined || el.tabIndex >= 0) && isElementFocusable(el),
+        );
     }
 
     function syncModalDialog(el, isOpen) {
@@ -111,9 +113,10 @@
         const controls = getTabbableControls(container);
         if (!controls.length) {
             event.preventDefault();
-            const fallback = typeof container.querySelector === 'function'
-                ? (container.querySelector('[autofocus]') || container)
-                : container;
+            const fallback =
+                typeof container.querySelector === 'function'
+                    ? container.querySelector('[autofocus]') || container
+                    : container;
             if (fallback && typeof fallback.focus === 'function') {
                 fallback.focus();
             }
@@ -136,7 +139,7 @@
         }
 
         const activeInsideContainer = Boolean(
-            active && typeof container.contains === 'function' && container.contains(active)
+            active && typeof container.contains === 'function' && container.contains(active),
         );
         if (!activeInsideContainer) {
             event.preventDefault();
@@ -148,9 +151,10 @@
         }
 
         if (event.shiftKey) {
-            const beforeFirst = active === container
-                || (typeof active.compareDocumentPosition === 'function'
-                    && (active.compareDocumentPosition(first) & DOC_POS_FOLLOWING) !== 0);
+            const beforeFirst =
+                active === container ||
+                (typeof active.compareDocumentPosition === 'function' &&
+                    (active.compareDocumentPosition(first) & DOC_POS_FOLLOWING) !== 0);
             if (beforeFirst) {
                 event.preventDefault();
                 if (last && typeof last.focus === 'function') {
