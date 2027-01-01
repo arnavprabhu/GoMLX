@@ -1840,6 +1840,8 @@ class TestPrepareVisionInputs:
     def test_literal_image_token_in_text_leaves_one_placeholder(
         self, mock_prepare, model_type, image_token, slot, literal
     ):
+        from PIL import Image
+
         engine = self._setup_engine_for_vision(model_type=model_type)
         engine._processor.image_token = image_token
         engine._literal_media_token_re = vlm_module._compile_literal_media_token_re(

@@ -301,7 +301,7 @@ class TestSSDCache:
         for name in ("used", "unused"):
             cache.put(name, "model", mx.ones((64,)))
             paths[name] = cache._file_path_for_key(_composite_key("model", name))
-        assert _wait_until(lambda: not cache._pending_write_keys)
+        assert _wait_until(lambda c=cache: not c._pending_write_keys)
         os.utime(paths["used"], (100, 100))
         os.utime(paths["unused"], (200, 200))
         assert cache.get("used", "model") is not None

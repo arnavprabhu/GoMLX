@@ -164,10 +164,12 @@ _DECODE_SELECT_ROWS_TAIL = r"""
     }
 """
 
-_DECODE_SELECT_ROWS_PROLOGUE = _DECODE_SELECT_ROWS_COMMON.format(
-    rows_expr="head_scores_shape[2]",
-    extra_decls="const uint max_blocks = uint(head_scores_shape[3]);\n    ",
-) + r"""
+_DECODE_SELECT_ROWS_PROLOGUE = (
+    _DECODE_SELECT_ROWS_COMMON.format(
+        rows_expr="head_scores_shape[2]",
+        extra_decls="const uint max_blocks = uint(head_scores_shape[3]);\n    ",
+    )
+    + r"""
     uint keys[PER];
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
@@ -177,12 +179,16 @@ _DECODE_SELECT_ROWS_PROLOGUE = _DECODE_SELECT_ROWS_COMMON.format(
                 const float v = head_scores[(h * rows + row) * max_blocks + e];
                 total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
             }
-""" + _DECODE_SELECT_ROWS_TAIL
+"""
+    + _DECODE_SELECT_ROWS_TAIL
+)
 
-_DECODE_SELECT_SCORES_ROWS_PROLOGUE = _DECODE_SELECT_ROWS_COMMON.format(
-    rows_expr="iq_shape[2]",
-    extra_decls="",
-) + r"""
+_DECODE_SELECT_SCORES_ROWS_PROLOGUE = (
+    _DECODE_SELECT_ROWS_COMMON.format(
+        rows_expr="iq_shape[2]",
+        extra_decls="",
+    )
+    + r"""
     threadgroup float tq[H * D_IDX];
     for (uint idx = tid; idx < uint(H * D_IDX); idx += TG) {
         const uint h = idx / uint(D_IDX);
@@ -211,7 +217,9 @@ _DECODE_SELECT_SCORES_ROWS_PROLOGUE = _DECODE_SELECT_ROWS_COMMON.format(
                 const float v = acc[h];
                 total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
             }
-""" + _DECODE_SELECT_ROWS_TAIL
+"""
+    + _DECODE_SELECT_ROWS_TAIL
+)
 
 _DECODE_SELECT_RADIX_CORE = r"""
     // Radix-select the K-th largest key, eight bits per pass from the top:
@@ -437,7 +445,11 @@ def _decode_block_selection(
                 output_names=[output],
                 header=_DECODE_SELECT_HEADER,
                 source=_DECODE_SELECT_SOURCE
-                + (_DECODE_SELECT_TOKENS_EPILOGUE if tokens else _DECODE_SELECT_MASK_EPILOGUE),
+                + (
+                    _DECODE_SELECT_TOKENS_EPILOGUE
+                    if tokens
+                    else _DECODE_SELECT_MASK_EPILOGUE
+                ),
                 ensure_row_contiguous=True,
             )
             _DECODE_SELECT_KERNELS[output] = kernel
@@ -458,7 +470,11 @@ def _decode_block_selection(
             grid=(_DECODE_SELECT_THREADS, 1, 1),
             threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
             output_shapes=[
-                (1, block_topk * compress_ratio + tail) if tokens else (1, 1, 1, key_tokens)
+                (
+                    (1, block_topk * compress_ratio + tail)
+                    if tokens
+                    else (1, 1, 1, key_tokens)
+                )
             ],
             output_dtypes=[mx.int32 if tokens else mx.bool_],
         )[0]
@@ -583,9 +599,7 @@ def batched_indexer_scores_exact(
         max_blocks = 640
         iq = mx.random.normal((1, heads, rows, head_dim), key=k1).astype(dtype)
         pk = mx.random.normal((1, max_blocks, head_dim), key=k2).astype(dtype)
-        batched = mx.unflatten(
-            indexer_products(iq.flatten(1, 2), pk), 1, (heads, rows)
-        )
+        batched = mx.unflatten(indexer_products(iq.flatten(1, 2), pk), 1, (heads, rows))
         refs = [
             indexer_products(iq[:, :, r], pk[:, : max_blocks - rows + r + 1])
             for r in range(rows)
@@ -626,7 +640,9 @@ def _run_decode_select_rows(
                 input_names=input_names,
                 output_names=["masks"],
                 header=_DECODE_SELECT_HEADER,
-                source=prologue_src + _DECODE_SELECT_RADIX_CORE + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
+                source=prologue_src
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
                 ensure_row_contiguous=True,
             )
             _DECODE_SELECT_KERNELS[kind] = kernel
@@ -683,7 +699,9 @@ def decode_block_selection_masks_rows(
         _DECODE_SELECT_ROWS_PROLOGUE,
         [head_scores, _select_divisor(head_dim), mx.array([past_len], dtype=mx.int32)],
         [("H", heads), ("K", block_topk), ("R", compress_ratio), ("PER", per_thread)],
-        heads, rows, past_len,
+        heads,
+        rows,
+        past_len,
         ("mask_rows", heads, block_topk, compress_ratio, per_thread),
     )
 
@@ -725,17 +743,41 @@ def decode_block_selection_scores_masks(
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
         return None
     per_thread = _select_per_thread(need_blocks)
-    if per_thread is None or not _fused_score_select_exact(index_queries.dtype, heads, head_dim):
+    if per_thread is None or not _fused_score_select_exact(
+        index_queries.dtype, heads, head_dim
+    ):
         return None
     return _run_decode_select_rows(
         "scores_mask_rows",
         "omlx_qwen4_qsa_decode_score_select_masks",
         ["iq", "pk", "divisor", "past_len"],
         _DECODE_SELECT_SCORES_ROWS_PROLOGUE,
-        [index_queries, pooled_keys[:, :need_blocks, :], _select_divisor(head_dim), mx.array([past_len], dtype=mx.int32)],
-        [("T", index_queries.dtype), ("H", heads), ("D_IDX", head_dim), ("K", block_topk), ("R", compress_ratio), ("PER", per_thread)],
-        heads, rows, past_len,
-        ("scores_mask_rows", index_queries.dtype, heads, head_dim, block_topk, compress_ratio, per_thread),
+        [
+            index_queries,
+            pooled_keys[:, :need_blocks, :],
+            _select_divisor(head_dim),
+            mx.array([past_len], dtype=mx.int32),
+        ],
+        [
+            ("T", index_queries.dtype),
+            ("H", heads),
+            ("D_IDX", head_dim),
+            ("K", block_topk),
+            ("R", compress_ratio),
+            ("PER", per_thread),
+        ],
+        heads,
+        rows,
+        past_len,
+        (
+            "scores_mask_rows",
+            index_queries.dtype,
+            heads,
+            head_dim,
+            block_topk,
+            compress_ratio,
+            per_thread,
+        ),
     )
 
 
@@ -895,19 +937,29 @@ def _run_two_pass_sdpa(
                 if kernels is None:
                     suffix = "_rows" if is_rows else ""
                     mask_name = "masks" if is_rows else "mask"
-                    p2_inputs = ["partials", "sums", "maxs"] + (["gate"] if is_rows else [])
+                    p2_inputs = ["partials", "sums", "maxs"] + (
+                        ["gate"] if is_rows else []
+                    )
                     pass_1 = mx.fast.metal_kernel(
                         name=f"omlx_qwen4_masked_decode_sdpa{suffix}_1",
                         input_names=["queries", "keys", "values", mask_name, "scale"],
                         output_names=["partials", "sums", "maxs"],
-                        source=_DECODE_SDPA_ROWS_PASS1_SOURCE if is_rows else _DECODE_SDPA_PASS1_SOURCE,
+                        source=(
+                            _DECODE_SDPA_ROWS_PASS1_SOURCE
+                            if is_rows
+                            else _DECODE_SDPA_PASS1_SOURCE
+                        ),
                         ensure_row_contiguous=False,
                     )
                     pass_2 = mx.fast.metal_kernel(
                         name=f"omlx_qwen4_masked_decode_sdpa{suffix}_2",
                         input_names=p2_inputs,
                         output_names=["out"],
-                        source=_DECODE_SDPA_ROWS_PASS2_SOURCE if is_rows else _DECODE_SDPA_PASS2_SOURCE,
+                        source=(
+                            _DECODE_SDPA_ROWS_PASS2_SOURCE
+                            if is_rows
+                            else _DECODE_SDPA_PASS2_SOURCE
+                        ),
                         ensure_row_contiguous=is_rows,
                     )
                     kernels = (pass_1, pass_2)
@@ -982,7 +1034,13 @@ def masked_decode_sdpa(
     """``mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale,
     mask=mask)`` for one decode row with a bool key mask, bit for bit, visiting
     only the unmasked keys; None where MLX's kernel plan is not transcribed."""
-    if _DECODE_SDPA_DISABLED or queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or mask.ndim != 4:
+    if (
+        _DECODE_SDPA_DISABLED
+        or queries.ndim != 4
+        or keys.ndim != 4
+        or values.ndim != 4
+        or mask.ndim != 4
+    ):
         return None
     _, query_heads, rows, head_dim = queries.shape
     kv_heads, key_len = keys.shape[1], keys.shape[2]
@@ -1005,7 +1063,16 @@ def masked_decode_sdpa(
     if blocks is None:
         return None
     return _run_two_pass_sdpa(
-        False, queries, keys, values, mask, scale, kv_heads, query_heads, head_dim, blocks
+        False,
+        queries,
+        keys,
+        values,
+        mask,
+        scale,
+        kv_heads,
+        query_heads,
+        head_dim,
+        blocks,
     )
 
 
@@ -1174,7 +1241,13 @@ def masked_decode_sdpa_rows(
     sharing K/V loads across pairs of rows; None when any row crosses a
     partition boundary or MLX's plan is not transcribed.
     """
-    if _DECODE_SDPA_DISABLED or queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or masks.ndim != 2:
+    if (
+        _DECODE_SDPA_DISABLED
+        or queries.ndim != 4
+        or keys.ndim != 4
+        or values.ndim != 4
+        or masks.ndim != 2
+    ):
         return None
     _, query_heads, rows, head_dim = queries.shape
     kv_heads, n_last = keys.shape[1], keys.shape[2]
@@ -1201,8 +1274,18 @@ def masked_decode_sdpa_rows(
     if blocks is None or _two_pass_blocks_rows(gqa_factor, n_last) != blocks:
         return None
     return _run_two_pass_sdpa(
-        True, queries, keys, values, masks, scale, kv_heads, query_heads, head_dim, blocks,
-        rows=rows, gate=gate,
+        True,
+        queries,
+        keys,
+        values,
+        masks,
+        scale,
+        kv_heads,
+        query_heads,
+        head_dim,
+        blocks,
+        rows=rows,
+        gate=gate,
     )
 
 
@@ -1212,7 +1295,8 @@ _TOKEN_MAJOR_MAX_TOKENS = 131072
 
 def _gather_kv_rows(kv: mx.array, indices: mx.array) -> mx.array:
     """Gather token rows of the stored ``(B, H, N, D)`` cache: ``(B, S)`` -> ``(B, H, S, D)``,
-    ``(B, T, S)`` -> ``(B, T, H, S, D)``. Prefill-width gathers copy token-major below 128k."""
+    ``(B, T, S)`` -> ``(B, T, H, S, D)``. Prefill-width gathers copy token-major below 128k.
+    """
 
     per_query = indices.shape[1] if indices.ndim == 3 else 1
     if per_query >= _TOKEN_MAJOR_MIN_QUERIES and kv.shape[2] < _TOKEN_MAJOR_MAX_TOKENS:
@@ -1363,9 +1447,7 @@ def _native_indexer_scores(
     try:
         from omlx.custom_kernels.sparse_index import fast
 
-        if not fast.is_native_available() or not fast.has_symbol(
-            "qsa_indexer_scores"
-        ):
+        if not fast.is_native_available() or not fast.has_symbol("qsa_indexer_scores"):
             _NATIVE_QSA_SCORE_DISABLED = True
             return None
         # The caller's [B,M,H,D] view transposes back to the GEMM-friendly
@@ -1435,9 +1517,7 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
     try:
         from omlx.custom_kernels.sparse_index import fast
 
-        if not fast.is_native_available() or not fast.has_symbol(
-            "qsa_topk_indices"
-        ):
+        if not fast.is_native_available() or not fast.has_symbol("qsa_topk_indices"):
             _NATIVE_QSA_TOPK_DISABLED = True
             return None
         indices = fast.qsa_topk_indices(scores, topk=topk).astype(mx.int32)
@@ -1998,8 +2078,7 @@ def contiguous_causal_gathered_qsa(
                     indexer_head_dim,
                 )
                 valid_blocks = (
-                    mx.arange(max_blocks)[None, None, :]
-                    < complete_counts[..., None]
+                    mx.arange(max_blocks)[None, None, :] < complete_counts[..., None]
                 )
                 block_scores = mx.where(
                     valid_blocks,
@@ -2021,7 +2100,9 @@ def contiguous_causal_gathered_qsa(
                         block_scores,
                         kth=-block_budget,
                         axis=-1,
-                    )[..., -block_budget:].astype(mx.int32)
+                    )[
+                        ..., -block_budget:
+                    ].astype(mx.int32)
                 selected_block_rows = mx.where(
                     (complete_counts <= block_budget)[..., None],
                     canonical,
@@ -2071,12 +2152,8 @@ def contiguous_causal_gathered_qsa(
                 (batch, chunk_tokens, selected_width, ratio),
             ).reshape(batch, chunk_tokens, selected_width * ratio)
         else:
-            selected_indices = mx.zeros(
-                (batch, chunk_tokens, 0), dtype=mx.int32
-            )
-            selected_valid = mx.zeros(
-                (batch, chunk_tokens, 0), dtype=mx.bool_
-            )
+            selected_indices = mx.zeros((batch, chunk_tokens, 0), dtype=mx.int32)
+            selected_valid = mx.zeros((batch, chunk_tokens, 0), dtype=mx.bool_)
 
         # The zero-to-three visible tokens after the final complete block are
         # always retained by the published QSA contract.
@@ -2116,9 +2193,7 @@ def contiguous_causal_gathered_qsa(
         )
         probabilities = mx.softmax(scores, axis=-1).astype(chunk_queries.dtype)
         output = probabilities @ selected_values
-        outputs.append(
-            output.reshape(batch, chunk_tokens, num_query_heads, head_dim)
-        )
+        outputs.append(output.reshape(batch, chunk_tokens, num_query_heads, head_dim))
 
     return mx.concatenate(outputs, axis=1)
 

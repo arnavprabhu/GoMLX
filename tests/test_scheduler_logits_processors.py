@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
 import mlx.core as mx
 import numpy as np
 import pytest

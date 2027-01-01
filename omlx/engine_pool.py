@@ -3730,7 +3730,7 @@ class EnginePool:
         finally:
             await self.release_engine(model_id)
 
-    def _find_lru_victim(self) -> str | None:
+    def _find_lru_victim(self, exclude_model_id: str | None = None) -> str | None:
         """
         Find the least recently used non-pinned loaded model.
 
@@ -3743,7 +3743,8 @@ class EnginePool:
         candidates = []
         for mid, e in self._entries.items():
             if (
-                e.engine is None
+                mid == exclude_model_id
+                or e.engine is None
                 or e.effective_is_pinned
                 or mid in self._unloading_models
             ):

@@ -38,6 +38,7 @@ from omlx.server import (
 
 try:
     import xgrammar as xgr
+
     HAS_XGRAMMAR = True
 except ImportError:
     xgr = None
@@ -66,9 +67,15 @@ def _make_engine(*, grammar_compiler=None, tokenizer=None):
     return engine
 
 
-def _make_tokenizer(*, think_start_id=None, think_end_id=None,
-                     think_start="<think>", think_end="</think>",
-                     unk_token_id=0, convert_map=None):
+def _make_tokenizer(
+    *,
+    think_start_id=None,
+    think_end_id=None,
+    think_start="<think>",
+    think_end="</think>",
+    unk_token_id=0,
+    convert_map=None,
+):
     """Create a mock tokenizer with optional thinking attributes."""
     tok = MagicMock()
     tok.think_start_id = think_start_id
@@ -87,12 +94,14 @@ def _make_tokenizer(*, think_start_id=None, think_end_id=None,
 # _build_format_element
 # =========================================================================
 
+
 class TestBuildFormatElement:
     """Tests for _build_format_element."""
 
     @staticmethod
     def _call(**kwargs):
         from omlx.server import _build_format_element
+
         return _build_format_element(**kwargs)
 
     def test_none_when_no_args(self):
@@ -133,13 +142,18 @@ class TestBuildFormatElement:
         assert result == {"type": "grammar", "grammar": ebnf}
 
     def test_response_format_json_schema(self):
-        result = self._call(response_format={
-            "type": "json_schema",
-            "json_schema": {
-                "name": "test",
-                "schema": {"type": "object", "properties": {"a": {"type": "string"}}},
-            },
-        })
+        result = self._call(
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "test",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}},
+                    },
+                },
+            }
+        )
         assert result["type"] == "json_schema"
         assert result["json_schema"]["type"] == "object"
 
@@ -213,6 +227,7 @@ class TestBuildFormatElement:
 # _normalize_structured_outputs / _settings_guided_grammar
 # =========================================================================
 
+
 class TestNormalizeStructuredOutputs:
     """Tests for guided_grammar compatibility normalization."""
 
@@ -274,38 +289,51 @@ class TestEffectiveGuidedGrammar:
     def test_request_guided_grammar_wins(self):
         from omlx.server import _effective_guided_grammar
 
-        assert _effective_guided_grammar(
-            request_guided_grammar='root ::= "REQ"',
-            settings_guided_grammar='root ::= "SETTINGS"',
-        ) == 'root ::= "REQ"'
+        assert (
+            _effective_guided_grammar(
+                request_guided_grammar='root ::= "REQ"',
+                settings_guided_grammar='root ::= "SETTINGS"',
+            )
+            == 'root ::= "REQ"'
+        )
 
     def test_settings_guided_grammar_used_when_request_unstructured(self):
         from omlx.server import _effective_guided_grammar
 
-        assert _effective_guided_grammar(
-            settings_guided_grammar='root ::= "SETTINGS"',
-        ) == 'root ::= "SETTINGS"'
+        assert (
+            _effective_guided_grammar(
+                settings_guided_grammar='root ::= "SETTINGS"',
+            )
+            == 'root ::= "SETTINGS"'
+        )
 
     def test_settings_guided_grammar_skipped_for_response_format(self):
         from omlx.server import _effective_guided_grammar
 
-        assert _effective_guided_grammar(
-            response_format={"type": "json_object"},
-            settings_guided_grammar='root ::= "SETTINGS"',
-        ) is None
+        assert (
+            _effective_guided_grammar(
+                response_format={"type": "json_object"},
+                settings_guided_grammar='root ::= "SETTINGS"',
+            )
+            is None
+        )
 
     def test_settings_guided_grammar_skipped_for_structured_outputs(self):
         from omlx.server import _effective_guided_grammar
 
-        assert _effective_guided_grammar(
-            structured_outputs={"regex": r"\d+"},
-            settings_guided_grammar='root ::= "SETTINGS"',
-        ) is None
+        assert (
+            _effective_guided_grammar(
+                structured_outputs={"regex": r"\d+"},
+                settings_guided_grammar='root ::= "SETTINGS"',
+            )
+            is None
+        )
 
 
 # =========================================================================
 # _patch_output_format
 # =========================================================================
+
 
 class TestPatchOutputFormat:
     """Tests for _patch_output_format."""
@@ -313,6 +341,7 @@ class TestPatchOutputFormat:
     @staticmethod
     def _call(tag_dict, user_grammar):
         from omlx.server import _patch_output_format
+
         return _patch_output_format(tag_dict, user_grammar)
 
     def test_replaces_top_level_any_text(self):
@@ -332,7 +361,12 @@ class TestPatchOutputFormat:
             "format": {
                 "type": "sequence",
                 "elements": [
-                    {"type": "tag", "begin": "<think>", "content": {"type": "any_text"}, "end": "</think>"},
+                    {
+                        "type": "tag",
+                        "begin": "<think>",
+                        "content": {"type": "any_text"},
+                        "end": "</think>",
+                    },
                     {"type": "any_text", "excludes": ["<think>"]},
                 ],
             },
@@ -349,8 +383,18 @@ class TestPatchOutputFormat:
             "format": {
                 "type": "tags_with_separator",
                 "tags": [
-                    {"type": "tag", "begin": "<|channel|>analysis<|message|>", "content": {"type": "any_text"}, "end": "<|end|>"},
-                    {"type": "tag", "begin": "<|channel|>final<|message|>", "content": {"type": "any_text"}, "end": "<|end|>"},
+                    {
+                        "type": "tag",
+                        "begin": "<|channel|>analysis<|message|>",
+                        "content": {"type": "any_text"},
+                        "end": "<|end|>",
+                    },
+                    {
+                        "type": "tag",
+                        "begin": "<|channel|>final<|message|>",
+                        "content": {"type": "any_text"},
+                        "end": "<|end|>",
+                    },
                 ],
                 "separator": "<|start|>assistant",
             },
@@ -367,7 +411,12 @@ class TestPatchOutputFormat:
             "format": {
                 "type": "tags_with_separator",
                 "tags": [
-                    {"type": "tag", "begin": "<output>", "content": {"type": "any_text"}, "end": "</output>"},
+                    {
+                        "type": "tag",
+                        "begin": "<output>",
+                        "content": {"type": "any_text"},
+                        "end": "</output>",
+                    },
                 ],
                 "separator": "",
             },
@@ -386,13 +435,17 @@ class TestPatchOutputFormat:
 # _compile_with_structural_tag / _compile_bare_grammar
 # =========================================================================
 
+
 class TestCompileWithStructuralTag:
     """Tests for _compile_with_structural_tag."""
 
     @staticmethod
     def _call(compiler, fmt, reasoning_parser, chat_template_kwargs=None):
         from omlx.server import _compile_with_structural_tag
-        return _compile_with_structural_tag(compiler, fmt, reasoning_parser, chat_template_kwargs)
+
+        return _compile_with_structural_tag(
+            compiler, fmt, reasoning_parser, chat_template_kwargs
+        )
 
     @requires_xgrammar
     @patch("xgrammar.get_builtin_structural_tag")
@@ -449,7 +502,12 @@ class TestCompileWithStructuralTag:
             "format": {
                 "type": "sequence",
                 "elements": [
-                    {"type": "tag", "begin": "<think>", "content": {"type": "any_text"}, "end": "</think>"},
+                    {
+                        "type": "tag",
+                        "begin": "<think>",
+                        "content": {"type": "any_text"},
+                        "end": "</think>",
+                    },
                     {"type": "any_text", "excludes": []},
                 ],
             },
@@ -471,8 +529,20 @@ class TestCompileWithStructuralTag:
         xgr = pytest.importorskip("xgrammar")
 
         vocab = [
-            "<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>",
-            "assistant", "analysis", "final", "Ok", '{"', "name", '":"', "A", '"}',
+            "<|start|>",
+            "<|channel|>",
+            "<|message|>",
+            "<|end|>",
+            "<|return|>",
+            "assistant",
+            "analysis",
+            "final",
+            "Ok",
+            '{"',
+            "name",
+            '":"',
+            "A",
+            '"}',
         ]
         ret = vocab.index("<|return|>")
         compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab, stop_token_ids=[ret]))
@@ -486,9 +556,21 @@ class TestCompileWithStructuralTag:
         }
         matcher = xgr.GrammarMatcher(self._call(compiler, fmt, "harmony"))
         output = [
-            "<|channel|>", "analysis", "<|message|>", "Ok", "<|end|>",
-            "<|start|>", "assistant", "<|channel|>", "final", "<|message|>",
-            '{"', "name", '":"', "A", '"}',
+            "<|channel|>",
+            "analysis",
+            "<|message|>",
+            "Ok",
+            "<|end|>",
+            "<|start|>",
+            "assistant",
+            "<|channel|>",
+            "final",
+            "<|message|>",
+            '{"',
+            "name",
+            '":"',
+            "A",
+            '"}',
         ]
         for token in output:
             assert matcher.accept_token(vocab.index(token)), token
@@ -512,10 +594,18 @@ class TestCompileWithStructuralTag:
         ],
         ids=["qwen_3_5", "harmony"],
     )
-    def test_json_whitespace_is_bounded_after_reasoning(
-        self, tool_compiler, parser, before_json
-    ):
-        fmt = {"type": "json_schema", "json_schema": _TOOL_SCHEMA}
+    def test_json_whitespace_is_bounded_after_reasoning(self, parser, before_json):
+        vocab = [chr(i) for i in range(256)] + ["<|end_of_text|>"]
+        tool_compiler = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, stop_token_ids=[256]), max_threads=1
+        )
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string", "enum": ["yes", "no"]}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }
+        fmt = {"type": "json_schema", "json_schema": schema}
         compiled = self._call(tool_compiler, fmt, parser)
 
         accepted = [
@@ -529,9 +619,17 @@ class TestCompileWithStructuralTag:
 
 class TestInkling2StructuralTag:
     _VOCAB = [
-        "<|message_model|>", "<|content_text|>", "<|content_thinking|>",
-        "<|end_message|>", "<|content_model_end_sampling|>",
-        "Ok", '{"', "name", '":"', "A", '"}',
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "Ok",
+        '{"',
+        "name",
+        '":"',
+        "A",
+        '"}',
     ]
     _SCHEMA = {
         "type": "json_schema",
@@ -630,6 +728,7 @@ class TestCompileBareGrammar:
     @staticmethod
     def _call(compiler, fmt):
         from omlx.server import _compile_bare_grammar
+
         return _compile_bare_grammar(compiler, fmt)
 
     def test_json_schema(self):
@@ -685,12 +784,14 @@ class TestCompileBareGrammar:
 # _compile_grammar_for_request
 # =========================================================================
 
+
 class TestCompileGrammarForRequest:
     """Tests for _compile_grammar_for_request."""
 
     @staticmethod
     def _call(engine, **kwargs):
         from omlx.server import _compile_grammar_for_request
+
         return _compile_grammar_for_request(engine, **kwargs)
 
     def test_returns_none_when_no_grammar_requested(self):
@@ -714,6 +815,7 @@ class TestCompileGrammarForRequest:
 
     def test_raises_when_no_compiler_and_structured_outputs(self):
         from fastapi import HTTPException
+
         engine = _make_engine(grammar_compiler=None)
         with pytest.raises(HTTPException) as exc_info:
             self._call(engine, structured_outputs={"regex": r"\d+"})
@@ -732,14 +834,15 @@ class TestCompileGrammarForRequest:
         compiler.compile_json_schema.return_value = "compiled_json"
         engine = _make_engine(grammar_compiler=compiler)
 
-        result = self._call(engine, structured_outputs={
-            "json": {"type": "object", "properties": {"x": {"type": "integer"}}},
-        })
+        result = self._call(
+            engine,
+            structured_outputs={
+                "json": {"type": "object", "properties": {"x": {"type": "integer"}}},
+            },
+        )
         assert result == "compiled_json"
         compiler.compile_json_schema.assert_called_once_with(
-            json.dumps(
-                {"type": "object", "properties": {"x": {"type": "integer"}}}
-            ),
+            json.dumps({"type": "object", "properties": {"x": {"type": "integer"}}}),
             max_whitespace_cnt=32,
         )
 
@@ -860,6 +963,7 @@ class TestCompileGrammarForRequest:
 
     def test_compilation_error_raises_for_structured_outputs(self):
         from fastapi import HTTPException
+
         compiler = MagicMock()
         compiler.compile_json_schema.side_effect = RuntimeError("bad schema")
         engine = _make_engine(grammar_compiler=compiler)
@@ -875,10 +979,13 @@ class TestCompileGrammarForRequest:
         compiler.compile_json_schema.side_effect = RuntimeError("bad")
         engine = _make_engine(grammar_compiler=compiler)
 
-        result = self._call(engine, response_format={
-            "type": "json_schema",
-            "json_schema": {"name": "t", "schema": {"type": "object"}},
-        })
+        result = self._call(
+            engine,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "t", "schema": {"type": "object"}},
+            },
+        )
         assert result is None
 
     # ---- #1241: strict json_schema response_format is a hard constraint ----
@@ -911,10 +1018,13 @@ class TestCompileGrammarForRequest:
     def test_returns_none_when_no_compiler_and_response_format_strict_absent(self):
         """response_format without a strict flag defaults to best-effort (None)."""
         engine = _make_engine(grammar_compiler=None)
-        result = self._call(engine, response_format={
-            "type": "json_schema",
-            "json_schema": {"name": "t", "schema": {"type": "object"}},
-        })
+        result = self._call(
+            engine,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "t", "schema": {"type": "object"}},
+            },
+        )
         assert result is None
 
     def test_compilation_error_strict_response_format_degrades_not_raises(self):
@@ -962,7 +1072,9 @@ class TestInkling2ToolCallGrammar:
 
         read_tool = {"type": "function", "function": {"name": "read"}}
 
-        def accepts(text, req_tools=[*tools, read_tool]):
+        def accepts(text, req_tools=None):
+            if req_tools is None:
+                req_tools = [*tools, read_tool]
             grammar = _compile_grammar_for_request(
                 _make_engine(grammar_compiler=tool_compiler),
                 structured_outputs={"json": tool_schema},
@@ -996,6 +1108,7 @@ class TestResponseFormatRequestsStrict:
     @staticmethod
     def _call(response_format):
         from omlx.server import _response_format_requests_strict
+
         return _response_format_requests_strict(response_format)
 
     def test_none(self):
@@ -1008,25 +1121,41 @@ class TestResponseFormatRequestsStrict:
         assert self._call({"type": "text"}) is False
 
     def test_json_schema_strict_true(self):
-        assert self._call({
-            "type": "json_schema",
-            "json_schema": {"name": "t", "strict": True, "schema": {}},
-        }) is True
+        assert (
+            self._call(
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "t", "strict": True, "schema": {}},
+                }
+            )
+            is True
+        )
 
     def test_json_schema_strict_false(self):
-        assert self._call({
-            "type": "json_schema",
-            "json_schema": {"name": "t", "strict": False, "schema": {}},
-        }) is False
+        assert (
+            self._call(
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "t", "strict": False, "schema": {}},
+                }
+            )
+            is False
+        )
 
     def test_json_schema_strict_absent(self):
-        assert self._call({
-            "type": "json_schema",
-            "json_schema": {"name": "t", "schema": {}},
-        }) is False
+        assert (
+            self._call(
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "t", "schema": {}},
+                }
+            )
+            is False
+        )
 
     def test_pydantic_model_strict_true(self):
         from omlx.api.openai_models import ResponseFormat, ResponseFormatJsonSchema
+
         rf = ResponseFormat(
             type="json_schema",
             json_schema=ResponseFormatJsonSchema(name="t", strict=True, schema={}),
@@ -1044,6 +1173,7 @@ class TestResponseFormatRequestsGrammar:
     @staticmethod
     def _call(response_format):
         from omlx.server import _response_format_requests_grammar
+
         return _response_format_requests_grammar(response_format)
 
     def test_none(self):
@@ -1057,16 +1187,23 @@ class TestResponseFormatRequestsGrammar:
         assert self._call({"type": "json_object"}) is True
 
     def test_json_schema(self):
-        assert self._call({
-            "type": "json_schema",
-            "json_schema": {"name": "t", "schema": {}},
-        }) is True
+        assert (
+            self._call(
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "t", "schema": {}},
+                }
+            )
+            is True
+        )
 
     def test_json_schema_without_schema_maps_to_nothing(self):
         # A json_schema that carries no schema compiles to no grammar, so it
         # must not earn a Warning header claiming decoding was unavailable.
         # Keeps the header in sync with what _build_format_element builds.
-        assert self._call({"type": "json_schema", "json_schema": {"name": "t"}}) is False
+        assert (
+            self._call({"type": "json_schema", "json_schema": {"name": "t"}}) is False
+        )
         assert self._call({"type": "json_schema"}) is False
 
     def test_unknown_type_does_not_request_grammar(self):
@@ -1074,10 +1211,12 @@ class TestResponseFormatRequestsGrammar:
 
     def test_pydantic_text_model(self):
         from omlx.api.openai_models import ResponseFormat
+
         assert self._call(ResponseFormat(type="text")) is False
 
     def test_pydantic_json_schema_model(self):
         from omlx.api.openai_models import ResponseFormat, ResponseFormatJsonSchema
+
         rf = ResponseFormat(
             type="json_schema",
             json_schema=ResponseFormatJsonSchema(name="t", schema={}),
@@ -1092,6 +1231,7 @@ class TestResponseFormatWarningHeader:
     @staticmethod
     def _call(response_format):
         from omlx.server import _response_format_warning_header
+
         return _response_format_warning_header(response_format)
 
     @staticmethod
@@ -1163,6 +1303,7 @@ class TestCreateGrammarCompiler:
 # =========================================================================
 # GrammarConstraintProcessor
 # =========================================================================
+
 
 class TestGrammarConstraintProcessor:
     """Tests for GrammarConstraintProcessor using real xgrammar."""
@@ -1343,6 +1484,7 @@ class TestGrammarConstraintProcessor:
 # Scheduler grammar path
 # =========================================================================
 
+
 class TestSchedulerGrammarPath:
     """Tests for grammar processor construction in _build_sampler_and_processors."""
 
@@ -1372,11 +1514,16 @@ class TestSchedulerGrammarPath:
 
         sched, sp, req = self._make_scheduler()
         sched._get_model_vocab_size = Scheduler._get_model_vocab_size.__get__(sched)
-        sched._build_sampler_and_processors = Scheduler._build_sampler_and_processors.__get__(sched)
+        sched._build_sampler_and_processors = (
+            Scheduler._build_sampler_and_processors.__get__(sched)
+        )
 
         _, processors = sched._build_sampler_and_processors(sp, req)
         from omlx.api.grammar import GrammarConstraintProcessor
-        grammar_procs = [p for p in processors if isinstance(p, GrammarConstraintProcessor)]
+
+        grammar_procs = [
+            p for p in processors if isinstance(p, GrammarConstraintProcessor)
+        ]
         assert len(grammar_procs) == 0
 
     def test_grammar_processor_added_when_compiled_grammar(self):
@@ -1391,11 +1538,16 @@ class TestSchedulerGrammarPath:
 
         sched, sp, req = self._make_scheduler(vocab_size=256, compiled_grammar=cg)
         sched._get_model_vocab_size = Scheduler._get_model_vocab_size.__get__(sched)
-        sched._build_sampler_and_processors = Scheduler._build_sampler_and_processors.__get__(sched)
+        sched._build_sampler_and_processors = (
+            Scheduler._build_sampler_and_processors.__get__(sched)
+        )
 
         _, processors = sched._build_sampler_and_processors(sp, req)
         from omlx.api.grammar import GrammarConstraintProcessor
-        grammar_procs = [p for p in processors if isinstance(p, GrammarConstraintProcessor)]
+
+        grammar_procs = [
+            p for p in processors if isinstance(p, GrammarConstraintProcessor)
+        ]
         assert len(grammar_procs) == 1
 
     def test_skipped_when_vocab_size_unavailable(self):
@@ -1411,11 +1563,16 @@ class TestSchedulerGrammarPath:
         sched, sp, req = self._make_scheduler(compiled_grammar=cg)
         sched.model = MagicMock(spec=[])
         sched._get_model_vocab_size = Scheduler._get_model_vocab_size.__get__(sched)
-        sched._build_sampler_and_processors = Scheduler._build_sampler_and_processors.__get__(sched)
+        sched._build_sampler_and_processors = (
+            Scheduler._build_sampler_and_processors.__get__(sched)
+        )
 
         _, processors = sched._build_sampler_and_processors(sp, req)
         from omlx.api.grammar import GrammarConstraintProcessor
-        grammar_procs = [p for p in processors if isinstance(p, GrammarConstraintProcessor)]
+
+        grammar_procs = [
+            p for p in processors if isinstance(p, GrammarConstraintProcessor)
+        ]
         assert len(grammar_procs) == 0
 
 
@@ -1460,19 +1617,21 @@ def _budget_processors(
     scheduler._resolve_think_end_token_ids.return_value = [think_end]
     scheduler._resolve_think_close_pattern.return_value = template_close_pattern
     scheduler._resolve_output_parser_thinking_trailing_ids.return_value = trailing
-    scheduler._get_output_parser_thinking_end_text.return_value = (
-        _BUDGET_VOCAB[think_end].decode()
-    )
-    scheduler._get_output_parser_thinking_start_text.return_value = (
-        _BUDGET_VOCAB[think_start].decode()
-    )
-    scheduler._encode_thinking_marker.side_effect = (
-        lambda text: [_BUDGET_VOCAB.index(text.encode())]
-    )
+    scheduler._get_output_parser_thinking_end_text.return_value = _BUDGET_VOCAB[
+        think_end
+    ].decode()
+    scheduler._get_output_parser_thinking_start_text.return_value = _BUDGET_VOCAB[
+        think_start
+    ].decode()
+    scheduler._encode_thinking_marker.side_effect = lambda text: [
+        _BUDGET_VOCAB.index(text.encode())
+    ]
     scheduler.tokenizer = MagicMock()
     scheduler.tokenizer.convert_ids_to_tokens.side_effect = _BUDGET_VOCAB.__getitem__
     params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
-    request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
+    request = Request(
+        request_id="grammar-budget", prompt="test", sampling_params=params
+    )
     request.needs_think_prefix = True
     request.think_end_token_id = think_end
     return Scheduler._build_sampler_and_processors(scheduler, params, request)[1]
@@ -1533,7 +1692,9 @@ class TestGrammarThinkingBudget:
             ({"reasoning_effort": "none"}, None),
         ],
     )
-    def test_qwen4_answer_starts_without_padding(self, compiler, schema, kwargs, reasoning):
+    def test_qwen4_answer_starts_without_padding(
+        self, compiler, schema, kwargs, reasoning
+    ):
         engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
         response_format = (
             {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
@@ -1673,8 +1834,13 @@ class TestGrammarThinkingBudget:
         [
             [_INK_MODEL, _INK_TEXT, *b"abc", _INK_END],
             [
-                _INK_MODEL, _INK_THINKING, _INK_END,
-                _INK_MODEL, _INK_TEXT, *b"abc", _INK_END,
+                _INK_MODEL,
+                _INK_THINKING,
+                _INK_END,
+                _INK_MODEL,
+                _INK_TEXT,
+                *b"abc",
+                _INK_END,
             ],
         ],
     )
@@ -1890,6 +2056,7 @@ class TestGrammarThinkingBudget:
 # GrammarConstraintProcessor.advance (batched mode)
 # =========================================================================
 
+
 class TestGrammarProcessorAdvance:
     """Tests for the advance() method used in batched bitmask filling."""
 
@@ -1905,12 +2072,14 @@ class TestGrammarProcessorAdvance:
 
     def test_advance_returns_true_on_first_call(self, compiler):
         from omlx.api.grammar import GrammarConstraintProcessor
+
         comp, vs = compiler
         proc = GrammarConstraintProcessor(comp.compile_grammar('root ::= "ab"'), vs)
         assert proc.advance(mx.array([])) is True
 
     def test_advance_accepts_token(self, compiler):
         from omlx.api.grammar import GrammarConstraintProcessor
+
         comp, vs = compiler
         proc = GrammarConstraintProcessor(comp.compile_grammar('root ::= "ab"'), vs)
         proc.advance(mx.array([]))
@@ -1918,6 +2087,7 @@ class TestGrammarProcessorAdvance:
 
     def test_advance_returns_false_when_terminated(self, compiler):
         from omlx.api.grammar import GrammarConstraintProcessor
+
         comp, vs = compiler
         proc = GrammarConstraintProcessor(comp.compile_grammar('root ::= "a"'), vs)
         proc.advance(mx.array([]))
@@ -1928,6 +2098,7 @@ class TestGrammarProcessorAdvance:
         """advance + batch_fill_next_token_bitmask produces correct mask."""
         xgr = pytest.importorskip("xgrammar")
         from omlx.api.grammar import GrammarConstraintProcessor
+
         comp, vs = compiler
 
         proc1 = GrammarConstraintProcessor(comp.compile_grammar('root ::= "a"'), vs)
@@ -1940,7 +2111,8 @@ class TestGrammarProcessorAdvance:
         bitmask = np.full((2, bitmask_width), -1, dtype=np.int32)
         batch_matcher = xgr.BatchGrammarMatcher()
         batch_matcher.batch_fill_next_token_bitmask(
-            [proc1.matcher, proc2.matcher], bitmask,
+            [proc1.matcher, proc2.matcher],
+            bitmask,
         )
 
         def is_allowed(bm_row, token_id):
@@ -1954,6 +2126,7 @@ class TestGrammarProcessorAdvance:
 
     def test_matcher_property(self, compiler):
         from omlx.api.grammar import GrammarConstraintProcessor
+
         xgr = pytest.importorskip("xgrammar")
         comp, vs = compiler
         proc = GrammarConstraintProcessor(comp.compile_grammar('root ::= "x"'), vs)
@@ -1964,12 +2137,14 @@ class TestGrammarProcessorAdvance:
 # _get_model_vocab_size
 # =========================================================================
 
+
 class TestGetModelVocabSize:
     """Tests for Scheduler._get_model_vocab_size."""
 
     @staticmethod
     def _call(model):
         from omlx.scheduler import Scheduler
+
         sched = MagicMock()
         sched.model = model
         return Scheduler._get_model_vocab_size(sched)
@@ -2196,15 +2371,22 @@ class TestToolCallGrammarAlternative:
     def test_grammar_tool_markers_skips_separate_tool_message_parsers(self):
         from omlx.server import _SEPARATE_TOOL_MESSAGE_PARSERS, _grammar_tool_markers
 
-        tok = SimpleNamespace(tool_call_start="<tool_call>", tool_call_end="</tool_call>")
+        tok = SimpleNamespace(
+            tool_call_start="<tool_call>", tool_call_end="</tool_call>"
+        )
         engine = _make_engine(tokenizer=tok)
         assert _grammar_tool_markers(engine, None) == ("<tool_call>", "</tool_call>")
-        assert _grammar_tool_markers(engine, "qwen_3") == ("<tool_call>", "</tool_call>")
+        assert _grammar_tool_markers(engine, "qwen_3") == (
+            "<tool_call>",
+            "</tool_call>",
+        )
         for parser in _SEPARATE_TOOL_MESSAGE_PARSERS:
             assert _grammar_tool_markers(engine, parser) is None
 
     def test_compile_grammar_for_request_wraps_when_tools_and_markers_exist(self):
-        tok = SimpleNamespace(tool_call_start="<tool_call>", tool_call_end="</tool_call>")
+        tok = SimpleNamespace(
+            tool_call_start="<tool_call>", tool_call_end="</tool_call>"
+        )
         compiler = MagicMock()
         compiler.compile_structural_tag.return_value = "compiled-or"
         engine = _make_engine(grammar_compiler=compiler, tokenizer=tok)
@@ -2240,7 +2422,10 @@ class TestToolCallGrammarAlternative:
             "json_schema": {
                 "name": "weather_report",
                 "description": "Structured weather summary",
-                "schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                "schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
             },
         }
         with_tools = _json_instruction_for_request(rf, tools=[{"type": "function"}])

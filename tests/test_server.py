@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -2320,7 +2321,9 @@ def test_later_additional_tools_keep_the_rendered_prefix(
         ([_additional_tools(_lookup_tool("weather"))], ["load", "weather"]),
     ],
 )
-def test_answer_grammar_knows_the_tools_added_later(responses_prompt, monkeypatch, turn, names):
+def test_answer_grammar_knows_the_tools_added_later(
+    responses_prompt, monkeypatch, turn, names
+):
     compile_grammar = MagicMock(return_value=None)
     monkeypatch.setattr(srv, "_compile_grammar_for_request", compile_grammar)
 
@@ -3402,9 +3405,7 @@ async def test_stream_anthropic_messages_prompt_opened_thinking_finalization():
     )
     assert trunc_thinking == truncated
     assert trunc_text == ""
-    message_delta = next(
-        ev for ev in trunc_events if ev.get("type") == "message_delta"
-    )
+    message_delta = next(ev for ev in trunc_events if ev.get("type") == "message_delta")
     assert message_delta["delta"]["stop_reason"] == "max_tokens"
 
 
@@ -4193,6 +4194,7 @@ async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_ex
     assert logged[0][1] == "Anthropic streaming"
     assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
 
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
@@ -4411,6 +4413,7 @@ def test_inference_endpoints_apply_residency_and_unload_on_zero(monkeypatch):
         assert pool._entries["test-llm"].engine is None
         assert pool._entries["test-llm"].in_use == 0
 
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prompt_payload", ["hello world", ["first", "second"]])
 def test_completions_batched_engine_offloads_tokenization_and_threads_token_ids(
@@ -4623,8 +4626,8 @@ class TestModelsStatusSettings:
         tmp_path,
         model_id: str,
         *,
-        model_type: str = "llm",
-        engine_type: str = "batched",
+        model_type: Any = "llm",
+        engine_type: Any = "batched",
         config_model_type: str = "qwen3",
     ) -> EngineEntry:
         return EngineEntry(
@@ -4875,8 +4878,7 @@ class TestModelsStatusSettings:
             )
             assert unforced_models["forced-model"]["settings"]["top_k"] == 50
             assert (
-                unforced_models["forced-model"]["settings_sources"]["top_k"]
-                == "global"
+                unforced_models["forced-model"]["settings_sources"]["top_k"] == "global"
             )
 
     def test_ocr_defaults_and_override_precedence(self, tmp_path):

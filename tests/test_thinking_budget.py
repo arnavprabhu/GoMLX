@@ -15,13 +15,12 @@ except ImportError:
     HAS_MLX = False
 
 from omlx import server
-from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
+from omlx.adapter.output_parser import OutputParserFactory
 from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -899,7 +898,9 @@ class TestResolveThinkingBudget:
         from types import SimpleNamespace
 
         import omlx.server as server_mod
-        from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
+        from omlx.api.anthropic_models import (
+            MessagesRequest as AnthropicMessagesRequest,
+        )
 
         ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
         monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)

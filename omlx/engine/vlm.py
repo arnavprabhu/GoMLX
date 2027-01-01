@@ -213,6 +213,7 @@ def realtime_voice_capabilities(config: dict) -> dict:
         "tools": backend_class.supports_tools,
     }
 
+
 # OCR model types that require special handling.
 # unlimited-ocr keeps its dashed config model_type (mlx-vlm resolves it to the
 # unlimited_ocr package via MODEL_REMAPPING), so key it in the dashed form to
@@ -401,9 +402,7 @@ def _compile_literal_media_token_re(
 
     if not tokens:
         return None
-    patterns = [
-        re.escape(tok_str) for tok_str in sorted(tokens, key=len, reverse=True)
-    ]
+    patterns = [re.escape(tok_str) for tok_str in sorted(tokens, key=len, reverse=True)]
     effective_model_type = model_type or getattr(config, "model_type", None)
     if effective_model_type == "locateanything":
         patterns.append(r"<image-\d+>")
@@ -1009,9 +1008,7 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
             model_config, model_class, config, modules
         )
         # Clear the deserialized config; the raw dict must stay valid for quantization.
-        if hasattr(model_config, "vision_config") and not config.get(
-            "vision_config"
-        ):
+        if hasattr(model_config, "vision_config") and not config.get("vision_config"):
             model_config.vision_config = None
         return model_config
 
@@ -1102,9 +1099,7 @@ def _load_optiq_vision_sidecar_on_load(model_dir: Path):
         duplicates = model_keys.intersection(sidecar_weights)
         if duplicates:
             sample = ", ".join(sorted(duplicates)[:3])
-            raise ValueError(
-                f"OptiQ vision sidecar duplicates model weights: {sample}"
-            )
+            raise ValueError(f"OptiQ vision sidecar duplicates model weights: {sample}")
 
         injected = True
         result = original_load_weights(
@@ -1651,9 +1646,7 @@ def _grid_image_token_starts(
 ) -> list[int]:
     """Locate each grid image in the final, expanded processor token sequence."""
     grid = (
-        image_grid_thw.tolist()
-        if hasattr(image_grid_thw, "tolist")
-        else image_grid_thw
+        image_grid_thw.tolist() if hasattr(image_grid_thw, "tolist") else image_grid_thw
     )
     counts = []
     for t, h, w in grid:
@@ -1781,8 +1774,12 @@ def _derive_image_token_upper_bound(processor: Any) -> int:
 
 
 def _smart_resize_tokens(
-    h: int, w: int, patch_size: int, merge_size: int,
-    min_pixels: int, max_pixels: int,
+    h: int,
+    w: int,
+    patch_size: int,
+    merge_size: int,
+    min_pixels: int,
+    max_pixels: int,
 ) -> int:
     """Real merged-token count for one image of pixel size (h, w), mirroring
     the Qwen image processor's ``smart_resize`` -> grid_thw ->
@@ -1804,7 +1801,7 @@ def _smart_resize_tokens(
         beta = math.sqrt(min_pixels / (h * w))
         h_bar = math.ceil(h * beta / factor) * factor
         w_bar = math.ceil(w * beta / factor) * factor
-    return (h_bar // patch_size) * (w_bar // patch_size) // (merge_size ** 2)
+    return (h_bar // patch_size) * (w_bar // patch_size) // (merge_size**2)
 
 
 def _read_image_dims(part: dict) -> Optional[tuple]:
@@ -2014,9 +2011,7 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
     )
 
     banks = [*moe_offload_caches(model), *slots]
-    scheduler.moe_offload_release = functools.partial(
-        release_moe_offload_slots, banks
-    )
+    scheduler.moe_offload_release = functools.partial(release_moe_offload_slots, banks)
     scheduler.moe_offload_restore = functools.partial(restore_moe_offload_slots, banks)
     scheduler.moe_offload_releasable = functools.partial(
         releasable_moe_offload_bytes, banks
@@ -2134,10 +2129,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
     def is_ocr_model(self) -> bool:
         return (self.model_type or "") in OCR_MODEL_TYPES
 
-    def _repetition_context_size(self, kwargs: Dict[str, Any]) -> Optional[int]:
+    def _repetition_context_size(self, kwargs: dict[str, Any]) -> int | None:
         value = kwargs.get("repetition_context_size")
         if value is not None:
-            return value
+            return int(value)
         return OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
             "repetition_context_size"
         )
@@ -2163,9 +2158,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         from mlx_vlm.generate.diffusion import is_diffusion_model
 
         config = getattr(self._vlm_model, "config", None)
-        if (
-            getattr(config, "canvas_length", None) is not None
-            and is_diffusion_model(self._vlm_model)
+        if getattr(config, "canvas_length", None) is not None and is_diffusion_model(
+            self._vlm_model
         ):
             return "block"
         return None
@@ -2357,9 +2351,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
                     )
-                with _load_optiq_vision_sidecar_on_load(
-                    Path(self._model_name)
-                ):
+                with _load_optiq_vision_sidecar_on_load(Path(self._model_name)):
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
@@ -2664,8 +2656,18 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 logger.debug("Qwen q4 MLP prefill patch not applied", exc_info=True)
 
         for model_types, mod_path, fn_name, label in (
-            (("flint",), "..patches.flint_decode", "apply_flint_decode_patch", "Flint decode"),
-            (("gemma4",), "..patches.gemma4_moe_decode", "apply_gemma4_moe_decode_patch", "Gemma 4 MoE decode"),
+            (
+                ("flint",),
+                "..patches.flint_decode",
+                "apply_flint_decode_patch",
+                "Flint decode",
+            ),
+            (
+                ("gemma4",),
+                "..patches.gemma4_moe_decode",
+                "apply_gemma4_moe_decode_patch",
+                "Gemma 4 MoE decode",
+            ),
             (
                 ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"),
                 "..patches.lfm3_rope",
@@ -3422,7 +3424,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                             inspect.Parameter.POSITIONAL_OR_KEYWORD,
                         )
                     ]
-                    if image_position_ids is not None and len(positional_parameters) >= 2:
+                    if (
+                        image_position_ids is not None
+                        and len(positional_parameters) >= 2
+                    ):
                         return model.encode_image(pixel_values, image_position_ids)
 
             return model.encode_image(pixel_values)
@@ -3651,9 +3656,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 miss_grid = miss_inputs.get("image_grid_thw")
                 if miss_pv is None or miss_grid is None:
                     return None
-                miss_grids = [
-                    _grid_row(miss_grid, k) for k in range(len(miss_idx))
-                ]
+                miss_grids = [_grid_row(miss_grid, k) for k in range(len(miss_idx))]
                 if any(g is None for g in miss_grids):
                     return None
 
@@ -3751,12 +3754,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             grid = extra_model_inputs["image_grid_hw"].tolist()
             ratio = self._vlm_model.config.vision_downsample_ratio
             counts = [
-                ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
-                for h, w in grid
+                ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio) for h, w in grid
             ]
             if len(counts) != num_images or sum(counts) != features.shape[0]:
                 raise ValueError("DeepSeek V4 cached features do not match image grids")
-            offsets = [sum(counts[:i + 1]) for i in range(len(counts))]
+            offsets = [sum(counts[: i + 1]) for i in range(len(counts))]
             return list(mx.split(features, offsets[:-1], axis=0))
 
         if num_images <= 1:
@@ -4067,9 +4069,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self, messages, tools, chat_template_kwargs, model_type=model_type
             )
         )
-        if model_type == COHERE2_MOE_MODEL_TYPE and (
-            num_images > 0 or num_audios > 0
-        ):
+        if model_type == COHERE2_MOE_MODEL_TYPE and (num_images > 0 or num_audios > 0):
             raise InvalidRequestError(
                 "Cohere2 MoE is a text-only model and does not support "
                 "image or audio input.",
@@ -4473,7 +4473,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         extra_model_inputs = {
             k: v
             for k, v in inputs.items()
-            if k not in (
+            if k
+            not in (
                 "input_ids",
                 "attention_mask",
                 "pixel_values",
@@ -4530,6 +4531,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         image_cache_key_ranges = prepared.image_cache_key_ranges
         num_images = prepared.num_images
         has_audio = prepared.has_audio
+        audio_features = extra_model_inputs.get("audio_features")
+        has_audio_features = audio_features is not None and audio_features.size > 0
         has_video = prepared.has_video
         video_hashes = prepared.video_hashes
         images = prepared.images
@@ -4801,11 +4804,16 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 image_ranges = image_cache_key_ranges
                 if image_hash is not None and not image_ranges:
                     image_ranges = [(0, image_hash)]
+                audio_start_id = (
+                    self._processor.tokenizer.audio_start_id
+                    if self._processor is not None
+                    else None
+                )
                 image_cache_key_ranges = _audio_feature_cache_key_ranges(
                     token_ids,
                     audio_features,
                     None,
-                    self._processor.tokenizer.audio_start_id,
+                    audio_start_id,
                     image_ranges,
                     extra_model_inputs["audio_feature_lens"],
                 )

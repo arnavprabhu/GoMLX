@@ -190,7 +190,7 @@ def _stock_mlx_has_nax(lib_path: Path | None = None) -> bool:
 
 
 def _has_nax_hardware() -> bool:
-    if _EXT_HAS_NAX:
+    if _EXT_HAS_NAX and _ext is not None:
         return bool(_ext.is_nax_available())
     return _nax_available_fallback()
 

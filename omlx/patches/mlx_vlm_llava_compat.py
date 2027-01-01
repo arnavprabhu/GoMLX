@@ -5,11 +5,13 @@ from functools import wraps
 
 from mlx_vlm.models.llava.processing_llava import LlavaProcessor
 
+_PATCHED_ATTR = "_omlx_llava_compat"
+
 
 def apply_mlx_vlm_llava_compat_patch() -> bool:
     """Drop padding from mlx-vlm LLaVA processor calls; True on install."""
     original = LlavaProcessor.__call__
-    if getattr(original, "_omlx_llava_compat", False):
+    if getattr(original, _PATCHED_ATTR, False):
         return False
 
     @wraps(original)
@@ -18,6 +20,6 @@ def apply_mlx_vlm_llava_compat_patch() -> bool:
         kwargs.pop("padding", None)
         return original(self, images, text, **kwargs)
 
-    call._omlx_llava_compat = True
+    setattr(call, _PATCHED_ATTR, True)
     LlavaProcessor.__call__ = call
     return True

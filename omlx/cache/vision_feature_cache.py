@@ -26,7 +26,7 @@ import time
 import weakref
 from collections import OrderedDict
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -57,9 +57,7 @@ def _composite_hash(model_name: str, image_hash: str) -> str:
     Using a hash avoids filesystem issues with long model paths
     and ensures uniform directory distribution.
     """
-    return hashlib.sha256(
-        f"{model_name}:{image_hash}".encode()
-    ).hexdigest()
+    return hashlib.sha256(f"{model_name}:{image_hash}".encode()).hexdigest()
 
 
 @dataclass
@@ -528,9 +526,7 @@ class VisionFeatureSSDCache:
                     if tensor_key in arrays:
                         features.append(arrays[tensor_key])
                     else:
-                        logger.warning(
-                            "Missing tensor %s in %s", tensor_key, file_path
-                        )
+                        logger.warning("Missing tensor %s in %s", tensor_key, file_path)
                         return None
 
             if not self._features_finite(features):
@@ -642,7 +638,10 @@ class VisionFeatureSSDCache:
             logger.info(
                 "Vision feature SSD cache scan: scanned=%d, indexed=%d, errors=%d, "
                 "total_size=%.1fMB",
-                scanned, indexed, errors, total_size / (1024 * 1024),
+                scanned,
+                indexed,
+                errors,
+                total_size / (1024 * 1024),
             )
 
     # ── Background writer ───────────────────────────────────────────

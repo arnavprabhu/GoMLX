@@ -370,7 +370,7 @@ def _mlx_composes(queries, keys, values, cache, mask, sinks) -> bool:
     ):
         return False
     heads = queries.shape[0] * queries.shape[1]
-    if is_nax_available():
+    if nax_available():
         return mask is None or not (
             (head_dim == 256 and (rows >= 1024 or (rows >= 512 and heads >= 8)))
             or (head_dim == 512 and rows >= 1024 and heads * -(-rows // 32) >= 1024)

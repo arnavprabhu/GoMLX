@@ -737,7 +737,12 @@ async def test_vlm_keys_cache_blocks_by_image_and_matches_transformers(tmp_path)
         (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], [], {0, 1}),
         (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], [], {1}),
         (SamplingParams(temperature=0.0, presence_penalty=2.0), [0], [], {0}),
-        (SamplingParams(temperature=0.0, presence_penalty=2.0), [], [0] + [2] * 20, {1}),
+        (
+            SamplingParams(temperature=0.0, presence_penalty=2.0),
+            [],
+            [0] + [2] * 20,
+            {1},
+        ),
     ],
 )
 def test_sampling_filters_follow_the_mlx_sampler(params, history, output, drawn):

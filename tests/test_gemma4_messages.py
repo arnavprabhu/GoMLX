@@ -466,9 +466,7 @@ class TestGemma4OutputParserSession:
         # still extend to the canonical form.
         assert r1.visible_text == ""
         r2 = sess._consume_text("thought\nreasoning\n<channel|>answer", final=True)
-        assert r1.visible_text + r2.visible_text == (
-            "<think>reasoning\n</think>answer"
-        )
+        assert r1.visible_text + r2.visible_text == ("<think>reasoning\n</think>answer")
 
     def test_streaming_defer_prefers_canonical_over_bare(self):
         """When ``<|channel>thought`` arrives without a newline at the chunk
@@ -477,9 +475,7 @@ class TestGemma4OutputParserSession:
         r1 = sess._consume_text("<|channel>thought")
         assert r1.visible_text == ""
         r2 = sess._consume_text("\nreasoning\n<channel|>answer", final=True)
-        assert r1.visible_text + r2.visible_text == (
-            "<think>reasoning\n</think>answer"
-        )
+        assert r1.visible_text + r2.visible_text == ("<think>reasoning\n</think>answer")
 
     def test_stray_close_marker_dropped(self):
         """A ``<channel|>`` outside a thought block is absorbed silently."""
