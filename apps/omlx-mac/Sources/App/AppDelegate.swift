@@ -372,14 +372,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             if config.autoStartOnLaunch {
-                switch try server.start() {
-                case .started, .alreadyRunning:
-                    break
-                case .portConflict:
-                    // ServerProcess already posted .portConflictNotification +
-                    // updated state to .failed; MenubarController will surface
-                    // it on next click.
-                    break
+                do {
+                    switch try server.start() {
+                    case .started, .alreadyRunning:
+                        break
+                    case .portConflict:
+                        // ServerProcess already posted .portConflictNotification +
+                        // updated state to .failed; MenubarController will surface
+                        // it on next click.
+                        break
+                    }
+                } catch {
+                    NSLog("oMLX: server auto-start failed — \(error)")
+                    if case .failed = server.state {
+                        // ServerProcess already transitioned to .failed and notified
+                        // MenubarController; avoid recreating the menubar or showing
+                        // a duplicate failure alert.
+                        return
+                    }
+                    self.menubar = makeMenubar(server: server, config: config, lastError: error)
                 }
             }
         } catch {
