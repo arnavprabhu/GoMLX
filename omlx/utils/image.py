@@ -16,7 +16,7 @@ import struct
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 from PIL import Image, ImageOps
 
@@ -348,8 +348,8 @@ def _load_image_bytes(
 
 
 def extract_images_from_messages(
-    messages: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Image.Image], List]:
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[Image.Image], list]:
     """Extract images and audio; video parts are rejected.
 
     See :func:`extract_media_from_messages` for models with native video input.
