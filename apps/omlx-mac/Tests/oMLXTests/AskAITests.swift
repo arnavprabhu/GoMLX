@@ -1433,6 +1433,194 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(turn.reply, "Clean working tree.")
     }
 
+    @MainActor
+    func testConversationEditTruncatesLaterTurnsAndPreservesAttachments() async throws {
+        let chat = ScriptedChat([
+            [.content("Answer 1.")],
+            [.content("Answer 2.")],
+            [.content("Answer 3.")],
+            [.content("Updated answer 1.")],
+            [.content("Attachment-only answer 1.")],
+        ])
+        let profile = AskAIProfile(model: "vlm", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "notes.md", mimeType: "text/markdown", data: Data("# Notes".utf8))
+
+        XCTAssertTrue(conversation.send("First prompt", images: [image], files: [file], using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Second prompt", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Third prompt", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.count, 3)
+
+        let turn1ID = conversation.turns[0].id
+        let turn2ID = conversation.turns[1].id
+
+        // Empty text with no attachments is rejected without mutating turns.
+        XCTAssertFalse(conversation.edit(turn2ID, question: "   \n  ", using: chat))
+        XCTAssertEqual(conversation.turns.count, 3)
+        XCTAssertEqual(conversation.turns[1].question, "Second prompt")
+
+        // Editing turn 1 truncates turns 2 and 3 and preserves turn 1's image and file.
+        XCTAssertTrue(conversation.edit(turn1ID, question: "  Refined prompt  ", using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        let edited = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(edited.id, turn1ID)
+        XCTAssertEqual(edited.question, "Refined prompt")
+        XCTAssertEqual(edited.images, [image])
+        XCTAssertEqual(edited.files, [file])
+        XCTAssertEqual(edited.reply, "Updated answer 1.")
+
+        let editedMessages = chat.bodies[3]["messages"] as! [[String: Any]]
+        XCTAssertEqual(editedMessages.count, 1)
+        let editedParts = editedMessages[0]["content"] as! [[String: Any]]
+        XCTAssertEqual(editedParts.map { $0["type"] as? String }, ["image_url", "file", "text"])
+        XCTAssertEqual(editedParts[2]["text"] as? String, "Refined prompt")
+
+        // Editing a turn that has attachments allows clearing its text.
+        XCTAssertTrue(conversation.edit(turn1ID, question: "   ", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.first?.question, "")
+        XCTAssertEqual(conversation.turns.first?.images, [image])
+        XCTAssertEqual(conversation.turns.first?.files, [file])
+        XCTAssertEqual(conversation.turns.first?.reply, "Attachment-only answer 1.")
+    }
+
+    @MainActor
+    func testConversationRegenerateTruncatesLaterTurns() async throws {
+        let chat = ScriptedChat([
+            [.content("Answer 1.")],
+            [.content("Answer 2.")],
+            [.content("Answer 3.")],
+            [.content("Fresh answer 1.")],
+        ])
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        XCTAssertTrue(conversation.send("Q1", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Q2", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertTrue(conversation.send("Q3", using: chat))
+        try await waitUntilDone(conversation)
+        XCTAssertEqual(conversation.turns.count, 3)
+
+        let turn1ID = conversation.turns[0].id
+        XCTAssertTrue(conversation.regenerate(turn1ID, using: chat))
+        try await waitUntilDone(conversation)
+
+        XCTAssertEqual(conversation.turns.count, 1)
+        XCTAssertEqual(conversation.turns[0].id, turn1ID)
+        XCTAssertEqual(conversation.turns[0].question, "Q1")
+        XCTAssertEqual(conversation.turns[0].reply, "Fresh answer 1.")
+
+        let regenMessages = chat.bodies[3]["messages"] as! [[String: Any]]
+        XCTAssertEqual(regenMessages.count, 1)
+        XCTAssertEqual(regenMessages[0]["role"] as? String, "user")
+        XCTAssertEqual(regenMessages[0]["content"] as? String, "Q1")
+    }
+
+    @MainActor
+    func testEditingFirstTurnUpdatesHistoryTitleAndGarbageCollectsDroppedBlobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIEditHistoryGC-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL)
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let image1 = try await makeTestAskAIImage()
+        let file1 = AskAIFile(filename: "keep.txt", mimeType: "text/plain", data: Data("keep".utf8))
+        let image2 = try await makeTestAskAIImage()
+        let file2 = AskAIFile(filename: "drop.txt", mimeType: "text/plain", data: Data("drop".utf8))
+
+        let chat = ScriptedChat([
+            [.content("Reply 1.")],
+            [.content("Reply 2.")],
+            [.content("Updated reply 1.")],
+        ])
+        let profile = AskAIProfile(model: "vlm", systemPrompt: "", allowThinking: false, autoCopy: false)
+        controller.conversation.begin(profile: profile, command: nil)
+
+        XCTAssertTrue(controller.conversation.send("Original title", images: [image1], files: [file1], using: chat))
+        try await waitUntilDone(controller.conversation)
+        XCTAssertTrue(controller.conversation.send("Follow-up with blobs", images: [image2], files: [file2], using: chat))
+        try await waitUntilDone(controller.conversation)
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+        let keepImagePath = blobsDir.appendingPathComponent("\(image1.id.uuidString).jpg").path
+        let keepFilePath = blobsDir.appendingPathComponent("\(file1.id.uuidString).bin").path
+        let dropImagePath = blobsDir.appendingPathComponent("\(image2.id.uuidString).jpg").path
+        let dropFilePath = blobsDir.appendingPathComponent("\(file2.id.uuidString).bin").path
+
+        XCTAssertEqual(historyStore.threads.first?.title, "Original title")
+        XCTAssertTrue(fm.fileExists(atPath: keepImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: keepFilePath))
+        XCTAssertTrue(fm.fileExists(atPath: dropImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: dropFilePath))
+
+        let firstTurnID = try XCTUnwrap(controller.conversation.turns.first?.id)
+        XCTAssertTrue(controller.conversation.edit(firstTurnID, question: "Updated title after edit", using: chat))
+        try await waitUntilDone(controller.conversation)
+        await historyStore.flushAsync()
+
+        XCTAssertEqual(historyStore.threads.first?.title, "Updated title after edit")
+        XCTAssertTrue(fm.fileExists(atPath: keepImagePath))
+        XCTAssertTrue(fm.fileExists(atPath: keepFilePath))
+        XCTAssertFalse(fm.fileExists(atPath: dropImagePath))
+        XCTAssertFalse(fm.fileExists(atPath: dropFilePath))
+
+        let reloaded = AskAIHistoryStore(url: historyURL)
+        await reloaded.loadIfNeeded()
+        XCTAssertEqual(reloaded.threads.first?.title, "Updated title after edit")
+        XCTAssertEqual(reloaded.threads.first?.turns.count, 1)
+    }
+
+    @MainActor
+    func testControllerInlineEditEscapeCancelsEdit() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIEditEscape-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        let historyStore = AskAIHistoryStore(url: dir.appendingPathComponent("ask-ai-history.json"))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let chat = ScriptedChat([[.content("Answer.")]])
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Original question", using: chat))
+        try await waitUntilDone(controller.conversation)
+
+        let turnID = try XCTUnwrap(controller.conversation.turns.first?.id)
+        controller.beginEditingTurn(turnID)
+        XCTAssertTrue(controller.isEditingTurn)
+        XCTAssertEqual(controller.editingTurnID, turnID)
+        XCTAssertEqual(controller.editingText, "Original question")
+
+        controller.editingText = "Modified draft"
+        controller.handle(.escape)
+
+        XCTAssertFalse(controller.isEditingTurn)
+        XCTAssertNil(controller.editingTurnID)
+        XCTAssertEqual(controller.editingText, "")
+        XCTAssertEqual(controller.conversation.turns.first?.question, "Original question")
+    }
+
     private func makeTestModel(
         _ id: String,
         displayName: String? = nil,
