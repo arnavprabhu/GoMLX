@@ -1449,6 +1449,93 @@ class TestAbortLimitCalculation:
         )
         assert enforcer._get_abort_limit_bytes() == 0
 
+    def test_custom_tier_positive_ceiling_bounds_abort_limit(self, mock_engine_pool):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=16.0,
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=49 * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_graphics_footprint",
+                return_value=0,
+            ),
+        ):
+            assert enforcer._get_abort_limit_bytes() == 16 * 1024**3
+            assert enforcer._get_abort_limit_bytes() == enforcer.get_final_ceiling()
+
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=0,
+            ),
+        ):
+            assert enforcer._get_abort_limit_bytes() == 16 * 1024**3
+
+    def test_custom_tier_zero_ceiling_falls_back_to_static(self, mock_engine_pool):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=0.0,
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=100 * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_graphics_footprint",
+                return_value=0,
+            ),
+        ):
+            expected_static = 64 * 1024**3 - tier_reserve_bytes("custom", 64 * 1024**3)
+            assert enforcer._get_abort_limit_bytes() == expected_static
+            assert enforcer._get_abort_limit_bytes() == enforcer.get_final_ceiling()
+
+    def test_custom_tier_abort_limit_propagates_to_prefill_abort_cap(
+        self, mock_engine_pool
+    ):
+        from omlx.scheduler import Scheduler
+
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=16.0,
+        )
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler._memory_abort_limit_bytes = 0
+        scheduler._memory_hard_limit_bytes = 0
+        scheduler._prefill_abort_margin = 1.0
+        engine = MagicMock(spec=[])
+        engine.scheduler = scheduler
+        mock_engine_pool._entries = {"model-a": _make_entry("model-a", engine=engine)}
+
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=49 * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_graphics_footprint",
+                return_value=0,
+            ),
+        ):
+            enforcer._propagate_memory_limit()
+
+        expected_abort = 16 * 1024**3
+        assert scheduler._memory_abort_limit_bytes == expected_abort
+        assert scheduler._prefill_abort_cap() == int(
+            expected_abort * enforcer._get_prefill_abort_margin()
+        )
+
     def test_hard_limit_zero_when_guard_disabled(self, mock_engine_pool):
         enforcer = ProcessMemoryEnforcer(
             engine_pool=mock_engine_pool,

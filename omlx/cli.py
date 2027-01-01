@@ -2710,6 +2710,69 @@ Example directory structure:
     )
     _add_connection_args(pull_parser)
 
+    import_parser = subparsers.add_parser(
+        "import",
+        help="Import a local GGUF file or MLX model directory via the server",
+        description=(
+            "Import local GGUF weights (single or sharded, with optional mmproj) "
+            "or a local MLX model directory into the server's primary model directory."
+        ),
+    )
+    import_parser.add_argument(
+        "path",
+        type=str,
+        help="Local path to a .gguf file, GGUF folder, or MLX model directory",
+    )
+    import_mode_group = import_parser.add_mutually_exclusive_group()
+    import_mode_group.add_argument(
+        "--symbolic-link",
+        action="store_const",
+        const="symbolic-link",
+        dest="mode",
+        help="Create symbolic links without duplicating disk space (default)",
+    )
+    import_mode_group.add_argument(
+        "--hard-link",
+        action="store_const",
+        const="hard-link",
+        dest="mode",
+        help="Create hard links to model files on the same filesystem",
+    )
+    import_mode_group.add_argument(
+        "--copy",
+        action="store_const",
+        const="copy",
+        dest="mode",
+        help="Copy model files into the primary model directory",
+    )
+    import_parser.set_defaults(mode="symbolic-link")
+    import_parser.add_argument(
+        "--user-repo",
+        type=str,
+        default=None,
+        metavar="OWNER/NAME",
+        help="Target model name or owner/model path under the primary model directory",
+    )
+    import_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview the resolved format, source files, destination path, and mode without writing to disk",
+    )
+    import_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Overwrite an existing model at the destination path",
+    )
+    import_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(import_parser)
+
     _register_load_parser(subparsers)
 
     unload_parser = subparsers.add_parser(
@@ -2857,7 +2920,7 @@ Example directory structure:
         help="GGUF quantization to download when auto-pulling (e.g. Q4_K_M)",
     )
     run_parser.add_argument(
-        "--file",
+        "--pull-file",
         action="append",
         dest="files",
         default=None,
@@ -3086,6 +3149,7 @@ Example directory structure:
             "ls",
             "ps",
             "pull",
+            "import",
             "load",
             "unload",
             "rm",
@@ -3104,6 +3168,7 @@ Example directory structure:
                         "--follow cannot be combined with --file on a rotated log file"
                     )
             from .cli_models import (
+                import_command,
                 load_command,
                 logs_command,
                 ls_command,
@@ -3122,6 +3187,7 @@ Example directory structure:
                 "ls": ls_command,
                 "ps": ps_command,
                 "pull": pull_command,
+                "import": import_command,
                 "load": load_command,
                 "unload": unload_command,
                 "rm": rm_command,
