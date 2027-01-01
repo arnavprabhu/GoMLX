@@ -1285,9 +1285,10 @@ class ModelSettingsManager:
         """Return the physical model ID mapped to ``alias``, or None."""
         if not alias:
             return None
+        needle = alias.casefold()
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if settings.model_alias and settings.model_alias.casefold() == needle:
                     return model_id
             return None
 
@@ -1501,6 +1502,7 @@ class ModelSettingsManager:
     def _find_exposed_profile_locked(
         self, model_id: str
     ) -> Optional[tuple[str, Dict[str, Any]]]:
+        needle = model_id.casefold()
         for base_model_id, profiles in self._profiles.items():
             base = self._settings.get(base_model_id)
             alias = base.model_alias if base else None
@@ -1508,9 +1510,9 @@ class ModelSettingsManager:
                 if not profile.get("expose_as_model"):
                     continue
                 api_name = self._profile_api_name(profile)
-                if model_id == self._profile_model_id(base_model_id, api_name):
+                if needle == self._profile_model_id(base_model_id, api_name).casefold():
                     return base_model_id, profile
-                if alias and model_id == self._profile_model_id(alias, api_name):
+                if alias and needle == self._profile_model_id(alias, api_name).casefold():
                     return base_model_id, profile
         return None
 

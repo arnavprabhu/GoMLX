@@ -3910,6 +3910,8 @@
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
                 return {
                     model_alias: s.model_alias || '',
+                    drafter_error: model?.drafter_error || '',
+                    profile_load_failures: model?.profile_load_failures || {},
                     model_type_override: s.model_type_override || '',
                     max_context_window: s.max_context_window || null,
                     max_tokens: s.max_tokens || null,
@@ -4272,34 +4274,28 @@
             },
             async applyProfileToForm(profile, fromTemplate = false) {
                 const modelId = this.selectedModel?.id;
-                if (!modelId) return;
-                const seq = ++this._applySeq;
+                if (!modelId || !profile) return;
                 this.profileError = '';
-                const res = await this._apiJson(
-                    `/admin/api/models/${encodeURIComponent(modelId)}/${fromTemplate ? "profile-templates" : "profiles"}/${encodeURIComponent(profile.name)}/apply`,
-                    { method: 'POST', errorField: 'profileError', fallbackErrorKey: 'js.error.apply_profile_failed' }
-                );
-                if (seq !== this._applySeq || this.selectedModel?.id !== modelId || !res.ok) return;
-                const data = res.data;
-                const activeName = data.settings?.active_profile_name || profile.name;
-                const settings = {
-                    ...(data.settings || {}),
-                    active_profile_name: activeName,
+                const baseSettings = this.selectedModel?.settings || {};
+                const profileSettings = profile.settings || {};
+                const merged = {
+                    ...baseSettings,
+                    ...profileSettings,
                 };
+                if (!fromTemplate) {
+                    merged.active_profile_name = profile.name;
+                }
                 this.modelSettings = this.buildModelSettingsState(
                     this.selectedModel,
-                    settings,
+                    merged,
                 );
-                if (this.selectedModel) {
-                    this.selectedModel.settings = { ...settings };
+                if (fromTemplate) {
+                    this.activeTemplateName = profile.name;
+                } else {
+                    this.activeProfileName = profile.name;
+                    this.activeTemplateName = null;
                 }
-                this.activeProfileName = activeName;
-                this.profilesDrift = false;
-                this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
-                // Update the models list so the profile badge reflects the change
-                const m = this.models.find(m => m.id === modelId);
-                if (m) m.settings = { ...settings };
-                await this.loadProfilesForModel(modelId);
+                this.profilesDrift = true;
             },
             async applyTemplateToForm(template) {
                 await this.applyProfileToForm(template, true);

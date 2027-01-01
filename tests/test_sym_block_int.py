@@ -390,7 +390,7 @@ def test_sym_rmsnorm_fwht_128_and_producer_fusion():
 
     # Wrapping a downstream projection (like LoRA) releases producer norm fusion cleanly.
     model.layers[0].self_attn.q_proj = nn.Linear(256, 128, bias=False)
-    assert release_wrapped(model) == 1
+    assert len(release_wrapped(model)) == 1
     assert type(model.layers[0].input_layernorm) is nn.RMSNorm
 
 
@@ -798,7 +798,7 @@ def test_sym_switch_glu_nax_prefill_and_release():
 
     # Wrapping a child releases _SymSwitchGLU cleanly
     model.layers[0].mlp.switch_mlp.gate_proj = nn.Linear(K, N)
-    assert release_wrapped(model) >= 1
+    assert len(release_wrapped(model)) >= 1
     assert not isinstance(model.layers[0].mlp.switch_mlp, _SymSwitchGLU)
 
 

@@ -1526,3 +1526,95 @@ def test_ane_causal_pipeline_mutual_exclusion_invariants(
             assert route_err is not None
         else:
             assert route_err is None
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    base_adapter=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="/_-."),
+        min_size=1,
+        max_size=32,
+    ),
+    clear_marker=st.sampled_from([None, ""]),
+)
+def test_profile_explicit_lora_null_always_clears_base_adapter(
+    base_adapter: str,
+    clear_marker: object,
+) -> None:
+    """Explicit lora_adapter=None or '' in a profile clears any base model's lora_adapter on merge."""
+    from omlx.model_profiles import filter_profile_fields
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    filtered = filter_profile_fields({"lora_adapter": clear_marker})
+    assert filtered == {"lora_adapter": None}
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_lora_null_"))
+    try:
+        mgr = ModelSettingsManager(tmp_dir)
+        mgr.set_settings("m1", ModelSettings(lora_adapter=base_adapter))
+        mgr.save_profile(
+            model_id="m1",
+            name="no-lora",
+            display_name="No LoRA",
+            description="",
+            settings={"lora_adapter": clear_marker},
+            expose_as_model=True,
+        )
+        resolved = mgr.get_exposed_profile_runtime_settings_for_request("m1:no-lora")
+        assert resolved is not None
+        assert resolved[1].lora_adapter is None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    alias=st.text(
+        alphabet=st.characters(min_codepoint=65, max_codepoint=122, blacklist_characters="[\\]^_`"),
+        min_size=2,
+        max_size=24,
+    ),
+)
+def test_case_insensitive_alias_lookup_symmetry(alias: str) -> None:
+    """get_model_id_for_alias resolves an alias identically regardless of ASCII casing."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_alias_ci_"))
+    try:
+        mgr = ModelSettingsManager(tmp_dir)
+        mgr.set_settings("model-x", ModelSettings(model_alias=alias))
+        assert mgr.get_model_id_for_alias(alias.lower()) == "model-x"
+        assert mgr.get_model_id_for_alias(alias.upper()) == "model-x"
+        assert mgr.get_model_id_for_alias(alias.swapcase()) == "model-x"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    suffix=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll", "Nd"), whitelist_characters="_"),
+        min_size=1,
+        max_size=12,
+    ),
+    mapping=st.sampled_from(
+        [
+            ("attention.wo", "self_attn.o_proj"),
+            ("ffn.ffn.", "mlp."),
+            ("shared_experts.", "mlp.shared_experts."),
+            ("gate.", "mlp.gate."),
+        ]
+    ),
+)
+def test_mistral_large5_release_rename_module_mapping(
+    suffix: str,
+    mapping: tuple[str, str],
+) -> None:
+    """Mistral Large 5 release rename_module deterministically maps release sublayer paths."""
+    from omlx.patches.mistral_large5.release import rename_module
+
+    src_prefix, dst_prefix = mapping
+    if src_prefix.endswith("."):
+        assert rename_module(f"{src_prefix}{suffix}") == f"{dst_prefix}{suffix}"
+    else:
+        assert rename_module(src_prefix) == dst_prefix

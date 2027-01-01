@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 72,
+    "total_runtime_invariants": 76,
     "total_math_api_invariants": 81,
     "total_quantization_invariants": 51,
     "total_api_invariants": 30,
-    "total_invariants": 170,
+    "total_invariants": 174,
     "total_speculative_invariants": 17
   },
   "invariants": {
@@ -1972,6 +1972,49 @@
         "PagedSSDCacheManager",
         "_rotating_snapshots",
         "warm_files"
+      ]
+    },
+    "INV-LORA-01": {
+      "category": "runtime",
+      "subsystem": "lora_scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_01_multi_adapter_batch_homogeneity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_01_multi_adapter_batch_homogeneity",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_active_batch_adapter",
+        "_select_adapter_for"
+      ]
+    },
+    "INV-LORA-02": {
+      "category": "runtime",
+      "subsystem": "lora_prefix_cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_02_prefix_and_vlm_cache_adapter_isolation",
+      "production_target": "omlx/request.py",
+      "production_symbols": [
+        "Request",
+        "vlm_extra_keys_for_cache",
+        "vlm_extra_key_ranges_for_cache"
+      ]
+    },
+    "INV-LORA-03": {
+      "category": "runtime",
+      "subsystem": "lora_adapter_switch",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation",
+      "production_target": "omlx/lora_adapters.py",
+      "production_symbols": [
+        "AdapterSwitch"
+      ]
+    },
+    "INV-STR-01": {
+      "category": "runtime",
+      "subsystem": "streaming_lease",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_str_01_unstarted_stream_lease_release",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_str_01_unstarted_stream_lease_release",
+      "production_target": "omlx/server.py",
+      "production_symbols": [
+        "_CleanupStreamingResponse"
       ]
     }
   }

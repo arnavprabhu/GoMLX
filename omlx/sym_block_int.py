@@ -2092,9 +2092,14 @@ def install_sym_runtime(model: nn.Module) -> int:
     return fused
 
 
-def release_wrapped(model: nn.Module) -> int:
-    """Restore any fused RMSNorm/SwitchGLU whose SymBlock module was wrapped (e.g. LoRA)."""
-    released = 0
+def release_wrapped(model: nn.Module) -> list[tuple[Any, type[Any]]]:
+    """Restore any fused RMSNorm/SwitchGLU whose SymBlock module was wrapped (e.g. LoRA).
+
+    Returns ``(module, fused_class)`` pairs so callers (such as
+    ``AdapterSwitch``) can restore the fused class when returning to the base
+    model.
+    """
+    released: list[tuple[Any, type[Any]]] = []
     for _, mod in model.named_modules():
         if isinstance(mod, _SymSwitchGLU):
             if not (
@@ -2104,8 +2109,9 @@ def release_wrapped(model: nn.Module) -> int:
             ):
                 orig = getattr(mod, "_sym_orig_cls", None)
                 if orig is not None:
+                    prev_cls: type[Any] = type(mod)
                     mod.__class__ = orig
-                    released += 1
+                    released.append((mod, prev_cls))
             continue
         if not isinstance(mod, _SymDualNorm):
             continue
@@ -2121,8 +2127,9 @@ def release_wrapped(model: nn.Module) -> int:
         if not still_sym or not all_sym:
             orig = getattr(mod, "_sym_orig_cls", None)
             if orig is not None:
+                prev_norm_cls: type[Any] = type(mod)
                 mod.__class__ = orig
-                released += 1
+                released.append((mod, prev_norm_cls))
     return released
 
 

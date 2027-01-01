@@ -911,10 +911,11 @@ class _OqhRuntimeInstallReleaseStateMachine(RuleBasedStateMachine):
         was_fused = isinstance(self.model.layer0.mlp, oqh_runtime._FusedMLP)
         released = oqh_runtime.release_wrapped(self.model)
         if was_fused and self.wrapped:
-            assert released == 1
+            assert len(released) == 1
+            assert released[0][0] is self.model.layer0.mlp
             assert type(self.model.layer0.mlp) is self.orig_mlp_cls
         else:
-            assert released == 0
+            assert len(released) == 0
 
     @invariant()
     def runtime_invariants(self) -> None:
