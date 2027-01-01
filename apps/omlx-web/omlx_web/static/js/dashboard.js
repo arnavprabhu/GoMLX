@@ -5564,7 +5564,9 @@
                     if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
+                    if (this._modelSettingsBaseline) {
                         this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
+                    }
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;
