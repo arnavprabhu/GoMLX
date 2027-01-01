@@ -2966,6 +2966,11 @@ class _DiscoveredPlan:
             result = mx.moveaxis(arr, expr[1], expr[2])
             mx.eval(result)
             return result
+        if kind == "snap_to_fp8":
+            weight, scale = (self._materialize_expr(child) for child in expr[1:])
+            result = mistral_large5_oq.snap_to_fp8(weight, scale)
+            mx.eval(result)
+            return result
         if kind in ("reshape", "slice", "transpose", "expand_dims", "astype", "mul"):
             result = self._apply_op(self._materialize_expr(expr[2]), expr[:2])
             mx.eval(result)

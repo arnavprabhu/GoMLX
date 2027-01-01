@@ -1350,7 +1350,7 @@ class _BaseThinkMarkerParserSession(_StreamingDetokenizerSession):
             if self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
             self._in_reasoning = True
-            return self._emit(self._flush_detokenizer(reset=True) + "<think>\n")
+            return self._emit(self._flush_detokenizer(reset=True) + "<think>")
         if token_id in self._close_ids:
             if not self._in_reasoning:
                 return OutputParserTokenResult(record_token=True)
