@@ -4974,6 +4974,7 @@
                     this.prefillHelper.applied = false;
                 }
                 this.showModelSettingsModal = false;
+                this._modelSettingsBaseline = null;
                 this.clearModelSettingsSearch();
                 this.presetsDrawerOpen = false;
                 this._presetsDrawerOpener = null;
@@ -5563,7 +5564,7 @@
                     if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
-                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
+                        this._modelSettingsBaseline = null;
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;

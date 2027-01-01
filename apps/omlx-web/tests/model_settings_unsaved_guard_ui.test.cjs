@@ -18,12 +18,14 @@ function createFixture({ confirmResult = true, fetchImpl } = {}) {
     const listeners = {};
     const fetchCalls = [];
     let currentConfirmResult = confirmResult;
-    let currentFetch = fetchImpl || (async () => ({
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        json: async () => ({ status: 'ok', settings: {} }),
-    }));
+    let currentFetch =
+        fetchImpl ||
+        (async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({ status: 'ok', settings: {} }),
+        }));
 
     const win = {
         t: (key) => enJson[key] || key,
@@ -109,8 +111,12 @@ function createFixture({ confirmResult = true, fetchImpl } = {}) {
         listeners,
         fetchCalls,
         sampleModel,
-        setConfirmResult(val) { currentConfirmResult = val; },
-        setFetchImpl(fn) { currentFetch = fn; },
+        setConfirmResult(val) {
+            currentConfirmResult = val;
+        },
+        setFetchImpl(fn) {
+            currentFetch = fn;
+        },
     };
 }
 
@@ -144,7 +150,9 @@ test('modelSettingsDirty tracks edits, reverts, and prefillHelper.applied', asyn
 });
 
 test('dirty close prompts with danger omlxConfirm and keeps modal open when cancelled', async () => {
-    const { app, sampleModel, confirms, setConfirmResult } = createFixture({ confirmResult: false });
+    const { app, sampleModel, confirms, setConfirmResult } = createFixture({
+        confirmResult: false,
+    });
     await app.openModelSettings(sampleModel);
     app.modelSettings.model_alias = 'my-custom-alias';
     assert.equal(app.modelSettingsDirty, true);
@@ -196,7 +204,9 @@ test('handleModelSettingsEscape closes nested overlays before prompting on dirty
 });
 
 test('confirming discard with prefillHelper.applied awaits _apiJson rollback and handles errors', async () => {
-    const { app, win, sampleModel, fetchCalls, setFetchImpl } = createFixture({ confirmResult: true });
+    const { app, win, sampleModel, fetchCalls, setFetchImpl } = createFixture({
+        confirmResult: true,
+    });
     await app.openModelSettings(sampleModel);
     app.prefillHelper.original = { prefill_helper_node_id: null, prefill_helper_layers: null };
     app.prefillHelper.applied = true;
@@ -218,7 +228,9 @@ test('confirming discard with prefillHelper.applied awaits _apiJson rollback and
     assert.equal(fetchCalls[0].init.method, 'PUT');
 
     // 2. Network error surfaces error in modelSettingsSaveError and keeps modal open
-    setFetchImpl(async () => { throw new Error('Connection reset'); });
+    setFetchImpl(async () => {
+        throw new Error('Connection reset');
+    });
     const failedNet = await app.closeModelSettings();
     assert.equal(failedNet, false);
     assert.equal(app.showModelSettingsModal, true);
@@ -281,13 +293,23 @@ test('beforeunload guards page reload when Model Settings modal is open and dirt
 
     // Clean modal: no preventDefault
     let prevented = false;
-    const cleanEvent = { preventDefault() { prevented = true; }, returnValue: undefined };
+    const cleanEvent = {
+        preventDefault() {
+            prevented = true;
+        },
+        returnValue: undefined,
+    };
     handler(cleanEvent);
     assert.equal(prevented, false);
 
     // Dirty open modal: prevents unload
     app.modelSettings.temperature = '0.2';
-    const dirtyEvent = { preventDefault() { prevented = true; }, returnValue: undefined };
+    const dirtyEvent = {
+        preventDefault() {
+            prevented = true;
+        },
+        returnValue: undefined,
+    };
     handler(dirtyEvent);
     assert.equal(prevented, true);
     assert.equal(dirtyEvent.returnValue, '');
@@ -295,7 +317,12 @@ test('beforeunload guards page reload when Model Settings modal is open and dirt
     // Closed dirty modal: no preventDefault
     app.showModelSettingsModal = false;
     prevented = false;
-    const closedEvent = { preventDefault() { prevented = true; }, returnValue: undefined };
+    const closedEvent = {
+        preventDefault() {
+            prevented = true;
+        },
+        returnValue: undefined,
+    };
     handler(closedEvent);
     assert.equal(prevented, false);
 });
