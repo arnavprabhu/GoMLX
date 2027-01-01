@@ -2891,7 +2891,9 @@ class _BoundarySnapshotProvider:
         if snap is not None:
             return snap
         if self._store is not None:
-            return self._store.load(self._request_id, tc)
+            _ensure_metal_sync_loaded()
+            with _mx_buffer_access_lock:
+                return self._store.load(self._request_id, tc)
         return None
 
     def keys(self):
@@ -3755,10 +3757,6 @@ class Scheduler:
           work); correctness no longer depends on its cross-thread
           mx.synchronize, whose "no Stream" RuntimeError it tolerantly
           swallows.
-        - All mx-buffer access here is held under _mx_buffer_access_lock,
-          serializing the bf16 view+eval and the buffer-protocol reads
-          against inference-thread _sync_and_clear_cache (which also takes
-          that lock), so mx.clear_cache cannot reclaim a buffer mid-read.
         - batch_generator.remove(uid) is deferred until this worker
           completes (handled by _drain_pending_async_removes).
 
@@ -3768,40 +3766,36 @@ class Scheduler:
         self._store_cache_thread_id = threading.get_ident()
         block_table = None
         try:
-            # Hold _mx_buffer_access_lock across the worker's mx-buffer
-            # access. store_cache eventually drives _extract_tensor_bytes,
-            # which reads raw bytes via the buffer protocol; serializing
-            # against inference-thread mx.clear_cache / mx.synchronize calls
-            # prevents a SIGABRT when those reclaim the underlying Metal
-            # buffer pool mid-read (#1106).
-            with _mx_buffer_access_lock:
-                with self._phase_timer("store_cache_worker_sync"):
-                    _safe_sync_stream(self._stream)
-                store_tail_terminal = getattr(
-                    intermediate_snapshots, "tail_terminal_token_count", None
-                ) == len(token_sequence_to_store)
-                block_table = self.block_aware_cache.store_cache(
+            with (
+                _mx_buffer_access_lock,
+                self._phase_timer("store_cache_worker_sync"),
+            ):
+                _safe_sync_stream(self._stream)
+            store_tail_terminal = getattr(
+                intermediate_snapshots, "tail_terminal_token_count", None
+            ) == len(token_sequence_to_store)
+            block_table = self.block_aware_cache.store_cache(
+                request_id,
+                token_sequence_to_store,
+                cache_to_store,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=intermediate_snapshots,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                hot_cache_write_back=hot_cache_write_back,
+                _store_tail_terminal=store_tail_terminal,
+            )
+            if system_store is not None:
+                # Invariant: shared blocks stay pinned until release_for_eviction.
+                self._store_system_prefix(
                     request_id,
-                    token_sequence_to_store,
-                    cache_to_store,
-                    model_cache_config=model_cache_config,
-                    boundary_snapshots=intermediate_snapshots,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                    hot_cache_write_back=hot_cache_write_back,
-                    _store_tail_terminal=store_tail_terminal,
+                    system_store,
+                    extra_keys,
+                    extra_key_token_start,
+                    extra_key_ranges,
+                    hot_cache_write_back,
                 )
-                if system_store is not None:
-                    # Before the release below, so the shared blocks stay pinned.
-                    self._store_system_prefix(
-                        request_id,
-                        system_store,
-                        extra_keys,
-                        extra_key_token_start,
-                        extra_key_ranges,
-                        hot_cache_write_back,
-                    )
         finally:
             if block_table is None and self.paged_cache_manager is not None:
                 block_table = self.paged_cache_manager.get_block_table(request_id)
@@ -7069,11 +7063,6 @@ class Scheduler:
     _PRE_STORE_POOL_CLEAR_FLOOR_BYTES = 2 * 1024**3
 
     def _clear_pool_before_store(self) -> None:
-        """Clear a large pool under pressure before a cache store starts.
-
-        The store worker holds _mx_buffer_access_lock for the whole store, so
-        any pool clear requested during the store waits until it ends.
-        """
         if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
             return
         pooled = int(mx.get_cache_memory())
@@ -17186,20 +17175,19 @@ class Scheduler:
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
         table = None
         try:
-            with _ensure_metal_sync_loaded()["_mx_buffer_access_lock"]:
-                table = block_aware_cache.store_cache(
-                    store_id,
-                    tokens,
-                    cache_to_store,
-                    model_cache_config=model_cache_config,
-                    boundary_snapshots=snapshots,
-                    extra_keys=request.vlm_extra_keys_for_cache,
-                    extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
-                    hot_cache_write_back=hot_cache_write_back,
-                    _store_tail_terminal=tail_terminal == len(tokens),
-                    should_stop=should_stop,
-                )
+            table = block_aware_cache.store_cache(
+                store_id,
+                tokens,
+                cache_to_store,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=snapshots,
+                extra_keys=request.vlm_extra_keys_for_cache,
+                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                hot_cache_write_back=hot_cache_write_back,
+                _store_tail_terminal=tail_terminal == len(tokens),
+                should_stop=should_stop,
+            )
         finally:
             if self.paged_cache_manager is not None:
                 detached = self.paged_cache_manager.detach_block_table(store_id)
@@ -18402,6 +18390,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
+        numerics = numerics_revision_for_model(self.model)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
@@ -18410,7 +18399,7 @@ class Scheduler:
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics_revision_for_model(self.model),
+                    numerics=numerics,
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)
@@ -18419,6 +18408,8 @@ class Scheduler:
             logger.warning("Failed to refresh SSD layer cache signature: %s", e)
             return None
 
+        if self.paged_cache_manager is not None:
+            self.paged_cache_manager.cache_revision = numerics
         return layer_cache_types
 
     def _init_tiered_cache(self) -> bool:
