@@ -12,6 +12,18 @@ GoMLX is a performance-focused fork of `jundot/omlx` for faster, smaller local A
 - You **MUST** state clearly in the pull request that it was **written by Claude**.
 - Double-check all changes, edge cases, and validation claims before opening the PR.
 
+## Local Secret Scanning (Gitleaks)
+
+Before committing or opening a PR, run the SHA-pinned Gitleaks pre-commit hook locally to catch accidental API keys, certificates, or credentials:
+
+```bash
+pre-commit run gitleaks              # Scan staged changes (also runs automatically on git commit)
+pre-commit run gitleaks --all-files  # Scan all tracked files across the repository
+```
+
+- Do **not** skip `gitleaks` (`SKIP=gitleaks`) to bypass a finding.
+- For synthetic test keys or benign placeholders, either add a narrowly scoped `condition = "AND"` entry (matching both file path and regex) in `.gitleaks.toml` or append an inline `# gitleaks:allow` comment on the specific line.
+
 ## Templates & Guidelines
 
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)

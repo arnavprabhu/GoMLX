@@ -475,7 +475,7 @@ jobs:
           fi
           python scripts/check_static.py --check all --base "$BASE_SHA" --head HEAD
 
-      - name: Run diff-scoped pre-commit hygiene and schema hooks
+      - name: Run diff-scoped pre-commit hygiene, schema, and secret-scan hooks
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -484,6 +484,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
+            pre-commit run gitleaks --all-files --show-diff-on-failure
           else
             if [ "$EVENT_NAME" = "pull_request" ]; then
               BASE_SHA="$PR_BASE_SHA"
