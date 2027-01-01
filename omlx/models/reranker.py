@@ -11,7 +11,7 @@ Supports:
 - CausalLM-based rerankers (e.g., Qwen3-Reranker) via yes/no logit scoring
 """
 
-import gc
+import gc as gc
 import json
 import logging
 import math
@@ -31,14 +31,13 @@ from ..model_discovery import (
     SUPPORTED_RERANKER_ARCHITECTURES,
     _is_causal_lm_reranker,
 )
-from ..patches.modernbert_attention import patch_modernbert_attention
+from ..patches.modernbert_attention import (
+    patch_modernbert_attention as patch_modernbert_attention,
+)
 from ..patches.qwen3_sliding_window import apply_qwen3_sliding_window_patch
 from ..utils.image import load_image
+from ._encoder_common import BaseMLXEncoderModel
 from .base_model import ENCODER_BATCH_TOKEN_BUDGET, token_budget_batches
-from .mlx_embeddings_compat import (
-    patch_qwen3_vl_position_ids_recompute,
-    patch_qwen3_vl_processor_for_torch_free_image_loading,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +69,7 @@ class RerankOutput:
     """Total number of tokens processed."""
 
 
-class MLXRerankerModel:
+class MLXRerankerModel(BaseMLXEncoderModel):
     """
     Wrapper for document reranking on Apple's MLX framework.
 
@@ -91,6 +90,12 @@ class MLXRerankerModel:
         >>> print(output.scores)  # [0.95, 0.12]
     """
 
+    _MODEL_ROLE = "reranker"
+    _IMPORT_ERROR_MESSAGE = (
+        "mlx-lm, mlx-embeddings, or transformers is required for reranking. "
+        "Install with: pip install mlx-lm mlx-embeddings transformers"
+    )
+
     # CausalLM reranker prompt template (Qwen3-Reranker format)
     _CAUSAL_LM_SYSTEM_PROMPT = (
         "Judge whether the Document meets the requirements based on the "
@@ -110,12 +115,7 @@ class MLXRerankerModel:
             trust_remote_code: Allow execution of custom Python shipped inside
                 the model repository. Off by default for security (issue #926).
         """
-        self.model_name = model_name
-        self.trust_remote_code = trust_remote_code
-
-        self.model = None
-        self.processor = None
-        self._loaded = False
+        super().__init__(model_name, trust_remote_code=trust_remote_code)
         self._num_labels: int | None = None
         self._is_causal_lm = False
         self._is_jina_reranker = False
@@ -128,8 +128,14 @@ class MLXRerankerModel:
         self._is_jina_v35 = False
         self._prefix_tokens: list[int] | None = None
         self._suffix_tokens: list[int] | None = None
-        self._is_compiled = False
-        self._compiled_seq_logits = None
+
+    @property
+    def _compiled_seq_logits(self) -> Any:
+        return self._compiled_fn
+
+    @_compiled_seq_logits.setter
+    def _compiled_seq_logits(self, value: Any) -> None:
+        self._compiled_fn = value
 
     def _get_architecture(self) -> str | None:
         """Get the model architecture from config.json."""
@@ -189,53 +195,18 @@ class MLXRerankerModel:
 
     def _load_xlm_roberta(self) -> Tuple[Any, Any]:
         """Load XLMRoberta model using omlx native implementation."""
-        import mlx.core as mx
-        from transformers import AutoTokenizer
-
         from .xlm_roberta import Model, ModelArgs
 
-        model_path = Path(self.model_name)
-
-        # Load config
-        with open(model_path / "config.json") as f:
+        with open(Path(self.model_name) / "config.json") as f:
             config_dict = json.load(f)
 
-        config = ModelArgs(
-            **{
-                k: v
-                for k, v in config_dict.items()
-                if k in ModelArgs.__dataclass_fields__
-            }
+        model, tokenizer, _ = self._load_native_safetensors(
+            Model,
+            ModelArgs,
+            config_dict,
+            strict=True,
+            prefer_slow_tokenizer=False,
         )
-
-        # Create model
-        model = Model(config)
-
-        # Load weights. Use mx.load (not safetensors.safe_open + get_tensor),
-        # which reads safetensors directly into MLX arrays and supports the
-        # bfloat16 dtype. safe_open(framework="mlx").get_tensor() routes bf16
-        # through numpy, which has no bfloat16 dtype and raises
-        # "TypeError: data type 'bfloat16' not understood".
-        weights = {}
-        weight_files = list(model_path.glob("*.safetensors"))
-        for wf in weight_files:
-            weights.update(mx.load(str(wf)))
-
-        # Sanitize weights (remove "roberta." prefix, etc.)
-        weights = model.sanitize(weights)
-
-        # Load weights into model
-        model.load_weights(list(weights.items()))
-        mx.eval(model.parameters())
-        # Reranker inference must be deterministic: disable dropout in the
-        # native XLM-RoBERTa path just like the native embedding loader does.
-        model.train(False)
-
-        # Load tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(
-            str(model_path), trust_remote_code=self.trust_remote_code
-        )
-
         return model, tokenizer
 
     def _load_vl_reranker(self) -> Tuple[Any, Any]:
@@ -245,14 +216,7 @@ class MLXRerankerModel:
         handles both embedding and reranking variants of Qwen3-VL. Reranker vs
         embedder is decided by the input dict shape at inference time.
         """
-        patch_qwen3_vl_processor_for_torch_free_image_loading()
-        patch_qwen3_vl_position_ids_recompute()
-        from mlx_embeddings import load as mlx_emb_load
-
-        return mlx_emb_load(
-            str(self.model_name),
-            tokenizer_config={"trust_remote_code": self.trust_remote_code},
-        )
+        return self._load_mlx_embeddings()
 
     def _build_vl_item(self, item: "str | dict[str, Any]") -> Dict[str, Any]:
         """Normalize a rerank input into the mlx-embeddings VL item format.
@@ -313,8 +277,8 @@ class MLXRerankerModel:
             total_tokens=0,
         )
 
-    def _load_causal_lm(self) -> Tuple[Any, Any]:
-        """Load a CausalLM-based reranker model using mlx-lm."""
+    def _load_lm_with_tokenizer(self) -> tuple[Any, Any]:
+        """Load an mlx-lm model and unwrap its underlying transformers tokenizer."""
         from ..utils.model_loading import (
             lm_load_compat as mlx_lm_load,
             maybe_load_custom_quantization,
@@ -340,6 +304,11 @@ class MLXRerankerModel:
         # mlx-lm returns a TokenizerWrapper; unwrap to get the underlying
         # transformers tokenizer which supports __call__ for batch encoding.
         tokenizer = getattr(tokenizer_wrapper, "_tokenizer", tokenizer_wrapper)
+        return model, tokenizer
+
+    def _load_causal_lm(self) -> tuple[Any, Any]:
+        """Load a CausalLM-based reranker model using mlx-lm."""
+        model, tokenizer = self._load_lm_with_tokenizer()
         self._init_causal_lm_prompt(tokenizer)
         return model, tokenizer
 
@@ -492,11 +461,6 @@ class MLXRerankerModel:
         Jina v3 reranker uses special-token hidden states + projector + cosine
         similarity for listwise scoring.
         """
-        from ..utils.model_loading import (
-            lm_load_compat as mlx_lm_load,
-            maybe_load_custom_quantization,
-        )
-
         self._is_jina_v35 = self._detect_jina_v35()
 
         # Jina v3.5 declares per-layer sliding/full attention, which the pinned
@@ -505,26 +469,7 @@ class MLXRerankerModel:
         if self._is_jina_v35 and apply_qwen3_sliding_window_patch():
             logger.info("Qwen3 sliding-window patch applied for %s", self.model_name)
 
-        model_path = str(self.model_name)
-        tokenizer_config = {"trust_remote_code": self.trust_remote_code}
-        custom_loaded = maybe_load_custom_quantization(
-            model_path,
-            is_vlm=False,
-        )
-        if custom_loaded is not None:
-            model, tokenizer_wrapper = custom_loaded
-        else:
-            loaded = mlx_lm_load(
-                model_path,
-                tokenizer_config=tokenizer_config,
-                trust_remote_code=self.trust_remote_code,
-            )
-            model = loaded[0]
-            tokenizer_wrapper = loaded[1]
-
-        # mlx-lm returns a TokenizerWrapper; unwrap to get the underlying
-        # transformers tokenizer which supports __call__ for batch encoding.
-        tokenizer = getattr(tokenizer_wrapper, "_tokenizer", tokenizer_wrapper)
+        model, tokenizer = self._load_lm_with_tokenizer()
 
         doc_embed_token_id = self._resolve_token_id(tokenizer, "<|embed_token|>")
         query_embed_token_id = self._resolve_token_id(tokenizer, "<|rerank_token|>")
@@ -810,7 +755,7 @@ class MLXRerankerModel:
         arch = self._get_architecture()
         logger.info(f"Loading reranker model: {self.model_name} (arch={arch})")
 
-        try:
+        def _do_load() -> None:
             if arch in MULTIMODAL_RERANKER_ARCHITECTURES:
                 # Multimodal reranker (e.g., Qwen3-VL-Reranker) via mlx-embeddings
                 self.model, self.processor = self._load_vl_reranker()
@@ -832,24 +777,13 @@ class MLXRerankerModel:
                 self._num_labels = getattr(self.model.config, "num_labels", None)
             else:
                 # Use mlx-embeddings for other architectures (ModernBert, etc.)
-                patch_qwen3_vl_processor_for_torch_free_image_loading()
-                patch_qwen3_vl_position_ids_recompute()
-                from mlx_embeddings import load
+                def _post_load(model: Any, processor: Any) -> None:
+                    if hasattr(model, "config"):
+                        self._num_labels = getattr(model.config, "num_labels", None)
 
-                self.model, self.processor = load(
-                    self.model_name,
-                    tokenizer_config={"trust_remote_code": self.trust_remote_code},
+                self.model, self.processor = self._load_mlx_embeddings(
+                    post_load=_post_load
                 )
-                # Stock mlx-embeddings masks with -1e9 overflow to -inf in fp16,
-                # so a fully padded (short) query produces NaN. The embedding
-                # path already applies this finite-mask patch; the reranker's
-                # mlx-embeddings branch must do the same (issue #3507).
-                patch_modernbert_attention(self.model)
-
-                # Get num_labels from model config
-                if hasattr(self.model, "config"):
-                    config = self.model.config
-                    self._num_labels = getattr(config, "num_labels", None)
 
             # Try mx.compile for persistent Metal kernel caching
             self._is_compiled = self._try_compile()
@@ -862,21 +796,7 @@ class MLXRerankerModel:
                 f"compiled={self._is_compiled})"
             )
 
-        except ImportError as e:
-            raise ImportError(
-                "mlx-lm, mlx-embeddings, or transformers is required for reranking. "
-                "Install with: pip install mlx-lm mlx-embeddings transformers"
-            ) from e
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                f"No safetensors weight files found for '{self.model_name}'. "
-                f"Reranker models require weights in safetensors format. "
-                f"If this is a PyTorch model, use an MLX-converted version "
-                f"(e.g., from mlx-community on HuggingFace)."
-            )
-        except Exception as e:
-            logger.error(f"Failed to load reranker model: {e}")
-            raise
+        self._run_with_load_error_handling(_do_load)
 
     def _try_compile(self) -> bool:
         """Compile reranker scoring path to return primitive logits arrays.
@@ -891,55 +811,25 @@ class MLXRerankerModel:
             # mlx-embeddings model.process). VL forward needs pixel_values and
             # lacks pooler_output, so the compile wrapper here wouldn't apply.
             logger.info(f"mx.compile skipped for {self.model_name}")
-            self._compiled_seq_logits = None
+            self._compiled_fn = None
             return False
 
         base_model = self.model
-        if not callable(base_model):
-            return False
-        try:
 
-            def _compiled_seq_logits(inputs):
-                outputs = base_model(**inputs)
-                if (
-                    hasattr(outputs, "pooler_output")
-                    and outputs.pooler_output is not None
-                ):
-                    return outputs.pooler_output
-                raise ValueError(
-                    "Model output does not contain pooler_output. "
-                    "Ensure the model is a SequenceClassification model."
-                )
-
-            # NOTE: use default compile mode. shapeless=True can fail shape
-            # inference for some linear ops in embedding/reranker stacks.
-            self._compiled_seq_logits = mx.compile(_compiled_seq_logits)
-
-            # Warmup: verify compilation actually works with a dummy forward pass
-            test_inputs = {
-                "input_ids": mx.zeros((1, 4), dtype=mx.int32),
-                "attention_mask": mx.ones((1, 4), dtype=mx.int32),
-            }
-            _ = self._compiled_seq_logits(test_inputs)
-
-            logger.info(
-                f"mx.compile enabled for {self.model_name} "
-                f"(primitive reranker logits path)"
+        def _compiled_seq_logits(inputs: dict[str, Any]) -> Any:
+            outputs = base_model(**inputs)
+            if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
+                return outputs.pooler_output
+            raise ValueError(
+                "Model output does not contain pooler_output. "
+                "Ensure the model is a SequenceClassification model."
             )
-            return True
-        except Exception as e:
-            logger.info(f"mx.compile unavailable for {self.model_name}: {e}")
-            self._compiled_seq_logits = None
-            return False
 
-    def close(self) -> None:
-        """Release model, processor, projector, and compiled reranker resources."""
-        self._compiled_seq_logits = None
-        self._is_compiled = False
+        return self._compile_forward(
+            _compiled_seq_logits, path_label="primitive reranker logits path"
+        )
 
-        self.model = None
-        self.processor = None
-        self._loaded = False
+    def _reset_subclass_state(self) -> None:
         self._num_labels = None
         self._is_causal_lm = False
         self._is_jina_reranker = False
@@ -952,11 +842,6 @@ class MLXRerankerModel:
         self._is_jina_v35 = False
         self._prefix_tokens = None
         self._suffix_tokens = None
-
-        gc.collect()
-        mx.synchronize()
-        mx.clear_cache()
-        gc.collect()
 
     # Default max_length per model type. Encoders use the tokenizer's limit
     # and fall back to 512 only when the tokenizer declares none.
@@ -1398,29 +1283,27 @@ class MLXRerankerModel:
         self, input_ids: mx.array, attention_mask: mx.array
     ) -> mx.array:
         """Run one padded batch and return its classification logits."""
-        if self._is_compiled and self._compiled_seq_logits is not None:
-            try:
-                return self._compiled_seq_logits(
-                    {"input_ids": input_ids, "attention_mask": attention_mask}
-                )
-            except Exception as e:
-                logger.warning(
-                    f"compiled reranker path failed for {self.model_name}: {e}; "
-                    f"disabling compile and falling back to eager forward()"
-                )
-                self._is_compiled = False
-                self._compiled_seq_logits = None
 
-        if not callable(self.model):
-            raise ValueError("SequenceClassification model is not initialized.")
-        outputs = self.model(input_ids=input_ids, attention_mask=attention_mask)
-        # pooler_output shape: (batch_size, num_labels)
-        if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
-            return outputs.pooler_output
-        raise ValueError(
-            "Model output does not contain pooler_output. "
-            "Ensure the model is a SequenceClassification model."
-        )
+        def _compiled() -> mx.array:
+            logits: mx.array = self._compiled_fn(
+                {"input_ids": input_ids, "attention_mask": attention_mask}
+            )
+            return logits
+
+        def _eager() -> mx.array:
+            if not callable(self.model):
+                raise ValueError("SequenceClassification model is not initialized.")
+            outputs = self.model(input_ids=input_ids, attention_mask=attention_mask)
+            # pooler_output shape: (batch_size, num_labels)
+            if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
+                logits: mx.array = outputs.pooler_output
+                return logits
+            raise ValueError(
+                "Model output does not contain pooler_output. "
+                "Ensure the model is a SequenceClassification model."
+            )
+
+        return self._run_compiled_or_eager(_compiled, _eager, path_label="reranker")
 
     def _seq_classification_scores(
         self, input_ids: np.ndarray, attention_mask: np.ndarray
@@ -1546,30 +1429,12 @@ class MLXRerankerModel:
                 f"Currently supported architectures: {supported_list}."
             )
 
-    def get_model_info(self) -> dict:
-        """Get information about the loaded model."""
-        if not self._loaded:
-            return {"loaded": False, "model_name": self.model_name}
+    def _extra_model_info(self) -> dict[str, Any]:
+        return {"num_labels": self._num_labels}
 
-        info = {
-            "loaded": True,
-            "model_name": self.model_name,
-            "num_labels": self._num_labels,
-        }
-
-        # Try to get model config
-        if hasattr(self.model, "config"):
-            config = self.model.config
-            info.update(
-                {
-                    "model_type": getattr(config, "model_type", None),
-                    "hidden_size": getattr(config, "hidden_size", None),
-                    "max_position_embeddings": getattr(
-                        config, "max_position_embeddings", None
-                    ),
-                }
-            )
-
+    def _config_model_info(self, config: Any) -> dict[str, Any]:
+        info = super()._config_model_info(config)
+        info["hidden_size"] = getattr(config, "hidden_size", None)
         return info
 
     def __repr__(self) -> str:

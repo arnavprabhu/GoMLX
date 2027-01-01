@@ -613,6 +613,8 @@
 
             // Model settings modal
             showModelSettingsModal: false,
+            _modelSettingsBaseline: null,
+            _closingModelSettings: false,
             selectedModel: null,
             moeOffloadFit: null,
             moeOffloadFitUrl: null,
@@ -818,6 +820,7 @@
             logAutoScroll: true,
             logLoading: false,
             logError: '',
+            logActionError: '',
             logFile: 'server.log',
             logAvailableFiles: ['server.log'],
             logTotalLines: 0,
@@ -833,6 +836,8 @@
             _logEtagKey: '',
             _logAnnounceTimer: null,
             _logDetailFocus: null,
+            _logProgrammaticScroll: false,
+            _logProgrammaticScrollTop: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -1273,7 +1278,7 @@
                 window.addEventListener('focus', () => this.refreshOpenModelSettings());
 
                 this._handleBeforeUnload = (event) => {
-                    if (!this.globalSettingsDirty) return;
+                    if (!this.globalSettingsDirty && !(this.showModelSettingsModal && this.modelSettingsDirty)) return;
                     event.preventDefault();
                     event.returnValue = '';
                 };
@@ -2303,7 +2308,7 @@
                     this.closePresetsDrawer();
                     return;
                 }
-                this.closeModelSettings();
+                return this.closeModelSettings();
             },
 
             modelSettingsPerformanceActiveCount() {
@@ -4673,6 +4678,7 @@
                         return;
                     }
                     Object.assign(this.modelSettings, patch);
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                     const model = this.models.find(item => item.id === this.selectedModel.id);
                     if (model && res.data.settings) {
                         model.settings = { ...res.data.settings };
@@ -4916,24 +4922,64 @@
                 }
             },
 
+            get modelSettingsDirty() {
+                if (this.prefillHelper?.applied) return true;
+                if (!this._modelSettingsBaseline) return false;
+                return JSON.stringify(this.modelSettings) !== this._modelSettingsBaseline;
+            },
+
+            async confirmDiscardModelSettings() {
+                if (typeof window.omlxConfirm !== 'function') return true;
+                return Boolean(await window.omlxConfirm({
+                    title: window.t('modal.model_settings.unsaved_dialog_title'),
+                    message: window.t('modal.model_settings.unsaved_dialog_message'),
+                    confirmLabel: window.t('modal.model_settings.discard_changes'),
+                    cancelLabel: window.t('modal.model_settings.keep_editing'),
+                    variant: 'danger',
+                }));
+            },
+
             // Cancel undoes an applied helper choice; Save keeps it.
-            closeModelSettings() {
+            async closeModelSettings() {
+                if (this._closingModelSettings) return false;
+                if (this.modelSettingsDirty) {
+                    const confirmed = await this.confirmDiscardModelSettings();
+                    if (!confirmed) return false;
+                }
+                const model = this.selectedModel;
+                const body = this.prefillHelper.original;
+                if (this.prefillHelper.applied && model && body) {
+                    this._closingModelSettings = true;
+                    this.modelSettingsSaveError = '';
+                    try {
+                        const res = await this._apiJson(
+                            `/admin/api/models/${encodeURIComponent(model.id)}/settings`,
+                            {
+                                method: 'PUT',
+                                body,
+                                fallbackErrorKey: 'js.error.save_model_settings_failed',
+                            },
+                        );
+                        if (res.redirected) return false;
+                        if (!res.ok) {
+                            if (res.error) console.error('Failed to roll back prefill helper:', res.error);
+                            this.modelSettingsSaveError = res.errorMessage || window.t('js.error.save_model_settings_failed');
+                            return false;
+                        }
+                        model.settings = { ...(model.settings || {}), ...body };
+                        this.prefillHelper.applied = false;
+                    } finally {
+                        this._closingModelSettings = false;
+                    }
+                } else {
+                    this.prefillHelper.applied = false;
+                }
                 this.showModelSettingsModal = false;
                 this.clearModelSettingsSearch();
                 this.presetsDrawerOpen = false;
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
-                const model = this.selectedModel;
-                const body = this.prefillHelper.original;
-                if (!this.prefillHelper.applied || !model || !body) return;
-                this.prefillHelper.applied = false;
-                fetch(`/admin/api/models/${encodeURIComponent(model.id)}/settings`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                }).then((resp) => {
-                    if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
-                }).catch(() => { /* network error */ });
+                return true;
             },
 
             prefillHelperTakeoverText(device) {
@@ -5518,6 +5564,7 @@
                     if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
+                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;
@@ -5682,6 +5729,7 @@
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                 }
                 await this.loadModels();
                 if (this.selectedModel) {
@@ -9136,6 +9184,7 @@
                 if (this.logFile) params.append('file', this.logFile);
                 await this._downloadAdminBlob(`/admin/api/logs/download?${params}`, {
                     busyField: 'logDownloading',
+                    errorField: 'logActionError',
                     fallbackFilename: this.logFile || 'server.log',
                     fallbackErrorKey: 'js.error.download_log_failed',
                 });
@@ -9144,6 +9193,7 @@
             async exportDiagnostics() {
                 await this._downloadAdminBlob('/admin/api/diagnostics/bundle', {
                     busyField: 'logExporting',
+                    errorField: 'logActionError',
                     fallbackFilename: 'omlx-diagnostics.zip',
                     fallbackErrorKey: 'js.error.export_diagnostics_failed',
                 });
@@ -9246,17 +9296,57 @@
                 if (row && row.offsetHeight) this.logRowHeight = row.offsetHeight;
             },
 
+            toggleLogAutoScroll() {
+                this.logAutoScroll = !this.logAutoScroll;
+                if (this.logAutoScroll) {
+                    this.$nextTick(() => this.scrollLogToEdge());
+                }
+            },
+
             onLogScroll(event) {
-                this.logScrollTop = event.target.scrollTop;
-                if (event.target.clientHeight) this.logViewportHeight = event.target.clientHeight;
+                const target = event.target;
+                this.logScrollTop = target.scrollTop;
+                if (target.clientHeight) this.logViewportHeight = target.clientHeight;
+                if (this._logProgrammaticScroll) return;
+                if (this._logProgrammaticScrollTop !== null) {
+                    const expectedTop = this._logProgrammaticScrollTop;
+                    this._logProgrammaticScrollTop = null;
+                    if (target.scrollTop === expectedTop) return;
+                }
+                if (
+                    this.logAutoScroll &&
+                    target.clientHeight > 0 &&
+                    typeof target.scrollHeight === 'number' &&
+                    target.scrollHeight > target.clientHeight
+                ) {
+                    const threshold = this.logRowHeight || 30;
+                    const distanceFromBottom =
+                        target.scrollHeight - (target.scrollTop + target.clientHeight);
+                    if (distanceFromBottom > threshold) {
+                        this.logAutoScroll = false;
+                    }
+                }
             },
 
             // Bottom while auto-scroll is on, otherwise the top.
             scrollLogToEdge() {
-                for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
-                    if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                this._logProgrammaticScroll = true;
+                try {
+                    for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
+                        if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                    }
+                    if (this.$refs.logViewport) {
+                        this.logScrollTop = this.$refs.logViewport.scrollTop;
+                        this._logProgrammaticScrollTop = this.$refs.logViewport.scrollTop;
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                this._logProgrammaticScrollTop = null;
+                            });
+                        }
+                    }
+                } finally {
+                    this._logProgrammaticScroll = false;
                 }
-                if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
             async loadLogs({ background = false } = {}) {
@@ -9266,8 +9356,10 @@
 
                 const reqSeq = ++this._logRequestSeq;
                 this._logInFlight = true;
-                this.logLoading = true;
-                this.logError = '';
+                if (!background) {
+                    this.logLoading = true;
+                    this.logError = '';
+                }
 
                 try {
                     const currentFile = this.logFile || 'server.log';
@@ -9301,6 +9393,7 @@
                             this._logEtag = nextEtag;
                             this._logEtagKey = etagKey;
                         }
+                        this.logError = '';
                         this.logLastUpdated = new Date().toLocaleTimeString();
                         return;
                     }
@@ -9310,6 +9403,7 @@
                         const nextEtag = res.headers?.get?.('ETag');
                         this._logEtag = nextEtag || null;
                         this._logEtagKey = etagKey;
+                        this.logError = '';
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];

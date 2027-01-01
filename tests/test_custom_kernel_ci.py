@@ -552,6 +552,25 @@ class TestVerifyCustomKernelsScript:
         with pytest.raises(SystemExit, match="mismatch"):
             verify.verify_sdpa_decode()
 
+    def test_discover_native_formal_live_tests_finds_all_13_and_nax_subset(
+        self,
+    ) -> None:
+        verify = _load_verify_module()
+        formal_tests, nax_gated = verify.discover_native_formal_live_tests()
+        assert len(formal_tests) == 13
+        assert {
+            "test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata",
+            "test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles",
+            "test_live_inv_q16_skinny_nax_split_and_5bit_packing",
+            "test_live_inv_q18_split_n_affine_nax_tile_bounds",
+        } <= set(formal_tests)
+        assert nax_gated == frozenset(
+            {
+                "test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata",
+                "test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax",
+            }
+        )
+
     def test_verify_native_property_junit_passes_when_required_pass_and_nax_matches(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -561,21 +580,25 @@ class TestVerifyCustomKernelsScript:
         verify = _load_verify_module()
         t1, t2 = verify.REQUIRED_SYM_INT_PROPERTY_TESTS
         nax = verify.NAX_PROPERTY_TEST
+        formal_tests, nax_gated = verify.discover_native_formal_live_tests()
+        formal_passed = {name: "passed" for name in formal_tests}
 
         _install_fake_quant_matmul_fast(monkeypatch, nax_available=True)
-        junit = _write_property_junit(
-            tmp_path, {t1: "passed", t2: "passed", nax: "passed"}
-        )
-        assert verify.verify_native_property_junit(junit) == {
-            t1: "passed",
-            t2: "passed",
-            nax: "passed",
-        }
+        all_passed = {t1: "passed", t2: "passed", nax: "passed", **formal_passed}
+        junit = _write_property_junit(tmp_path, all_passed)
+        assert verify.verify_native_property_junit(junit) == all_passed
 
         _install_fake_quant_matmul_fast(monkeypatch, nax_available=False)
-        junit_skip = _write_property_junit(
-            tmp_path, {t1: "passed", t2: "passed", nax: "skipped"}
-        )
+        nax_skipped = {
+            t1: "passed",
+            t2: "passed",
+            nax: "skipped",
+            **{
+                name: ("skipped" if name in nax_gated else "passed")
+                for name in formal_tests
+            },
+        }
+        junit_skip = _write_property_junit(tmp_path, nax_skipped)
         verify.main(["--property-junit", str(junit_skip)])
         out = capsys.readouterr().out
         assert "hardware skip" in out
@@ -620,6 +643,39 @@ class TestVerifyCustomKernelsScript:
                 False,
                 "test_sym_gather_qmm_nax_and_rmsnorm_a8_universal_properties=missing",
             ),
+            (
+                {"test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles": None},
+                False,
+                "test_live_inv_q15_sorted_gather_qmm_contiguous_runs_and_tiles=missing",
+            ),
+            (
+                {
+                    "test_live_inv_q16_skinny_nax_split_and_5bit_packing": "skipped",
+                },
+                False,
+                "test_live_inv_q16_skinny_nax_split_and_5bit_packing=skipped",
+            ),
+            (
+                {
+                    "test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax": "skipped",
+                },
+                True,
+                "expected passed with M5 NAX available",
+            ),
+            (
+                {
+                    "test_live_bug_q3_oq_a8_qmm_t_rejects_layout0_metadata": "skipped",
+                },
+                True,
+                "expected passed with M5 NAX available",
+            ),
+            (
+                {
+                    "test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax": "failed",
+                },
+                False,
+                "test_live_inv_q21_sym_moe_tile_scan_and_gather_qmm_nax=failed",
+            ),
         ],
     )
     def test_verify_native_property_junit_fails_on_skip_missing_or_failure(
@@ -631,10 +687,12 @@ class TestVerifyCustomKernelsScript:
         expected_match: str,
     ) -> None:
         verify = _load_verify_module()
+        formal_tests, _ = verify.discover_native_formal_live_tests()
         statuses: dict[str, str] = {
             verify.REQUIRED_SYM_INT_PROPERTY_TESTS[0]: "passed",
             verify.REQUIRED_SYM_INT_PROPERTY_TESTS[1]: "passed",
             verify.NAX_PROPERTY_TEST: "passed",
+            **{name: "passed" for name in formal_tests},
         }
         for key, value in statuses_override.items():
             if value is None:
