@@ -1988,6 +1988,7 @@ def test_modals_and_narrow_viewport_reflow_contracts():
     assert "min-width: 0;" in inline_edit.group(1)
     assert "max-width: 100%;" in inline_edit.group(1)
 
+
 def test_segmented_macros_fail_fast_without_accessible_group_name():
     env = Environment(
         loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
@@ -2531,7 +2532,9 @@ def test_no_orphaned_labels_in_remediated_templates():
 
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
-    assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+    assert (
+        not parser.orphaned
+    ), f"chat.html has orphaned <label> at lines {parser.orphaned}"
 
 
 def test_scrollable_region_macro_enforces_accessible_name_and_supports_role_override():
@@ -3029,6 +3032,7 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
     assert "data-inline-confirm" in rendered_chat
     assert "data-inline-confirm-cancel" in rendered_chat
     assert "data-clearable-search" in rendered_chat
+
 
 def test_dashboard_read_only_scrollable_regions_adopt_macro_and_inset_focus():
     # _cache_observability.html must render cleanly standalone via its own ui import.
