@@ -30398,6 +30398,42 @@
         }
       }
     },
+    "quant.source.subtitle.failed" : {
+      "comment" : "Subtitle for Source Model section when listing source models failed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle konnten nicht geladen werden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossibile caricare i modelli"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось загрузить модели"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载模型失败"
+          }
+        }
+      }
+    },
     "quant.source.subtitle.loading" : {
       "comment" : "Subtitle while the source model list is loading",
       "extractionState" : "manual",
