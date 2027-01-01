@@ -20,7 +20,12 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from .ssh_policy import apply_cluster_ssh_policy, run_ssh_command
+from .ssh_policy import (
+    apply_cluster_ssh_policy,
+    cluster_ssh_options,
+    run_ssh_command,
+    run_ssh_retrying,
+)
 
 # Link speed thresholds for distinguishing TB4 from TB5
 _TB4_MAX_SPEED_GTBS = 40  # TB4 is up to 40 Gb/s
@@ -269,19 +274,25 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
     false negative observed on a machine with rdma_en1/en2/en6 present.
     """
 
-    try:
-        if ssh_hostname in _LOCAL_HOSTS:
+    if ssh_hostname in _LOCAL_HOSTS:
+        try:
             result = subprocess.run(
                 ["ibv_devices"], capture_output=True, text=True, check=False, timeout=30
             )
-        else:
-            result = run_ssh_command(
-                ssh_hostname, "ibv_devices", connect_timeout=10, timeout=30
-            )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(
-            f"RDMA device probe failed for {ssh_hostname}: {exc}"
-        ) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"RDMA device probe failed for {ssh_hostname}: {exc}"
+            ) from exc
+    else:
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                "ibv_devices",
+            ],
+            timeout=30,
+        )
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
         raise RuntimeError(
@@ -780,8 +791,8 @@ def probe_host_interfaces(ssh_hostname: str) -> HostInterfaces:
                 return cached
 
     command = ("/usr/bin/python3", "-c", _HOST_INTERFACE_PROBE_SCRIPT)
-    try:
-        if ssh_hostname in _LOCAL_HOSTS:
+    if ssh_hostname in _LOCAL_HOSTS:
+        try:
             result = subprocess.run(
                 list(command),
                 capture_output=True,
@@ -789,17 +800,20 @@ def probe_host_interfaces(ssh_hostname: str) -> HostInterfaces:
                 check=False,
                 timeout=30,
             )
-        else:
-            result = run_ssh_command(
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"Host interface probe failed for {ssh_hostname}: {exc}"
+            ) from exc
+    else:
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
                 ssh_hostname,
                 shlex.join(command),
-                connect_timeout=10,
-                timeout=30,
-            )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(
-            f"Host interface probe failed for {ssh_hostname}: {exc}"
-        ) from exc
+            ],
+            timeout=30,
+        )
 
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
