@@ -1473,6 +1473,164 @@ final class AskAITests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryDeletionStagesUndoPreservesDiskAndRestoresOrderAndActiveConversation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryUndo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .seconds(6))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+
+        let profile = AskAIProfile(model: "vision-model", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-300)
+
+        let oldestID = UUID()
+        historyStore.upsert(AskAIHistoryThread(
+            id: oldestID,
+            title: "Oldest thread",
+            createdAt: baseDate,
+            updatedAt: baseDate,
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Oldest", answer: "Oldest answer")]
+        ))
+
+        let image = try await makeTestAskAIImage()
+        let file = AskAIFile(filename: "notes.txt", mimeType: "text/plain", data: Data("important".utf8))
+        let chat = ScriptedChat([[.content("Middle answer")]])
+        controller.selectSessionModel("vision-model")
+        controller.conversation.begin(profile: profile, command: nil)
+        XCTAssertTrue(controller.conversation.send("Middle question", images: [image], files: [file], using: chat))
+        try await waitUntilDone(controller.conversation)
+        let middleID = controller.conversation.id
+
+        let newestID = UUID()
+        historyStore.upsert(AskAIHistoryThread(
+            id: newestID,
+            title: "Newest thread",
+            createdAt: Date().addingTimeInterval(60),
+            updatedAt: Date().addingTimeInterval(60),
+            profile: profile,
+            command: nil,
+            turns: [AskAIHistoryTurn(id: UUID(), question: "Newest", answer: "Newest answer")]
+        ))
+        await historyStore.flushAsync()
+
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
+
+        let fm = FileManager.default
+        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appendingPathComponent("\(middleID.uuidString).json")
+        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
+        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
+
+        // Deleting hides the thread and resets active conversation, but keeps files on disk during undo window.
+        controller.deleteHistoryThread(middleID)
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, oldestID])
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, middleID)
+        XCTAssertTrue(controller.conversation.isEmpty)
+        XCTAssertNil(controller.sessionModelOverride)
+        XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
+
+        // Clicking Undo restores original order and active conversation state with attachments.
+        controller.undoHistoryDeletion()
+        XCTAssertNil(historyStore.pendingDeletion)
+        XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
+        XCTAssertEqual(controller.conversation.id, middleID)
+        XCTAssertEqual(controller.sessionModelOverride, "vision-model")
+        let restoredTurn = try XCTUnwrap(controller.conversation.turns.first)
+        XCTAssertEqual(restoredTurn.reply, "Middle answer")
+        XCTAssertEqual(restoredTurn.files, [file])
+        XCTAssertEqual(restoredTurn.images.first?.id, image.id)
+    }
+
+    @MainActor
+    func testHistoryDeletionCommitsOnSecondDeletePopoverCloseAndTimerExpiry() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIHistoryUndoCommit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let prefsURL = dir.appendingPathComponent("ask-ai.json")
+        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let store = AskAIStore(url: prefsURL)
+        let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .milliseconds(80))
+        let controller = AskAIController(store: store, historyStore: historyStore)
+        let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let baseDate = Date().addingTimeInterval(-300)
+
+        var entries: [(threadID: UUID, fileID: UUID)] = []
+        for i in 0..<3 {
+            let threadID = UUID()
+            let fileID = UUID()
+            let date = baseDate.addingTimeInterval(TimeInterval(i * 10))
+            historyStore.upsert(AskAIHistoryThread(
+                id: threadID,
+                title: "Thread \(i)",
+                createdAt: date,
+                updatedAt: date,
+                profile: profile,
+                command: nil,
+                turns: [
+                    AskAIHistoryTurn(
+                        id: UUID(),
+                        question: "Q \(i)",
+                        files: [AskAIFile(id: fileID, filename: "doc-\(i).txt", mimeType: "text/plain", data: Data("data-\(i)".utf8))],
+                        answer: "A \(i)"
+                    ),
+                ]
+            ))
+            entries.append((threadID, fileID))
+        }
+        await historyStore.flushAsync()
+
+        let fm = FileManager.default
+        let threadsDir = historyStore.persistence.threadsDirectoryURL
+        let blobsDir = historyStore.persistence.blobsDirectoryURL
+
+        func waitUntilDeleted(threadID: UUID, fileID: UUID) async throws {
+            let threadPath = threadsDir.appendingPathComponent("\(threadID.uuidString).json").path
+            let blobPath = blobsDir.appendingPathComponent("\(fileID.uuidString).bin").path
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (fm.fileExists(atPath: threadPath) || fm.fileExists(atPath: blobPath)),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(fm.fileExists(atPath: threadPath))
+            XCTAssertFalse(fm.fileExists(atPath: blobPath))
+        }
+
+        // 1. Deleting a second thread immediately commits the first staged deletion while keeping the second on disk.
+        controller.showsHistory = true
+        controller.deleteHistoryThread(entries[0].threadID)
+        controller.deleteHistoryThread(entries[1].threadID)
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[1].threadID)
+        try await waitUntilDeleted(threadID: entries[0].threadID, fileID: entries[0].fileID)
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[1].threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(entries[1].fileID.uuidString).bin").path))
+
+        // 2. Closing the history popover immediately commits the staged deletion.
+        controller.showsHistory = false
+        XCTAssertNil(historyStore.pendingDeletion)
+        try await waitUntilDeleted(threadID: entries[1].threadID, fileID: entries[1].fileID)
+
+        // 3. Letting the undo grace timer expire commits the deletion and runs garbage collection.
+        controller.deleteHistoryThread(entries[2].threadID)
+        XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[2].threadID)
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[2].threadID.uuidString).json").path))
+        try await waitUntilDeleted(threadID: entries[2].threadID, fileID: entries[2].fileID)
+        XCTAssertNil(historyStore.pendingDeletion)
+    }
+
+    @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while conversation.isStreaming, ContinuousClock.now < deadline {
