@@ -6185,13 +6185,25 @@ async def create_completion(
         )
 
         # Validate context window for each prompt
-        prompt_token_ids_by_prompt = []
-        for prompt in prompts:
+        if len(prompts) == 1:
             prompt_token_ids = await _prepare_prompt_off_loop(
-                engine, _encode_completion_prompt, prompt
+                engine, _encode_completion_prompt, prompts[0]
             )
-            prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
+            prompt_token_ids_by_prompt = [prompt_token_ids]
+        else:
+            prompt_token_ids_by_prompt = list(
+                await asyncio.gather(
+                    *(
+                        _prepare_prompt_off_loop(
+                            engine, _encode_completion_prompt, prompt
+                        )
+                        for prompt in prompts
+                    )
+                )
+            )
+            for prompt_token_ids in prompt_token_ids_by_prompt:
+                validate_context_window(len(prompt_token_ids), request.model)
 
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
@@ -6200,12 +6212,32 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt):
+        if len(prompts) == 1:
             await engine.preflight_completion(
-                prompt,
+                prompts[0],
                 request_id=upstream_request_id,
-                prompt_token_ids=prompt_token_ids,
+                prompt_token_ids=prompt_token_ids_by_prompt[0],
             )
+        else:
+            preflight_tasks = [
+                asyncio.create_task(
+                    engine.preflight_completion(
+                        prompt,
+                        request_id=upstream_request_id,
+                        prompt_token_ids=prompt_token_ids,
+                    )
+                )
+                for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt)
+            ]
+            try:
+                await asyncio.gather(*preflight_tasks)
+            except BaseException:
+                for task in preflight_tasks:
+                    if not task.done():
+                        task.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(*preflight_tasks, return_exceptions=True)
+                raise
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
@@ -6269,33 +6301,63 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            if len(prompts) == 1:
-                gen_kwargs["_request_id"] = inference_request_id
-
-            # First prompt's first-token timestamp only: later prompts start
-            # after earlier generations, so their first_token_at would count
-            # prior generation time as prefill.
-            first_token_at = None
+            first_token_at: float | None = None
             use_prompt_token_ids = type(engine) in (
                 _lazy_import("BatchedEngine"),
                 _lazy_import("VLMBatchedEngine"),
             )
-            for i, (prompt, prompt_token_ids) in enumerate(
-                zip(prompts, prompt_token_ids_by_prompt)
-            ):
+            if len(prompts) == 1:
+                gen_kwargs["_request_id"] = inference_request_id
+                prompt_token_ids = prompt_token_ids_by_prompt[0]
                 engine_prompt: str | list[int] = (
                     prompt_token_ids
                     if use_prompt_token_ids and prompt_token_ids is not None
-                    else prompt
+                    else prompts[0]
                 )
-                output = await engine.generate(
-                    prompt=engine_prompt,
-                    stop=request.stop,
-                    seed=request.seed,
-                    **gen_kwargs,
-                )
-                if i == 0:
-                    first_token_at = getattr(output, "first_token_at", None)
+                outputs = [
+                    await engine.generate(
+                        prompt=engine_prompt,
+                        stop=request.stop,
+                        seed=request.seed,
+                        **gen_kwargs,
+                    )
+                ]
+            else:
+                base_gen_kwargs = dict(gen_kwargs)
+                base_gen_kwargs.pop("_request_id", None)
+                gen_tasks = [
+                    asyncio.create_task(
+                        engine.generate(
+                            prompt=(
+                                prompt_token_ids
+                                if use_prompt_token_ids and prompt_token_ids is not None
+                                else prompt
+                            ),
+                            stop=request.stop,
+                            seed=request.seed,
+                            **dict(base_gen_kwargs),
+                        )
+                    )
+                    for prompt, prompt_token_ids in zip(
+                        prompts, prompt_token_ids_by_prompt
+                    )
+                ]
+                try:
+                    outputs = list(await asyncio.gather(*gen_tasks))
+                except BaseException:
+                    for task in gen_tasks:
+                        if not task.done():
+                            task.cancel()
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.gather(*gen_tasks, return_exceptions=True)
+                    raise
+
+            for i, output in enumerate(outputs):
+                output_first_token_at = getattr(output, "first_token_at", None)
+                if output_first_token_at is not None and (
+                    first_token_at is None or output_first_token_at < first_token_at
+                ):
+                    first_token_at = output_first_token_at
 
                 choices.append(
                     CompletionChoice(
@@ -7502,11 +7564,16 @@ async def stream_completion(
     total_cached_tokens = 0
     finished_prompts = 0
 
-    for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
-        zip(prompts, token_ids_by_prompt)
-    ):
+    use_prompt_token_ids = type(engine) in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    )
+
+    if single_prompt:
+        item_prompt = prompts[0]
+        item_prompt_token_ids = token_ids_by_prompt[0]
         sse_encoder = _CompletionSSEChunkEncoder(
-            response_id, request.model, choice_index=choice_index
+            response_id, request.model, choice_index=0
         )
         # Parity with the non-streaming path: when the prompt opens a thinking
         # block, the first chunk carries the scheduler's synthetic think opener;
@@ -7517,7 +7584,7 @@ async def stream_completion(
             prompt_token_ids=item_prompt_token_ids,
         )
         gen_kwargs = dict(base_gen_kwargs)
-        if single_prompt and inference_request_id is not None:
+        if inference_request_id is not None:
             gen_kwargs["_request_id"] = inference_request_id
         else:
             gen_kwargs.pop("_request_id", None)
@@ -7530,10 +7597,6 @@ async def stream_completion(
 
         outputs = None
         prompt_last_output = None
-        use_prompt_token_ids = type(engine) in (
-            _lazy_import("BatchedEngine"),
-            _lazy_import("VLMBatchedEngine"),
-        )
         engine_prompt: str | list[int] = (
             item_prompt_token_ids
             if use_prompt_token_ids and item_prompt_token_ids is not None
@@ -7555,14 +7618,12 @@ async def stream_completion(
                         "object": "text_completion",
                         "created": int(time.time()),
                         "model": request.model,
-                        "choices": [
-                            {"index": choice_index, "text": "", "finish_reason": None}
-                        ],
+                        "choices": [{"index": 0, "text": "", "finish_reason": None}],
                         "prompt_progress": asdict(output),
                     }
                     yield f"data: {json.dumps(data)}\n\n"
                     continue
-                if choice_index == 0 and first_token_time is None and output.new_text:
+                if first_token_time is None and output.new_text:
                     first_token_time = time.perf_counter()
                 prompt_last_output = output
                 last_output = output
@@ -7590,6 +7651,138 @@ async def stream_completion(
             total_prompt_tokens += prompt_last_output.prompt_tokens
             total_completion_tokens += prompt_last_output.completion_tokens
             total_cached_tokens += prompt_last_output.cached_tokens
+    else:
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(
+            maxsize=max(64, len(prompts) * 4)
+        )
+
+        async def _produce_prompt(
+            choice_index: int,
+            item_prompt: str,
+            item_prompt_token_ids: list[int] | None,
+        ) -> None:
+            nonlocal first_token_time
+            sse_encoder = _CompletionSSEChunkEncoder(
+                response_id, request.model, choice_index=choice_index
+            )
+            pending_think_prefix_strip, think_tag = prompt_opens_thinking(
+                getattr(engine, "tokenizer", None),
+                item_prompt,
+                prompt_token_ids=item_prompt_token_ids,
+            )
+            prompt_gen_kwargs = dict(base_gen_kwargs)
+            prompt_gen_kwargs.pop("_request_id", None)
+            progress_request_id = None
+            if request.return_progress:
+                progress_request_id = prompt_gen_kwargs.setdefault(
+                    "_request_id", str(uuid.uuid4())
+                )
+
+            outputs = None
+            prompt_last_output = None
+            engine_prompt: str | list[int] = (
+                item_prompt_token_ids
+                if use_prompt_token_ids and item_prompt_token_ids is not None
+                else item_prompt
+            )
+            try:
+                outputs = engine.stream_generate(
+                    prompt=engine_prompt,
+                    stop=request.stop,
+                    seed=request.seed,
+                    **prompt_gen_kwargs,
+                )
+                if progress_request_id is not None:
+                    outputs = _with_prompt_progress(outputs, progress_request_id)
+                async for output in outputs:
+                    if isinstance(output, _PromptProgress):
+                        data = {
+                            "id": response_id,
+                            "object": "text_completion",
+                            "created": int(time.time()),
+                            "model": request.model,
+                            "choices": [
+                                {
+                                    "index": choice_index,
+                                    "text": "",
+                                    "finish_reason": None,
+                                }
+                            ],
+                            "prompt_progress": asdict(output),
+                        }
+                        await queue.put(("frame", f"data: {json.dumps(data)}\n\n"))
+                        continue
+                    if first_token_time is None and output.new_text:
+                        first_token_time = time.perf_counter()
+                    prompt_last_output = output
+
+                    chunk_text = output.new_text
+                    if pending_think_prefix_strip and chunk_text:
+                        chunk_text = _strip_synthetic_think_prefix(
+                            chunk_text, think_tag
+                        )
+                        pending_think_prefix_strip = False
+
+                    await queue.put(
+                        (
+                            "frame",
+                            sse_encoder.chunk(
+                                chunk_text,
+                                output.finish_reason if output.finished else None,
+                            ),
+                        )
+                    )
+                await queue.put(("done", prompt_last_output))
+            except Exception as exc:
+                await queue.put(("error", exc))
+            finally:
+                if outputs is not None:
+                    await _aclose_async_iterator(outputs)
+
+        producer_tasks = [
+            asyncio.create_task(
+                _produce_prompt(choice_index, item_prompt, item_prompt_token_ids)
+            )
+            for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
+                zip(prompts, token_ids_by_prompt)
+            )
+        ]
+        remaining = len(producer_tasks)
+        stream_error: Exception | None = None
+        try:
+            while remaining > 0:
+                kind, payload = await queue.get()
+                if kind == "frame" and isinstance(payload, str):
+                    yield payload
+                elif kind == "done":
+                    remaining -= 1
+                    if payload and getattr(payload, "finished", False):
+                        finished_prompts += 1
+                        total_prompt_tokens += payload.prompt_tokens
+                        total_completion_tokens += payload.completion_tokens
+                        total_cached_tokens += payload.cached_tokens
+                elif kind == "error":
+                    stream_error = (
+                        payload
+                        if isinstance(payload, Exception)
+                        else RuntimeError(str(payload))
+                    )
+                    break
+        finally:
+            for task in producer_tasks:
+                if not task.done():
+                    task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*producer_tasks, return_exceptions=True)
+
+        if stream_error is not None:
+            _record_stream_exception(stream_error, route_group=route_group)
+            _log_stream_exception(stream_error, "completion streaming")
+            for frame in format_sse_error_frames(
+                StreamProtocol.OPENAI_COMPLETION, stream_error
+            ):
+                yield frame
+            return
 
     # Record metrics
     if finished_prompts > 0:
