@@ -11,7 +11,7 @@ from enum import StrEnum
 import anyio
 from fastapi import HTTPException
 
-from ..distribution_identity import PRODUCT_NAME
+from .._distribution import PRODUCT_NAME
 from ..exceptions import (
     DecodeMemoryExceededError,
     InvalidRequestError,
