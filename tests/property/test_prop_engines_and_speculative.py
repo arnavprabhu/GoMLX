@@ -22,8 +22,15 @@ from PIL import Image
 
 from omlx.engine.forward_fairness import ForwardFairnessGate
 from omlx.engine.splash import (
+    _MLX_FAMILY_VERSIONS,
+    CACHED_STATES_VERSION,
+    EXPERT_STREAM_FAMILIES,
     SPLASH_FAMILIES,
     SplashBinary,
+    SplashEngine,
+    SplashOptions,
+    SplashTarget,
+    _kv_bytes_per_token,
     resolve_splash_target,
     splash_family,
 )
@@ -40,7 +47,7 @@ from omlx.engine.vlm import (
 )
 from omlx.engine_core import _EngineTeardown
 from omlx.engine_pool import EngineEntry, EnginePool, build_claude_tier_aliases
-from omlx.exceptions import InvalidRequestError, ModelBusyError
+from omlx.exceptions import InvalidRequestError, ModelBusyError, is_metal_out_of_memory
 from omlx.model_settings import ModelSettings
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.mlx_lm_mtp import fused_batch as mtp_fused_batch
@@ -53,6 +60,7 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
 from omlx.patches.mlx_lm_mtp.prompt_priming import _head_cache_arrays
 from omlx.patches.mlx_vlm_mtp._qwen35_vlm_shared import make_mtp_mlp
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer
+from omlx.server import _keeps_uncallable_tools, _reject_unsupported_fields
 from omlx.specprefill.draft import _last_reachable_boundary
 from omlx.specprefill.planning import plan_specprefill_target
 from omlx.specprefill.policy import plan_specprefill_scoring
@@ -782,6 +790,12 @@ def test_splash_binary_version_monotonicity_and_family_detection(
             assert vb.accepts_activations
         if va.accepts_max_concurrent_requests:
             assert vb.accepts_max_concurrent_requests
+        if va.accepts_cached_states:
+            assert vb.accepts_cached_states
+        if va.accepts_nvfp4_kv:
+            assert vb.accepts_nvfp4_kv
+        if va.accepts_64_concurrent_requests:
+            assert vb.accepts_64_concurrent_requests
 
     v_bad = SplashBinary(Path("/usr/local/bin/splash"), bad_ver, False)
     assert v_bad.version_tuple == (0, 0, 0)
@@ -796,6 +810,139 @@ def test_splash_binary_version_monotonicity_and_family_detection(
     target, reason = resolve_splash_target("/nonexistent/model/dir", None, [])
     assert target is None
     assert isinstance(reason, str) and len(reason) > 0
+
+
+@given(
+    maj=st.integers(0, 3),
+    min_=st.integers(0, 12),
+    pat=st.integers(0, 10),
+    exact_cached_states=st.booleans(),
+    cache_bypass=st.booleans(),
+    num_layers=st.integers(1, 64),
+    num_kv_heads=st.integers(1, 16),
+    head_dim=st.sampled_from([64, 128, 256]),
+    index_head_dim=st.sampled_from([0, 64, 128]),
+    prefix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 _-:", max_size=24),
+    unsupported_field=st.sampled_from(
+        [
+            "logit_bias",
+            "no_repeat_ngram_size",
+            "repetition_context_size",
+            "xtc_probability",
+        ]
+    ),
+    tool_name=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=16),
+)
+def test_splash_parity_invariants_cache_salt_kv_and_sampling_rejection(
+    maj: int,
+    min_: int,
+    pat: int,
+    exact_cached_states: bool,
+    cache_bypass: bool,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    index_head_dim: int,
+    prefix: str,
+    unsupported_field: str,
+    tool_name: str,
+) -> None:
+    binary = SplashBinary(Path("/usr/local/bin/splash"), f"{maj}.{min_}.{pat}", True)
+    assert binary.accepts_cached_states == ((maj, min_, pat) >= CACHED_STATES_VERSION)
+    assert _MLX_FAMILY_VERSIONS["Flint"] == (1, 7, 1)
+    assert "NemoChonk-Nano-95B-A7B" in EXPERT_STREAM_FAMILIES
+
+    target = SplashTarget(binary, "Qwen3.8-27B", Path("/nonexistent/draft"))
+    engine = SplashEngine(
+        model_name="/nonexistent/model",
+        model_id="Qwen3.8-27B",
+        target=target,
+        hub_dir=Path("/tmp/splash-hub"),
+        log_dir=None,
+        options=SplashOptions(exact_cached_states=exact_cached_states),
+    )
+
+    cmd = engine._serve_command(port=8123)
+    if exact_cached_states and binary.accepts_cached_states:
+        idx = cmd.index("--cached-states")
+        assert cmd[idx + 1] == "exact"
+    else:
+        assert "--cached-states" not in cmd
+
+    # Cache bypass must emit distinct non-empty cache_salt values; normal calls omit it.
+    tools = [{"type": "function", "function": {"name": tool_name}}]
+    body_a = engine._request_body(
+        max_tokens=64,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=40,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        kwargs={"bypass_prefix_cache": cache_bypass},
+    )
+    body_b = engine._request_body(
+        max_tokens=64,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=40,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        kwargs={"bypass_prefix_cache": cache_bypass},
+    )
+    if cache_bypass:
+        assert isinstance(body_a.get("cache_salt"), str) and body_a["cache_salt"]
+        assert isinstance(body_b.get("cache_salt"), str) and body_b["cache_salt"]
+        assert body_a["cache_salt"] != body_b["cache_salt"]
+    else:
+        assert "cache_salt" not in body_a
+        assert "cache_salt" not in body_b
+
+    assert engine.handles_tool_choice is True
+    assert _keeps_uncallable_tools(engine, tools) is True
+    assert _keeps_uncallable_tools(engine, []) is False
+
+    # NemoChonk KV accounting adds index_head_dim bytes when present.
+    base_cfg = {
+        "model_type": "nemochonk",
+        "num_hidden_layers": num_layers,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+    }
+    base_kv = _kv_bytes_per_token(base_cfg, "int8")
+    indexed_cfg = {**base_cfg, "index_head_dim": index_head_dim}
+    indexed_kv = _kv_bytes_per_token(indexed_cfg, "int8")
+    assert base_kv is not None and indexed_kv is not None
+    if index_head_dim > 0:
+        assert indexed_kv > base_kv
+    else:
+        assert indexed_kv == base_kv
+
+    # Splash low-memory startup refusal is classified as OOM for eviction retries.
+    assert is_metal_out_of_memory(
+        RuntimeError(f"{prefix} not enough free memory to start")
+    )
+
+    # Unsupported sampling fields are rejected when set and accepted when neutral.
+    neutral_req = SimpleNamespace(
+        logit_bias=None,
+        no_repeat_ngram_size=0,
+        repetition_context_size=None,
+        xtc_probability=0.0,
+    )
+    _reject_unsupported_fields(neutral_req, engine)
+
+    active_val = {1: 1.0} if unsupported_field == "logit_bias" else 1
+    bad_req = SimpleNamespace(
+        **{
+            **neutral_req.__dict__,
+            unsupported_field: active_val,
+        }
+    )
+    with pytest.raises(InvalidRequestError) as exc_info:
+        _reject_unsupported_fields(bad_req, engine)
+    assert exc_info.value.field == unsupported_field
 
 
 # ---------------------------------------------------------------------------
