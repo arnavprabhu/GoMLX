@@ -72,6 +72,18 @@ def test_usage_template_renders_with_localized_labels(client):
     )
 
 
+def test_usage_error_banner_renders_inline_retry_button(client):
+    client, _ = client
+    html = client.get("/admin/dashboard").text
+    usage_section = html.split('x-data="usageHistory()"', 1)[1].split("</section>", 1)[
+        0
+    ]
+    assert 'x-text="error"' in usage_section
+    assert '@click="manualRefresh()"' in usage_section
+    assert ':disabled="loading"' in usage_section
+    assert "Retry" in usage_section
+
+
 def test_dashboard_renders_usage_history_switch_and_disabled_notice(client):
     client, _ = client
     html = client.get("/admin/dashboard").text

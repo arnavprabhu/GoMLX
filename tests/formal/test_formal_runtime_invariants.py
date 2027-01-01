@@ -880,6 +880,146 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
         mutated_violation=mut_live_violation,
     )
 
+    # Token-count conservation across allocate, token-count update (store),
+    # lazy restore, free, and permanent eviction transitions.
+    num_blocks = 2
+    tok_steps = 4
+    block_size = 4
+
+    def build_token_conservation(update_total_on_store: bool):
+        tag = "fixed" if update_total_on_store else "mut"
+        t_alloc = [
+            [z3.Bool(f"tok_alloc_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_tok = [
+            [z3.Int(f"tok_cnt_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_total = [z3.Int(f"tok_total_{tag}_{t}") for t in range(tok_steps + 1)]
+        t_op = [z3.Int(f"tok_op_{tag}_{t}") for t in range(tok_steps)]
+        t_target = [z3.Int(f"tok_tgt_{tag}_{t}") for t in range(tok_steps)]
+        t_new = [z3.Int(f"tok_new_{tag}_{t}") for t in range(tok_steps)]
+
+        t_premises = [t_total[0] == 0]
+        for i in range(num_blocks):
+            t_premises.extend([z3.Not(t_alloc[0][i]), t_tok[0][i] == 0])
+
+        for t in range(tok_steps):
+            op = t_op[t]
+            tgt = t_target[t]
+            new_tok = t_new[t]
+            t_premises.extend(
+                [
+                    op >= 0,
+                    op <= 4,
+                    tgt >= 0,
+                    tgt < num_blocks,
+                    new_tok >= 0,
+                    new_tok <= block_size,
+                ]
+            )
+            step_choices = []
+            for i in range(num_blocks):
+                unchanged = [
+                    z3.And(
+                        t_alloc[t + 1][j] == t_alloc[t][j],
+                        t_tok[t + 1][j] == t_tok[t][j],
+                    )
+                    for j in range(num_blocks)
+                    if j != i
+                ]
+                # op == 0: allocate_block from free queue (starts with 0 tokens)
+                o0 = z3.And(
+                    tgt == i,
+                    op == 0,
+                    z3.Not(t_alloc[t][i]),
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == t_total[t],
+                    *unchanged,
+                )
+                # op == 1: set_block_token_count on an allocated block (store/update)
+                delta = new_tok - t_tok[t][i]
+                next_total_store = (
+                    z3.If(t_total[t] + delta >= 0, t_total[t] + delta, 0)
+                    if update_total_on_store
+                    else t_total[t]
+                )
+                o1 = z3.And(
+                    tgt == i,
+                    op == 1,
+                    t_alloc[t][i],
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == next_total_store,
+                    *unchanged,
+                )
+                # op == 2: lazy SSD restore (allocates and sets token_count)
+                o2 = z3.And(
+                    tgt == i,
+                    op == 2,
+                    z3.Not(t_alloc[t][i]),
+                    new_tok > 0,
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == t_total[t] + new_tok,
+                    *unchanged,
+                )
+                # op == 3: free_block (zeros token_count and subtracts, clamped at 0)
+                sub_clamped = z3.If(
+                    t_total[t] - t_tok[t][i] >= 0, t_total[t] - t_tok[t][i], 0
+                )
+                o3 = z3.And(
+                    tgt == i,
+                    op == 3,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                # op == 4: evict_block_permanently (zeros token_count and subtracts, clamped at 0)
+                o4 = z3.And(
+                    tgt == i,
+                    op == 4,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                step_choices.extend([o0, o1, o2, o3, o4])
+            t_premises.append(z3.Or(*step_choices))
+
+        t_bad = []
+        for t in range(tok_steps + 1):
+            t_inv = z3.And(
+                t_total[t] >= 0,
+                t_total[t] == z3.Sum([t_tok[t][i] for i in range(num_blocks)]),
+                *[
+                    z3.And(
+                        t_tok[t][i] >= 0,
+                        z3.Implies(z3.Not(t_alloc[t][i]), t_tok[t][i] == 0),
+                    )
+                    for i in range(num_blocks)
+                ],
+            )
+            t_bad.append(z3.Not(t_inv))
+        return t_premises, z3.Or(*t_bad)
+
+    tok_premises, tok_violation = build_token_conservation(update_total_on_store=True)
+    mut_tok_premises, mut_tok_violation = build_token_conservation(
+        update_total_on_store=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-03-tokens",
+        premises=tok_premises,
+        violation=tok_violation,
+        mutated_premises=mut_tok_premises,
+        mutated_violation=mut_tok_violation,
+    )
+
 
 def test_inv_cac_04_two_generation_tip_lineage_bound():
     """INV-CAC-04: Extending an unbranched chain retains at most 2 heavy tip blocks."""
@@ -1953,28 +2093,37 @@ def test_inv_mem_04_residency_ceiling_vs_final_ceiling():
     final_pre = z3_min(static_c, z3_min(custom_c, metal_raw + cpu_fp))
     s_pre.add(residency_pre > final_pre)
 
-    # Post-fix matches omlx/process_memory_enforcer.py:L882-L952 for ALL dyn > 0:
-    # get_residency_ceiling excludes transient dynamic_ceiling intentionally,
-    # while including custom_ceiling (under tier=="custom") and metal_raw + cpu_fp.
+    # Post-fix matches omlx/process_memory_enforcer.py for ALL dyn > 0:
+    # get_residency_ceiling and _get_abort_limit_bytes exclude transient
+    # dynamic_ceiling intentionally, while including custom_ceiling (under
+    # tier=="custom") and metal_raw + cpu_fp.
     # Therefore:
-    #   - tier == "custom" => residency == final
-    #   - tier != "custom" => final == min(residency, dyn) <= residency
-    #   - always: residency <= static and residency <= metal_raw + cpu_fp.
+    #   - tier == "custom" => residency == final == abort
+    #   - tier != "custom" => final == min(residency, dyn) <= residency and abort == residency
+    #   - always: residency <= static, residency <= metal_raw + cpu_fp,
+    #     abort <= static, abort <= metal_raw + cpu_fp.
     st, mr, cc, cf, dyn = z3.Ints("st mr cc cf dyn")
     is_custom = z3.Bool("is_custom")
     premises = [st > 0, mr > 0, cc > 0, cf >= 0, dyn > 0]
     metal = mr + cf
+    wired_target = z3.If(is_custom, z3_min(st, cc), st)
     residency_post = z3.If(is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, metal))
+    abort_post = z3_min(wired_target, metal)
     final_post = z3.If(
         is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, z3_min(dyn, metal))
     )
 
     violation = z3.Or(
         z3.And(is_custom, residency_post != final_post),
+        z3.And(is_custom, abort_post != final_post),
         z3.And(z3.Not(is_custom), final_post != z3_min(residency_post, dyn)),
+        z3.And(z3.Not(is_custom), abort_post != residency_post),
         final_post > residency_post,
+        final_post > abort_post,
         residency_post > st,
         residency_post > metal,
+        abort_post > st,
+        abort_post > metal,
     )
     m = assert_proven_invariant(
         name="INV-MEM-04",
@@ -2783,6 +2932,176 @@ def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
     mut_premises, mut_violation = build_model(recover_on_abort_error=False)
     assert_proven_invariant(
         name="INV-ENG-07",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_eng_08_moe_offload_admission_non_negativity():
+    """INV-ENG-08: MoE offload admission bytes are non-negative and never lower projected memory."""
+
+    def build_model(clamp_admission: bool):
+        tag = "ok" if clamp_admission else "bug"
+        full_size, saved, current, ceiling = z3.Ints(
+            f"full_{tag} saved_{tag} cur_{tag} ceil_{tag}"
+        )
+        raw_admission = z3.If(saved <= 0, full_size, full_size - saved)
+        if clamp_admission:
+            clamped_full = z3_max(0, full_size)
+            admission = z3.If(
+                saved <= 0,
+                clamped_full,
+                z3_max(0, clamped_full - saved),
+            )
+            base = z3_max(0, admission)
+        else:
+            admission = raw_admission
+            base = admission
+
+        projected = current + base
+        admitted = projected <= ceiling
+
+        premises = [
+            full_size >= 0,
+            saved >= 0,
+            current >= 0,
+            ceiling > 0,
+        ]
+        # Violation: negative admission/base, projected memory dropping below current,
+        # or admitting when current already exceeds ceiling.
+        violation = z3.Or(
+            admission < 0,
+            base < 0,
+            projected < current,
+            z3.And(current > ceiling, admitted),
+        )
+        return premises, violation
+
+    premises, violation = build_model(clamp_admission=True)
+    mut_premises, mut_violation = build_model(clamp_admission=False)
+    assert_proven_invariant(
+        name="INV-ENG-08",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_eng_09_residency_cache_key_isolation_and_invalidation():
+    """INV-ENG-09: _EntryResidencyCache isolates mtp_resident keys and invalidates on clear."""
+    steps = 3
+
+    def build_model(clear_invalidates: bool):
+        tag = "ok" if clear_invalidates else "bug"
+        # Checkpoint generation on disk (monotonically non-decreasing).
+        disk_gen = [z3.Int(f"dgen_{tag}_{t}") for t in range(steps + 1)]
+        # Cache state for mtp_resident=False and mtp_resident=True.
+        valid_f = [z3.Bool(f"vf_{tag}_{t}") for t in range(steps + 1)]
+        valid_t = [z3.Bool(f"vt_{tag}_{t}") for t in range(steps + 1)]
+        gen_f = [z3.Int(f"gf_{tag}_{t}") for t in range(steps + 1)]
+        gen_t = [z3.Int(f"gt_{tag}_{t}") for t in range(steps + 1)]
+        # Track whether a clear occurred since the last disk update.
+        cleared_since_update = [z3.Bool(f"clr_{tag}_{t}") for t in range(steps + 1)]
+
+        premises = [
+            disk_gen[0] == 0,
+            z3.Not(valid_f[0]),
+            z3.Not(valid_t[0]),
+            gen_f[0] == -1,
+            gen_t[0] == -1,
+            cleared_since_update[0],
+        ]
+
+        bad = []
+        for t in range(steps):
+            # op: 0=lookup(mtp=False), 1=lookup(mtp=True), 2=update_disk+clear
+            op = z3.Int(f"op_{tag}_{t}")
+            premises.extend([op >= 0, op <= 2])
+
+            # On op==2, disk generation increments and clear_residency_cache() runs.
+            premises.append(
+                disk_gen[t + 1] == z3.If(op == 2, disk_gen[t] + 1, disk_gen[t])
+            )
+
+            # Lookup(mtp=False): hit reuses gen_f, miss populates from disk_gen.
+            # Lookup(mtp=True): hit reuses gen_t, miss populates from disk_gen.
+            # Clear: drops both slots if clear_invalidates else leaves them stale.
+            if clear_invalidates:
+                vf_after_clear = z3.BoolVal(False)
+                vt_after_clear = z3.BoolVal(False)
+            else:
+                vf_after_clear = valid_f[t]
+                vt_after_clear = valid_t[t]
+
+            premises.append(
+                valid_f[t + 1]
+                == z3.If(op == 0, True, z3.If(op == 2, vf_after_clear, valid_f[t]))
+            )
+            premises.append(
+                valid_t[t + 1]
+                == z3.If(op == 1, True, z3.If(op == 2, vt_after_clear, valid_t[t]))
+            )
+            premises.append(
+                gen_f[t + 1]
+                == z3.If(
+                    op == 0,
+                    z3.If(valid_f[t], gen_f[t], disk_gen[t]),
+                    gen_f[t],
+                )
+            )
+            premises.append(
+                gen_t[t + 1]
+                == z3.If(
+                    op == 1,
+                    z3.If(valid_t[t], gen_t[t], disk_gen[t]),
+                    gen_t[t],
+                )
+            )
+            premises.append(
+                cleared_since_update[t + 1]
+                == z3.If(op == 2, True, cleared_since_update[t])
+            )
+
+            # Invariants at step t+1:
+            # 1. Lookup on mtp=False never mutates mtp=True validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 0,
+                    z3.Or(valid_t[t + 1] != valid_t[t], gen_t[t + 1] != gen_t[t]),
+                )
+            )
+            # 2. Lookup on mtp=True never mutates mtp=False validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 1,
+                    z3.Or(valid_f[t + 1] != valid_f[t], gen_f[t + 1] != gen_f[t]),
+                )
+            )
+            # 3. After clear_residency_cache(), any subsequent lookup must observe disk_gen.
+            bad.append(
+                z3.And(
+                    op == 0,
+                    cleared_since_update[t],
+                    gen_f[t + 1] != disk_gen[t],
+                )
+            )
+            bad.append(
+                z3.And(
+                    op == 1,
+                    cleared_since_update[t],
+                    gen_t[t + 1] != disk_gen[t],
+                )
+            )
+
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_model(clear_invalidates=True)
+    mut_premises, mut_violation = build_model(clear_invalidates=False)
+    assert_proven_invariant(
+        name="INV-ENG-09",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -4434,6 +4753,106 @@ def test_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
     )
 
 
+def test_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
+    """INV-QSA-03: QuantizedKVCache.state.setter restores offset from keys[0].shape[2] so subsequent updates never overwrite restored tokens."""
+
+    def build_model(*, restore_offset: bool):
+        tag = "fixed" if restore_offset else "mut"
+        has_keys = z3.Bool(f"has_keys_{tag}")
+        restored_len = z3.Int(f"restored_len_{tag}")
+        step = z3.Int(f"step_{tag}")
+
+        premises = [
+            z3.If(
+                has_keys,
+                z3.And(restored_len >= 1, restored_len <= 4096),
+                restored_len == 0,
+            ),
+            step >= 1,
+            step <= 64,
+        ]
+
+        expected_offset = z3.If(has_keys, restored_len, 0)
+        offset_after_set = expected_offset if restore_offset else z3.IntVal(0)
+        write_start = offset_after_set
+        offset_after_update = write_start + step
+
+        violation = z3.Or(
+            offset_after_set != expected_offset,
+            write_start < expected_offset,
+            offset_after_update != expected_offset + step,
+        )
+        return premises, violation
+
+    premises, violation = build_model(restore_offset=True)
+    mut_premises, mut_violation = build_model(restore_offset=False)
+    assert_proven_invariant(
+        name="INV-QSA-03",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds():
+    """INV-QSA-04: long_batch_attention rejects window < 1, pad < 0, and any out-of-bounds end across all window slots before Metal gather."""
+
+    def build_model(*, guard_window_and_all_ends: bool):
+        tag = "fixed" if guard_window_and_all_ends else "mut"
+        window = z3.Int(f"window_{tag}")
+        pad = z3.Int(f"pad_{tag}")
+        key_len = z3.Int(f"key_len_{tag}")
+        end_early = z3.Int(f"end_early_{tag}")
+        end_last = z3.Int(f"end_last_{tag}")
+
+        premises = [
+            window >= 0,
+            window <= 16,
+            pad >= -4,
+            pad <= 4096,
+            key_len >= 1,
+            key_len <= 8192,
+            end_early >= 1,
+            end_early <= 8192,
+            end_last >= 1,
+            end_last <= 8192,
+        ]
+
+        if guard_window_and_all_ends:
+            dispatches = z3.And(
+                window >= 1,
+                pad >= 0,
+                pad + end_last <= key_len,
+                z3.Implies(window >= 2, pad + end_early <= key_len),
+            )
+        else:
+            # Pre-fix guard: no window < 1 check and only checked ends[window - 1 :: window].
+            dispatches = z3.And(
+                pad >= 0,
+                pad + end_last <= key_len,
+            )
+
+        unsafe_dispatch = z3.Or(
+            window < 1,
+            pad < 0,
+            pad + end_last > key_len,
+            z3.And(window >= 2, pad + end_early > key_len),
+        )
+        violation = z3.And(dispatches, unsafe_dispatch)
+        return premises, violation
+
+    premises, violation = build_model(guard_window_and_all_ends=True)
+    mut_premises, mut_violation = build_model(guard_window_and_all_ends=False)
+    assert_proven_invariant(
+        name="INV-QSA-04",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 def test_inv_lora_01_multi_adapter_batch_homogeneity():
     """INV-LORA-01: Scheduler._schedule_waiting never admits a request whose adapter differs from active batch."""
 
@@ -4487,9 +4906,15 @@ def test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
             vlm_key >= 0,
             vlm_start >= 0,
         ]
-        effective_key_a = adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
-        effective_key_b = adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
-        effective_start_a = z3.If(adapter_a > 0, 0, vlm_start) if prepend_lora_key else vlm_start
+        effective_key_a = (
+            adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        )
+        effective_key_b = (
+            adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        )
+        effective_start_a = (
+            z3.If(adapter_a > 0, 0, vlm_start) if prepend_lora_key else vlm_start
+        )
 
         violation = z3.Or(
             effective_key_a == effective_key_b,

@@ -4,43 +4,9 @@
 
 #include "mlx/backend/metal/kernels/steel/attn/attn.h"
 #include "attn_params.h"
+#include "steel_sparse_common.h"
 
 using namespace mlx::steel;
-
-struct DeepseekV41SparseMaxOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return metal::max(x, y);
-  }
-};
-
-struct DeepseekV41SparseSumOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x + y;
-  }
-};
-
-struct DeepseekV41SparseMulOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x * y;
-  }
-};
-
-struct DeepseekV41SparseExpSubOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return metal::exp(x - y);
-  }
-};
-
-struct DeepseekV41SparseDivOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x / y;
-  }
-};
 
 
 // Decode only the channel tile currently consumed by QK or PV.
@@ -288,25 +254,7 @@ template <
       Stile.elems()[ii] *= scale;
     }
 
-    {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
-
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; ++i) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; ++j) {
-          const short col_pos = sn + j * stile_t::kFragCols;
-          STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; ++jj) {
-            if (selected[col_pos + jj] < 0) {
-              Stile.frag_at(i, j)[jj] = neg_inf;
-            }
-          }
-        }
-      }
-    }
+    omlx::steel::mask_invalid_keys(Stile, selected, sn);
 
     AccumType new_max[rows_per_thread];
     AccumType factor[rows_per_thread];
@@ -315,8 +263,8 @@ template <
       new_max[i] = max_score[i];
     }
 
-    Stile.template row_reduce<DeepseekV41SparseMaxOp>(new_max);
-    Stile.template row_bin_op<DeepseekV41SparseExpSubOp>(new_max);
+    Stile.template row_reduce<omlx::steel::SparseMaxOp>(new_max);
+    Stile.template row_bin_op<omlx::steel::SparseExpSubOp<false>>(new_max);
 
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
@@ -325,7 +273,7 @@ template <
     }
 
     AccumType sum_score_tmp[rows_per_thread] = {0};
-    Stile.template row_reduce<DeepseekV41SparseSumOp>(sum_score_tmp);
+    Stile.template row_reduce<omlx::steel::SparseSumOp>(sum_score_tmp);
 
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
@@ -337,7 +285,7 @@ template <
     for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i)
       Stile.elems()[i] = AccumType(T(Stile.elems()[i]));
 
-    Otile.template row_bin_op<DeepseekV41SparseMulOp>(factor);
+    Otile.template row_bin_op<omlx::steel::SparseMulOp>(factor);
 
     STEEL_PRAGMA_UNROLL
     for (short vchunk = 0; vchunk < D_CHUNKS; ++vchunk) {
@@ -400,7 +348,7 @@ template <
     if (head < params->H)
       sum_score[i] += metal::exp(AccumType(Sinks[head]) - max_score[i]);
   }
-  Otile.template row_bin_op<DeepseekV41SparseDivOp>(sum_score);
+  Otile.template row_bin_op<omlx::steel::SparseDivOp>(sum_score);
 
   device T* out = O + size_t(b) * params->O_strides[0] +
       size_t(q_pos) * params->O_strides[2] +
