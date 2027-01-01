@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 72,
+    "total_runtime_invariants": 77,
     "total_math_api_invariants": 81,
     "total_quantization_invariants": 51,
     "total_api_invariants": 30,
-    "total_invariants": 170,
+    "total_invariants": 175,
     "total_speculative_invariants": 17
   },
   "invariants": {
@@ -1970,8 +1970,63 @@
       "production_target": "omlx/cache/paged_ssd_cache.py",
       "production_symbols": [
         "PagedSSDCacheManager",
-        "_rotating_snapshots",
+        "_superseded_snapshots",
         "warm_files"
+      ]
+    },
+    "INV-CAC-20": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_20_ssd_leaf_eviction_preserves_ancestors_and_keep_set",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_20_ssd_leaf_eviction_preserves_ancestors_and_keep_set",
+      "production_target": "omlx/cache/paged_ssd_cache.py",
+      "production_symbols": [
+        "PagedSSDCacheIndex",
+        "lru_leaf"
+      ]
+    },
+    "INV-CAC-21": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_21_tail_index_parent_lru_eviction_bound_and_preservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_21_tail_index_parent_lru_eviction_bound_and_preservation",
+      "production_target": "omlx/cache/paged_cache.py",
+      "production_symbols": [
+        "PagedCacheManager",
+        "register_tail_block"
+      ]
+    },
+    "INV-CAC-22": {
+      "category": "runtime",
+      "subsystem": "cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_cac_22_cache_token_start_block_slice_conservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_cac_22_cache_token_start_block_slice_conservation",
+      "production_target": "omlx/cache/prefix_cache.py",
+      "production_symbols": [
+        "BlockAwarePrefixCache",
+        "store_cache"
+      ]
+    },
+    "INV-SCH-21": {
+      "category": "runtime",
+      "subsystem": "scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_sch_21_finished_row_store_start_block_alignment_and_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_sch_21_finished_row_store_start_block_alignment_and_bounds",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "Scheduler",
+        "_finished_row_store_start"
+      ]
+    },
+    "INV-ANE-02": {
+      "category": "runtime",
+      "subsystem": "ane_prefill",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation",
+      "production_target": "omlx/patches/qwen35_ane_prefill.py",
+      "production_symbols": [
+        "_AnePrefillConfig",
+        "_fused_swiglu_symbol"
       ]
     }
   }

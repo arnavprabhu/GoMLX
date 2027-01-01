@@ -13,11 +13,12 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from omlx import _torch_stub
@@ -1940,6 +1941,8 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     )
     assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
     assert b_q4 < b_q8 < b_bf16
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     layer=st.sampled_from([15, 16, 18, 29, 35, 37]),
@@ -2060,3 +2063,52 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     out_prompt, out_ids = _BatchedEngineBase.prepare_chat_prompt(stub, inj_msgs)
     assert out_prompt == rendered
     assert out_ids == inj_ids
+
+
+@given(
+    n_base=st.integers(min_value=1, max_value=6),
+    n_mtp=st.integers(min_value=0, max_value=6),
+    has_mtp=st.booleans(),
+)
+@settings(max_examples=30, deadline=None)
+def test_prop_drop_unbound_mtp_weights_preserves_bound_and_base_tensors(
+    n_base: int, n_mtp: int, has_mtp: bool
+) -> None:
+    """_drop_unbound_mtp_weights drops mtp.* keys iff the model has no mtp attribute."""
+    import mlx.core as mx
+
+    from omlx.patches.mlx_vlm_mtp import _drop_unbound_mtp_weights
+
+    model = SimpleNamespace(
+        named_modules=lambda: (
+            [("mtp", object())] if has_mtp else [("layers", object())]
+        )
+    )
+    weights: dict[str, Any] = {
+        f"layers.{i}.weight": mx.zeros((2,)) for i in range(n_base)
+    }
+    for j in range(n_mtp):
+        weights[f"mtp.layers.{j}.weight"] = mx.zeros((2,))
+
+    kept = _drop_unbound_mtp_weights(model, weights)
+    if has_mtp:
+        assert set(kept.keys()) == set(weights.keys())
+    else:
+        assert all(not k.startswith("mtp.") for k in kept)
+        assert len(kept) == n_base
+
+
+@given(
+    dual=st.booleans(),
+    bits=st.sampled_from([4, 8]),
+)
+@settings(max_examples=10, deadline=None)
+def test_prop_dual_ane_symbol_and_config_invariants(dual: bool, bits: int) -> None:
+    """_fused_swiglu_symbol distinguishes dual vs single ANE for every supported bit width."""
+    from omlx.patches.qwen35_ane_prefill import _AnePrefillConfig, _fused_swiglu_symbol
+
+    cfg = _AnePrefillConfig(sequence_length=64, fraction=0.5, variant=1, dual_ane=dual)
+    assert cfg.dual_ane is dual
+    sym = _fused_swiglu_symbol(bits, dual=dual)
+    other = _fused_swiglu_symbol(bits, dual=not dual)
+    assert sym != other
