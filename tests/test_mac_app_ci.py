@@ -249,7 +249,10 @@ class TestMacAppBuildGateWiring:
         assert changes["runs-on"] == "ubuntu-latest"
         assert isinstance(changes["timeout-minutes"], int)
         assert changes["timeout-minutes"] <= 10
-        assert changes["outputs"] == {"mac_app": "${{ steps.detect.outputs.mac_app }}"}
+        assert changes["outputs"] == {
+            "mac_app": "${{ steps.detect.outputs.mac_app }}",
+            "custom_kernels": "${{ steps.detect.outputs.custom_kernels }}",
+        }
         changes_steps = _get_job_steps(changes)
         checkout_with = changes_steps[0].get("with")
         assert isinstance(checkout_with, dict)
