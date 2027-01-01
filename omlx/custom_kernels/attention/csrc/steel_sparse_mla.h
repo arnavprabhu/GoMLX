@@ -4,6 +4,7 @@
 
 #include "mlx/backend/metal/kernels/steel/attn/attn.h"
 #include "attn_params.h"
+#include "steel_sparse_common.h"
 
 using namespace mlx::steel;
 
@@ -22,41 +23,6 @@ METAL_FUNC uint4 load_row8(const device T* src) {
   return raw;
 }
 
-
-struct SparseMlaMaxOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return metal::max(x, y);
-  }
-};
-
-struct SparseMlaSumOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x + y;
-  }
-};
-
-struct SparseMlaMulOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x * y;
-  }
-};
-
-struct SparseMlaExpSubOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return fast::exp2(x - y);
-  }
-};
-
-struct SparseMlaDivOp {
-  template <typename T>
-  METAL_FUNC static constexpr T apply(T x, T y) {
-    return x / y;
-  }
-};
 
 template <typename IndexT>
 METAL_FUNC int sparse_mla_topk_token(
@@ -307,25 +273,7 @@ template <
       Stile.elems()[ii] *= scale;
     }
 
-    {
-      using stile_t = decltype(Stile);
-      using selem_t = typename stile_t::elem_type;
-      constexpr auto neg_inf = Limits<selem_t>::finite_min;
-
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < stile_t::kTileRows; ++i) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < stile_t::kTileCols; ++j) {
-          const short col_pos = sn + j * stile_t::kFragCols;
-          STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; ++jj) {
-            if (selected[col_pos + jj] < 0) {
-              Stile.frag_at(i, j)[jj] = neg_inf;
-            }
-          }
-        }
-      }
-    }
+    omlx::steel::mask_invalid_keys(Stile, selected, sn);
 
     AccumType new_max[rows_per_thread];
     AccumType factor[rows_per_thread];
@@ -334,8 +282,8 @@ template <
       new_max[i] = max_score[i];
     }
 
-    Stile.template row_reduce<SparseMlaMaxOp>(new_max);
-    Stile.template row_bin_op<SparseMlaExpSubOp>(new_max);
+    Stile.template row_reduce<omlx::steel::SparseMaxOp>(new_max);
+    Stile.template row_bin_op<omlx::steel::SparseExpSubOp<true>>(new_max);
 
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
@@ -344,14 +292,14 @@ template <
     }
 
     AccumType sum_score_tmp[rows_per_thread] = {0};
-    Stile.template row_reduce<SparseMlaSumOp>(sum_score_tmp);
+    Stile.template row_reduce<omlx::steel::SparseSumOp>(sum_score_tmp);
 
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
       sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
     }
 
-    Otile.template row_bin_op<SparseMlaMulOp>(factor);
+    Otile.template row_bin_op<omlx::steel::SparseMulOp>(factor);
 
     STEEL_PRAGMA_UNROLL
     for (short vchunk = 0; vchunk < V_CHUNKS; ++vchunk) {
@@ -455,7 +403,7 @@ template <
     for (short ii = 0; ii < decltype(S0)::kElemsPerTile; ++ii) {
       S0.elems()[ii] *= scale;
     }
-    constexpr auto neg_inf = Limits<AccumType>::finite_min;
+    constexpr auto neg_inf = AccumType(-INFINITY);
     STEEL_PRAGMA_UNROLL
     for (short iq = 0; iq < TQ; ++iq) {
       if (kp0 < 0) {
@@ -472,21 +420,21 @@ template <
     for (short i = 0; i < rows_per_thread; ++i) {
       new_max[i] = max_score[i];
     }
-    S0.template row_reduce<SparseMlaMaxOp>(new_max);
-    S0.template row_bin_op<SparseMlaExpSubOp>(new_max);
+    S0.template row_reduce<omlx::steel::SparseMaxOp>(new_max);
+    S0.template row_bin_op<omlx::steel::SparseExpSubOp<true>>(new_max);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
       factor[i] = fast::exp2(max_score[i] - new_max[i]);
       max_score[i] = new_max[i];
     }
     AccumType sum_score_tmp[rows_per_thread] = {0};
-    S0.template row_reduce<SparseMlaSumOp>(sum_score_tmp);
+    S0.template row_reduce<omlx::steel::SparseSumOp>(sum_score_tmp);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < rows_per_thread; ++i) {
       sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
     }
 
-    Otile.template row_bin_op<SparseMlaMulOp>(factor);
+    Otile.template row_bin_op<omlx::steel::SparseMulOp>(factor);
 
     STEEL_PRAGMA_UNROLL
     for (short f = 0; f < TD_LATENT; ++f) {
@@ -499,7 +447,7 @@ template <
     }
   }
 
-  Otile.template row_bin_op<SparseMlaDivOp>(sum_score);
+  Otile.template row_bin_op<omlx::steel::SparseDivOp>(sum_score);
 
   device T* out = O + size_t(b) * params->O_strides[0] +
       size_t(q_pos) * params->O_strides[2] +

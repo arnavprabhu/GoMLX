@@ -1,5 +1,6 @@
 #include "packed_sparse_attention.h"
 #include "omlx/binary_dir.h"
+#include "sparse_attention_common.h"
 
 #include <algorithm>
 #include <dlfcn.h>
@@ -19,14 +20,6 @@ namespace {
 
 using namespace mlx::core;
 using namespace mlx::steel;
-
-inline int64_t bcast_stride(const array& a, int axis) {
-  return a.shape(axis) == 1 ? 0 : a.strides(axis);
-}
-
-bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
-}
 
 class PackedSparseAttentionPrimitive : public Primitive {
  public:
@@ -52,9 +45,6 @@ class PackedSparseAttentionPrimitive : public Primitive {
       int compress_ratio,
       int local_window,
       Stream s) {
-    if (s.device == Device::cpu) {
-      return true;
-    }
     if (local_kv.dtype() != uint8 || pooled.dtype() != uint8 ||
         sinks.dtype() != float32) {
       return true;
@@ -62,31 +52,19 @@ class PackedSparseAttentionPrimitive : public Primitive {
     if (q.dtype() != bfloat16) {
       return true;
     }
-    if (q.ndim() != 4 || local_kv.ndim() != 4 || pooled.ndim() != 3 ||
-        topk_indices.ndim() != 4 || sinks.ndim() != 1) {
-      return true;
-    }
-    if (!last_dim_contiguous(q) || !last_dim_contiguous(local_kv) ||
-        !last_dim_contiguous(pooled) || !last_dim_contiguous(topk_indices) ||
-        !last_dim_contiguous(sinks)) {
-      return true;
-    }
-    if (q.shape(0) != local_kv.shape(0) || q.shape(0) != pooled.shape(0) ||
-        q.shape(0) != topk_indices.shape(0) || q.shape(1) != 64 ||
-        q.shape(3) != 512 || local_kv.shape(1) != 1 ||
-        local_kv.shape(3) != 528 || pooled.shape(2) != 288 ||
-        topk_indices.shape(1) != 1 || topk_indices.shape(2) != q.shape(2) ||
-        sinks.shape(0) != q.shape(1)) {
-      return true;
-    }
-    if (q.shape(2) <= 1 || local_kv.shape(2) < q.shape(2) ||
-        topk_indices.dtype() != uint32) {
-      return true;
-    }
-    if (q_offset < 0 || compress_ratio <= 0 || local_window <= 0) {
-      return true;
-    }
-    return false;
+    return deepseek_v4_sparse_common_unsupported(
+        q,
+        local_kv,
+        pooled,
+        topk_indices,
+        sinks,
+        /* expected_local_dim = */ 528,
+        /* expected_pooled_dim = */ 288,
+        /* require_nonempty_pooled_topk = */ false,
+        q_offset,
+        compress_ratio,
+        local_window,
+        s);
   }
 
   void eval_cpu(
@@ -116,27 +94,11 @@ class PackedSparseAttentionPrimitive : public Primitive {
     constexpr int wm = 8;
 
     const int B = q.shape(0);
-    const int H = q.shape(1);
     const int qL = q.shape(2);
     const int localL = local_kv.shape(2);
     const int pooledL = pooled.shape(1);
-    const int topkN = topk.shape(3);
 
-    int64_t str_oD = 1;
-    int64_t str_oL = o.shape(3);
-    int64_t str_oH = o.shape(2) * str_oL;
-    int64_t str_oB = o.shape(1) * str_oH;
-    size_t data_size = o.shape(0) * str_oB;
-    array::Flags flags{
-        /* bool contiguous = */ 1,
-        /* bool row_contiguous = */ 1,
-        /* bool col_contiguous = */ 0,
-    };
-    o.set_data(
-        allocator::malloc(o.nbytes()),
-        data_size,
-        {str_oB, str_oH, str_oL, str_oD},
-        flags);
+    allocate_contiguous_4d_output(o);
 
     std::string base_name;
     concatenate(
@@ -177,31 +139,16 @@ class PackedSparseAttentionPrimitive : public Primitive {
     auto& compute_encoder = metal::get_command_encoder(s);
     auto kernel = d.get_kernel(base_name, lib);
 
-    DeepseekV4SparseAttentionParams params{
-        /* int B = */ B,
-        /* int H = */ H,
-        /* int qL = */ qL,
-        /* int localL = */ localL,
-        /* int pooledL = */ pooledL,
-        /* int topk = */ topkN,
-        /* int local_window = */ local_window_,
-        /* int compress_ratio = */ compress_ratio_,
-        /* int q_offset = */ q_offset_,
-
-        /* float scale = */ scale_,
-
-        /* int64_t Q_strides[3] = */ {
-            q.strides(0), q.strides(1), q.strides(2)},
-        /* int64_t Local_strides[3] = */ {
-            local_kv.strides(0),
-            bcast_stride(local_kv, 1),
-            local_kv.strides(2)},
-        /* int64_t Pooled_strides[2] = */ {
-            pooled.strides(0), pooled.strides(1)},
-        /* int64_t Topk_strides[3] = */ {
-            topk.strides(0), bcast_stride(topk, 1), topk.strides(2)},
-        /* int64_t O_strides[3] = */ {
-            o.strides(0), o.strides(1), o.strides(2)}};
+    auto params = make_deepseek_v4_sparse_attention_params(
+        q,
+        local_kv,
+        pooled,
+        topk,
+        o,
+        scale_,
+        q_offset_,
+        compress_ratio_,
+        local_window_);
 
     auto local_input = local_kv;
     auto pooled_input = pooled;
@@ -230,18 +177,17 @@ class PackedSparseAttentionPrimitive : public Primitive {
       params.Pooled_strides[0] = int64_t(pooledL) * dim * sizeof(uint16_t);
       params.Pooled_strides[1] = dim * sizeof(uint16_t);
     }
-    compute_encoder.set_compute_pipeline_state(kernel);
-    compute_encoder.set_input_array(q, 0);
-    compute_encoder.set_input_array(local_input, 1);
-    compute_encoder.set_input_array(pooled_input, 2);
-    compute_encoder.set_input_array(topk, 3);
-    compute_encoder.set_input_array(sinks, 4);
-    compute_encoder.set_output_array(o, 5);
-    compute_encoder.set_bytes(params, 6);
-
-    MTL::Size grid_dims = MTL::Size(qL, B, 1);
-    MTL::Size group_dims = MTL::Size(32, wm, 1);
-    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    dispatch_deepseek_v4_sparse_attention(
+        compute_encoder,
+        kernel,
+        q,
+        local_input,
+        pooled_input,
+        topk,
+        sinks,
+        o,
+        params,
+        wm);
   }
 
   DEFINE_NAME(OMLXPackedSparseAttention)
@@ -278,34 +224,15 @@ array packed_sparse_attention(
     int compress_ratio,
     int local_window,
     StreamOrDevice s) {
-  if (q.ndim() != 4 || local_kv.ndim() != 4 || pooled.ndim() != 3 ||
-      topk_indices.ndim() != 4 || sinks.ndim() != 1) {
-    std::ostringstream msg;
-    msg << "[attention.packed_sparse_attention] incompatible "
-        << "ranks: " << q.shape() << ", " << local_kv.shape() << ", "
-        << pooled.shape() << ", " << topk_indices.shape() << ", "
-        << sinks.shape() << ".";
-    throw std::invalid_argument(msg.str());
-  }
-  if (q.shape(0) != local_kv.shape(0) || q.shape(0) != pooled.shape(0) ||
-      q.shape(0) != topk_indices.shape(0) || q.shape(1) != 64 ||
-      q.shape(3) != 512 || local_kv.shape(1) != 1 ||
-      local_kv.shape(3) != 528 || pooled.shape(2) != 288 ||
-      topk_indices.shape(1) != 1 || topk_indices.shape(2) != q.shape(2) ||
-      sinks.shape(0) != q.shape(1)) {
-    std::ostringstream msg;
-    msg << "[attention.packed_sparse_attention] incompatible "
-        << "shapes: " << q.shape() << ", " << local_kv.shape() << ", "
-        << pooled.shape() << ", " << topk_indices.shape() << ", "
-        << sinks.shape() << ".";
-    throw std::invalid_argument(msg.str());
-  }
-  if (topk_indices.dtype() != uint32) {
-    std::ostringstream msg;
-    msg << "[attention.packed_sparse_attention] topk_indices "
-        << "must be uint32, got " << topk_indices.dtype() << ".";
-    throw std::invalid_argument(msg.str());
-  }
+  validate_deepseek_v4_sparse_inputs(
+      "attention.packed_sparse_attention",
+      q,
+      local_kv,
+      pooled,
+      topk_indices,
+      sinks,
+      /* expected_local_dim = */ 528,
+      /* expected_pooled_dim = */ 288);
 
   auto final_type = q.dtype();
   if (final_type != bfloat16) {
