@@ -1867,6 +1867,8 @@ def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
     indexer_budget=st.sampled_from([16, 64, 512, 2048]),
     head_dim=st.sampled_from([64, 128, 256]),
     qsa_layers=st.integers(min_value=1, max_value=8),
+    verify_window=st.integers(min_value=2, max_value=6),
+    oob_slot_seed=st.integers(min_value=0, max_value=15),
 )
 def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     nmax: int,
@@ -1875,19 +1877,77 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     indexer_budget: int,
     head_dim: int,
     qsa_layers: int,
+    verify_window: int,
+    oob_slot_seed: int,
 ) -> None:
-    """Qwen4 QSA verify-window selector partitions nmax cleanly, pricing is strictly monotone in bit-width, and route pricing matches the shared predicate."""
+    """Qwen4 QSA verify-window selector partitions nmax cleanly, bounds checks reject empty/OOB windows, pricing is strictly monotone in bit-width, and route pricing matches the shared predicate."""
     import importlib
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from omlx import memory_monitor
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast, qsa_nax
 
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     assert "mlx_vlm.models.qwen4_exp.qsa_verify" in compat._GOMLX_SUBMODULES
     qsa_verify = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_verify")
     assert callable(qsa_verify.long_batch_attention)
+
+    # long_batch_attention must reject window == 0 (ends == []) and OOB ends at any slot 0..window-2 before dispatch.
+    batch = 2
+    pad0 = 4
+    key_len = (qsa_nax.TOPK + 2) * qsa_nax.COMPRESS + pad0
+    valid_end = key_len - pad0
+    oob_end = valid_end + 1
+    oob_slot = oob_slot_seed % (verify_window - 1)
+    n_blocks = (oob_end // qsa_nax.COMPRESS) + 2
+    pooled = mx.zeros((batch, n_blocks, 128), dtype=mx.bfloat16)
+    keys = mx.zeros((batch, 2, key_len, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    values = mx.zeros((batch, 2, key_len, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("long_batch_attention dispatched despite invalid bounds")
+
+    with (
+        patch.object(qsa_verify, "_select_blocks", side_effect=_forbid),
+        patch.object(qsa_verify, "_attend", side_effect=_forbid),
+        patch.object(qsa_nax, "nax_available", return_value=True),
+    ):
+        assert (
+            qsa_verify.long_batch_attention(
+                mx.zeros((batch, 4, 0, 128), dtype=mx.bfloat16),
+                pooled,
+                mx.zeros((batch, 16, 0, qsa_nax.HEAD_DIM), dtype=mx.bfloat16),
+                keys,
+                values,
+                [0, 0],
+                [],
+                qsa_nax.COMPRESS,
+                qsa_nax.TOPK,
+                1.0,
+            )
+            is None
+        )
+        ends_oob = [valid_end] * (batch * verify_window)
+        ends_oob[oob_slot] = oob_end
+        assert (
+            qsa_verify.long_batch_attention(
+                mx.zeros((batch, 4, verify_window, 128), dtype=mx.bfloat16),
+                pooled,
+                mx.zeros(
+                    (batch, 16, verify_window, qsa_nax.HEAD_DIM), dtype=mx.bfloat16
+                ),
+                keys,
+                values,
+                [pad0, 0],
+                ends_oob,
+                qsa_nax.COMPRESS,
+                qsa_nax.TOPK,
+                1.0,
+            )
+            is None
+        )
 
     threads = qsa_fast._DECODE_SELECT_THREADS
     max_pt = qsa_fast._DECODE_SELECT_MAX_PER_THREAD
@@ -1940,6 +2000,8 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     )
     assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
     assert b_q4 < b_q8 < b_bf16
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     layer=st.sampled_from([15, 16, 18, 29, 35, 37]),

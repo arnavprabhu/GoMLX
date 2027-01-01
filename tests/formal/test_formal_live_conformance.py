@@ -8964,6 +8964,143 @@ def test_live_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
     mx.eval(scores)
     assert scores.shape == (2, 3, 10)
     assert mx.all(mx.isfinite(scores)).item()
+
+
+def test_live_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
+    """INV-QSA-03 live: QuantizedKVCache.state restores offset from keys[0].shape[2] and update_and_fetch appends without overwrite."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat.cache import QuantizedKVCache
+
+    s = z3.Solver()
+    restored_len = z3.Int("restored_len")
+    append_len = z3.Int("append_len")
+    s.add(restored_len >= 2, restored_len <= 16, append_len >= 1, append_len <= 8)
+    m = assert_sat_counterexample(s, "INV-QSA-03-live-synth")
+    n_init, n_add = eval_int(m, restored_len), eval_int(m, append_len)
+
+    for geometric in (False, True):
+        src = QuantizedKVCache(group_size=64, bits=4)
+        src.geometric_growth = geometric
+        k_init = mx.ones((1, 2, n_init, 64), dtype=mx.bfloat16) * 2.0
+        v_init = mx.ones((1, 2, n_init, 64), dtype=mx.bfloat16) * 3.0
+        src.update_and_fetch(k_init, v_init)
+        saved_state = src.state
+
+        dst = QuantizedKVCache(group_size=64, bits=4)
+        dst.geometric_growth = geometric
+        dst.state = saved_state
+        assert dst.offset == n_init
+        assert dst._geometric_capacity_managed is False
+
+        k_add = mx.ones((1, 2, n_add, 64), dtype=mx.bfloat16) * -5.0
+        v_add = mx.ones((1, 2, n_add, 64), dtype=mx.bfloat16) * -7.0
+        k_out, v_out = dst.update_and_fetch(k_add, v_add)
+        assert dst.offset == n_init + n_add
+        assert k_out[0].shape[2] == n_init + n_add
+        for saved_k, out_k in zip(saved_state[0], k_out):
+            assert mx.array_equal(saved_k, out_k[..., :n_init, :]).item()
+        for saved_v, out_v in zip(saved_state[1], v_out):
+            assert mx.array_equal(saved_v, out_v[..., :n_init, :]).item()
+
+        dst.state = (None, None)
+        assert dst.offset == 0
+        assert dst._geometric_capacity_managed is False
+
+
+def test_live_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds(monkeypatch):
+    """INV-QSA-04 live: long_batch_attention rejects window == 0, pad < 0, and out-of-bounds earlier ends before Metal dispatch."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_nax, qsa_verify
+
+    min_long_len = (qsa_nax.TOPK + 2) * qsa_nax.COMPRESS
+    s = z3.Solver()
+    key_len = z3.Int("key_len")
+    pad = z3.Int("pad")
+    end_early = z3.Int("end_early")
+    end_last = z3.Int("end_last")
+    s.add(
+        key_len >= min_long_len,
+        key_len <= min_long_len + 64,
+        pad >= 4,
+        pad <= 16,
+        end_last >= min_long_len - pad,
+        pad + end_last <= key_len,
+        end_early > key_len - pad,
+        end_early <= key_len,
+    )
+    m = assert_sat_counterexample(s, "INV-QSA-04-live-synth")
+    klen = eval_int(m, key_len)
+    pad_val = eval_int(m, pad)
+    early_val = eval_int(m, end_early)
+    last_val = eval_int(m, end_last)
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("Metal dispatch must not run when bounds checks fail")
+
+    monkeypatch.setattr(qsa_verify, "_select_blocks", _forbid)
+    monkeypatch.setattr(qsa_verify, "_attend", _forbid)
+    monkeypatch.setattr(qsa_nax, "nax_available", lambda: True)
+
+    batch = 2
+    n_blocks = (max(early_val, last_val) // qsa_nax.COMPRESS) + 4
+    pooled = mx.zeros((batch, n_blocks, 128), dtype=mx.bfloat16)
+    keys = mx.zeros((batch, 2, klen, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    values = mx.zeros((batch, 2, klen, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+
+    # Case 1: window == 0 with empty ends must return None rather than raising ValueError on min([]).
+    iq_empty = mx.zeros((batch, 4, 0, 128), dtype=mx.bfloat16)
+    q_empty = mx.zeros((batch, 16, 0, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_empty,
+            pooled,
+            q_empty,
+            keys,
+            values,
+            [0, 0],
+            [],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+    # Case 2: out-of-bounds end at earlier window slot 0 while last slot is in-bounds must return None.
+    iq_two = mx.zeros((batch, 4, 2, 128), dtype=mx.bfloat16)
+    q_two = mx.zeros((batch, 16, 2, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_two,
+            pooled,
+            q_two,
+            keys,
+            values,
+            [pad_val, 0],
+            [early_val, last_val, last_val, last_val],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+    # Case 3: negative padding must return None.
+    assert (
+        qsa_verify.long_batch_attention(
+            iq_two,
+            pooled,
+            q_two,
+            keys,
+            values,
+            [-1, 0],
+            [last_val, last_val, last_val, last_val],
+            qsa_nax.COMPRESS,
+            qsa_nax.TOPK,
+            1.0,
+        )
+        is None
+    )
+
+
 def test_live_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30 live: Z3-synthesized inverted dense/routed scores preserve budget and routed priority."""
     from omlx.oqh import targets as oqh_targets

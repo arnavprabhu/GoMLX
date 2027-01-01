@@ -4432,3 +4432,103 @@ def test_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+
+def test_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
+    """INV-QSA-03: QuantizedKVCache.state.setter restores offset from keys[0].shape[2] so subsequent updates never overwrite restored tokens."""
+
+    def build_model(*, restore_offset: bool):
+        tag = "fixed" if restore_offset else "mut"
+        has_keys = z3.Bool(f"has_keys_{tag}")
+        restored_len = z3.Int(f"restored_len_{tag}")
+        step = z3.Int(f"step_{tag}")
+
+        premises = [
+            z3.If(
+                has_keys,
+                z3.And(restored_len >= 1, restored_len <= 4096),
+                restored_len == 0,
+            ),
+            step >= 1,
+            step <= 64,
+        ]
+
+        expected_offset = z3.If(has_keys, restored_len, 0)
+        offset_after_set = expected_offset if restore_offset else z3.IntVal(0)
+        write_start = offset_after_set
+        offset_after_update = write_start + step
+
+        violation = z3.Or(
+            offset_after_set != expected_offset,
+            write_start < expected_offset,
+            offset_after_update != expected_offset + step,
+        )
+        return premises, violation
+
+    premises, violation = build_model(restore_offset=True)
+    mut_premises, mut_violation = build_model(restore_offset=False)
+    assert_proven_invariant(
+        name="INV-QSA-03",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds():
+    """INV-QSA-04: long_batch_attention rejects window < 1, pad < 0, and any out-of-bounds end across all window slots before Metal gather."""
+
+    def build_model(*, guard_window_and_all_ends: bool):
+        tag = "fixed" if guard_window_and_all_ends else "mut"
+        window = z3.Int(f"window_{tag}")
+        pad = z3.Int(f"pad_{tag}")
+        key_len = z3.Int(f"key_len_{tag}")
+        end_early = z3.Int(f"end_early_{tag}")
+        end_last = z3.Int(f"end_last_{tag}")
+
+        premises = [
+            window >= 0,
+            window <= 16,
+            pad >= -4,
+            pad <= 4096,
+            key_len >= 1,
+            key_len <= 8192,
+            end_early >= 1,
+            end_early <= 8192,
+            end_last >= 1,
+            end_last <= 8192,
+        ]
+
+        if guard_window_and_all_ends:
+            dispatches = z3.And(
+                window >= 1,
+                pad >= 0,
+                pad + end_last <= key_len,
+                z3.Implies(window >= 2, pad + end_early <= key_len),
+            )
+        else:
+            # Pre-fix guard: no window < 1 check and only checked ends[window - 1 :: window].
+            dispatches = z3.And(
+                pad >= 0,
+                pad + end_last <= key_len,
+            )
+
+        unsafe_dispatch = z3.Or(
+            window < 1,
+            pad < 0,
+            pad + end_last > key_len,
+            z3.And(window >= 2, pad + end_early > key_len),
+        )
+        violation = z3.And(dispatches, unsafe_dispatch)
+        return premises, violation
+
+    premises, violation = build_model(guard_window_and_all_ends=True)
+    mut_premises, mut_violation = build_model(guard_window_and_all_ends=False)
+    assert_proven_invariant(
+        name="INV-QSA-04",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
