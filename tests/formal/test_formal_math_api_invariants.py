@@ -3961,51 +3961,81 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
         mutated_violation=build_scale_violation(guarded=False),
     )
 
-    # (c) Post-cast float16 subnormal underflow, overflow, sign preservation,
-    # and IEEE-754 NaN comparison semantics in err < best_err.
+    # (c) Post-cast float16 subnormal underflow, upper-bound overflow clamping,
+    # sign preservation, and IEEE-754 NaN comparison semantics in err < best_err.
     fp16_min_subnormal = z3.RealVal("1/16777216")  # 2^-24
     fp16_underflow_thresh = z3.RealVal("1/33554432")  # 2^-25
     fp16_max_finite = z3.RealVal(65504)
+    n_bins_2bit = z3.RealVal(3)
+    half = z3.RealVal("1/2")
+    lsq_start_factors = (
+        z3.RealVal("55/100"),
+        z3.RealVal("65/100"),
+        z3.RealVal("75/100"),
+        z3.RealVal("85/100"),
+        z3.RealVal("95/100"),
+        z3.RealVal("105/100"),
+        z3.RealVal("115/100"),
+    )
 
     s0_fp16 = z3.Real("s0_fp16_q40")
+    b0_fp16 = z3.Real("b0_fp16_q40")
+    w_min_fp16 = z3.Real("w_min_fp16_q40")
+    w_max_fp16 = z3.Real("w_max_fp16_q40")
     err0_fp16 = z3.Real("err0_fp16_q40")
-    start_err_fp16 = z3.Real("start_err_fp16_q40")
+    start_errs_fp16 = [
+        z3.Real(f"start_err_fp16_q40_{i}") for i in range(len(lsq_start_factors))
+    ]
     cand_errs_fp16 = [z3.Real(f"cand_err_fp16_q40_{r}") for r in range(n_rounds)]
     denoms_fp16 = [z3.Real(f"denom_fp16_q40_{r}") for r in range(n_rounds)]
     cand_s_fp16 = [z3.Real(f"cand_s_fp16_q40_{r}") for r in range(n_rounds)]
-    cand_b_fin_fp16 = [z3.Bool(f"cand_b_fin_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_b_fp16 = [z3.Real(f"cand_b_fp16_q40_{r}") for r in range(n_rounds)]
 
     premises_fp16 = [
-        z3_abs(s0_fp16) <= fp16_max_finite,
+        w_min_fp16 <= w_max_fp16,
         err0_fp16 >= 0,
-        start_err_fp16 >= 0,
+        *[e >= 0 for e in start_errs_fp16],
         *[e >= 0 for e in cand_errs_fp16],
     ]
 
     def build_fp16_violation(guarded: bool) -> z3.BoolRef:
+
+        def cast_fp16_bias(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
+            clamped = z3_clamp(x, -fp16_max_finite, fp16_max_finite) if guarded else x
+            return clamped, z3_abs(clamped) <= fp16_max_finite
+
         def cast_fp16_scale(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
-            raw = z3.If(z3_abs(x) <= fp16_underflow_thresh, z3.RealVal(0), x)
-            fin = z3_abs(x) <= fp16_max_finite
+            clamped = z3_clamp(x, -fp16_max_finite, fp16_max_finite) if guarded else x
+            raw = z3.If(
+                z3_abs(clamped) <= fp16_underflow_thresh, z3.RealVal(0), clamped
+            )
+            fin = z3_abs(clamped) <= fp16_max_finite
             if guarded:
                 floor = z3.If(x < 0, -fp16_min_subnormal, fp16_min_subnormal)
                 return z3.If(raw == 0, floor, raw), fin
             return raw, fin
 
         init_s, init_s_fin = cast_fp16_scale(s0_fp16)
+        init_b, init_b_fin = cast_fp16_bias(b0_fp16)
         best_s = init_s
         best_s_fin = init_s_fin
+        best_b = init_b
+        best_b_fin = init_b_fin
         best_err = err0_fp16
-        init_err_fin = z3.And(best_s_fin, best_s != 0)
+        init_err_fin = z3.And(best_s_fin, best_s != 0, best_b_fin)
         best_err_fin = init_err_fin
 
         s = best_s
         s_fin = best_s_fin
-        invalid_scale = z3.Or(z3.Not(s_fin), s == 0)
+        b = best_b
+        b_fin = best_b_fin
+        invalid_scale = z3.Or(z3.Not(s_fin), s == 0, z3_abs(s) > fp16_max_finite)
+        invalid_bias = z3.Or(z3.Not(b_fin), z3_abs(b) > fp16_max_finite)
         non_monotonic = z3.BoolVal(False)
 
         for r in range(n_rounds):
             err = cand_errs_fp16[r]
-            err_fin = z3.And(s_fin, s != 0)
+            err_fin = z3.And(s_fin, s != 0, b_fin)
             if guarded:
                 take = z3.And(
                     err_fin,
@@ -4020,6 +4050,8 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
             best_err_fin = z3.If(take, err_fin, best_err_fin)
             best_s = z3.If(take, s, best_s)
             best_s_fin = z3.If(take, s_fin, best_s_fin)
+            best_b = z3.If(take, b, best_b)
+            best_b_fin = z3.If(take, b_fin, best_b_fin)
             non_monotonic = z3.Or(
                 non_monotonic,
                 z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
@@ -4027,46 +4059,96 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
             d = denoms_fp16[r]
             ns = cand_s_fp16[r]
-            nb_fin = cand_b_fin_fp16[r]
-            raw_ns = z3.If(z3_abs(ns) <= fp16_underflow_thresh, z3.RealVal(0), ns)
-            ns_fin = z3_abs(ns) <= fp16_max_finite
+            nb = cand_b_fp16[r]
+            clamped_ns = (
+                z3_clamp(ns, -fp16_max_finite, fp16_max_finite) if guarded else ns
+            )
+            raw_ns = z3.If(
+                z3_abs(clamped_ns) <= fp16_underflow_thresh, z3.RealVal(0), clamped_ns
+            )
+            ns_fin = z3_abs(clamped_ns) <= fp16_max_finite
+            next_b, next_b_fin = cast_fp16_bias(nb)
             if guarded:
-                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, nb_fin)
+                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, next_b_fin)
             else:
                 ok = z3.And(d > 0, z3_abs(ns) > tiny)
             next_s, next_s_fin = cast_fp16_scale(ns)
             s = z3.If(ok, next_s, s)
             s_fin = z3.If(ok, next_s_fin, s_fin)
-            invalid_scale = z3.Or(invalid_scale, z3.Not(s_fin), s == 0)
-
-        # Follow-up start with guaranteed finite non-zero scale
-        start_s = fp16_min_subnormal
-        start_s_fin = z3.BoolVal(True)
-        start_err_fin = z3.BoolVal(True)
-        if guarded:
-            take_start = z3.And(
-                start_err_fin,
-                z3.Or(z3.Not(best_err_fin), start_err_fp16 < best_err),
+            b = z3.If(ok, next_b, b)
+            b_fin = z3.If(ok, next_b_fin, b_fin)
+            invalid_scale = z3.Or(
+                invalid_scale, z3.Not(s_fin), s == 0, z3_abs(s) > fp16_max_finite
             )
-        else:
-            take_start = z3.And(start_err_fin, best_err_fin, start_err_fp16 < best_err)
-        best_err = z3.If(take_start, start_err_fp16, best_err)
-        best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
-        best_s = z3.If(take_start, start_s, best_s)
-        best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+            invalid_bias = z3.Or(
+                invalid_bias, z3.Not(b_fin), z3_abs(b) > fp16_max_finite
+            )
 
-        sign_lost = z3.And(
-            s0_fp16 < 0, z3_abs(s0_fp16) <= fp16_underflow_thresh, init_s >= 0
+        # Modeled _LSQ_START_FACTORS candidate starts passed through the clamped cast
+        start_error_checks = []
+        for idx, factor in enumerate(lsq_start_factors):
+            raw_start_s = z3_max((w_max_fp16 - w_min_fp16) * factor / n_bins_2bit, tiny)
+            raw_start_b = (
+                w_max_fp16 + w_min_fp16
+            ) * half - n_bins_2bit * half * raw_start_s
+            start_s, start_s_fin = cast_fp16_scale(raw_start_s)
+            start_b, start_b_fin = cast_fp16_bias(raw_start_b)
+            invalid_scale = z3.Or(
+                invalid_scale,
+                z3.Not(start_s_fin),
+                start_s == 0,
+                z3_abs(start_s) > fp16_max_finite,
+            )
+            invalid_bias = z3.Or(
+                invalid_bias,
+                z3.Not(start_b_fin),
+                z3_abs(start_b) > fp16_max_finite,
+            )
+            start_err = start_errs_fp16[idx]
+            start_err_fin = z3.And(start_s_fin, start_s != 0, start_b_fin)
+            if guarded:
+                take_start = z3.And(
+                    start_err_fin,
+                    z3.Or(z3.Not(best_err_fin), start_err < best_err),
+                )
+            else:
+                take_start = z3.And(start_err_fin, best_err_fin, start_err < best_err)
+            prev_best_err = best_err
+            prev_best_err_fin = best_err_fin
+            best_err = z3.If(take_start, start_err, best_err)
+            best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
+            best_s = z3.If(take_start, start_s, best_s)
+            best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+            best_b = z3.If(take_start, start_b, best_b)
+            best_b_fin = z3.If(take_start, start_b_fin, best_b_fin)
+            non_monotonic = z3.Or(
+                non_monotonic,
+                z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
+            )
+            start_error_checks.append(z3.And(start_err_fin, best_err > start_err))
+
+        sign_lost = z3.Or(
+            z3.And(
+                s0_fp16 < 0,
+                z3_abs(s0_fp16) <= fp16_underflow_thresh,
+                init_s >= 0,
+            ),
+            z3.And(s0_fp16 < -fp16_max_finite, init_s >= 0),
+            z3.And(s0_fp16 > fp16_max_finite, init_s <= 0),
         )
         return z3.Or(
             invalid_scale,
+            invalid_bias,
             sign_lost,
             z3.Not(best_s_fin),
             best_s == 0,
+            z3_abs(best_s) > fp16_max_finite,
+            z3.Not(best_b_fin),
+            z3_abs(best_b) > fp16_max_finite,
             z3.Not(best_err_fin),
             non_monotonic,
             z3.And(init_err_fin, best_err > err0_fp16),
-            best_err > start_err_fp16,
+            *start_error_checks,
         )
 
     assert_proven_invariant(
