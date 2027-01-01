@@ -2892,7 +2892,9 @@ def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
             unloaded_cleanly = z3.And(unload_ran, z3.Not(unload_raises))
             entry_has_engine_after = z3.Not(unloaded_cleanly)
             prio_after = z3.If(entry_has_engine_after, prio_before_finally, p_none)
-            abort_after = z3.If(entry_has_engine_after, abort_before_finally, z3.BoolVal(False))
+            abort_after = z3.If(
+                entry_has_engine_after, abort_before_finally, z3.BoolVal(False)
+            )
 
         premises = [
             lock_depth_during_call == 1,
