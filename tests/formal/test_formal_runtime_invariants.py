@@ -2093,28 +2093,37 @@ def test_inv_mem_04_residency_ceiling_vs_final_ceiling():
     final_pre = z3_min(static_c, z3_min(custom_c, metal_raw + cpu_fp))
     s_pre.add(residency_pre > final_pre)
 
-    # Post-fix matches omlx/process_memory_enforcer.py:L882-L952 for ALL dyn > 0:
-    # get_residency_ceiling excludes transient dynamic_ceiling intentionally,
-    # while including custom_ceiling (under tier=="custom") and metal_raw + cpu_fp.
+    # Post-fix matches omlx/process_memory_enforcer.py for ALL dyn > 0:
+    # get_residency_ceiling and _get_abort_limit_bytes exclude transient
+    # dynamic_ceiling intentionally, while including custom_ceiling (under
+    # tier=="custom") and metal_raw + cpu_fp.
     # Therefore:
-    #   - tier == "custom" => residency == final
-    #   - tier != "custom" => final == min(residency, dyn) <= residency
-    #   - always: residency <= static and residency <= metal_raw + cpu_fp.
+    #   - tier == "custom" => residency == final == abort
+    #   - tier != "custom" => final == min(residency, dyn) <= residency and abort == residency
+    #   - always: residency <= static, residency <= metal_raw + cpu_fp,
+    #     abort <= static, abort <= metal_raw + cpu_fp.
     st, mr, cc, cf, dyn = z3.Ints("st mr cc cf dyn")
     is_custom = z3.Bool("is_custom")
     premises = [st > 0, mr > 0, cc > 0, cf >= 0, dyn > 0]
     metal = mr + cf
+    wired_target = z3.If(is_custom, z3_min(st, cc), st)
     residency_post = z3.If(is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, metal))
+    abort_post = z3_min(wired_target, metal)
     final_post = z3.If(
         is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, z3_min(dyn, metal))
     )
 
     violation = z3.Or(
         z3.And(is_custom, residency_post != final_post),
+        z3.And(is_custom, abort_post != final_post),
         z3.And(z3.Not(is_custom), final_post != z3_min(residency_post, dyn)),
+        z3.And(z3.Not(is_custom), abort_post != residency_post),
         final_post > residency_post,
+        final_post > abort_post,
         residency_post > st,
         residency_post > metal,
+        abort_post > st,
+        abort_post > metal,
     )
     m = assert_proven_invariant(
         name="INV-MEM-04",
