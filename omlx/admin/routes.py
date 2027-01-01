@@ -9824,16 +9824,22 @@ async def get_ms_recommended_models(
     is_admin: AdminDep,
 ):
     """Get recommended models from ModelScope filtered by system memory."""
-    _require_downloader(_ms_downloader, _MS_NOT_INIT)
+    dl = _require_downloader(_ms_downloader, _MS_NOT_INIT)
     max_memory = _recommended_max_memory_bytes()
     from .ms_downloader import MSDownloader
 
-    return await _hub_call(
+    result = await _hub_call(
         "ModelScope",
         MSDownloader.get_recommended_models(
             max_memory_bytes=max_memory, result_limit=50, mlx_only=mlx_only
         ),
     )
+    model_dir = dl.model_dir
+    result["disk"] = {
+        "model_dir": str(model_dir),
+        "free_bytes": await asyncio.to_thread(_free_disk_bytes, model_dir),
+    }
+    return result
 
 
 @router.get("/api/ms/search")
@@ -9842,24 +9848,31 @@ async def search_ms_models(
     sort: str = "trending",
     limit: int = 100,
     mlx_only: bool = True,
+    model_format: str | None = None,
     *,
     is_admin: AdminDep,
 ):
     """Search ModelScope models by query."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
+    resolved_format = _hf_model_format(model_format, mlx_only)
     from .ms_downloader import MSDownloader
 
     return await _hub_call(
         "ModelScope",
         MSDownloader.search_models(
-            query=q.strip(), sort=sort, limit=min(limit, 100), mlx_only=mlx_only
+            query=q.strip(),
+            sort=sort,
+            limit=min(limit, 100),
+            mlx_only=(resolved_format == "mlx"),
+            model_format=resolved_format,
         ),
     )
 
 
 @router.get("/api/ms/model-info")
 async def get_ms_model_info(
+    request: Request,
     model_id: str = "",
     *,
     is_admin: AdminDep,
@@ -9871,8 +9884,18 @@ async def get_ms_model_info(
         )
     from .ms_downloader import MSDownloader
 
+    cleaned_id = model_id.strip()
+    local_dir = (
+        _ms_downloader.model_dir / cleaned_id
+        if _ms_downloader is not None and _is_repo_id(cleaned_id)
+        else None
+    )
     try:
-        result = await MSDownloader.get_model_info(model_id=model_id.strip())
+        result = await MSDownloader.get_model_info(
+            model_id=cleaned_id,
+            local_dir=local_dir,
+            token=request.headers.get("x-ms-token") or None,
+        )
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -9883,8 +9906,8 @@ async def get_ms_model_info(
     except Exception as e:
         if "NotExistError" in type(e).__name__ or "404" in str(e):
             raise HTTPException(
-                status_code=404, detail=f"Model '{model_id.strip()}' not found"
-            )
+                status_code=404, detail=f"Model '{cleaned_id}' not found"
+            ) from e
         raise HTTPException(status_code=502, detail=str(e))
     if _ms_downloader is not None:
         result["disk_free"] = await asyncio.to_thread(

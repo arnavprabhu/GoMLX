@@ -1625,3 +1625,385 @@ class TestMSPauseResume:
         assert r_resume.status_code == 200
         assert r_resume.json()["task"]["task_id"] == "ms-1"
         downloader.resume_download.assert_awaited_once_with("ms-1", "")
+
+
+class TestMSDiscoveryParityWithHF:
+    """Tests for ModelScope search, show, recommended, and admin route parity with HF."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_cache(self):
+        _ENRICH_CACHE.clear()
+        yield
+        _ENRICH_CACHE.clear()
+
+    def test_parse_ms_model_entry_preserves_timestamps_and_format(self):
+        entry = {
+            "Path": "unsloth",
+            "Name": "Qwen3-8B-GGUF",
+            "Downloads": 420,
+            "CreatedTime": 1700000100,
+            "LastUpdatedTime": "2026-02-01T10:00:00Z",
+        }
+        parsed = _parse_ms_model_entry(entry)
+        assert parsed["model_format"] == "gguf"
+        assert parsed["created_at"] == 1700000100
+        assert parsed["updated_at"] == "2026-02-01T10:00:00Z"
+
+        tagged = _parse_ms_model_entry(
+            {
+                "Path": "org",
+                "Name": "Qwen3-8B",
+                "Tags": "text-generation, GGUF",
+                "GmtCreate": 1700000200,
+                "GmtModified": 1700000300,
+            }
+        )
+        assert tagged["model_format"] == "gguf"
+        assert tagged["created_at"] == 1700000200
+        assert tagged["updated_at"] == 1700000300
+
+        unknown = _parse_ms_model_entry({"Path": "Qwen", "Name": "Qwen3-8B"})
+        assert unknown["model_format"] is None
+        assert unknown["created_at"] == ""
+        assert unknown["updated_at"] == ""
+
+    @pytest.mark.asyncio
+    async def test_search_models_gguf_filters_non_gguf_and_emits_format(self):
+        raw_models = [
+            {"Path": "Qwen", "Name": "Qwen3-8B", "Downloads": 9000},
+            {"Path": "mlx-community", "Name": "Qwen3-8B-MLX", "Downloads": 5000},
+            {"Path": "unsloth", "Name": "Qwen3-8B-GGUF", "Downloads": 3000},
+            {
+                "Path": "bartowski",
+                "Name": "Qwen3-4B",
+                "Tags": ["gguf"],
+                "Downloads": 1000,
+            },
+        ]
+        list_mock = AsyncMock(return_value=raw_models)
+        with patch.object(MSDownloader, "_list_raw_models", new=list_mock):
+            gguf_res = await MSDownloader.search_models("qwen3", model_format="gguf")
+            list_mock.assert_awaited_with(mlx_only=False, page_size=200, query="qwen3")
+            assert [m["repo_id"] for m in gguf_res["models"]] == [
+                "unsloth/Qwen3-8B-GGUF",
+                "bartowski/Qwen3-4B",
+            ]
+            assert all(m["model_format"] == "gguf" for m in gguf_res["models"])
+
+            all_res = await MSDownloader.search_models("qwen3", model_format="all")
+            formats = {m["repo_id"]: m["model_format"] for m in all_res["models"]}
+            assert formats == {
+                "Qwen/Qwen3-8B": None,
+                "mlx-community/Qwen3-8B-MLX": "mlx",
+                "unsloth/Qwen3-8B-GGUF": "gguf",
+                "bartowski/Qwen3-4B": "gguf",
+            }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sort_mode,expected_order,expects_enrich",
+        [
+            (
+                "trending",
+                ["o/Qwen3-mid", "o/Qwen3-big", "o/Qwen3-small", "o/Qwen3-unknown"],
+                False,
+            ),
+            (
+                "downloads",
+                ["o/Qwen3-big", "o/Qwen3-small", "o/Qwen3-mid", "o/Qwen3-unknown"],
+                False,
+            ),
+            (
+                "created",
+                ["o/Qwen3-small", "o/Qwen3-mid", "o/Qwen3-big", "o/Qwen3-unknown"],
+                False,
+            ),
+            (
+                "updated",
+                ["o/Qwen3-big", "o/Qwen3-small", "o/Qwen3-mid", "o/Qwen3-unknown"],
+                False,
+            ),
+            (
+                "most_params",
+                ["o/Qwen3-big", "o/Qwen3-mid", "o/Qwen3-small", "o/Qwen3-unknown"],
+                True,
+            ),
+            (
+                "least_params",
+                ["o/Qwen3-small", "o/Qwen3-mid", "o/Qwen3-big", "o/Qwen3-unknown"],
+                True,
+            ),
+            (
+                "largest",
+                ["o/Qwen3-big", "o/Qwen3-mid", "o/Qwen3-small", "o/Qwen3-unknown"],
+                True,
+            ),
+            (
+                "smallest",
+                ["o/Qwen3-small", "o/Qwen3-mid", "o/Qwen3-big", "o/Qwen3-unknown"],
+                True,
+            ),
+        ],
+    )
+    async def test_search_models_all_eight_sort_modes(
+        self, sort_mode, expected_order, expects_enrich
+    ):
+        raw_models = [
+            {
+                "Path": "o",
+                "Name": "Qwen3-mid",
+                "Downloads": 200,
+                "CreatedTime": "2026-01-15T00:00:00Z",
+                "LastUpdatedTime": "2026-01-20T00:00:00Z",
+                "StorageSize": 0,
+            },
+            {
+                "Path": "o",
+                "Name": "Qwen3-big",
+                "Downloads": 500,
+                "CreatedTime": "2025-12-01T00:00:00Z",
+                "LastUpdatedTime": "2026-03-10T00:00:00Z",
+                "StorageSize": 0,
+            },
+            {
+                "Path": "o",
+                "Name": "Qwen3-small",
+                "Downloads": 350,
+                "CreatedTime": "2026-02-10T00:00:00Z",
+                "LastUpdatedTime": "2026-02-15T00:00:00Z",
+                "StorageSize": 0,
+            },
+            {
+                "Path": "o",
+                "Name": "Qwen3-unknown",
+                "Downloads": 10,
+                "StorageSize": 0,
+            },
+        ]
+        configs = {
+            "o/Qwen3-small": {
+                "vocab_size": 32000,
+                "hidden_size": 1024,
+                "num_hidden_layers": 12,
+                "intermediate_size": 4096,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+            },
+            "o/Qwen3-mid": {
+                "vocab_size": 32000,
+                "hidden_size": 2048,
+                "num_hidden_layers": 24,
+                "intermediate_size": 8192,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+            },
+            "o/Qwen3-big": {
+                "vocab_size": 32000,
+                "hidden_size": 4096,
+                "num_hidden_layers": 32,
+                "intermediate_size": 16384,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+            },
+            "o/Qwen3-unknown": None,
+        }
+        sizes = {
+            "o/Qwen3-small": 2 * 1024**3,
+            "o/Qwen3-mid": 5 * 1024**3,
+            "o/Qwen3-big": 18 * 1024**3,
+            "o/Qwen3-unknown": 0,
+        }
+        config_mock = AsyncMock(side_effect=lambda mid: configs[mid])
+        size_mock = AsyncMock(side_effect=lambda mid: sizes[mid])
+
+        with (
+            patch.object(
+                MSDownloader, "_list_raw_models", new=AsyncMock(return_value=raw_models)
+            ),
+            patch("omlx.admin.ms_downloader._fetch_model_config", new=config_mock),
+            patch("omlx.admin.ms_downloader._fetch_model_detail_size", new=size_mock),
+        ):
+            res = await MSDownloader.search_models(
+                "qwen3", sort=sort_mode, model_format="all"
+            )
+
+        assert [m["repo_id"] for m in res["models"]] == expected_order
+        if expects_enrich:
+            assert config_mock.await_count == 4
+            assert size_mock.await_count == 4
+        else:
+            config_mock.assert_not_awaited()
+            size_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_get_model_info_token_params_and_gguf_classification(self):
+        class FakeHubApi:
+            def __init__(self):
+                self.headers = {"User-Agent": "test-agent"}
+
+            def get_model(self, model_id):
+                return {
+                    "Name": "Qwen3-8B-GGUF",
+                    "Downloads": 1234,
+                    "Likes": 56,
+                    "Tags": ["gguf"],
+                }
+
+            def get_model_files(self, model_id):
+                return [
+                    {
+                        "Path": "Qwen3-8B-Q4_K_M.gguf",
+                        "Name": "Qwen3-8B-Q4_K_M.gguf",
+                        "Size": 4_500_000_000,
+                    },
+                    {
+                        "Path": "Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                        "Name": "Qwen3-8B-Q8_0-00001-of-00002.gguf",
+                        "Size": 5_000_000_000,
+                    },
+                    {
+                        "Path": "Q8_0/Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                        "Name": "Qwen3-8B-Q8_0-00002-of-00002.gguf",
+                        "Size": 4_000_000_000,
+                    },
+                    {
+                        "Path": "mmproj-BF16.gguf",
+                        "Name": "mmproj-BF16.gguf",
+                        "Size": 600_000_000,
+                    },
+                    {"Path": "config.json", "Name": "config.json", "Size": 512},
+                ]
+
+        fake_api = FakeHubApi()
+        seen_requests: list[tuple[str, dict]] = []
+
+        def fake_requests_get(url, **kwargs):
+            seen_requests.append((url, kwargs))
+            resp = MagicMock()
+            resp.status_code = 200
+            if "FilePath=config.json" in url:
+                resp.text = json.dumps(
+                    {
+                        "vocab_size": 152064,
+                        "hidden_size": 3584,
+                        "num_hidden_layers": 28,
+                        "intermediate_size": 18944,
+                        "num_attention_heads": 28,
+                        "num_key_value_heads": 4,
+                        "head_dim": 128,
+                        "tie_word_embeddings": False,
+                    }
+                )
+            else:
+                resp.text = "# Qwen3 GGUF"
+            return resp
+
+        with (
+            patch("omlx.admin.ms_downloader._get_ms_api", return_value=fake_api),
+            patch(
+                "omlx.admin.ms_downloader.requests.get", side_effect=fake_requests_get
+            ),
+        ):
+            info = await MSDownloader.get_model_info(
+                "unsloth/Qwen3-8B-GGUF", token="ms_secret_token"
+            )
+
+        assert fake_api.headers["Authorization"] == "Bearer ms_secret_token"
+        assert fake_api.headers["User-Agent"] == "test-agent"
+        assert len(seen_requests) == 2
+        for _, kwargs in seen_requests:
+            assert kwargs["headers"] == {"Authorization": "Bearer ms_secret_token"}
+        assert _ENRICH_CACHE == {}
+
+        assert info["layout"] == "gguf"
+        assert info["params"] is not None and 6.5e9 < info["params"] < 8.5e9
+        assert info["params_formatted"] is not None and "B" in info["params_formatted"]
+        assert info["model_card"] == "# Qwen3 GGUF"
+
+        files_by_name = {f["name"]: f for f in info["files"]}
+        assert files_by_name["Qwen3-8B-Q4_K_M.gguf"]["kind"] == "gguf"
+        assert files_by_name["Qwen3-8B-Q4_K_M.gguf"]["group"] is None
+        assert files_by_name["Qwen3-8B-Q4_K_M.gguf"]["mmproj"] == "mmproj-BF16.gguf"
+        assert files_by_name["Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf"]["kind"] == "gguf"
+        assert (
+            files_by_name["Q8_0/Qwen3-8B-Q8_0-00001-of-00002.gguf"]["group"]
+            == "Q8_0/Qwen3-8B-Q8_0"
+        )
+        assert files_by_name["mmproj-BF16.gguf"]["kind"] == "mmproj"
+
+    def test_ms_discovery_routes_format_token_and_disk(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin import routes as admin_routes
+        from omlx.admin.auth import require_admin
+
+        downloader = MSDownloader(model_dir=str(tmp_path))
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        mock_search = AsyncMock(return_value={"models": [], "total": 0})
+        mock_info = AsyncMock(
+            return_value={"repo_id": "owner/model", "files": [], "size": 0}
+        )
+        mock_rec = AsyncMock(return_value={"trending": [], "popular": []})
+
+        with (
+            patch.object(admin_routes, "_ms_downloader", downloader),
+            patch.object(MSDownloader, "search_models", new=mock_search),
+            patch.object(MSDownloader, "get_model_info", new=mock_info),
+            patch.object(MSDownloader, "get_recommended_models", new=mock_rec),
+        ):
+            r_gguf = client.get(
+                "/admin/api/ms/search",
+                params={"q": "qwen3", "model_format": "gguf", "sort": "smallest"},
+            )
+            assert r_gguf.status_code == 200
+            mock_search.assert_awaited_with(
+                query="qwen3",
+                sort="smallest",
+                limit=100,
+                mlx_only=False,
+                model_format="gguf",
+            )
+
+            r_bad = client.get(
+                "/admin/api/ms/search",
+                params={"q": "qwen3", "model_format": "invalid"},
+            )
+            assert r_bad.status_code == 400
+
+            r_legacy = client.get(
+                "/admin/api/ms/search",
+                params={"q": "qwen3", "mlx_only": "false"},
+            )
+            assert r_legacy.status_code == 200
+            mock_search.assert_awaited_with(
+                query="qwen3",
+                sort="trending",
+                limit=100,
+                mlx_only=False,
+                model_format="all",
+            )
+
+            r_info = client.get(
+                "/admin/api/ms/model-info",
+                params={"model_id": "owner/model"},
+                headers={"x-ms-token": "secret-ms-tok"},
+            )
+            assert r_info.status_code == 200
+            mock_info.assert_awaited_with(
+                model_id="owner/model",
+                local_dir=tmp_path / "owner/model",
+                token="secret-ms-tok",
+            )
+
+            r_rec = client.get("/admin/api/ms/recommended")
+            assert r_rec.status_code == 200
+            rec_body = r_rec.json()
+            assert "trending" in rec_body and "popular" in rec_body
+            assert rec_body["disk"]["model_dir"] == str(tmp_path)
+            assert isinstance(rec_body["disk"]["free_bytes"], int)
+            assert rec_body["disk"]["free_bytes"] >= 0

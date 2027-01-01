@@ -1057,8 +1057,6 @@ def _infer_search_format(model: dict, requested_format: str) -> str:
         return "gguf"
     if "mlx" in repo_lower:
         return "mlx"
-    if requested_format in ("mlx", "gguf"):
-        return requested_format
     return "-"
 
 
@@ -1079,7 +1077,7 @@ def _search_hub(
                 "q": query,
                 "sort": sort,
                 "limit": limit,
-                "mlx_only": "true" if model_format == "mlx" else "false",
+                "model_format": model_format,
             },
         )
         return data
@@ -2735,6 +2733,7 @@ def _recommended_impl(args) -> int:
         print(f"Free disk: {free_disk_fmt}{disk_suffix}")
 
     if source == "ms":
+        ceiling = _fetch_memory_ceiling(client)
         printed_any = False
         for key, title in (("trending", "Trending"), ("popular", "Popular")):
             items = data.get(key) or []
@@ -2759,6 +2758,7 @@ def _recommended_impl(args) -> int:
                         if _is_non_negative_number(m.get("size")) and m["size"] > 0
                         else "-"
                     ),
+                    _memory_fit_label(m.get("size"), ceiling),
                     m.get("downloads", 0),
                 ]
                 for m in items
@@ -2767,7 +2767,7 @@ def _recommended_impl(args) -> int:
             print(
                 tabulate(
                     rows,
-                    headers=["ID", "PARAMS", "SIZE", "DOWNLOADS"],
+                    headers=["ID", "PARAMS", "SIZE", "FIT", "DOWNLOADS"],
                     tablefmt="plain",
                 )
             )
@@ -2897,10 +2897,12 @@ def _show_impl(args) -> int:
         )
 
     if source == "ms":
+        extra_headers = {"x-ms-token": token} if token else None
         _, info = client.request_json(
             "GET",
             "/admin/api/ms/model-info",
             params={"model_id": model_id},
+            extra_headers=extra_headers,
         )
     else:
         extra_headers = {"x-hf-token": token} if token else None
