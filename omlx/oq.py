@@ -1282,6 +1282,10 @@ def _build_quant_plan(
 
     layer_scores = config.get("_oq_sensitivity_map") or {}
     max_layer_score = max(layer_scores.values(), default=0.0)
+    by_sensitivity = sorted(
+        named_shapes.items(),
+        key=lambda item: -layer_scores.get(str(_extract_layer_index(item[0])), 0.0),
+    )
     total_params = sum(math.prod(s) for s in named_shapes.values())
     expert_params = sum(
         math.prod(s) for p, s in named_shapes.items() if _is_routed_expert(p)
@@ -1316,7 +1320,7 @@ def _build_quant_plan(
 
     if not is_moe and base_bits >= 3 and (base_bits + 1) in supported_bits:
         global_layers = _global_attention_layers(config)
-        for path, shape in named_shapes.items():
+        for path, shape in by_sensitivity:
             if path in boost_map or path in fixed_overrides or _is_mtp_tensor(path) or _is_vision_tensor(path):
                 continue
             m = _GLOBAL_ATTENTION_RE.search(path)
@@ -1335,7 +1339,7 @@ def _build_quant_plan(
                 floor_gs = _OQ_DEFAULT_GROUP_SIZE if shape[-1] % _DENSE_FLOOR_GROUP_SIZE else _DENSE_FLOOR_GROUP_SIZE
                 budget.try_set(path, shape, _DENSE_FLOOR_BITS, floor_gs, "affine")
 
-    for path, shape in named_shapes.items():
+    for path, shape in by_sensitivity:
         if path in boost_map or path in fixed_overrides or _is_routed_expert(path):
             continue
         floor_pred = universal_quant_predicate(path, None, floor_cfg, oq_level)
@@ -3901,6 +3905,10 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "kolibri1":
+        from mlx_vlm.models import kolibri1
+
+        return kolibri1.Model(kolibri1.ModelConfig.from_dict(config)).sanitize
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.sanitizer(config)
     if config.get("model_type") == mistral_large5_oq.MODEL_TYPE:
@@ -5533,6 +5541,7 @@ _OQE_REFINE_SHRINK = 3.0
 _OQE_REFINE_SWEEPS = 4
 _OQE_REFINE_PASSES = 2
 _OQE_REFINE_CHUNK_ELEMS = 1 << 26
+_OQE_REFINE_PANEL_COLS = 1024
 
 # One thread per (row, group); r is the group's slice of (W_hat - W) @ H.
 _CODE_REFINE_SOURCE = """
@@ -5610,23 +5619,30 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
     qmax = (1 << bits) - 1
     for _ in range(_OQE_REFINE_SWEEPS):
         blocks = []
+        p0, deltas = 0, []
         for g in range(n_in // group_size):
             c0, c1 = g * group_size, (g + 1) * group_size
+            r_group = r[..., c0:c1]
+            if deltas:
+                panel = mx.concatenate(deltas, axis=-1)
+                r_group = r_group + panel @ h[:, p0:c0, c0:c1]
             new_codes, delta = kernel(
                 inputs=[
                     codes[..., c0:c1].reshape(n_exp * n_rows, group_size),
                     scales[..., g].reshape(n_exp * n_rows),
-                    r[..., c0:c1].reshape(n_exp * n_rows, group_size),
+                    r_group.reshape(n_exp * n_rows, group_size),
                     h[:, c0:c1, c0:c1],
                 ],
                 template=[("T", n_exp * n_rows), ("GS", group_size), ("ROWS", n_rows), ("QMAX", qmax), ("PASSES", _OQE_REFINE_PASSES)],
                 grid=(n_exp * n_rows, 1, 1), threadgroup=(min(256, n_exp * n_rows), 1, 1),
                 output_shapes=[(n_exp * n_rows, group_size)] * 2, output_dtypes=[mx.float32, mx.float32],
             )
-            r = r + delta.reshape(n_exp, n_rows, group_size) @ h[:, c0:c1, :]
+            deltas.append(delta.reshape(n_exp, n_rows, group_size))
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
-            if g % 8 == 7:
+            if c1 % _OQE_REFINE_PANEL_COLS == 0 or c1 == n_in:
+                r = r + mx.concatenate(deltas, axis=-1) @ h[:, p0:c1, :]
                 mx.eval(r, blocks)
+                p0, deltas = c1, []
         cand_codes = mx.concatenate(blocks, axis=-1)
         objective = float(mx.sum((s_full * cand_codes + b_full - w) * r).item())
         if not math.isfinite(objective) or objective > last:
@@ -5652,25 +5668,33 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     lead, in_dim = weight.shape[:-1], int(weight.shape[-1])
     w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
     n_exp, n_rows = int(w3.shape[0]), int(w3.shape[1])
-    codes = _unpack_affine_codes(packed, bits, group_size, in_dim).reshape(n_exp, n_rows, in_dim)
+    packed3 = packed.reshape(n_exp, n_rows, -1)
     s_all = scales.astype(mx.float32).reshape(n_exp, n_rows, -1)
     b_all = biases.astype(mx.float32).reshape(n_exp, n_rows, -1)
     rows = max(1, _OQE_REFINE_CHUNK_ELEMS // (n_exp * in_dim))
+    one = mx.ones((1, 1, 1), mx.float32)
     out, before, after = [], 0.0, 0.0
     for r0 in range(0, n_rows, rows):
         r1 = min(n_rows, r0 + rows)
         q, b0, b1 = _refine_code_block(
-            w3[:, r0:r1].astype(mx.float32), codes[:, r0:r1], s_all[:, r0:r1], b_all[:, r0:r1],
-            hessian, bits, group_size,
+            w3[:, r0:r1].astype(mx.float32),
+            _unpack_affine_codes(packed3[:, r0:r1], bits, group_size, in_dim),
+            s_all[:, r0:r1],
+            b_all[:, r0:r1],
+            hessian,
+            bits,
+            group_size,
         )
-        mx.eval(q)
-        out.append(q)
+        part = _pack_affine_codes(
+            q.reshape(-1, in_dim), one, mx.zeros_like(one), group_size, bits
+        ).reshape(n_exp, r1 - r0, -1)
+        mx.eval(part)
+        out.append(part)
         before += b0
         after += b1
     if not (math.isfinite(after) and after <= before):
         return None
-    one = mx.ones((1, 1, 1), mx.float32)
-    new_packed = _pack_affine_codes(mx.concatenate(out, axis=1).reshape(-1, in_dim), one, mx.zeros_like(one), group_size, bits).reshape(*lead, -1)
+    new_packed = mx.concatenate(out, axis=1).reshape(*lead, -1)
     mx.eval(new_packed)
     return new_packed, before, after
 
@@ -8115,7 +8139,7 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
+    if model_type not in ("glm5_next", "flint", "kolibri1", *_HY_V4_MODEL_TYPES):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)
@@ -9651,12 +9675,16 @@ class _OQRefineWriter:
         self.output, self.weight_map, self.quantization = output, weight_map, quantization
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
-        self._read_name: str | None = None
-        self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
-            if key.endswith(".scales") and self.spec(key[:-7]) is not None:
-                layer = _extract_layer_index(key[:-7])
-                self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer if layer >= 0 else sys.maxsize)
+            if not key.endswith(".scales"):
+                continue
+            base = key[:-7]
+            if _is_mtp_tensor(base) or self.spec(base) is None:
+                continue
+            layer = _extract_layer_index(base)
+            if layer < 0:
+                continue
+            self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
     def spec(self, base: str) -> tuple[int, int] | None:
         if f"{base}.weight" not in self.weight_map or f"{base}.biases" not in self.weight_map:
@@ -9666,10 +9694,8 @@ class _OQRefineWriter:
         return (int(cfg["bits"]), int(cfg["group_size"])) if cfg.get("mode", "affine") == "affine" else None
 
     def read(self, base: str):
-        shard = self.weight_map[f"{base}.weight"]
-        if self._read_name != shard:
-            self._read_tensors, self._read_name = mx.load(str(self.output / shard)), shard
-        return tuple(self._read_tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases"))
+        tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
+        return tuple(tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases"))
 
     def write(self, base: str, packed) -> None:
         self.pending.setdefault(self.weight_map[f"{base}.weight"], {})[f"{base}.weight"] = packed
@@ -9683,15 +9709,13 @@ class _OQRefineWriter:
                 self._flush(shard)
 
     def finish(self) -> None:
-        for shard in list(self.last_layer):
+        for shard in list(self.pending):
             self._flush(shard)
 
     def _flush(self, shard: str) -> None:
         self.last_layer.pop(shard, None)
         if not (pending := self.pending.pop(shard, None)):
             return
-        if self._read_name == shard:
-            self._read_name, self._read_tensors = None, {}
         path = self.output / shard
         tensors = mx.load(str(path))
         tensors.update(pending)
@@ -9854,11 +9878,15 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
     norm = getattr(core, "norm", None)
     if norm is None:
         return
+    _refine_normed_head(name, norm, module, hidden_states, writer, stats)
+
+
+def _refine_normed_head(name, norm, head, hidden_states, writer, stats) -> None:
     collector = _OQGramCollector()
     for hidden in hidden_states:
         collector.begin_forward()
-        collector.collect_dense(name, module, norm(hidden))
-    _refine_captured(collector, {name: module}, writer, stats)
+        collector.collect_dense(name, head, norm(hidden))
+    _refine_captured(collector, {name: head}, writer, stats)
 
 
 def _refine_slots(block, prefix, layer_idx, run_slots, writer, stats) -> None:
@@ -10044,8 +10072,19 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         del block
         progress(layer_idx + 1, total_layers)
 
-    if is_qwen4_exp and stats["skipped_layers"] == 0:
+    if stats["skipped_layers"] > 0:
+        return
+    if is_qwen4_exp:
         _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
+        return
+    base = _STREAM_TEXT_LAYER_PREFIX.removesuffix("model.layers.")
+    head_name = f"{base}lm_head"
+    plain = slot_states is None and not isinstance(walk["position_ids"], dict)
+    if plain and writer.spec(head_name) is not None:
+        parts = _streamed_output_head(source, config).parts
+        _refine_normed_head(
+            head_name, parts["norm"], parts["head"], working, writer, stats
+        )
 
 
 def _new_refine_stats() -> dict:

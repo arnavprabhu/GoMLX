@@ -1894,6 +1894,31 @@ class TestLevelBudgetPlan:
         )
         assert all(b.get("group_size") != 128 for b in plan.boost_map.values())
 
+    @pytest.mark.parametrize(
+        "projection,target,cap,expected",
+        [
+            ("self_attn.q_proj", 4.5, 4.53, {7: 5}),
+            ("mlp.down_proj", 4.6, 4.7, {7: 6, 6: 6}),
+        ],
+    )
+    def test_capped_dense_boosts_go_to_the_most_sensitive_layers(
+        self, projection, target, cap, expected
+    ):
+        config = {
+            "num_hidden_layers": 8,
+            "layer_types": (["sliding_attention"] * 3 + ["full_attention"]) * 2,
+            "_oq_use_budget_plan": True,
+            "_oq_sensitivity_map": {str(i): float(i + 1) for i in range(8)},
+        }
+        plan = _build_quant_plan(
+            self._dense_shapes(), config, 4, target_bpw=target, hard_cap_bpw=cap
+        )
+        assert {
+            path: boost["bits"]
+            for path, boost in plan.boost_map.items()
+            if path.endswith(projection)
+        } == {f"model.layers.{i}.{projection}": bits for i, bits in expected.items()}
+
     def test_moe_always_on_tensors_climb_together(self):
         shapes = {"lm_head": (2000, 2048)}
         for i in range(8):
@@ -10021,9 +10046,7 @@ class TestStreamedCalibration:
         streamed = build("streamed", True)
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
-            # The streamed walk does not refine an untied lm_head.
-            if not key.startswith("language_model.lm_head."):
-                assert mx.array_equal(streamed[key], want), key
+            assert mx.array_equal(streamed[key], want), key
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
@@ -11232,3 +11255,79 @@ class TestSensitivityM5KernelBypass:
         with oq_sensitivity._differentiable(nn.Linear(4, 4)):
             grad = mx.grad(lambda q: attend(q).sum())(q)
         assert mx.abs(grad).max().item() > 0
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestWaveCOQRefine:
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
+        self, tmp_path
+    ):
+        w = mx.random.normal((8, 64))
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        refined = packed + 1
+        parts = {"weight": packed, "scales": scales, "biases": biases}
+        tensors = {}
+        for base in (
+            "model.embed_tokens",
+            "model.layers.0.mlp.down_proj",
+            "lm_head",
+            "mtp.fc_embedding",
+            "mtp.hyper_connection_mixer.input_mix_weight_down",
+        ):
+            for part, value in parts.items():
+                tensors[f"{base}.{part}"] = value
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = oq._OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        assert writer.last_layer == {path.name: 0}
+
+        writer.write("model.layers.0.mlp.down_proj", refined)
+        writer.layer_done(0)
+        out = mx.load(str(path))
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
+        assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+        writer.write("lm_head", refined)
+        writer.finish()
+        out = mx.load(str(path))
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
+
+    def test_refine_writer_does_not_cache_read_tensors(self, tmp_path):
+        tensors = {}
+        for part in ("weight", "scales", "biases"):
+            tensors[f"model.layers.0.mlp.down_proj.{part}"] = mx.ones((8, 64))
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = oq._OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        assert not hasattr(writer, "_read_tensors")
+        parts = writer.read("model.layers.0.mlp.down_proj")
+        assert len(parts) == 3
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_code_refinement_panels_match_group_by_group_updates(self, monkeypatch):
+        mx.random.seed(3)
+        w = mx.random.normal((2, 32, 640)).astype(mx.bfloat16)
+        x = mx.random.normal((2, 512, 160)) @ mx.random.normal((2, 160, 640))
+        hessian = oq._shrunk_gram(x.swapaxes(-1, -2) @ x)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+
+        def refine(columns):
+            monkeypatch.setattr(oq, "_OQE_REFINE_PANEL_COLS", columns)
+            refined, _, after = oq._refine_affine_codes(
+                w, packed, scales, biases, hessian, 4, 64
+            )
+            return oq._unpack_affine_codes(refined, 4, 64, 640), after
+
+        codes, after = refine(256)
+        reference, reference_after = refine(64)
+        assert mx.mean((codes == reference).astype(mx.float32)).item() > 0.999
+        assert after == pytest.approx(reference_after, rel=1e-4)

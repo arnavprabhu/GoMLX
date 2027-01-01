@@ -4789,3 +4789,50 @@ class TestPreparedRequestMediaPropagation:
         assert count_calls == 1
         assert len(written_paths) == 2
         assert all(not p.exists() for p in written_paths)
+
+
+class TestVLMBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self, tmp_path):
+        from omlx.model_settings import ModelSettings
+
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash"}))
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="hy_v4_flash"),
+            layers=[],
+            named_modules=lambda: [],
+        )
+        processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(encode=lambda text: [1, 2])
+        )
+        core = SimpleNamespace(
+            engine=SimpleNamespace(start=AsyncMock(), scheduler=MagicMock())
+        )
+        engine = vlm_module.VLMBatchedEngine(
+            model_name=str(tmp_path),
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        with (
+            patch("mlx_vlm.utils.load", return_value=(model, processor)),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=None,
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.engine_core.AsyncEngineCore", return_value=core),
+            patch("omlx.engine.vlm.VLMModelAdapter", return_value=model),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch("omlx.engine.vlm.specprefill_draft", side_effect=InterruptedError),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()
+
+    @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+    def test_kolibri1_is_registered_text_only(self):
+        assert vlm_module._TEXT_ONLY_MODEL_NAMES.get("kolibri1") == "Kolibri-1"

@@ -58,6 +58,7 @@ from ..model_settings import (
     ane_prefill_fraction,
     ced_prefill_on,
     is_qwen4_exp_model_type,
+    oq_a8_model_supported,
     specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
@@ -256,7 +257,11 @@ OCR_EXTRA_STOP_SEQUENCES: List[str] = [
 VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
-_TEXT_ONLY_MODEL_NAMES = {"flint": "Flint", "ernie5_5_moe": "ERNIE 5.5"}
+_TEXT_ONLY_MODEL_NAMES = {
+    "flint": "Flint",
+    "kolibri1": "Kolibri-1",
+    "ernie5_5_moe": "ERNIE 5.5",
+}
 QWEN4_EXP_MODEL_TYPE = "qwen4_exp"
 MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
@@ -2653,7 +2658,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     logger.debug("%s patch not applied", label, exc_info=True)
 
         a8_on = a8_prefill_on(self._model_settings)
-        if a8_on and oqh:
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+            a8_on = False
+        elif a8_on and oqh:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
             a8_on = False
         if a8_on and self.model_type in MINIMAX_M3_MODEL_TYPES:

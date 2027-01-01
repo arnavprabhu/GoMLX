@@ -7,6 +7,7 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 
 import asyncio
 import functools
+import gc
 import hashlib
 import json
 import logging
@@ -33,6 +34,7 @@ except ImportError:
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
 from ..quant_preflight import format_size, validate_quant_preflight
+from ..utils.proc_memory import release_free_malloc_memory
 from ._path_confinement import (
     resolve_confined_imatrix_cache_path,
     resolve_confined_model_path,
@@ -1081,6 +1083,19 @@ class OQManager:
             if pt and not pt.done():
                 pt.cancel()
             self._active_tasks.pop(task_id, None)
+            if task.status is not QuantStatus.CANCELLED:
+                # asyncio: a resumed task holds the failed future until it yields
+                await asyncio.sleep(0)
+                gc.collect()
+                if HAS_MLX:
+                    try:
+                        mx.synchronize()
+                        mx.clear_cache()
+                    except Exception:
+                        logger.warning(
+                            "oQ quantization memory cleanup failed", exc_info=True
+                        )
+                release_free_malloc_memory()
 
     async def _estimate_progress(self, task_id: str) -> None:
         """Estimate progress by time during quantize phase (30-90%)."""
