@@ -143,6 +143,10 @@ final class AppServices: NSObject {
 
     var hasServer: Bool { server != nil }
 
+    var serverLogURL: URL {
+        server?.serverLogURL ?? ServerProcess.defaultLogURL()
+    }
+
     var canSaveSettingsOffline: Bool {
         switch serverState {
         case .stopped, .failed: return true
