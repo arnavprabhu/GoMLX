@@ -496,8 +496,7 @@ def test_schema_v1_to_v2_migration_backfills_fts_and_rejects_future_version(tmp_
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TABLE chats (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL DEFAULT '',
@@ -514,10 +513,8 @@ def test_schema_v1_to_v2_migration_backfills_fts_and_rejects_future_version(tmp_
                 messages_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
             )
-            """
-        )
-        conn.execute(
-            """
+            """)
+        conn.execute("""
             CREATE TABLE attachments (
                 id TEXT PRIMARY KEY,
                 mime_type TEXT NOT NULL,
@@ -526,17 +523,14 @@ def test_schema_v1_to_v2_migration_backfills_fts_and_rejects_future_version(tmp_
                 kind TEXT NOT NULL DEFAULT 'image',
                 created_at TEXT NOT NULL
             )
-            """
-        )
-        conn.execute(
-            """
+            """)
+        conn.execute("""
             CREATE TABLE chat_attachments (
                 chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
                 attachment_id TEXT NOT NULL REFERENCES attachments(id),
                 PRIMARY KEY (chat_id, attachment_id)
             )
-            """
-        )
+            """)
         conn.execute(
             """
             INSERT INTO chats (id, title, messages_json, updated_at)
@@ -630,7 +624,9 @@ def test_fts_stays_in_sync_across_upsert_patch_import_delete_and_clear(tmp_path)
             "id": "c1",
             "title": "Alpha Title",
             "updatedAt": "2026-01-01T00:00:00Z",
-            "messages": [{"id": "m1", "role": "user", "content": "original zebra token"}],
+            "messages": [
+                {"id": "m1", "role": "user", "content": "original zebra token"}
+            ],
         }
     )
     assert [c["id"] for c in store.search_chats("zebra")] == ["c1"]
@@ -641,7 +637,9 @@ def test_fts_stays_in_sync_across_upsert_patch_import_delete_and_clear(tmp_path)
             "id": "c1",
             "title": "Alpha Title",
             "updatedAt": "2026-01-02T00:00:00Z",
-            "messages": [{"id": "m1", "role": "user", "content": "updated giraffe token"}],
+            "messages": [
+                {"id": "m1", "role": "user", "content": "updated giraffe token"}
+            ],
         }
     )
     assert store.search_chats("zebra") == []
@@ -678,7 +676,9 @@ def test_fts_stays_in_sync_across_upsert_patch_import_delete_and_clear(tmp_path)
     assert store.search_chats("nebula") == []
 
 
-def test_fts_search_escapes_special_chars_prioritizes_pinned_and_bounds_results(tmp_path):
+def test_fts_search_escapes_special_chars_prioritizes_pinned_and_bounds_results(
+    tmp_path,
+):
     store = ChatStore(tmp_path)
     store.upsert_chat(
         {
@@ -690,7 +690,8 @@ def test_fts_search_escapes_special_chars_prioritizes_pinned_and_bounds_results(
                 {
                     "id": "m1",
                     "role": "assistant",
-                    "content": "Calling parse_header(req, opts) raised ERR:404 " + ("x " * 120),
+                    "content": "Calling parse_header(req, opts) raised ERR:404 "
+                    + ("x " * 120),
                 }
             ],
         }
@@ -749,13 +750,20 @@ def test_fts_search_latency_under_100ms_for_1000_chats(tmp_path):
                     if i != 777
                     else "Unique needle xylophone_calibration_token inside chat 777."
                 )
-                messages_json = f'[{{"id":"m{i}","role":"assistant","content":"{body}"}}]'
+                messages_json = (
+                    f'[{{"id":"m{i}","role":"assistant","content":"{body}"}}]'
+                )
                 conn.execute(
                     """
                     INSERT INTO chats (id, title, messages_json, updated_at)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (chat_id, title, messages_json, f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"),
+                    (
+                        chat_id,
+                        title,
+                        messages_json,
+                        f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    ),
                 )
                 conn.execute(
                     "INSERT INTO chats_fts (chat_id, title, body) VALUES (?, ?, ?)",

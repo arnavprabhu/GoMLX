@@ -29,9 +29,7 @@ _ATTACHMENT_URL_INLINE_RE = re.compile(
     r"/admin/api/chats/attachments/[0-9a-f]{64}(?:[/?#][^\s)\"']*)?"
 )
 _DATA_URL_RE = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$", re.DOTALL)
-_DATA_URL_INLINE_RE = re.compile(
-    r"data:[^;\s]+(?:;[^,\s]*)?;base64,[A-Za-z0-9+/=\s]+"
-)
+_DATA_URL_INLINE_RE = re.compile(r"data:[^;\s]+(?:;[^,\s]*)?;base64,[A-Za-z0-9+/=\s]+")
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_FTS_QUERY_TOKENS = 32
 _MAX_SNIPPET_CHARS = 160
@@ -397,16 +395,14 @@ def _format_match_snippet(raw_snippet: object, title: str) -> str:
 
 
 def _create_fts_table(connection: sqlite3.Connection) -> None:
-    connection.execute(
-        """
+    connection.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(
             chat_id UNINDEXED,
             title,
             body,
             tokenize='unicode61'
         )
-        """
-    )
+        """)
 
 
 def _upsert_fts_row(

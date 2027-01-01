@@ -348,7 +348,7 @@ def test_chat_search_route_precedence_special_chars_and_bounds(chat_client):
     assert "FTS5" in body["chats"][0]["matchSnippet"]
 
     # Special FTS5 characters and operators return HTTP 200 without errors
-    for q in ('ERR:404', 'parse_header(req)', '"SQLite"*', 'AND OR NOT', '***', '():'):
+    for q in ("ERR:404", "parse_header(req)", '"SQLite"*', "AND OR NOT", "***", "():"):
         special = client.get("/admin/api/chats/search", params={"q": q})
         assert special.status_code == 200
 
@@ -366,10 +366,14 @@ def test_chat_search_route_precedence_special_chars_and_bounds(chat_client):
 
     # Out-of-bounds limit is rejected by FastAPI validation
     assert (
-        client.get("/admin/api/chats/search", params={"q": "ERR", "limit": 201}).status_code
+        client.get(
+            "/admin/api/chats/search", params={"q": "ERR", "limit": 201}
+        ).status_code
         == 422
     )
     assert (
-        client.get("/admin/api/chats/search", params={"q": "ERR", "limit": 0}).status_code
+        client.get(
+            "/admin/api/chats/search", params={"q": "ERR", "limit": 0}
+        ).status_code
         == 422
     )

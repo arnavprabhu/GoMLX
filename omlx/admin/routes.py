@@ -31,7 +31,7 @@ from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import requests
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -11337,8 +11337,8 @@ def list_chats(is_admin: AdminDep):
 @router.get("/api/chats/search")
 def search_chats(
     is_admin: AdminDep,
-    q: str = Query(default="", max_length=500),
-    limit: int = Query(default=50, ge=1, le=200),
+    q: Annotated[str, Query(max_length=500)] = "",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     """Search persisted chats across titles and message bodies using SQLite FTS5."""
     trimmed = q.strip()
