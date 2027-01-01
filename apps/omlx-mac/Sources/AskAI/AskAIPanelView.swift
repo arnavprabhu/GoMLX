@@ -107,6 +107,14 @@ enum AskAIStrings {
         String(localized: "askai.notice.switch_to_model", defaultValue: "Switch to \(name)",
                comment: "Button in the Ask AI image refusal notice that switches the session model to a vision model")
     }
+    static var parameters: String {
+        String(localized: "askai.parameters.title", defaultValue: "Parameters",
+               comment: "Title and tooltip for the Ask AI sampling and structured output popover")
+    }
+    static var clearToDefault: String {
+        String(localized: "askai.sampling.clear", defaultValue: "Clear to default",
+               comment: "Tooltip on the button that clears an Ask AI sampling parameter back to model default")
+    }
 }
 
 struct AskAIPanelView: View {
@@ -390,9 +398,13 @@ struct AskAIPanelView: View {
                             .foregroundStyle(theme.accent)
                     }
                     modelSelectorMenu(activeModelID: target.model)
+                    parametersPopoverButton
                 }
             } else if !isUnknownCommandDraft, !controller.availableModels.isEmpty {
-                modelSelectorMenu(activeModelID: nil)
+                HStack(spacing: 6) {
+                    modelSelectorMenu(activeModelID: nil)
+                    parametersPopoverButton
+                }
             }
             Spacer(minLength: 8)
             if controller.showsCopied {
@@ -415,6 +427,53 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+    }
+
+    private var parametersPopoverButton: some View {
+        let hasOverrides = controller.hasSessionParameterOverrides
+        let hasActive = controller.hasActiveSamplingOrSchema
+        let isInvalid = !controller.effectiveParametersProfile.structuredOutput.isValid
+        return Button {
+            controller.toggleParameters()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 10.5, weight: .semibold))
+                if hasOverrides {
+                    Text("\(controller.sessionParameterOverrides.activeCount)")
+                        .font(.omlxMono(10, weight: .semibold))
+                } else if hasActive {
+                    Circle()
+                        .fill(isInvalid ? theme.redDot : theme.accent)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .foregroundStyle(
+                isInvalid ? theme.redDot
+                : (controller.showsParameters || hasOverrides ? theme.accent : theme.textSecondary)
+            )
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                (controller.showsParameters || hasOverrides ? theme.accentSoft : theme.controlBg.opacity(0.65)),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isInvalid ? theme.redDot.opacity(0.7)
+                        : (hasOverrides ? theme.accent.opacity(0.5) : theme.separator.opacity(0.6)),
+                        lineWidth: 0.5
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(conversation.isStreaming || isPresetDraft)
+        .help(AskAIStrings.parameters)
+        .accessibilityLabel(Text(AskAIStrings.parameters))
+        .popover(isPresented: $controller.showsParameters, arrowEdge: .bottom) {
+            AskAIParametersPopoverView(controller: controller)
+        }
     }
 
     @ViewBuilder
@@ -981,6 +1040,363 @@ private struct ToolActivityRow: View {
         }
     }
 
+}
+
+// MARK: - Parameters Popover
+
+private struct AskAIParametersPopoverView: View {
+    @Bindable var controller: AskAIController
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var temperatureText = ""
+    @State private var topPText = ""
+    @State private var maxTokensText = ""
+
+    private var effectiveProfile: AskAIProfile {
+        controller.effectiveParametersProfile
+    }
+
+    private var structuredOutputBinding: Binding<AskAIStructuredOutput> {
+        Binding(
+            get: { controller.effectiveParametersProfile.structuredOutput },
+            set: { controller.setSessionStructuredOutput($0) }
+        )
+    }
+
+    private var modeBinding: Binding<AskAIResponseFormatMode> {
+        Binding(
+            get: { controller.effectiveParametersProfile.structuredOutput.mode },
+            set: { newMode in
+                var next = controller.effectiveParametersProfile.structuredOutput
+                next.mode = newMode
+                if newMode == .jsonSchema,
+                   next.schemaText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = AskAIStructuredOutput.starterTemplates.first {
+                    next.applyTemplate(first)
+                }
+                controller.setSessionStructuredOutput(next)
+            }
+        )
+    }
+
+    var body: some View {
+        let output = effectiveProfile.structuredOutput
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(AskAIStrings.parameters)
+                    .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Spacer(minLength: 8)
+                if controller.hasSessionParameterOverrides {
+                    Button(AskAIStrings.resetToDefault) {
+                        controller.resetSessionParameters()
+                        syncFieldsFromProfile()
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 11)
+            .padding(.bottom, 8)
+
+            Rectangle().fill(theme.separator).frame(height: 0.5)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    samplingFieldRow(
+                        label: String(localized: "askai.row.temperature", defaultValue: "Temperature",
+                                      comment: "Row label for the Ask AI temperature parameter"),
+                        text: $temperatureText,
+                        hasValue: effectiveProfile.temperature != nil,
+                        range: AskAISampling.temperatureRange,
+                        step: 0.1,
+                        onTextChange: { raw in
+                            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                controller.setSessionTemperature(nil)
+                            } else if let parsed = Double(trimmed), parsed.isFinite {
+                                controller.setSessionTemperature(parsed)
+                            }
+                        },
+                        onCommit: commitTemperature,
+                        onClear: {
+                            controller.setSessionTemperature(nil)
+                            temperatureText = ""
+                        }
+                    )
+
+                    samplingFieldRow(
+                        label: String(localized: "askai.row.top_p", defaultValue: "Top P",
+                                      comment: "Row label for the Ask AI top_p parameter"),
+                        text: $topPText,
+                        hasValue: effectiveProfile.topP != nil,
+                        range: AskAISampling.topPRange,
+                        step: 0.05,
+                        onTextChange: { raw in
+                            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                controller.setSessionTopP(nil)
+                            } else if let parsed = Double(trimmed), parsed.isFinite {
+                                controller.setSessionTopP(parsed)
+                            }
+                        },
+                        onCommit: commitTopP,
+                        onClear: {
+                            controller.setSessionTopP(nil)
+                            topPText = ""
+                        }
+                    )
+
+                    samplingFieldRow(
+                        label: String(localized: "askai.row.max_tokens", defaultValue: "Max Tokens",
+                                      comment: "Row label for the Ask AI max_tokens parameter"),
+                        text: $maxTokensText,
+                        hasValue: effectiveProfile.maxTokens != nil,
+                        range: Double(AskAISampling.minMaxTokens)...1_000_000,
+                        step: 64,
+                        onTextChange: { raw in
+                            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                controller.setSessionMaxTokens(nil)
+                            } else if let parsed = Int(trimmed) {
+                                controller.setSessionMaxTokens(parsed)
+                            }
+                        },
+                        onCommit: commitMaxTokens,
+                        onClear: {
+                            controller.setSessionMaxTokens(nil)
+                            maxTokensText = ""
+                        }
+                    )
+
+                    Rectangle().fill(theme.separator).frame(height: 0.5)
+                        .padding(.vertical, 2)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(String(localized: "askai.row.response_format", defaultValue: "Response Format",
+                                    comment: "Row label for the Ask AI response format selector"))
+                            .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        Segmented(selection: modeBinding, options: [
+                            (value: AskAIResponseFormatMode.text,
+                             label: String(localized: "askai.response_format.text", defaultValue: "Text",
+                                           comment: "Response format option for standard plain text output")),
+                            (value: AskAIResponseFormatMode.jsonObject,
+                             label: String(localized: "askai.response_format.json_object", defaultValue: "JSON Object",
+                                           comment: "Response format option for generic JSON object output")),
+                            (value: AskAIResponseFormatMode.jsonSchema,
+                             label: String(localized: "askai.response_format.json_schema", defaultValue: "JSON Schema",
+                                           comment: "Response format option for schema-constrained JSON output")),
+                        ])
+                    }
+
+                    if output.mode == .jsonSchema {
+                        HStack(spacing: 8) {
+                            TextInput(
+                                text: Binding(
+                                    get: { structuredOutputBinding.wrappedValue.schemaName },
+                                    set: {
+                                        var next = structuredOutputBinding.wrappedValue
+                                        next.schemaName = $0
+                                        structuredOutputBinding.wrappedValue = next
+                                    }
+                                ),
+                                placeholder: AskAIStructuredOutput.defaultSchemaName,
+                                mono: true
+                            )
+                            Text(String(localized: "askai.structured_output.strict", defaultValue: "Strict",
+                                        comment: "Label for the JSON Schema strict mode switch"))
+                                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                            RowSwitch(isOn: Binding(
+                                get: { structuredOutputBinding.wrappedValue.strict },
+                                set: {
+                                    var next = structuredOutputBinding.wrappedValue
+                                    next.strict = $0
+                                    structuredOutputBinding.wrappedValue = next
+                                }
+                            ))
+                        }
+
+                        HStack {
+                            Text(String(localized: "askai.structured_output.schema", defaultValue: "JSON Schema",
+                                        comment: "Label above the JSON Schema text editor"))
+                                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                            Spacer(minLength: 8)
+                            Menu {
+                                ForEach(AskAIStructuredOutput.starterTemplates) { template in
+                                    Button(template.label) {
+                                        var next = structuredOutputBinding.wrappedValue
+                                        next.applyTemplate(template)
+                                        structuredOutputBinding.wrappedValue = next
+                                    }
+                                }
+                            } label: {
+                                Text(String(localized: "askai.structured_output.templates", defaultValue: "Starter Templates",
+                                            comment: "Menu label for inserting a starter JSON Schema template"))
+                                    .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+
+                        TextEditor(text: Binding(
+                            get: { structuredOutputBinding.wrappedValue.schemaText },
+                            set: {
+                                var next = structuredOutputBinding.wrappedValue
+                                next.schemaText = $0
+                                structuredOutputBinding.wrappedValue = next
+                            }
+                        ))
+                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 104)
+                        .padding(6)
+                        .background(theme.inputBg)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    output.validationError != nil ? theme.redDot : theme.inputBorder,
+                                    lineWidth: output.validationError != nil ? 1 : 0.5
+                                )
+                        )
+
+                        if let error = output.validationError {
+                            Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.redDot)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(12)
+            }
+            .frame(maxHeight: 380)
+        }
+        .frame(width: 320)
+        .omlxThemed()
+        .onAppear { syncFieldsFromProfile() }
+        .onChange(of: controller.sessionParameterOverrides) { _, _ in
+            syncFieldsFromProfile()
+        }
+    }
+
+    @ViewBuilder
+    private func samplingFieldRow(
+        label: String,
+        text: Binding<String>,
+        hasValue: Bool,
+        range: ClosedRange<Double>,
+        step: Double,
+        onTextChange: @escaping (String) -> Void,
+        onCommit: @escaping () -> Void,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                .foregroundStyle(theme.text)
+            Spacer(minLength: 8)
+            TextInput(
+                text: text,
+                placeholder: String(localized: "askai.sampling.default_placeholder", defaultValue: "Default",
+                                    comment: "Placeholder for an unset Ask AI sampling parameter"),
+                mono: true,
+                isNumeric: true,
+                range: range,
+                step: step,
+                width: .controlCompact,
+                onStep: onCommit,
+                onBlur: onCommit
+            )
+            .onChange(of: text.wrappedValue) { _, newValue in
+                onTextChange(newValue)
+            }
+            Button(action: onClear) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .opacity(hasValue ? 1 : 0)
+            .disabled(!hasValue)
+            .help(AskAIStrings.clearToDefault)
+            .accessibilityLabel(Text(AskAIStrings.clearToDefault))
+        }
+    }
+
+    private func syncFieldsFromProfile() {
+        let profile = effectiveProfile
+        let tempStr = profile.temperature.map(AskAISampling.formatDecimal) ?? ""
+        if let temp = profile.temperature,
+           let parsed = Double(temperatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
+           abs(parsed - temp) < 1e-9 {
+            // Keep active typing intact.
+        } else if temperatureText != tempStr {
+            temperatureText = tempStr
+        }
+
+        let topPStr = profile.topP.map(AskAISampling.formatDecimal) ?? ""
+        if let topP = profile.topP,
+           let parsed = Double(topPText.trimmingCharacters(in: .whitespacesAndNewlines)),
+           abs(parsed - topP) < 1e-9 {
+            // Keep active typing intact.
+        } else if topPText != topPStr {
+            topPText = topPStr
+        }
+
+        let maxStr = profile.maxTokens.map(String.init) ?? ""
+        if let maxTokens = profile.maxTokens,
+           let parsed = Int(maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed == maxTokens {
+            // Keep active typing intact.
+        } else if maxTokensText != maxStr {
+            maxTokensText = maxStr
+        }
+    }
+
+    private func commitTemperature() {
+        let trimmed = temperatureText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            controller.setSessionTemperature(nil)
+            temperatureText = ""
+        } else if let parsed = Double(trimmed), parsed.isFinite {
+            controller.setSessionTemperature(parsed)
+            temperatureText = controller.effectiveParametersProfile.temperature.map(AskAISampling.formatDecimal) ?? ""
+        } else {
+            temperatureText = effectiveProfile.temperature.map(AskAISampling.formatDecimal) ?? ""
+        }
+    }
+
+    private func commitTopP() {
+        let trimmed = topPText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            controller.setSessionTopP(nil)
+            topPText = ""
+        } else if let parsed = Double(trimmed), parsed.isFinite {
+            controller.setSessionTopP(parsed)
+            topPText = controller.effectiveParametersProfile.topP.map(AskAISampling.formatDecimal) ?? ""
+        } else {
+            topPText = effectiveProfile.topP.map(AskAISampling.formatDecimal) ?? ""
+        }
+    }
+
+    private func commitMaxTokens() {
+        let trimmed = maxTokensText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            controller.setSessionMaxTokens(nil)
+            maxTokensText = ""
+        } else if let parsed = Int(trimmed) {
+            controller.setSessionMaxTokens(parsed)
+            maxTokensText = controller.effectiveParametersProfile.maxTokens.map(String.init) ?? ""
+        } else if let parsedDouble = Double(trimmed), parsedDouble.isFinite {
+            controller.setSessionMaxTokens(Int(parsedDouble.rounded()))
+            maxTokensText = controller.effectiveParametersProfile.maxTokens.map(String.init) ?? ""
+        } else {
+            maxTokensText = effectiveProfile.maxTokens.map(String.init) ?? ""
+        }
+    }
 }
 
 // MARK: - History Popover
