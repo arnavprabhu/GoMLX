@@ -193,12 +193,12 @@ def test_linux_pip_dep_hashes_are_distinct_and_ignore_macos_pins(
     tmp_path: Path,
 ) -> None:
     pyproject_text = PYPROJECT_PATH.read_text(encoding="utf-8")
-    assert '"mlx==0.32.5"' in pyproject_text
+    assert '"mlx==0.33.0"' in pyproject_text
     assert '"nanobind==3.1.0"' in pyproject_text
     mutated_mlx_dir = tmp_path / "mutated-mlx"
     mutated_mlx_dir.mkdir()
     (mutated_mlx_dir / "pyproject.toml").write_text(
-        pyproject_text.replace('"mlx==0.32.5"', '"mlx==0.99.0"'),
+        pyproject_text.replace('"mlx==0.33.0"', '"mlx==0.99.0"'),
         encoding="utf-8",
     )
     mutated_macos_dir = tmp_path / "mutated-macos"
@@ -237,7 +237,7 @@ def test_linux_pip_dep_hashes_are_distinct_and_ignore_macos_pins(
         )
         if job_name == "web-ui":
             # web-ui runs the offloaded web UI Python suite against mlx[cpu].
-            assert "mlx[cpu]==0.32.5" in reqs
+            assert "mlx[cpu]==0.33.0" in reqs
             assert "mlx[cpu]==0.99.0" in mut_reqs
             assert mut_digest != base_digest
         else:
