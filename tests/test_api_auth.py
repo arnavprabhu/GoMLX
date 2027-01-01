@@ -1437,4 +1437,3 @@ class TestWebSearchLocalOrigin:
         assert body["usage"]["server_tool_use"]["web_search_requests"] == 1
         assert search_mock.await_count == 2
         assert fetch_mock.await_count == 1
-

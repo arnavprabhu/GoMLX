@@ -3008,4 +3008,3 @@ class TestSharedEncoderInheritance:
         assert issubclass(MLXEmbeddingModel, BaseMLXEncoderModel)
         assert issubclass(MLXRerankerModel, BaseMLXEncoderModel)
         assert issubclass(EmbeddingEngine, EncoderEngineDispatchMixin)
-
