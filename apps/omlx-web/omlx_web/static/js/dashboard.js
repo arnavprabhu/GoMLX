@@ -1327,6 +1327,7 @@
                 }
                 if (value === 'logs') {
                     await this.loadLogs();
+                    this.$nextTick(() => this.measureLogViewport());
                     this.startLogRefresh();
                 } else {
                     this.stopLogRefresh();
@@ -9287,6 +9288,7 @@
                 if (!viewport || !viewport.clientHeight) return;
                 this.logViewportHeight = viewport.clientHeight;
                 this.logScrollTop = viewport.scrollTop;
+                this.measureLogRowHeight();
             },
 
             // Rows have one fixed height; take it from a real row so a font
