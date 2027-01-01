@@ -353,6 +353,66 @@ class BatchQuantizedKVCache(_UpstreamBatchQuantizedKVCache):
     def size(self):
         return self._idx
 
+    def extend(self, other):
+        if self.group_size != other.group_size or self.bits != other.bits:
+            raise ValueError("Cannot extend quantized KV caches with different configs")
+        if self.keys is None and other.keys is None:
+            self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
+            self.offset = mx.concatenate([self.offset, other.offset])
+            return
+        max_idx = max(self._idx, other._idx)
+        self_len = 0 if self.keys is None else self.keys[0].shape[-2]
+        other_len = 0 if other.keys is None else other.keys[0].shape[-2]
+        min_size = ((max_idx + self.step) // self.step) * self.step
+        max_size = max(min_size, self_len, other_len)
+        ref_keys = self.keys if self.keys is not None else other.keys
+        ref_values = self.values if self.values is not None else other.values
+
+        def _empty_like(parts, batch_size: int):
+            return tuple(
+                mx.zeros(
+                    (batch_size, *part.shape[1:-2], 0, part.shape[-1]), dtype=part.dtype
+                )
+                for part in parts
+            )
+
+        def _pad_quant(cache_obj):
+            if cache_obj.keys is None:
+                batch_size = int(cache_obj.offset.shape[0])
+                keys = _empty_like(ref_keys, batch_size)
+                values = _empty_like(ref_values, batch_size)
+            else:
+                keys, values = cache_obj.keys, cache_obj.values
+            left = max_idx - cache_obj._idx
+            right = max_size - keys[0].shape[-2] - left
+            if right < 0:
+                trimmed_keys = tuple(k[..., : max_size - left, :] for k in keys)
+                trimmed_values = tuple(v[..., : max_size - left, :] for v in values)
+                right = 0
+            else:
+                trimmed_keys, trimmed_values = keys, values
+            if left != 0 or right != 0:
+                pad_spec = [(0, 0)] * len(trimmed_keys[0].shape)
+                pad_spec[-2] = (left, right)
+                padded_keys = tuple(mx.pad(k, pad_spec) for k in trimmed_keys)
+                padded_values = tuple(mx.pad(v, pad_spec) for v in trimmed_values)
+            else:
+                padded_keys, padded_values = trimmed_keys, trimmed_values
+            return (
+                padded_keys,
+                padded_values,
+                cache_obj.offset,
+                cache_obj.left_padding + left,
+            )
+
+        sk, sv, so, slp = _pad_quant(self)
+        ok, ov, oo, olp = _pad_quant(other)
+        self.keys = tuple(mx.concatenate([a, b], axis=0) for a, b in zip(sk, ok))
+        self.values = tuple(mx.concatenate([a, b], axis=0) for a, b in zip(sv, ov))
+        self.offset = mx.concatenate([so, oo])
+        self.left_padding = mx.concatenate([slp, olp])
+        self._idx = max_idx
+
     @property
     def nbytes(self):
         total = self.offset.nbytes + self.left_padding.nbytes

@@ -42,6 +42,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels import matrix_rows_qmm
 from ..sym_block_int import (
     SymBlockLinear,
     sym_block_shared_call,
@@ -1439,22 +1440,15 @@ def _one_row_fused_projections(linears, dtype):
     )
 
 
-def _decode_quantized_linears_fused(linears, x):
+def _decode_quantized_linears_fused(linears, x, product=None):
     if x.ndim != 3 or x.shape[1] != 1 or len(linears) != 4:
         return None
     fused = _one_row_fused_projections(linears, x.dtype)
     if fused is None:
         return None
     weights, scales, biases, split_indices, group_size, bits, mode = fused
-    output = mx.quantized_matmul(
-        x,
-        weights,
-        scales=scales,
-        biases=biases,
-        transpose=True,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    output = (product or mx.quantized_matmul)(
+        x, weights, scales, biases, group_size=group_size, bits=bits, mode=mode
     )
     return tuple(mx.split(output, split_indices, axis=-1))
 
@@ -1659,7 +1653,7 @@ def _ultra_without_nax() -> bool:
 
 def _quant_batch_verify_proj(weight, scales, biases, bits, group_size, mode, use_verify_qmm):
     n_dim = int(scales.shape[0])
-    if use_verify_qmm:
+    if mode == "affine":
         stub = type(
             "_QStub",
             (),
@@ -1675,15 +1669,21 @@ def _quant_batch_verify_proj(weight, scales, biases, bits, group_size, mode, use
         def run(x):
             batch_sz, seq_len, k_dim = x.shape
             rows_n = batch_sz * seq_len
-            route = qwen35_verify_qmm._verify_route(
-                rows_n, k_dim, n_dim, bits, group_size, x.dtype
-            )
-            if route is not None:
-                routed = qwen35_verify_qmm.run_route(
-                    stub, x.reshape(rows_n, k_dim), route
+            if qwen35_verify_qmm._is_armed() and (
+                use_verify_qmm
+                or matrix_rows_qmm.eligible(
+                    rows_n, k_dim, n_dim, bits, group_size, x.dtype
                 )
-                if routed is not None:
-                    return routed.reshape(batch_sz, seq_len, n_dim)
+            ):
+                route = qwen35_verify_qmm._verify_route(
+                    rows_n, k_dim, n_dim, bits, group_size, x.dtype
+                )
+                if route is not None:
+                    routed = qwen35_verify_qmm.run_route(
+                        stub, x.reshape(rows_n, k_dim), route
+                    )
+                    if routed is not None:
+                        return routed.reshape(batch_sz, seq_len, n_dim)
             return mx.quantized_matmul(
                 x,
                 weight,

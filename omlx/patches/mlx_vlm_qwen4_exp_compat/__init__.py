@@ -30,6 +30,8 @@ _GOMLX_SUBMODULES = {
         "qsa_batch_rows",
         "qsa_fast",
         "qsa_nax",
+        "qsa_prefill_select",
+        "qsa_rows",
         "qsa_verify",
     )
 }
