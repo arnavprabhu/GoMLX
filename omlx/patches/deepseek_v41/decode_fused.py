@@ -10,16 +10,17 @@ fused kernels (decode_layer.py, decode_moe.py), each of which documents its roun
 against the DeepSeek-V4.1-Flash-1017 reference.
 """
 
-from functools import cache
+import contextlib
+from functools import lru_cache
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from . import decode_layer as dl
-from . import decode_moe as dm
-from . import decode_nax as dn
-from . import growth
+from . import decode_layer as DL
+from . import decode_moe as DM
+from . import decode_nax as DN
+from . import growth, index_rows_nax
 from .kernels import (
     index_select,
     index_select_rows,
@@ -27,6 +28,7 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from .activation import rope_activation
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
@@ -45,7 +47,7 @@ def _cos_sin(c, compressed, start):
     return cos.reshape(-1), sin.reshape(-1)
 
 
-@cache
+@lru_cache(maxsize=None)
 def _window_idx(window, old_len):
     """Attention.__call__ window indices for one query after old_len window rows (host-side,
     cached). They do not depend on the position, so the cache holds at most window + 1 arrays."""
@@ -53,7 +55,7 @@ def _window_idx(window, old_len):
     return mx.array(np.where(idx >= 0, idx, -1).astype(np.int32)[None, None])
 
 
-@cache
+@lru_cache(maxsize=None)
 def _const(values, dtype=mx.float32):
     """Small materialized constant (cached): a lazy mx.zeros / mx.full would cost a fill
     dispatch on every decode step."""
@@ -62,7 +64,7 @@ def _const(values, dtype=mx.float32):
     return a
 
 
-@cache
+@lru_cache(maxsize=None)
 def _empty(shape, dtype):
     a = mx.zeros(shape, dtype)
     mx.eval(a)
@@ -95,6 +97,7 @@ def _woa_mxfp8(att):
             nn.Module.__init__(mxfp8)
             mxfp8.weight, mxfp8.scales = q, s
             mxfp8.group_size, mxfp8.bits, mxfp8.mode = 32, 8, "mxfp8"
+            att._woa_saved_bytes = w.nbytes - q.nbytes - s.nbytes
             att.wo_a = mxfp8
             return q, s
     return None
@@ -105,26 +108,53 @@ def _fused_projection(p):
     return (
         isinstance(p, QuantizedProjection)
         and getattr(p, "quantize_input", False)
-        and dm.weight_format(p) not in (None, dm.MXFP4)
+        and DM.weight_format(p) not in (None, DM.MXFP4)
     )
 
 
 def _wb(p):
     """(weight, scales, biases) kernel inputs of a projection; MXFP passes a dummy bias."""
-    return p.weight, p.scales, dm._biases(p)
+    return p.weight, p.scales, DM._biases(p)
 
 
-def mix(blk, kind, c, res, pre_in, sub=None, post=None, comb=None):
-    """(optional hc_post of the previous sublayer) + hc_mixes + hc_pre + RMSNorm + act_quant.
-    Returns (coefficients[24] = pre, post, comb), normed input bf16, its act_quant, h."""
-    coef, xn, xq, h = mix_nb(blk, kind, c, res.reshape(1, -1), pre_in.reshape(1, -1),
-                             *(x.reshape(1, -1) if x is not None else None for x in (sub, post, comb)))
-    return coef.reshape(-1), xn.reshape(-1), xq.reshape(-1), h.reshape(-1)
+def _residual(h, pre, shared):
+    held = residual_of(h, shared)
+    if held is not None:
+        return held
+    n = h.shape[0] * h.shape[1]
+    return h.reshape(n, -1), pre.reshape(n, -1), None, None
+
+
+def residual_of(h, shared):
+    """What the next fused block reads in place of a fused block's output ``h``."""
+    held = shared.get("_residual")
+    return held[1] if held is not None and held[0] is h else None
+
+
+def hand_on(residual, shape, shared, c):
+    """The (h, pre) of a fused block that ends in ``residual``."""
+    h = _expand(residual, c)[0].reshape(*shape, c.hc_mult, c.dim)
+    shared["_residual"] = h, residual
+    return h, residual[1][:, : c.hc_mult].reshape(*shape, c.hc_mult)
+
+
+def submit(h, pre, shared):
+    """Start a finished layer on the GPU: (h, pre), or what the next fused block reads."""
+    held = residual_of(h, shared)
+    mx.async_eval(h, pre) if held is None else mx.async_eval([a for a in reversed(held) if a is not None])
+
+
+def output_norm(norm, h, pre, shared, c):
+    """norm(hc_pre(h, pre)) of a fused block's output, or None for any other h."""
+    held = residual_of(h, shared)
+    if held is None:
+        return None
+    return _turn(norm, held, c)[0].reshape(*h.shape[:2], c.dim)
 
 
 def _pair_formats(a, b):
-    fa = dm.weight_format(a)
-    return (fa, fa if b is None else dm.weight_format(b))
+    fa = DM.weight_format(a)
+    return (fa, fa if b is None else DM.weight_format(b))
 
 
 def _pair_inputs(x, a, b):
@@ -136,16 +166,12 @@ def _affine(formats):
     return any(f[0] == "affine" for f in formats)
 
 
-def gemv_fp8(x, a, b=None, tiles=False):
-    """MXFP8 / affine GEMV of one vector. tiles: affine projections take the matrix-tile
-    kernel of gemv_fp8_nb (as verify blocks do) instead of the faster rows kernel."""
-    if tiles and _affine(_pair_formats(a, b)):
-        ya, yb = gemv_fp8_nb(x.reshape(1, -1), a, b)
-        return ya.reshape(-1), (yb.reshape(-1) if b is not None else None)
+def gemv_fp8(x, a, b=None):
+    """MXFP8 / affine GEMV of one vector with the rows kernel."""
     na, k = a.weight.shape[0], a.input_dims
     nb = 0 if b is None else b.weight.shape[0]
     assert na % 4 == 0 and nb % 4 == 0, "4-row simdgroups must not straddle the two matrices"
-    ya, yb = dl.kernel("gemv_fp8", _pair_formats(a, b))(
+    ya, yb = DL.kernel("gemv_fp8", _pair_formats(a, b))(
         inputs=_pair_inputs(x, a, b),
         template=[("NA", na), ("NB", nb), ("K", k)],
         grid=((na + nb + 7) // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
@@ -154,39 +180,74 @@ def gemv_fp8(x, a, b=None, tiles=False):
 
 
 def _aq_dtype():
-    return mx.bfloat16 if dn.nax_enabled() else mx.float32
+    return mx.bfloat16 if DN.nax_enabled() else mx.float32
 
 
 def attn_mid(att, qa, kv_in, cos, sin, c):
-    qr, qrq, packed = attn_mid_nb(att, qa[None], kv_in[None], cos[None], sin[None], c)
-    return qr.reshape(-1), qrq.reshape(-1), packed.reshape(-1)
+    eps, _ = _scalars(c)
+    return DL.kernel("attn_mid")(
+        inputs=[qa, kv_in, att.q_norm.weight, att.kv_norm.weight, cos, sin, eps],
+        template=[("QR", c.q_lora_rank), ("HD", c.head_dim), ("RD", c.rope_head_dim)],
+        grid=(1024, 1, 1), threadgroup=(1024, 1, 1),
+        output_shapes=[(c.q_lora_rank,), (c.q_lora_rank,), (c.head_dim + c.head_dim // 32,)],
+        output_dtypes=[mx.bfloat16, _aq_dtype(), mx.uint8])
 
 
-def wqb_rope(att, qrq, cos, sin, c, tiles=False):
-    if tiles and _affine((dm.weight_format(att.wq_b),)):
-        return wqb_rope_nb(att, qrq.reshape(1, -1), cos.reshape(1, -1), sin.reshape(1, -1), c, True).reshape(-1)
+def wqb_rope(att, qrq, cos, sin, c):
     nq = c.n_heads * c.head_dim
-    return dl.kernel("wqb_rope", (dm.weight_format(att.wq_b),))(
+    return DL.kernel("wqb_rope", (DM.weight_format(att.wq_b),))(
         inputs=[qrq, *_wb(att.wq_b), cos, sin],
         template=[("N", nq), ("K", c.q_lora_rank), ("HD", c.head_dim), ("RD", c.rope_head_dim)],
         grid=(nq // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(nq,)], output_dtypes=[mx.bfloat16])[0]
 
 
-def woa(att, oq, c, tiles=False):
-    if tiles:
-        return woa_nb(att, oq.reshape(1, -1), c, True).reshape(-1)
+def woa(att, oq, c):
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
-    return dl.kernel("woa")(
+    return DL.kernel("woa")(
         inputs=[oq, wq, ws],
         template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups)],
         grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(rows,)], output_dtypes=[mx.float32])[0]
 
 
-def hc_post(f, h, post, comb, c):
-    return hc_post_nb(f[None], h[None], post[None], comb[None], c)
+def _q_kv_nb(att, x, xq, cos, sin, c, mma, exact):
+    if _on_tensor_units(att.wq_a, mma) and _on_tensor_units(att.wkv, mma):
+        qa, kv_in, *sums = DN.gemv_pair_nax(xq, att.wq_a, att.wkv, sums=True)
+    else:
+        (qa, kv_in), sums = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma), None
+    if sums is None:
+        return attn_mid_nb(att, qa, kv_in, cos, sin, c)
+    packed = DL.kernel("kv_row_b")(
+        inputs=[kv_in, sums[1], att.kv_norm.weight, cos, sin, _const((c.norm_eps,))],
+        template=[("HD", c.head_dim), ("RD", c.rope_head_dim)],
+        grid=(c.head_dim, qa.shape[0], 1), threadgroup=(32, 1, 1),
+        output_shapes=[(qa.shape[0], c.head_dim + c.head_dim // 32)], output_dtypes=[mx.uint8])[0]
+    return *_norm_quant(*_normed(att.q_norm, qa, sums[0], c)), packed
+
+
+def _on_tensor_units(p, mma):
+    fmt = DM.weight_format(p)
+    return bool(mma) and DN.nax_enabled() and DN.format_supported(fmt, p.weight.shape[0], p.input_dims)
+
+
+def _q_nb(att, qr, qrq, cos, sin, c, mma, exact):
+    return wqb_rope_nb(att, qrq, cos, sin, c, mma)
+
+
+def _out_nb(att, oq, c, tiles, mma, exact):
+    return gemv_fp8_nb(woa_nb(att, oq, c, tiles), att.wo_b, mma=mma)[0]
+
+
+def _ffn_nb(blk, normed, c, tiles, beside=()):
+    x, xq = _norm_quant(*normed)
+    # mlx: a launch waits for the whole command buffer that made its input.
+    own_xq = _norm_quant(*normed)[1]
+    f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, mma=tiles, xq=xq, normed=normed, own_xq=own_xq, beside=beside)
+    if blk._tensor_group is None:
+        return f, routed
+    return blk.sum_ranks(DM.whole_output(f, routed)), None
 
 
 def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
@@ -198,46 +259,31 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
     ci = ci.reshape(-1).astype(mx.int32) if ci.size else _dummy(mx.int32)
     window = window.reshape(-1) if window.size else _dummy(mx.uint8)
     pooled = pooled.reshape(-1) if pooled.size else _dummy(mx.uint8)
-    if dn.sparse_attention_supported(h, d):
-        bk = dn.ATTN_BLOCK_KEYS
+    if DN.sparse_attention_supported(h, d):
+        bk = DN.ATTN_BLOCK_KEYS
         nb = max(1, (w + cc + bk - 1) // bk)
         cmax = max(cc, 1)
         meta = mx.array([[w, cc, nw, nc, nb, 0, cmax, nb, 0]], mx.int32)
-        return dn.sparse_attention_nax(
+        return DN.sparse_attention_nax(
             q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, c.rope_head_dim,
             nb, _const((d**-0.5,)),
         ).reshape(h * d)
     nb = max(1, (w + cc + 63) // 64)
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
     grid = (h // 8 * 1024, nb, 1)
-    s, bmax = dl.kernel("attn_scores")(
+    s, bmax = DL.kernel("attn_scores")(
         inputs=[q, window, pooled, wi, ci, meta, _const((d**-0.5,))],
         template=[("D", d)], grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(h * nb * 64,), (h * nb,)], output_dtypes=[mx.float32, mx.float32])
-    pv, den = dl.kernel("attn_pv")(
+    pv, den = DL.kernel("attn_pv")(
         inputs=[window, pooled, wi, ci, meta, s, bmax],
         template=[("D", d)], grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(h * nb * d,), (h * nb,)], output_dtypes=[mx.float32, mx.float32])
-    return dl.kernel("o_merge")(
+    return DL.kernel("o_merge")(
         inputs=[pv, den, bmax, sink, meta, cos, sin],
         template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 1024)],
         grid=((h * d // 32 + 31) // 32 * 1024, 1, 1), threadgroup=(1024, 1, 1),
         output_shapes=[(h * d,)], output_dtypes=[_aq_dtype()])[0]
-
-
-def _ensure_kv_cache(cache, c, dtype):
-    if cache[2] is None:
-        cache[2] = pack_activation(
-            mx.zeros((1, 0, c.head_dim), dtype), bits=4, group_size=16, e4m3_scale=True
-        )
-
-
-def _append_compressed_kv(cache, prev_kv, latent, first, end_tok, c, ratio):
-    from .language import rope
-
-    compressed = rope(latent, range(first * ratio, end_tok // ratio * ratio, ratio), c, True)
-    compressed = pack_activation(compressed, bits=4, group_size=16, e4m3_scale=True)
-    return growth.append(cache, 2, prev_kv, compressed, first)
 
 
 def compress_index(att, x, qr, cache, shared, start, c):
@@ -248,20 +294,19 @@ def compress_index(att, x, qr, cache, shared, start, c):
     if not ratio:
         return _empty((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8), _empty((1, 1, 0), mx.int32)
     x3 = x.reshape(1, 1, -1)
-    latent = None
+    rows = keys = None
     if layer in c.kv_source_layers:
-        latent = _compress_block(att.compressor, x3, cache, start)
-        _ensure_kv_cache(cache, c, x.dtype)
+        rows, keys = _compress_block(att, x3, cache, start)
+        if cache[2] is None:
+            cache[2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
         shared["kv"] = cache[2][:, : start // ratio]
     if layer in c.index_source_layers:
         idx = att.indexer
-        _update_index_keys(idx, latent, cache, shared, start, start + 1, ratio, x.dtype)
+        _update_index_keys(idx, keys, cache, shared, start, ratio, x.dtype)
         q, weights = _index_queries(idx, x3, qr.reshape(1, 1, -1), [start])
         shared["idx"] = idx.select(q, weights, shared, start, ratio)
-    if latent is not None:
-        shared["kv"] = cache[2] = _append_compressed_kv(
-            cache, shared["kv"], latent, start // ratio, start + 1, c, ratio
-        )
+    if rows is not None:
+        shared["kv"] = cache[2] = growth.append(cache, 2, shared["kv"], rows, start // ratio)
     return shared["kv"], shared["idx"]
 
 
@@ -276,27 +321,26 @@ def compress_index_nb(att, x, qr, caches, shareds, starts, c):
     kv_source, index_source = layer in c.kv_source_layers, layer in c.index_source_layers
     if not (kv_source or index_source):
         return [(s["kv"], s["idx"]) for s in shareds]
-    latents = [None] * b_n
+    made = [(None, None)] * b_n
     if kv_source:
         proj_all = _compress_proj_nax(att.compressor, x[None])
         for r in range(b_n):
             cache = caches[r]
             proj_r = None if proj_all is None else (proj_all[0][:, r : r + 1], None if proj_all[1] is None else proj_all[1][:, r : r + 1])
-            latents[r] = _compress_block(att.compressor, x[r : r + 1][None], cache, starts[r], proj=proj_r)
-            _ensure_kv_cache(cache, c, x.dtype)
+            made[r] = _compress_block(att, x[r : r + 1][None], cache, starts[r], proj=proj_r)
+            if cache[2] is None:
+                cache[2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
             shareds[r]["kv"] = cache[2][:, : starts[r] // ratio]
     if index_source:
         idx = att.indexer
         for r in range(b_n):
-            _update_index_keys(idx, latents[r], caches[r], shareds[r], starts[r], starts[r] + 1, ratio, x.dtype)
+            _update_index_keys(idx, made[r][1], caches[r], shareds[r], starts[r], ratio, x.dtype)
         q, w = _index_queries(idx, x[None], qr[None], list(starts))
         for r, ids in enumerate(_index_select_nb(idx, q, w, shareds, starts, ratio, c)):
             shareds[r]["idx"] = ids
     for r in range(b_n):
-        if latents[r] is not None:
-            shareds[r]["kv"] = caches[r][2] = _append_compressed_kv(
-                caches[r], shareds[r]["kv"], latents[r], starts[r] // ratio, starts[r] + 1, c, ratio
-            )
+        if made[r][0] is not None:
+            shareds[r]["kv"] = caches[r][2] = growth.append(caches[r], 2, shareds[r]["kv"], made[r][0], starts[r] // ratio)
     return [(s["kv"], s["idx"]) for s in shareds]
 
 
@@ -312,7 +356,7 @@ def _index_select_nb(idx, q, w, shareds, starts, ratio, c):
     layer, b_n = idx._layer, len(starts)
     keys = [s["index_k"] for s in shareds]
     candidates = None
-    if layer == c.candidate_source_layer or not (q.shape[-1] <= 128 and q.shape[2] >= 8):
+    if layer == c.candidate_source_layer or index_rows_nax.supported(q) or not (q.shape[-1] <= 128 and q.shape[2] >= 8):
         widths = None
     elif 0 <= c.candidate_source_layer < layer:
         blocks = [s["candidates"] for s in shareds]
@@ -345,32 +389,29 @@ def _rows(p, v):
 def _index_queries(idx, x, qr, positions):
     """The indexer's query and head weights of the rows x [1, R, dim], qr [1, R, q_lora] at
     positions, each row as when it decodes alone."""
-    from .language import rope
-
     c = idx._config
     r_n = x.shape[1]
-    if dn.nax_enabled():
-        fq = dn.raw_weight_format(idx.wq_b)
-        if dn.format_supported(fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank):
+    if DN.nax_enabled():
+        fq = DN.raw_weight_format(idx.wq_b)
+        if DN.format_supported(fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank):
             qr_in = quantize_activation(qr) if getattr(idx.wq_b, "quantize_input", False) else qr
-            q_proj = dn.gemv_pair_nax(qr_in.reshape(r_n, -1), idx.wq_b)[0]
+            q_proj = DN.gemv_pair_nax(qr_in.reshape(r_n, -1), idx.wq_b)[0]
         else:
             q_proj = _rows(idx.wq_b, qr)
-        fw = dn.raw_weight_format(idx.weights_proj)
-        if dn.format_supported(fw, c.index_n_heads, c.dim):
+        fw = DN.raw_weight_format(idx.weights_proj)
+        if DN.format_supported(fw, c.index_n_heads, c.dim):
             x_in = quantize_activation(x) if getattr(idx.weights_proj, "quantize_input", False) else x
-            w_proj = dn.gemv_pair_nax(x_in.reshape(r_n, -1), idx.weights_proj)[0].reshape(1, r_n, -1)
+            w_proj = DN.gemv_pair_nax(x_in.reshape(r_n, -1), idx.weights_proj)[0].reshape(1, r_n, -1)
         else:
             w_proj = _rows(idx.weights_proj, x)
     else:
         q_proj = _rows(idx.wq_b, qr)
         w_proj = _rows(idx.weights_proj, x)
+    scale = c.index_head_dim**-0.5 * c.index_n_heads**-0.5
+    cos, sin = _cos_sin_nb(c, True, positions)
     q = q_proj.reshape(1, r_n, c.index_n_heads, c.index_head_dim)
-    q = quantize_activation(rope(q, positions, c, True), bits=4)
-    weights = (
-        w_proj
-        * mx.array(c.index_head_dim**-0.5 * c.index_n_heads**-0.5, mx.float32)
-    ).astype(x.dtype).astype(mx.float32)
+    q = quantize_activation(rope_activation(q, cos, sin), bits=4)
+    weights = (w_proj * mx.array(scale, mx.float32)).astype(x.dtype).astype(mx.float32)
     return q, weights
 
 
@@ -391,41 +432,41 @@ def block_index_ok(c, start):
 
 
 def _compress_proj_nax(comp, x):
-    fw = dn.raw_weight_format(comp.wkv) if dn.nax_enabled() else None
+    fw = DN.raw_weight_format(comp.wkv) if DN.nax_enabled() else None
     if fw is None:
         return None
     r = comp.ratio
-    n_kv, k = int(comp.wkv.weight.shape[0]), int(comp.wkv.input_dims)
-    if not dn.format_supported(fw, n_kv, k):
+    n_kv, k = int(comp.wkv.weight.shape[0]), DN.input_dims(comp.wkv)
+    if not DN.format_supported(fw, n_kv, k):
         return None
     q_kv = getattr(comp.wkv, "quantize_input", False)
     if r == 1:
         x_kv = quantize_activation(x) if q_kv else x
-        return (dn.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
-    fg = dn.raw_weight_format(comp.wgate)
+        return (DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
+    fg = DN.raw_weight_format(comp.wgate)
     n_g = int(comp.wgate.weight.shape[0])
-    if not dn.format_supported(fg, n_g, k):
+    if not DN.format_supported(fg, n_g, k):
         return None
     q_gate = getattr(comp.wgate, "quantize_input", False)
     if q_kv == q_gate:
         x_in = quantize_activation(x) if q_kv else x
-        kv, gate = dn.gemv_pair_nax(x_in.reshape(-1, k), comp.wkv, comp.wgate, out_dtype=mx.float32)
+        kv, gate = DN.gemv_pair_nax(x_in.reshape(-1, k), comp.wkv, comp.wgate, out_dtype=mx.float32)
     else:
         x_kv = quantize_activation(x) if q_kv else x
         x_g = quantize_activation(x) if q_gate else x
-        kv = dn.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=mx.float32)[0]
-        gate = dn.gemv_pair_nax(x_g.reshape(-1, k), comp.wgate, out_dtype=mx.float32)[0]
+        kv = DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=mx.float32)[0]
+        gate = DN.gemv_pair_nax(x_g.reshape(-1, k), comp.wgate, out_dtype=mx.float32)[0]
     return kv.reshape(1, -1, n_kv), gate.reshape(1, -1, n_g)
 
 
-def _compress_block(comp, x, cache, start, proj=None):
-    """Compressor.__call__ for the R tokens x [1, R, dim] at once."""
+def _compress_block(att, x, cache, start, proj=None):
+    comp = att.compressor
     r = comp.ratio
     if proj is None:
         proj = _compress_proj_nax(comp, x)
     if r == 1:
         kv = proj[0] if proj is not None else _rows(comp.wkv, x)
-        return comp.norm(kv)
+        return _cached_rows(att, kv, None, start, x.dtype)
     if proj is not None:
         kv, gate = proj
     else:
@@ -441,28 +482,41 @@ def _compress_block(comp, x, cache, start, proj=None):
     cutoff = kv.shape[1] // r * r
     cache[4], cache[5] = kv[:, cutoff:], gate[:, cutoff:]
     if not cutoff:
+        return None, None
+    return _cached_rows(att, kv[:, :cutoff], gate[:, :cutoff], start // r, x.dtype)
+
+
+def _cached_rows(att, kv, gate, first, dtype):
+    c, comp, idx = att._config, att.compressor, getattr(att, "indexer", None)
+    r = comp.ratio
+    positions = range(first * r, first * r + kv.shape[1], r)
+    cos, sin = _cos_sin_nb(c, True, positions)
+    if gate is not None:
+        shape = (1, -1, r, kv.shape[-1])
+        kv = mx.sum(kv.reshape(shape) * mx.softmax(gate.reshape(shape), axis=2), axis=2).astype(dtype)
+    latent = comp.norm(kv)
+    rows = pack_activation(rope_activation(latent, cos, sin), bits=4, group_size=16, e4m3_scale=True)
+    if idx is None:
+        return rows, None
+    return rows, pack_activation(rope_activation(idx.k_norm(_index_wk(idx, latent)), cos, sin), bits=4)
+
+
+def tensor_unit_rows(p, x):
+    """p(x) for up to MAX_ROWS rows x [1, R, K] with one weight read, or None where the
+    tensor-unit kernels do not read p."""
+    fmt = DN.raw_weight_format(p) if DN.nax_enabled() and x.shape[0] == 1 and 1 <= x.shape[1] <= DN.MAX_ROWS else None
+    if fmt is None or not DN.format_supported(fmt, int(p.weight.shape[0]), DN.input_dims(p)):
         return None
-    pooled = mx.sum(
-        kv[:, :cutoff].reshape(1, -1, r, kv.shape[-1])
-        * mx.softmax(gate[:, :cutoff].reshape(1, -1, r, gate.shape[-1]), axis=2),
-        axis=2,
-    )
-    return comp.norm(pooled.astype(x.dtype))
+    x_in = quantize_activation(x) if getattr(p, "quantize_input", False) else x
+    return DN.gemv_pair_nax(x_in.reshape(-1, DN.input_dims(p)), p, out_dtype=x.dtype)[0].reshape(1, x.shape[1], -1)
 
 
 def _index_wk(idx, latent):
-    fk = dn.raw_weight_format(idx.wk) if dn.nax_enabled() else None
-    if fk is not None:
-        n_k, k_in = int(idx.wk.weight.shape[0]), int(idx.wk.input_dims)
-        if dn.format_supported(fk, n_k, k_in):
-            x_in = quantize_activation(latent) if getattr(idx.wk, "quantize_input", False) else latent
-            return dn.gemv_pair_nax(x_in.reshape(-1, k_in), idx.wk, out_dtype=latent.dtype)[0].reshape(1, -1, n_k)
-    return _rows(idx.wk, latent)
+    key = tensor_unit_rows(idx.wk, latent)
+    return _rows(idx.wk, latent) if key is None else key
 
 
-def _update_index_keys(idx, latent, cache, shared, start, end, ratio, dtype, key_name="index_k"):
-    from .language import rope
-
+def _update_index_keys(idx, keys, cache, shared, start, ratio, dtype, key_name="index_k"):
     c = idx._config
     if idx._layer not in c.kv_source_layers:
         return
@@ -472,18 +526,16 @@ def _update_index_keys(idx, latent, cache, shared, start, end, ratio, dtype, key
         if previous is not None
         else pack_activation(mx.zeros((1, 0, c.index_head_dim), dtype), bits=4)
     )
-    if latent is not None:
-        pos = range(start // ratio * ratio, end // ratio * ratio, ratio)
-        key = pack_activation(rope(idx.k_norm(_index_wk(idx, latent)), pos, c, True), bits=4)
-        previous = growth.append(cache, 3, previous, key, start // ratio)
+    if keys is not None:
+        previous = growth.append(cache, 3, previous, keys, start // ratio)
     shared[key_name] = cache[3] = previous
 
 
-def _index_block(idx, x, qr, latent, cache, shared, start, ratio):
+def _index_block(idx, x, qr, keys, cache, shared, start, ratio):
     c, layer = idx._config, idx._layer
     r_n = x.shape[1]
     end = start + r_n
-    _update_index_keys(idx, latent, cache, shared, start, end, ratio, x.dtype, key_name="block_index_k")
+    _update_index_keys(idx, keys, cache, shared, start, ratio, x.dtype, key_name="block_index_k")
     key = shared["block_index_k"]
     q, weights = _index_queries(idx, x, qr, range(start, end))
     if not 0 <= c.candidate_source_layer < layer:
@@ -512,7 +564,7 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
     kv_source, index_source = layer in c.kv_source_layers, layer in c.index_source_layers
     if not (kv_source or index_source):
         return [part for tok in tokens_list for part in tok["block_parts"]]
-    latents = [None] * b_n
+    made = [(None, None)] * b_n
     if kv_source:
         proj_all = _compress_proj_nax(att.compressor, x[None])
         for r in range(b_n):
@@ -521,15 +573,15 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
                 None if proj_all is None
                 else (proj_all[0][:, sl], None if proj_all[1] is None else proj_all[1][:, sl])
             )
-            latents[r] = _compress_block(att.compressor, x[sl].reshape(1, r_n, -1), caches[r], starts[r], proj=proj_r)
-            _ensure_kv_cache(caches[r], c, x.dtype)
+            made[r] = _compress_block(att, x[sl].reshape(1, r_n, -1), caches[r], starts[r], proj=proj_r)
+            if caches[r][2] is None:
+                caches[r][2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
             tokens_list[r]["block_kv"] = caches[r][2][:, : starts[r] // ratio]
     if index_source:
         idx = att.indexer
         for r in range(b_n):
             _update_index_keys(
-                idx, latents[r], caches[r], tokens_list[r], starts[r], starts[r] + r_n, ratio, x.dtype,
-                key_name="block_index_k",
+                idx, made[r][1], caches[r], tokens_list[r], starts[r], ratio, x.dtype, key_name="block_index_k",
             )
         all_pos = [s + j for s in starts for j in range(r_n)]
         q, weights = _index_queries(idx, x[None], qr[None], all_pos)
@@ -560,9 +612,9 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
                 tokens_list[r]["block_idx"] = mx.concatenate(selected[r * r_n : (r + 1) * r_n], 1)
     if kv_source:
         for r in range(b_n):
-            if latents[r] is not None:
-                tokens_list[r]["block_kv"] = caches[r][2] = _append_compressed_kv(
-                    caches[r], tokens_list[r]["block_kv"], latents[r], starts[r] // ratio, starts[r] + r_n, c, ratio
+            if made[r][0] is not None:
+                tokens_list[r]["block_kv"] = caches[r][2] = growth.append(
+                    caches[r], 2, tokens_list[r]["block_kv"], made[r][0], starts[r] // ratio
                 )
     out = []
     for r in range(b_n):
@@ -584,18 +636,18 @@ def compress_index_block(att, x, qr, cache, shared, start, c):
         return shared["block_parts"]
     r_n = x.shape[0]
     x3 = x.reshape(1, r_n, -1)
-    latent = None
+    rows = keys = None
     if kv_source:
-        latent = _compress_block(att.compressor, x3, cache, start)
-        _ensure_kv_cache(cache, c, x.dtype)
+        rows, keys = _compress_block(att, x3, cache, start)
+        if cache[2] is None:
+            cache[2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
         shared["block_kv"] = cache[2][:, : start // ratio]
     if index_source:
-        shared["block_idx"] = _index_block(att.indexer, x3, qr.reshape(1, r_n, -1), latent, cache, shared, start, ratio)
-    if latent is not None:
-        shared["block_kv"] = cache[2] = _append_compressed_kv(
-            cache, shared["block_kv"], latent, start // ratio, start + r_n, c, ratio
-        )
+        shared["block_idx"] = _index_block(att.indexer, x3, qr.reshape(1, r_n, -1), keys, cache, shared, start, ratio)
+    if rows is not None:
+        shared["block_kv"] = cache[2] = growth.append(cache, 2, shared["block_kv"], rows, start // ratio)
     kv, idx = shared["block_kv"], shared["block_idx"]
+    mx.async_eval(kv, idx)
     shared["block_parts"] = [(kv, idx[:, j : j + 1]) for j in range(r_n)]
     return shared["block_parts"]
 
@@ -615,49 +667,103 @@ def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c):
     return split_attention(q.reshape(-1), kv, pooled, idx, ci, att.attn_sink, cos, sin, c)
 
 
-def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
+def decode_attention(att, x, xq, cache, shared, start, c):
     """Attention.__call__ for one token. x: [dim] bf16 (attn_norm output), xq: act_quant(x)."""
     ratio = c.compress_ratios[att._layer]
-    qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv, tiles)
+    qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv)
     cos, sin = _cos_sin(c, bool(ratio), start)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope(att, qrq, cos, sin, c, tiles)
+    q = wqb_rope(att, qrq, cos, sin, c)
     oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
-    yq = woa(att, oq, c, tiles)
-    return gemv_fp8(yq, att.wo_b, tiles=tiles)[0]
+    return gemv_fp8(woa(att, oq, c), att.wo_b)[0]
 
 
 # ---- batched decode: B requests, one token each --------------------------------------------
-MAX_BATCH = dn.MAX_ROWS
+MAX_BATCH = DN.MAX_ROWS
 
 
-def mix_nb(blk, kind, c, res, pre_in, sub=None, post=None, comb=None):
-    """mix() for B requests (rows of res [B, hc*dim], pre_in [B, hc], sub [B, dim], post [B, hc],
-    comb [B, hc*hc]); each request runs the kernels on its own slice."""
-    b_n = res.shape[0]
-    hc, dim = c.hc_mult, c.dim
-    n = hc * dim
-    nparts = dim // 64
-    mixw = (2 + hc) * hc
-    eps, hc_eps = _scalars(c)
-    dummy = _dummy(mx.float32)
-    posted = sub is not None
-    partial, hout, xpre = dl.kernel("mix_partial_b")(
-        inputs=[res, blk[f"hc_{kind}_fn"], sub if posted else dummy, post if posted else dummy,
-                comb if posted else dummy, pre_in],
-        template=[("HC", hc), ("DIM", dim), ("MIX", mixw), ("NPART", nparts), ("POST", posted)],
-        grid=(nparts * 64, b_n, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(b_n * nparts * (mixw + 2),), (b_n * n if posted else 1,), (b_n * dim,)],
-        output_dtypes=[mx.float32, mx.bfloat16, mx.bfloat16])
-    h = hout.reshape(b_n, n) if posted else res
-    norm = blk.attn_norm if kind == "attn" else blk.ffn_norm
-    coef, xn, xq = dl.kernel("mix_final_b")(
-        inputs=[partial, xpre, norm.weight, blk[f"hc_{kind}_scale"], blk[f"hc_{kind}_base"], eps, hc_eps],
-        template=[("HC", hc), ("DIM", dim), ("MIX", mixw), ("NPART", nparts), ("ITERS", c.hc_sinkhorn_iters),
-                  ("TPG", 1024)],
-        grid=((dim // 1024 + 1) * 1024, b_n, 1), threadgroup=(1024, 1, 1),
-        output_shapes=[(b_n * mixw,), (b_n * dim,), (b_n * dim,)], output_dtypes=[mx.float32, mx.bfloat16, _aq_dtype()])
-    return coef.reshape(b_n, mixw), xn.reshape(b_n, dim), xq.reshape(b_n, dim), h
+def _slots(out, routed):
+    return 0 if routed is None else routed.size // out.size
+
+
+def _expand(residual, c):
+    res, coef, out, routed = residual
+    n, hc, dim, posted = res.shape[0], c.hc_mult, c.dim, out is not None
+    h, y, sums = DL.kernel("expand_b")(
+        inputs=[res, coef, out if posted else _dummy(mx.bfloat16), _dummy(mx.float32) if routed is None else routed],
+        template=[("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc), ("POST", posted), ("PART", _slots(out, routed))],
+        grid=(dim // 4, n, 1), threadgroup=(64, 1, 1),
+        output_shapes=[(n, hc * dim) if posted else (1,), (n, dim), (n, dim // 32)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+    return h if posted else res, y, sums
+
+
+def _normed(norm, y, sums, c):
+    return y, sums, norm.weight, _const((c.norm_eps,))
+
+
+def _norm_quant(y, sums, weight, eps):
+    n, dim = y.shape
+    return DL.kernel("norm_quant_b")(
+        inputs=[y, sums, weight, eps],
+        template=[("N", dim)], grid=(dim // 4, n, 1), threadgroup=(64, 1, 1),
+        output_shapes=[(n, dim), (n, dim)], output_dtypes=[mx.bfloat16, _aq_dtype()])
+
+
+def _turn(norm, residual, c):
+    h, y, sums = _expand(residual, c)
+    return *_norm_quant(*_normed(norm, y, sums, c)), h
+
+
+def _q_kv_mixes(blk, x, xq, h, cos, sin, c, mma, exact):
+    sums, (qr, qrq, packed) = _mix_sums(blk, "attn", c, h), _q_kv_nb(blk.attn, x, xq, cos, sin, c, mma, exact)
+    # mlx: what an output needs is launched by its distance to it, so these run beside wq_a and wq_b.
+    qr, qrq = mx.depends([qr, qrq], sums)
+    coef = _mix_coef(blk, "attn", c, sums)
+    q = mx.depends(_q_nb(blk.attn, qr, qrq, cos, sin, c, mma, exact), coef)
+    return q, qr, packed, coef
+
+
+def _attn_out(blk, oq, h, coef, c, tiles, mma, exact):
+    att = blk.attn
+    if blk._tensor_group is not None or not _on_tensor_units(att.wo_b, mma):
+        h, y, sums = _expand((h, coef, blk.sum_ranks(_out_nb(att, oq, c, tiles, mma, exact)), None), c)
+        return _normed(blk.ffn_norm, y, sums, c), h
+    x, n, dim, hc, fmt = woa_nb(att, oq, c, tiles), oq.shape[0], c.dim, c.hc_mult, DM.weight_format(att.wo_b)
+    k = att.wo_b.input_dims
+    s = DN._k_split(dim, k // fmt[2])
+    h, y, sums = DL.out_expand_kernel(fmt)(
+        inputs=[x.astype(mx.bfloat16), *_wb(att.wo_b), h, coef],
+        template=[("K", k), ("NB", n), ("S", s), ("HC", hc), ("DIM", dim), ("MIX", (2 + hc) * hc)],
+        grid=(dim // 32 * s * 32, 1, 1), threadgroup=(s * 32, 1, 1),
+        output_shapes=[(n, hc * dim), (n, dim), (n, dim // 32)], output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+    return _normed(blk.ffn_norm, y, sums, c), h
+
+
+def _mix_shape(c):
+    hc = c.hc_mult
+    return [("HC", hc), ("DIM", c.dim), ("MIX", (2 + hc) * hc), ("NPART", hc * c.dim // 128)]
+
+
+def _mix_sums(blk, kind, c, h):
+    n, hc = h.shape[0], c.hc_mult
+    return DL.kernel("mix_sums")(
+        inputs=[h, blk[f"hc_{kind}_fn"]], template=_mix_shape(c) + [("NB", n)],
+        grid=(hc * c.dim // 4, 1, 1), threadgroup=(64, 1, 1),
+        output_shapes=[(n, (2 + hc) * hc + 1, hc * c.dim // 128)], output_dtypes=[mx.float32])[0]
+
+
+def _mix_coef(blk, kind, c, sums):
+    n = sums.shape[0]
+    return DL.kernel("mix_coef_b")(
+        inputs=[sums, blk[f"hc_{kind}_scale"], blk[f"hc_{kind}_base"], *_scalars(c)],
+        template=_mix_shape(c) + [("ITERS", c.hc_sinkhorn_iters)],
+        grid=(1024, n, 1), threadgroup=(1024, 1, 1),
+        output_shapes=[(n, (2 + c.hc_mult) * c.hc_mult)], output_dtypes=[mx.float32])[0]
+
+
+def _mixes(blk, kind, c, h):
+    return _mix_coef(blk, kind, c, _mix_sums(blk, kind, c, h))
 
 
 def _mma_split(tiles, groups):
@@ -680,37 +786,49 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     """gemv_fp8 for x [B, K]: one weight read for all B vectors. MXFP8: bit for bit gemv_fp8
     per vector without matrix tiles (mma=False); default DM.use_mma(B). Affine projections
     always run on matrix tiles (rows kernels are ALU bound there), which give a vector the
-    same result for any B, as gemv_fp8(tiles=True) does."""
+    same result for any B."""
     b_n = x.shape[0]
     na, k = a.weight.shape[0], a.input_dims
     nb = 0 if b is None else b.weight.shape[0]
     assert na % 4 == 0 and nb % 4 == 0
     formats = _pair_formats(a, b)
     affine = _affine(formats)
-    use_tile = affine or ((dm.use_mma(b_n) if mma is None else mma) and formats == (dm.MXFP8, dm.MXFP8))
+    use_tile = affine or ((DM.use_mma(b_n) if mma is None else mma) and formats == (DM.MXFP8, DM.MXFP8))
     if (
         use_tile
-        and dn.nax_enabled()
-        and dn.format_supported(formats[0], na, k)
-        and (b is None or dn.format_supported(formats[1], nb, k))
+        and DN.nax_enabled()
+        and DN.format_supported(formats[0], na, k)
+        and (b is None or DN.format_supported(formats[1], nb, k))
     ):
-        return dn.gemv_pair_nax(x, a, b)
+        return DN.gemv_pair_nax(x, a, b)
     if use_tile and na % 8 == 0 and nb % 8 == 0:
         tiles = (na + nb) // 8
         group = max(f[2] for f in formats)
         ks = _aff_mma_split(tiles, k // group) if affine else _mma_split(tiles, k // 32)
-        ya, yb = dl.kernel("gemv_fp8_mma", formats)(
+        ya, yb = DL.kernel("gemv_fp8_mma", formats)(
             inputs=_pair_inputs(x, a, b),
             template=[("NA", na), ("NB_ROWS", nb), ("K", k), ("NB", b_n), ("KS", ks)],
             grid=(tiles * ks * 32, 1, 1), threadgroup=(ks * 32, 1, 1),
             output_shapes=[(b_n * na,), (b_n * max(nb, 1),)], output_dtypes=[mx.bfloat16, mx.bfloat16])
         return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
-    ya, yb = dl.kernel("gemv_fp8_nb", formats)(
+    ya, yb = DL.kernel("gemv_fp8_nb", formats)(
         inputs=_pair_inputs(x, a, b),
         template=[("NA", na), ("NB_ROWS", nb), ("K", k), ("NB", b_n)],
         grid=((na + nb + 7) // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(b_n * na,), (b_n * max(nb, 1),)], output_dtypes=[mx.bfloat16, mx.bfloat16])
     return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
+
+
+def draft_trig(c, starts, rows):
+    """cos / sin of the draft blocks of ``rows`` positions from each of ``starts``."""
+    return _cos_sin_nb(c, False, [start + j for start in starts for j in range(rows)])
+
+
+def _trig(c, compressed, starts, shared):
+    key = "_trig", compressed
+    if key not in shared:
+        shared[key] = _cos_sin_nb(c, compressed, starts)
+    return shared[key]
 
 
 def _cos_sin_nb(c, compressed, starts):
@@ -722,7 +840,7 @@ def attn_mid_nb(att, qa, kv_in, cos, sin, c):
     """attn_mid for B rows (each row: the single-row kernel)."""
     b_n = qa.shape[0]
     eps, _ = _scalars(c)
-    qr, qrq, packed = dl.kernel("attn_mid_b")(
+    qr, qrq, packed = DL.kernel("attn_mid_b")(
         inputs=[qa, kv_in, att.q_norm.weight, att.kv_norm.weight, cos, sin, eps],
         template=[("QR", c.q_lora_rank), ("HD", c.head_dim), ("RD", c.rope_head_dim)],
         grid=(1024, b_n, 1), threadgroup=(1024, 1, 1),
@@ -734,20 +852,20 @@ def attn_mid_nb(att, qa, kv_in, cos, sin, c):
 def wqb_rope_nb(att, qrq, cos, sin, c, mma):
     """wqb_rope for B rows: bit for bit per row without matrix tiles (mma=False); affine
     wq_b always runs on matrix tiles (as gemv_fp8_nb)."""
-    b_n = qrq.shape[0]
+    b_n = cos.shape[0]
     nq = c.n_heads * c.head_dim
     tmpl = [("N", nq), ("K", c.q_lora_rank), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", b_n)]
-    fmt = dm.weight_format(att.wq_b)
+    fmt = DM.weight_format(att.wq_b)
     affine = _affine((fmt,))
-    if affine or (mma and fmt == dm.MXFP8):
-        if dn.nax_enabled() and dn.format_supported(fmt, nq, c.q_lora_rank):
-            return dn.wqb_rope_nax(att, qrq, cos, sin, c)
+    if affine or (mma and fmt == DM.MXFP8):
+        if DN.nax_enabled() and DN.format_supported(fmt, nq, c.q_lora_rank):
+            return DN.wqb_rope_nax(att, qrq, cos, sin, c)
         ks = (_aff_mma_split if affine else _mma_split)(nq // 8, c.q_lora_rank // fmt[2])
-        return dl.kernel("wqb_rope_mma", (fmt,))(
+        return DL.kernel("wqb_rope_mma", (fmt,))(
             inputs=[qrq, *_wb(att.wq_b), cos, sin], template=tmpl + [("KS", ks)],
             grid=(nq // 8 * ks * 32, 1, 1), threadgroup=(ks * 32, 1, 1),
             output_shapes=[(b_n * nq,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, nq)
-    return dl.kernel("wqb_rope_nb", (fmt,))(
+    return DL.kernel("wqb_rope_nb", (fmt,))(
         inputs=[qrq, *_wb(att.wq_b), cos, sin], template=tmpl,
         grid=(nq // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(b_n * nq,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, nq)
@@ -759,25 +877,16 @@ def woa_nb(att, oq, c, mma):
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
-    if mma and dn.nax_enabled():
-        return dn.woa_nax(oq, wq, ws, c)
+    if mma and DN.nax_enabled():
+        return DN.woa_nax(oq, wq, ws, c)
     tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", b_n)]
     name, tmpl = ("woa_mma", tmpl + [("KS", 2)]) if mma else ("woa_nb", tmpl)
-    return dl.kernel(name)(
+    return DL.kernel(name)(
         inputs=[oq, wq, ws], template=tmpl, grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(b_n * rows,)], output_dtypes=[_aq_dtype()])[0].reshape(b_n, rows)
 
 
-def hc_post_nb(f, h, post, comb, c):
-    b_n = f.shape[0]
-    hc, dim = c.hc_mult, c.dim
-    return dl.kernel("hc_post_b")(
-        inputs=[f, h, post, comb], template=[("HC", hc), ("DIM", dim)],
-        grid=(hc * dim, b_n, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(b_n * hc * dim,)], output_dtypes=[mx.bfloat16])[0]
-
-
-@cache
+@lru_cache(maxsize=None)
 def _arange_i32(n):
     a = mx.arange(n, dtype=mx.int32)
     mx.eval(a)
@@ -803,9 +912,7 @@ def batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, 
     return window_attention_bq(att, q, win, parts, shareds[0], cos, sin, c)
 
 
-def window_attention_bq(
-    att, q, win, parts, memo, cos, sin, c, win_offs=None, window=None
-):
+def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, window=None):
     """Split attention of B queries with a query grid axis: query b attends to `window` rows
     (default window_size) starting at row offset win_offs[b] inside win (default b * window
     for [B, window, row bytes], oldest first) and to its compressed rows and selected
@@ -860,12 +967,12 @@ def window_attention_bq(
         pooled, ncs, cs_, offs, ci, cmax = _dummy(mx.uint8), [0] * b_n, [0] * b_n, [0] * b_n, _dummy(mx.int32), 1
     if win_offs is None:
         win_offs = [r * w for r in range(b_n)]
-    if dn.sparse_attention_supported(h, d):
-        bk = dn.ATTN_BLOCK_KEYS
+    if DN.sparse_attention_supported(h, d):
+        bk = DN.ATTN_BLOCK_KEYS
         nbs = [max(1, (w + cr + bk - 1) // bk) for cr in cs_]
         nbmax = max(nbs)
         meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
-        return dn.sparse_attention_nax(
+        return DN.sparse_attention_nax(
             q, win, pooled, _arange_i32(w), ci, att.attn_sink, cos, sin, meta, d, h,
             c.rope_head_dim, nbmax, _const((d**-0.5,)),
         )
@@ -874,42 +981,19 @@ def window_attention_bq(
     meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
     tmpl = [("D", d), ("H", h), ("WIS", 0)]
     grid = (h // 8 * 1024, nbmax, b_n)
-    s, bmax = dl.kernel("attn_scores_bq")(
+    s, bmax = DL.kernel("attn_scores_bq")(
         inputs=[q, win, pooled, _arange_i32(w), ci, meta, _const((d**-0.5,))],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * nbmax * 64,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32])
-    pv, den = dl.kernel("attn_pv_bq")(
+    pv, den = DL.kernel("attn_pv_bq")(
         inputs=[win, pooled, _arange_i32(w), ci, meta, s, bmax],
         template=tmpl, grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,)], output_dtypes=[mx.float32, mx.float32])
-    return dl.kernel("o_merge_bq")(
+    return DL.kernel("o_merge_bq")(
         inputs=[pv, den, bmax, att.attn_sink, meta, cos, sin],
         template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 1024)],
         grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1), threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * d,)], output_dtypes=[_aq_dtype()])[0].reshape(b_n, h * d)
-
-
-def _decode_block_rows(blk, h, pre, positions, r_n, c, tiles, mx_tiles, attn_fn):
-    b_n = h.shape[0]
-    t_n = b_n * r_n
-    hc, dim = c.hc_mult, c.dim
-    att = blk.attn
-    ratio = c.compress_ratios[att._layer]
-    hf = h.reshape(t_n, hc * dim)
-    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
-    ap, ao, ac = coef_a[:, :hc], coef_a[:, hc : 2 * hc], coef_a[:, 2 * hc :]
-    qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mx_tiles)
-    cos, sin = _cos_sin_nb(c, bool(ratio), positions)
-    qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope_nb(att, qrq, cos, sin, c, mx_tiles)
-    oq = attn_fn(att, x, qr, q, packed, cos, sin, ratio)
-    yq = woa_nb(att, oq, c, tiles)
-    a = blk.sum_ranks(gemv_fp8_nb(yq, att.wo_b, mma=mx_tiles)[0])
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
-    fp, fo, fc = coef_f[:, :hc], coef_f[:, hc : 2 * hc], coef_f[:, 2 * hc :]
-    f = blk.sum_ranks(dm.fused_decode_moe_nb(blk.ffn, x2, c, mma=tiles)[0])
-    h3 = hc_post_nb(f, h2, fo, fc, c)
-    return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
 
 def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
@@ -917,34 +1001,47 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     [B, 1, hc]; caches / shareds / starts: per request. Weight-streaming kernels run once for
     the batch; window, compressor, indexer and attention run per request."""
     b_n = h.shape[0]
-    tiles = dm.use_mma(b_n) or getattr(blk, "_omlx_verify_exact", False)
-    # Below MMA_MIN_BATCH, MXFP8 projections take matrix tiles only where requests verify
-    # together (their shared verify runs on tiles); the rows kernels are faster there.
-    mx_tiles = dm.use_mma(b_n) or (together and getattr(blk, "_omlx_verify_exact", False))
-
-    def _attn(att, x, qr, q, packed, cos, sin, ratio):
-        del ratio
-        oq = batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, c)
-        if oq is not None:
-            return oq
+    att = blk.attn
+    ratio = c.compress_ratios[att._layer]
+    x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shareds[0]), c)
+    tiles = DM.use_mma(b_n) or getattr(blk, "_omlx_verify_exact", False)
+    exact = getattr(blk, "_omlx_verify_exact", False)
+    mx_tiles = DM.use_mma(b_n) or (exact and (together or DN.nax_enabled()))
+    cos, sin = _trig(c, bool(ratio), starts, shareds[0])
+    q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, exact)
+    oq = batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, c)
+    if oq is None:   # a request still filling its window: per-request attention
         xs, qrs, qs, ps = mx.split(x, b_n), mx.split(qr, b_n), mx.split(q, b_n), mx.split(packed, b_n)
         cs, ss = mx.split(cos, b_n), mx.split(sin, b_n)
-        return mx.concatenate(
-            [
-                attention_core(
-                    att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
-                    caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c,
-                )[None]
-                for r in range(b_n)
-            ]
-        )
+        oq = mx.concatenate([attention_core(att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
+                                            caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
+                             for r in range(b_n)])
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, exact), c, tiles, (b_n, 1), shareds[0])
 
-    return _decode_block_rows(blk, h, pre, starts, 1, c, tiles, mx_tiles, _attn)
+
+def _ffn_half(blk, normed, h, c, tiles, shape, shared):
+    coef = _mixes(blk, "ffn", c, h)
+    return hand_on((h, coef, *_ffn_nb(blk, normed, c, tiles, (coef,))), shape, shared, c)
 
 
 def decode_block_verify(blk, h, pre, cache, shared, start, c):
     """Block.__call__ for an MTP verify block: R consecutive tokens of one request at
-    positions start .. start + R - 1 (h: [1, R, hc, dim] bf16, pre: [1, R, hc])."""
+    positions start .. start + R - 1 (h: [1, R, hc, dim] bf16, pre: [1, R, hc]).
+
+    Every token gets bit for bit what decode_block computes for it when the tokens are
+    decoded one at a time, so speculative decoding cannot change greedy output:
+      * the stages that stream weights run once for the R rows with the batch-invariant
+        kernels (no matrix tiles: each row is the single-token arithmetic);
+      * the compressor and indexer run once for the block (compress_index_block: projections
+        row by row, each token's selection masked to the keys it sees) when every token
+        selects index_topk keys, else token by token, each token with its own shared-state
+        dict, since a token only sees the cache up to itself;
+      * the sparse attention runs once for the block, each token over the window
+        attention_core would build for it (window_attention_bq), or token by token while
+        the window is still filling.
+    The verify rollback states that Attention and Compressor record for a block
+    (DSparkMixin.mtp_partial_rollback) are rebuilt from the same rows.
+    """
     h3, fp = decode_block_verify_nb(blk, h, pre, [cache], [shared], [start], c)
     return h3, fp
 
@@ -978,6 +1075,7 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
         cache[1] = full[:, -w:]
         parts = None
         if ratio and block_index_ok(c, start):
+            # Records the compressor's verify state itself.
             parts = compress_index_block(att, x, qr, cache, tokens[0], start, c)
             pooling = False
         elif ratio:
@@ -985,6 +1083,7 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
             for j in range(r_n):
                 parts.append(compress_index(att, x[j], qr[j], cache, tokens[j], start + j, c))
                 if pooling:
+                    # Compressor.__call__ recorded (pending rows + this token's projection).
                     kv, gate = state["compressor"]
                     pending.append((kv[:, -1:], gate[:, -1:]))
         result = ("bq", full, parts, tokens[0])
@@ -997,6 +1096,7 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
                 pending.append((kv[:, -1:], gate[:, -1:]))
         result = ("done", mx.stack(oq))
     if state is not None:
+        # Attention.__call__'s verify-block window: the kept rows, then the block's rows.
         new = packed.reshape(1, r_n, -1)
         state["window"] = mx.concatenate([old[:, :old_len], new], 1) if old_len else new
         if pooling:
@@ -1005,23 +1105,34 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
 
 
 def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
-    """decode_block_verify for B requests' verify blocks of R tokens each."""
+    """decode_block_verify for B requests' verify blocks of R tokens each (h: [B, R, hc,
+    dim], pre: [B, R, hc]; caches / shareds / starts per request). The weight-streaming
+    kernels run once for all B * R rows; they are per-row arithmetic (rows kernels, or
+    matrix tiles whose padded columns never mix), so each request gets the result its own
+    decode_block_verify gives. The window, compressor, indexer and attention run per
+    request."""
     b_n, r_n = h.shape[0], h.shape[1]
+    att = blk.attn
+    ratio = c.compress_ratios[att._layer]
+    x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shareds[0]), c)
     tiles = getattr(blk, "_omlx_verify_exact", False)
-    mx_tiles = tiles and b_n > 1
+    mx_tiles = tiles and (b_n > 1 or DN.nax_enabled())
     positions = [s + j for s in starts for j in range(r_n)]
-
-    def _attn(att, x, qr, q, packed, cos, sin, ratio):
-        if b_n == 1:
-            return _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
+    cos, sin = _trig(c, bool(ratio), positions, shareds[0])
+    q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mx_tiles, True)
+    if att._layer in c.index_source_layers:
+        # mlx: launches of different command buffers overlap, a barrier stops all of its own.
+        mx.async_eval(x, qr, packed)
+        mx.async_eval(q)
+    if b_n == 1:
+        oq = _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
+    else:
         w = c.window_size
         rows = [slice(r * r_n, (r + 1) * r_n) for r in range(b_n)]
         all_full = all(
             min(starts[r], w, 0 if caches[r][1] is None else int(caches[r][1].shape[1])) == w
             for r in range(b_n)
         )
-        win_offs = [r * (w + r_n) + j + 1 for r in range(b_n) for j in range(r_n)]
-        memo = shareds[0].setdefault("_verify_batch", {})
         if all_full and (not ratio or all(block_index_ok(c, s) for s in starts)):
             fulls = []
             for r, sl in enumerate(rows):
@@ -1034,73 +1145,48 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
             win = mx.concatenate(fulls, 0)
             tokens_list = [shareds[r].setdefault("_verify_tokens", [{} for _ in range(r_n)])[0] for r in range(b_n)]
             parts = compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c) if ratio else None
-            return window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
-        prepared = [
-            _verify_prepare(att, x[sl], qr[sl], q[sl], packed[sl], cos[sl], sin[sl], caches[r], shareds[r], starts[r], c)
-            for r, sl in enumerate(rows)
-        ]
-        if all(p[0] == "bq" for p in prepared):
-            win = mx.concatenate([p[1] for p in prepared], 0)
-            parts = None if prepared[0][2] is None else [part for p in prepared for part in p[2]]
-            return window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
-        return mx.concatenate(
-            [
-                p[1]
-                if p[0] == "done"
-                else window_attention_bq(att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_offs=list(range(1, r_n + 1)))
-                for p, sl in zip(prepared, rows)
-            ],
-            0,
-        )
+            memo = shareds[0].setdefault("_verify_batch", {})
+            win_offs = [r * (w + r_n) + j + 1 for r in range(b_n) for j in range(r_n)]
+            oq = window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
+        else:
+            prepared = [
+                _verify_prepare(att, x[sl], qr[sl], q[sl], packed[sl], cos[sl], sin[sl],
+                                caches[r], shareds[r], starts[r], c)
+                for r, sl in enumerate(rows)
+            ]
+            if all(p[0] == "bq" for p in prepared):
+                win = mx.concatenate([p[1] for p in prepared], 0)
+                parts = None if prepared[0][2] is None else [part for p in prepared for part in p[2]]
+                memo = shareds[0].setdefault("_verify_batch", {})
+                win_offs = [r * (w + r_n) + j + 1 for r in range(b_n) for j in range(r_n)]
+                oq = window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
+            else:
+                oq = mx.concatenate([
+                    p[1] if p[0] == "done" else window_attention_bq(
+                        att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_offs=list(range(1, r_n + 1))
+                    )
+                    for p, sl in zip(prepared, rows)
+                ], 0)
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, tiles, mx_tiles, True), c, tiles, (b_n, r_n), shareds[0])
 
-    return _decode_block_rows(blk, h, pre, positions, r_n, c, tiles, mx_tiles, _attn)
 
-
-def draft_block_nb(blk, h, pre, items, c):
+def draft_block_nb(blk, h, pre, rings, cos, sin, c, shared):
     """A DSpark stage over B requests' draft blocks (h: [B, R, hc, dim], pre: [B, R, hc]):
-    every block row attends to its request's full context ring (items) and its whole block,
-    one window of window_size + R rows."""
+    every block row attends to its request's full context ring (rings, packed rows) and its
+    whole block, one window of window_size + R rows. cos / sin: the RoPE of all B * R rows."""
     b_n, r_n = h.shape[0], h.shape[1]
     t_n = b_n * r_n
-    hc, dim, w = c.hc_mult, c.dim, c.window_size
+    w = c.window_size
     att = blk.attn
-    hf = h.reshape(t_n, hc * dim)
-    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
-    ap, ao, ac = coef_a[:, :hc], coef_a[:, hc : 2 * hc], coef_a[:, 2 * hc :]
-    mma = dm.use_mma(t_n)
-    qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
-    cos, sin = _cos_sin_nb(
-        c, False, [item.offset + j for item in items for j in range(r_n)]
-    )
-    _, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope_nb(att, qrq, cos, sin, c, mma)
+    x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
+    mma = DM.use_mma(t_n)
+    q, _, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, False)
+    mx.async_eval(q, packed)
     block = packed.reshape(b_n, r_n, -1)
-    win = mx.concatenate(
-        [
-            part
-            for b, item in enumerate(items)
-            for part in (pack_activation(item.keys[0, 0]), block[b])
-        ]
-    )
+    win = mx.concatenate([part for b, ring in enumerate(rings) for part in (ring, block[b])])
     span = w + r_n
-    oq = window_attention_bq(
-        att,
-        q,
-        win,
-        None,
-        {},
-        cos,
-        sin,
-        c,
-        win_offs=[b * span for b in range(b_n) for _ in range(r_n)],
-        window=span,
-    )
-    a = gemv_fp8_nb(woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0]
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
-    fp, fo, fc = coef_f[:, :hc], coef_f[:, hc : 2 * hc], coef_f[:, 2 * hc :]
-    f = dm.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0]
-    h3 = hc_post_nb(f, h2, fo, fc, c)
-    return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
+    oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
+    return _ffn_half(blk, *_attn_out(blk, oq, h1, coef, c, mma, mma, False), c, mma, (b_n, r_n), shared)
 
 
 def supported(blk, c):
@@ -1118,7 +1204,7 @@ def supported(blk, c):
             and c.head_dim % 256 == 0   # split_attention's layout (V4.1: 512)
             and c.n_heads % 8 == 0
             and all(_fused_projection(getattr(att, n)) for n in ("wq_a", "wkv", "wq_b", "wo_b"))
-            and dm.supported(blk.ffn, _empty((1, 1, c.dim), mx.bfloat16), c)
+            and DM.supported(blk.ffn, _empty((1, 1, c.dim), mx.bfloat16), c)
             and _woa_mxfp8(att) is not None
         )
         object.__setattr__(blk, "_fused_decode_ok", ok)
@@ -1127,18 +1213,16 @@ def supported(blk, c):
 
 def decode_block(blk, h, pre, cache, shared, start, c):
     """Block.__call__ for one token. h: [1, 1, hc, dim] bf16, pre: [1, 1, hc] fp32."""
-    hc, dim = c.hc_mult, c.dim
-    hf = h.reshape(-1)
-    coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
-    ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
-    tiles = getattr(blk, "_omlx_verify_exact", False)
-    a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
-    coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
-    fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
-    if tiles:
-        f = dm.fused_decode_moe_nb(blk.ffn, x2.reshape(1, -1), c, mma=True)[0].reshape(-1)
-    else:
-        f = dm.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)
-    f = blk.sum_ranks(f)
-    h3 = hc_post(f, h2, fo, fc, c)
-    return h3.reshape(1, 1, hc, dim), fp.reshape(1, 1, hc)
+    x, xq, h1 = _turn(blk.attn_norm, _residual(h, pre, shared), c)
+    att = blk.attn
+    if getattr(blk, "_omlx_verify_exact", False):
+        mma = DN.nax_enabled()
+        cos, sin = _trig(c, bool(c.compress_ratios[att._layer]), [start], shared)
+        q, qr, packed, coef = _q_kv_mixes(blk, x, xq, h1, cos, sin, c, mma, True)
+        oq = attention_core(att, x.reshape(-1), qr.reshape(-1), q, packed, cache, shared, start, cos.reshape(-1), sin.reshape(-1), c)
+        return _ffn_half(blk, *_attn_out(blk, oq.reshape(1, -1), h1, coef, c, True, mma, True), c, True, (1, 1), shared)
+    a = decode_attention(att, x.reshape(-1), xq.reshape(-1), cache, shared, start, c)
+    h2, y, sums = _expand((h1, _mixes(blk, "attn", c, h1), blk.sum_ranks(a.reshape(1, -1)), None), c)
+    normed = _normed(blk.ffn_norm, y, sums, c)
+    f = blk.sum_ranks(DM.fused_decode_moe(blk.ffn, _norm_quant(*normed)[0][None], c)[0][0])
+    return hand_on((h2, _mixes(blk, "ffn", c, h2), f, None), (1, 1), shared, c)
