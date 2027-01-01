@@ -216,11 +216,314 @@ def test_missing_mlx_vlm_returns_none_for_qwen4_handlers(monkeypatch):
     invalid_single_state = _state(mx.zeros((1, 2, 4), dtype=mx.int32))["states"]
     assert Qwen4QSAKVCacheHandler().deserialize_state(invalid_single_state) is None
     assert (
+        type_handlers.Qwen4QSAQuantizedKVCacheHandler().deserialize_state(
+            ("invalid",), meta_state=("invalid",)
+        )
+        is None
+    )
+    assert (
         type_handlers.Qwen4BatchQSAKVCacheHandler().deserialize_state(
             (None, None, None, None, None, None)
         )
         is None
     )
+    assert (
+        type_handlers.Qwen4BatchQSAQuantizedKVCacheHandler().deserialize_state(
+            ("invalid",), meta_state=("invalid",)
+        )
+        is None
+    )
+
+
+def _quantized_kv_parts(
+    *,
+    batch: int = 1,
+    heads: int = 2,
+    seq_len: int = 4,
+    group_size: int = 64,
+    bits: int = 4,
+    n_groups: int = 1,
+):
+    packed_width = (n_groups * group_size * bits) // 32
+    k_w = mx.zeros((batch, heads, seq_len, packed_width), dtype=mx.uint32)
+    k_s = mx.ones((batch, heads, seq_len, n_groups), dtype=mx.bfloat16)
+    k_b = mx.zeros((batch, heads, seq_len, n_groups), dtype=mx.bfloat16)
+    v_w = mx.ones((batch, heads, seq_len, packed_width), dtype=mx.uint32)
+    v_s = mx.ones((batch, heads, seq_len, n_groups), dtype=mx.bfloat16)
+    v_b = mx.zeros((batch, heads, seq_len, n_groups), dtype=mx.bfloat16)
+    return (k_w, k_s, k_b), (v_w, v_s, v_b)
+
+
+def test_qwen4_quantized_single_extract_meta_and_roundtrip():
+    keys, values = _quantized_kv_parts(
+        batch=1, heads=2, seq_len=4, group_size=64, bits=4
+    )
+    index_keys = mx.zeros((1, 4, 8), dtype=mx.bfloat16)
+    position_ids = mx.arange(4, dtype=mx.int32).reshape(1, 4)
+    cache = types.SimpleNamespace(
+        state=(keys, values, index_keys, position_ids),
+        offset=4,
+        group_size=64,
+        bits=4,
+    )
+
+    handler = type_handlers.Qwen4QSAQuantizedKVCacheHandler()
+    assert not hasattr(handler, "get_seq_len")
+    assert handler.supports_block_slicing is True
+    axis_info = handler.get_state_axis_info()
+    assert [info.name for info in axis_info] == [
+        "keys_packed",
+        "keys_scales",
+        "keys_biases",
+        "values_packed",
+        "values_scales",
+        "values_biases",
+        "index_keys",
+        "index_position_ids",
+    ]
+    assert all(info.sliceable is True for info in axis_info)
+
+    meta = handler.serialize_meta_state(cache)
+    assert meta == ("4", "64", "4")
+
+    extracted = handler.extract_state(cache)
+    assert extracted["offset"] == 4
+    assert extracted["meta_state"] == ("4", "64", "4")
+    assert "is_full_state" not in extracted
+    assert extracted["cache_type"] == "QSAQuantizedKVCache"
+    assert len(extracted["states"]) == 8
+    assert extracted["keys_packed"] is keys[0]
+    assert extracted["values_packed"] is values[0]
+    assert extracted["index_position_ids"].shape == (1, 1, 4)
+
+    for state_input in (
+        extracted,
+        {k: v for k, v in extracted.items() if k != "states"},
+    ):
+        restored = handler.reconstruct_cache(state_input, meta_state=meta)
+        assert restored is not None
+        assert (restored.group_size, restored.bits) == (64, 4)
+        r_keys, r_values, r_index_keys, r_positions = restored.state
+        assert r_keys is not None and r_values is not None
+        assert r_keys[0].shape == keys[0].shape
+        assert r_values[0].shape == values[0].shape
+        assert r_index_keys.shape == index_keys.shape
+        assert r_positions.shape == (1, 4)
+
+    empty_restored = handler.deserialize_state((None,) * 8, meta_state=("0", "64", "4"))
+    assert empty_restored is not None
+    assert empty_restored.state == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        None,
+        ("4", "64"),
+        ("4", "0", "4"),
+        ("4", "-64", "4"),
+        ("4", "64", "3"),
+    ],
+)
+def test_qwen4_quantized_single_deserialize_rejects_invalid_meta(bad_meta):
+    handler = type_handlers.Qwen4QSAQuantizedKVCacheHandler()
+    with pytest.raises(ValueError, match="QSAQuantizedKVCache"):
+        handler.deserialize_state((None,) * 8, meta_state=bad_meta)
+
+
+def test_qwen4_quantized_single_validates_packed_shapes():
+    handler = type_handlers.Qwen4QSAQuantizedKVCacheHandler()
+    keys, values = _quantized_kv_parts(
+        batch=1, heads=2, seq_len=4, group_size=64, bits=4
+    )
+    index_keys = mx.zeros((1, 4, 8), dtype=mx.bfloat16)
+    position_ids = mx.arange(4, dtype=mx.int32).reshape(1, 4)
+    meta = ("4", "64", "4")
+
+    # Wrong tuple arity in keys
+    bad_arity_cache = types.SimpleNamespace(
+        state=(keys[:2], values, index_keys, position_ids),
+        offset=4,
+        group_size=64,
+        bits=4,
+    )
+    with pytest.raises(ValueError, match="3-tuple"):
+        handler.serialize_state(bad_arity_cache)
+
+    # Wrong element count in deserialize_state
+    with pytest.raises(ValueError, match="packed K/V parts"):
+        handler.deserialize_state((*keys, *values), meta_state=meta)
+
+    # Non-uint32 weights
+    bad_dtype_keys = (keys[0].astype(mx.float32), keys[1], keys[2])
+    with pytest.raises(ValueError, match="uint32"):
+        handler.deserialize_state(
+            (*bad_dtype_keys, *values, index_keys, _text(0, 4)),
+            meta_state=meta,
+        )
+
+    # Mismatched scales/biases shape
+    bad_biases = (keys[0], keys[1], mx.zeros((1, 2, 4, 2), dtype=mx.bfloat16))
+    with pytest.raises(ValueError, match="scales/biases"):
+        handler.deserialize_state(
+            (*bad_biases, *values, index_keys, _text(0, 4)),
+            meta_state=meta,
+        )
+
+    # Width disagrees with group_size/bits
+    with pytest.raises(ValueError, match="tensor width disagrees"):
+        handler.deserialize_state(
+            (*keys, *values, index_keys, _text(0, 4)),
+            meta_state=("4", "64", "8"),
+        )
+
+
+def test_qwen4_quantized_batch_extract_meta_and_reconstruct():
+    keys, values = _quantized_kv_parts(
+        batch=2, heads=2, seq_len=4, group_size=64, bits=4
+    )
+    offset = mx.array([4, 4], dtype=mx.int32)
+    left_padding = mx.array([0, 1], dtype=mx.int32)
+    index_keys = mx.zeros((2, 4, 8), dtype=mx.bfloat16)
+    position_ids = mx.zeros((2, 4), dtype=mx.int32)
+    cache = types.SimpleNamespace(
+        state=((keys, values, offset, left_padding), index_keys, position_ids),
+        kv_cache=types.SimpleNamespace(_idx=4),
+        group_size=64,
+        bits=4,
+    )
+
+    handler = type_handlers.Qwen4BatchQSAQuantizedKVCacheHandler()
+    assert not hasattr(handler, "get_seq_len")
+    assert handler.supports_block_slicing is False
+    axis_info = handler.get_state_axis_info()
+    assert [info.name for info in axis_info] == [
+        "keys_packed",
+        "keys_scales",
+        "keys_biases",
+        "values_packed",
+        "values_scales",
+        "values_biases",
+        "offset",
+        "left_padding",
+        "index_keys",
+        "index_position_ids",
+    ]
+    assert all(info.sliceable is False for info in axis_info)
+
+    meta = handler.serialize_meta_state(cache)
+    assert meta == ("4", "64", "4")
+
+    extracted = handler.extract_state(cache)
+    assert extracted["keys_packed"] is keys[0]
+    assert extracted["values_packed"] is values[0]
+    assert extracted["offset"] is offset
+    assert extracted["left_padding"] is left_padding
+    assert extracted["index_keys"] is index_keys
+    assert extracted["index_position_ids"].shape == (2, 1, 4)
+    assert extracted["is_full_state"] is True
+    assert extracted["meta_state"] == ("4", "64", "4")
+    assert extracted["cache_type"] == "BatchQSAQuantizedKVCache"
+
+    for state_input in (
+        extracted,
+        {k: v for k, v in extracted.items() if k != "states"},
+    ):
+        restored = handler.reconstruct_cache(state_input, meta_state=meta)
+        assert restored is not None
+        assert (restored.group_size, restored.bits) == (64, 4)
+        kv_state, r_index_keys, r_positions = restored.state
+        assert kv_state[0][0].shape == keys[0].shape
+        assert kv_state[1][0].shape == values[0].shape
+        assert kv_state[2].tolist() == [4, 4]
+        assert kv_state[3].tolist() == [0, 1]
+        assert r_index_keys.shape == index_keys.shape
+        assert r_positions.shape == (2, 4)
+
+
+def test_qwen4_quantized_batch_serialize_validates_packed_kv_shapes():
+    handler = type_handlers.Qwen4BatchQSAQuantizedKVCacheHandler()
+    keys, values = _quantized_kv_parts(
+        batch=2, heads=2, seq_len=4, group_size=64, bits=4
+    )
+    offset = mx.array([4, 4], dtype=mx.int32)
+    left_padding = mx.array([0, 1], dtype=mx.int32)
+    index_keys = mx.zeros((2, 4, 8), dtype=mx.bfloat16)
+    position_ids = mx.zeros((2, 4), dtype=mx.int32)
+
+    # Empty packed KV serializes cleanly
+    empty_cache = types.SimpleNamespace(
+        state=((None, None, offset, left_padding), None, None),
+        kv_cache=types.SimpleNamespace(_idx=0),
+        group_size=64,
+        bits=4,
+    )
+    assert handler.serialize_state(empty_cache) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        offset,
+        left_padding,
+        None,
+        None,
+    )
+
+    # Non-uint32 weights rejected in serialize_state
+    bad_dtype_cache = types.SimpleNamespace(
+        state=(
+            (
+                (keys[0].astype(mx.float32), keys[1], keys[2]),
+                values,
+                offset,
+                left_padding,
+            ),
+            index_keys,
+            position_ids,
+        ),
+        kv_cache=types.SimpleNamespace(_idx=4),
+        group_size=64,
+        bits=4,
+    )
+    with pytest.raises(ValueError, match="uint32"):
+        handler.serialize_state(bad_dtype_cache)
+
+    # Width mismatch with group_size/bits rejected in serialize_state
+    bad_width_cache = types.SimpleNamespace(
+        state=((keys, values, offset, left_padding), index_keys, position_ids),
+        kv_cache=types.SimpleNamespace(_idx=4),
+        group_size=64,
+        bits=8,
+    )
+    with pytest.raises(ValueError, match="tensor width disagrees"):
+        handler.serialize_state(bad_width_cache)
+
+
+def test_qwen4_quantized_batch_deserialize_pads_short_tuples_and_validates():
+    handler = type_handlers.Qwen4BatchQSAQuantizedKVCacheHandler()
+    meta = ("0", "64", "4")
+
+    # Empty and short all-None tuples pad safely with None instead of unpacking error
+    for short_elements in ((), (None, None), (None,) * 6):
+        restored = handler.deserialize_state(short_elements, meta_state=meta)
+        assert restored is not None
+        assert (restored.group_size, restored.bits) == (64, 4)
+        kv_state, r_index_keys, r_positions = restored.state
+        assert kv_state[0] is None
+        assert kv_state[1] is None
+        assert r_index_keys is None
+        assert r_positions is None
+
+    # Truncated non-empty packed KV raises a clear ValueError rather than unpack error
+    keys, _ = _quantized_kv_parts(batch=2, heads=2, seq_len=4, group_size=64, bits=4)
+    with pytest.raises(ValueError, match="tensor arrays"):
+        handler.deserialize_state((keys[0],), meta_state=meta)
+
+    # Invalid metadata raises ValueError
+    with pytest.raises(ValueError, match="QSAQuantizedKVCache"):
+        handler.deserialize_state((), meta_state=("0", "64"))
 
 
 def test_card_572_fourteen_block_topology_reconstructs_exact_prefix():

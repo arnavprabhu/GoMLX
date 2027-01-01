@@ -282,6 +282,7 @@ test('downloadLog and exportDiagnostics share _downloadAdminBlob for download, 4
     state.logFile = 'access.log';
     await state.downloadLog();
     assert.equal(state.logDownloading, false);
+    assert.equal(state.logActionError, '');
     assert.equal(state.logError, '');
     assert.equal(urls[0], '/admin/api/logs/download?redact=true&file=access.log');
     assert.equal(downloadedBlobs[0].download, 'custom.log');
@@ -294,12 +295,14 @@ test('downloadLog and exportDiagnostics share _downloadAdminBlob for download, 4
     mode = 'err';
     await state.downloadLog();
     assert.equal(state.logDownloading, false);
-    assert.equal(state.logError, 'file: invalid file');
+    assert.equal(state.logActionError, 'file: invalid file');
+    assert.equal(state.logError, '');
 
     mode = 'net';
     await state.exportDiagnostics();
     assert.equal(state.logExporting, false);
-    assert.equal(state.logError, 'js.error.export_diagnostics_failed');
+    assert.equal(state.logActionError, 'js.error.export_diagnostics_failed');
+    assert.equal(state.logError, '');
 
     mode = '401';
     await state.exportDiagnostics();

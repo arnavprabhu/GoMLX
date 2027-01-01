@@ -315,6 +315,61 @@ final class IntegrationsScreenVMTests: XCTestCase {
         let cloudCopy = try await vm.claudeEnvRecipeForCopy(client: client)
         XCTAssertEqual(cloudCopy, vm.claudeEnvRecipeDisplay)
     }
+
+    func testRuntimeRemovalTracksInFlightStateAndBlocksDuplicates() async throws {
+        let (client, session) = try makeClient()
+        defer { session.invalidateAndCancel() }
+        let vm = IntegrationsScreenVM()
+        await vm.load(client: client)
+
+        let torchStarted = XCTestExpectation(description: "Torch removal started")
+        server.holdNextDelete(started: torchStarted)
+        let torchTask = Task { await vm.removeTorchRuntime(client: client) }
+        let torchResult = await XCTWaiter.fulfillment(of: [torchStarted], timeout: 3)
+        XCTAssertEqual(torchResult, .completed)
+        XCTAssertTrue(vm.removingTorchRuntime)
+        XCTAssertFalse(vm.removingLatestTransformers)
+
+        // Duplicate click while removal is in flight is ignored.
+        await vm.removeTorchRuntime(client: client)
+        XCTAssertEqual(server.torchRemoveRequests, 1)
+
+        server.finishHeldDelete()
+        await torchTask.value
+        XCTAssertFalse(vm.removingTorchRuntime)
+        XCTAssertNil(vm.lastError)
+
+        let latestStarted = XCTestExpectation(description: "Latest transformers removal started")
+        server.holdNextDelete(started: latestStarted)
+        let latestTask = Task { await vm.removeLatestTransformers(client: client) }
+        let latestResult = await XCTWaiter.fulfillment(of: [latestStarted], timeout: 3)
+        XCTAssertEqual(latestResult, .completed)
+        XCTAssertTrue(vm.removingLatestTransformers)
+        XCTAssertFalse(vm.removingTorchRuntime)
+
+        await vm.removeLatestTransformers(client: client)
+        XCTAssertEqual(server.latestRemoveRequests, 1)
+
+        server.finishHeldDelete()
+        await latestTask.value
+        XCTAssertFalse(vm.removingLatestTransformers)
+        XCTAssertNil(vm.lastError)
+    }
+
+    func testRestartServerRecoveryPollSetsLastErrorOnTimeoutAndClearsOnRecovery() async throws {
+        let (client, session) = try makeClient()
+        defer { session.invalidateAndCancel() }
+        let vm = IntegrationsScreenVM()
+
+        server.rejectTransformersRuntimeReads(true)
+        await vm.waitForServerAfterRestart(client: client, pollAttempts: 2, pollInterval: .milliseconds(5))
+        XCTAssertNotNil(vm.lastError)
+
+        server.rejectTransformersRuntimeReads(false)
+        await vm.waitForServerAfterRestart(client: client, pollAttempts: 2, pollInterval: .milliseconds(5))
+        XCTAssertNil(vm.lastError)
+        XCTAssertNotNil(vm.transformers)
+    }
 }
 
 private final class IntegrationsSettingsServer: @unchecked Sendable {
@@ -326,6 +381,11 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
     private var modelReadsRejected = false
     private var postStarted: XCTestExpectation?
     private var heldPost: (@Sendable () -> Void)?
+    private var deleteStarted: XCTestExpectation?
+    private var heldDelete: (@Sendable () -> Void)?
+    private var recordedTorchRemoveRequests = 0
+    private var recordedLatestRemoveRequests = 0
+    private var transformersRuntimeReadsRejected = false
     private var recordedSearchRequests: [[String: Any]] = []
     private var searchResponse: [String: Any] = [:]
     private var stats: [String: Any] = [:]
@@ -333,6 +393,8 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
     var searchRequests: [[String: Any]] { lock.withLock { recordedSearchRequests } }
     var patches: [[String: Any]] { lock.withLock { recordedPatches } }
     var modelReads: Int { lock.withLock { modelReadCount } }
+    var torchRemoveRequests: Int { lock.withLock { recordedTorchRemoveRequests } }
+    var latestRemoveRequests: Int { lock.withLock { recordedLatestRemoveRequests } }
 
     func reset() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -346,6 +408,11 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
             modelReadsRejected = false
             postStarted = nil
             heldPost = nil
+            deleteStarted = nil
+            heldDelete = nil
+            recordedTorchRemoveRequests = 0
+            recordedLatestRemoveRequests = 0
+            transformersRuntimeReadsRejected = false
             recordedSearchRequests = []
             searchResponse = ["ok": true, "results": [["title": "Example", "url": "https://example.com", "snippet": "Example result"]]]
             stats = Self.statsBody(apiKeySet: false)
@@ -385,7 +452,9 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
 
     func rejectSaves(_ reject: Bool) { lock.withLock { savesRejected = reject } }
     func rejectModelReads(_ reject: Bool) { lock.withLock { modelReadsRejected = reject } }
+    func rejectTransformersRuntimeReads(_ reject: Bool) { lock.withLock { transformersRuntimeReadsRejected = reject } }
     func holdNextPost(started: XCTestExpectation) { lock.withLock { postStarted = started } }
+    func holdNextDelete(started: XCTestExpectation) { lock.withLock { deleteStarted = started } }
 
     func finishHeldPost() {
         let completion = lock.withLock {
@@ -394,6 +463,43 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
             return completion
         }
         completion?()
+    }
+
+    func finishHeldDelete() {
+        let completion = lock.withLock {
+            let completion = heldDelete
+            heldDelete = nil
+            return completion
+        }
+        completion?()
+    }
+
+    private static func transformersStatusBody() -> [String: Any] {
+        [
+            "torch_version": NSNull(),
+            "restart_required": false,
+            "runtime": [
+                "state": "not_installed",
+                "version": "2.7.0",
+                "download_bytes": 1024,
+                "downloaded_bytes": 0,
+                "size_bytes": 0,
+                "error": NSNull(),
+                "active": false,
+            ],
+            "latest": [
+                "state": "not_installed",
+                "version": NSNull(),
+                "packages": [String](),
+                "download_bytes": 0,
+                "downloaded_bytes": 0,
+                "error": "",
+                "bundled_version": "4.50.0",
+                "active_version": NSNull(),
+                "failure": "",
+                "restart_required": false,
+            ],
+        ]
     }
 
     func respond(to request: URLRequest, completion: @escaping @Sendable (Int, Data) -> Void) throws {
@@ -436,6 +542,19 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
                 settings["integrations"] = integrations
                 body = ["success": true, "runtime_applied": ["integrations"]]
             }
+        case ("GET", "/admin/api/transformers-runtime"):
+            if transformersRuntimeReadsRejected {
+                status = 503
+                body = ["detail": "Server restarting"]
+            } else {
+                body = Self.transformersStatusBody()
+            }
+        case ("DELETE", "/admin/api/transformers-runtime"):
+            recordedTorchRemoveRequests += 1
+            body = Self.transformersStatusBody()
+        case ("DELETE", "/admin/api/transformers-runtime/latest"):
+            recordedLatestRemoveRequests += 1
+            body = Self.transformersStatusBody()
         default:
             body = [:]
         }
@@ -444,6 +563,11 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
             postStarted = nil
             let responseStatus = status
             heldPost = { completion(responseStatus, data) }
+            started.fulfill()
+        } else if request.httpMethod == "DELETE", let started = deleteStarted {
+            deleteStarted = nil
+            let responseStatus = status
+            heldDelete = { completion(responseStatus, data) }
             started.fulfill()
         } else {
             completion(status, data)
