@@ -4180,3 +4180,206 @@ def test_prop_sym_block_sensitivity_monotonicity_and_default_yaqa(
             scored["model.layers.1.mlp.switch_mlp.down_proj"]
             >= scored["model.layers.0.mlp.switch_mlp.down_proj"]
         )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    n_rows=st.integers(min_value=1, max_value=4),
+    n_groups=st.integers(min_value=1, max_value=3),
+    scale_dtype=st.sampled_from([mx.float32, mx.float16, mx.bfloat16]),
+    use_weights=st.booleans(),
+    refit_iters=st.integers(min_value=0, max_value=2),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_prop_search_wls_scales_monotonic_and_finite_guard(
+    n_rows: int,
+    n_groups: int,
+    scale_dtype: mx.Dtype,
+    use_weights: bool,
+    refit_iters: int,
+    seed: int,
+) -> None:
+    """_search_wls_scales never degrades init_scales and ignores non-finite candidates."""
+    rng = np.random.default_rng(seed)
+    blk = 16
+    q_true = rng.integers(-7, 8, size=(n_rows, n_groups, blk)).astype(np.float32)
+    s_true = rng.uniform(0.05, 2.0, size=(n_rows, n_groups)).astype(np.float32)
+    wf = mx.array(q_true * s_true[..., None], dtype=mx.float32)
+    init_s = mx.array(s_true, dtype=mx.float32)
+    chan_w = (
+        mx.array(rng.uniform(0.1, 2.0, size=(1, n_groups, blk)).astype(np.float32))
+        if use_weights
+        else None
+    )
+
+    def _qfn(x: mx.array) -> mx.array:
+        return mx.clip(mx.round(x), -7.0, 7.0)
+
+    def _score_np(s_arr: mx.array) -> np.ndarray:
+        inv = mx.where(s_arr > 0, 1.0 / mx.maximum(s_arr, 1e-30), 0.0)
+        q_c = _qfn(wf * inv[..., None])
+        sq = (wf - q_c * s_arr[..., None]) ** 2
+        res = mx.sum(sq * chan_w, axis=-1) if chan_w is not None else mx.mean(sq, axis=-1)
+        mx.eval(res)
+        return np.asarray(res, dtype=np.float32)
+
+    candidates = [
+        init_s * float(mult)
+        for mult in rng.uniform(0.25, 3.0, size=3)
+    ]
+    candidates.append(mx.full(init_s.shape, float("nan"), dtype=mx.float32))
+    candidates.append(mx.full(init_s.shape, float("inf"), dtype=mx.float32))
+
+    out_s = sym_block_int._search_wls_scales(
+        wf,
+        init_s,
+        candidates,
+        scale_dtype,
+        _qfn,
+        chan_weights=chan_w,
+        refit_iters=refit_iters,
+    )
+    mx.eval(out_s)
+    assert out_s.shape == init_s.shape
+    assert bool(mx.all(mx.isfinite(out_s)).item())
+
+    cast_init = sym_block_int._cast_sym_scale(init_s, scale_dtype)
+    err_init = _score_np(cast_init)
+    err_out = _score_np(out_s)
+    assert np.all(np.isfinite(err_out))
+    assert np.all(err_out <= err_init + 1e-5)
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    bits=st.sampled_from(sorted(SYM_NONUNIFORM_BITS)),
+    frac_shift=st.floats(
+        min_value=0.51, max_value=0.99, allow_nan=False, allow_infinity=False
+    ),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_prop_gpu_cd_lut_rounding_parity_and_monotonic_rollback(
+    bits: int,
+    frac_shift: float,
+    seed: int,
+) -> None:
+    """_validate_cd_sweep_step and _run_gpu_cd_refinement decode fractional LUT codes via round()."""
+    rng = np.random.default_rng(seed)
+    lut = _sym_lut_array(bits)
+    n_lev = int(lut.shape[0])
+    mx.eval(lut)
+
+    base_idx = rng.integers(0, n_lev - 1, size=(1, 1, 128)).astype(np.int32)
+    cand_f = mx.array(base_idx.astype(np.float32) + float(frac_shift), dtype=mx.float32)
+    rounded_idx = mx.clip(mx.round(cand_f).astype(mx.int32), 0, n_lev - 1)
+    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
+    w = mx.array(rng.normal(0.0, 0.5, size=(1, 1, 128)).astype(np.float32))
+    err_round = s_full * lut[rounded_idx] - w
+    expected_obj = float(np.asarray(mx.sum(err_round * err_round)).item())
+
+    # Validation objective with H = I must match the rounded-index commit objective.
+    accepted, _, got_obj = sym_block_int._validate_cd_sweep_step(
+        cand_f,
+        s_full,
+        w,
+        err_round,
+        last=expected_obj + 1.0,
+        base_scale=max(expected_obj, 1.0),
+        lut=lut,
+    )
+    assert accepted
+    assert abs(got_obj - expected_obj) <= 1e-4 * max(1.0, abs(expected_obj))
+
+    # _run_gpu_cd_refinement must roll back a fractional sweep whose rounded LUT objective rises.
+    init_codes = mx.array(base_idx.astype(np.float32), dtype=mx.float32)
+    w_exact = s_full * lut[mx.array(base_idx, dtype=mx.int32)]
+    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
+    h_b = mx.eye(128, dtype=mx.float32)[None]
+
+    def _worse_frac_step(c_g, s_g, r_g, h_gg, _vi, _vs):
+        new_c = c_g + float(frac_shift)
+        q_new = lut[mx.clip(mx.round(new_c).astype(mx.int32), 0, n_lev - 1)]
+        q_old = lut[mx.clip(mx.round(c_g).astype(mx.int32), 0, n_lev - 1)]
+        return (new_c, (q_new - q_old) * s_g[:, None])
+
+    out_codes, _, _, _ = sym_block_int._run_gpu_cd_refinement(
+        w_exact,
+        init_codes,
+        cur_s,
+        h_b,
+        rounds=1,
+        sweeps_for_round=1,
+        eval_every=1,
+        group_step=_worse_frac_step,
+        lut=lut,
+    )
+    mx.eval(out_codes)
+    assert mx.allclose(out_codes, init_codes, atol=1e-6).item()
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    n_rows=st.integers(min_value=1, max_value=4),
+    n_groups=st.integers(min_value=1, max_value=2),
+    qmax=st.sampled_from([7.0, 31.0, 127.0]),
+    sweeps=st.integers(min_value=1, max_value=2),
+    seed=st.integers(min_value=0, max_value=2**31 - 1),
+)
+def test_prop_hessian_refine_codes_monotonic_and_nonfinite_rejection(
+    n_rows: int,
+    n_groups: int,
+    qmax: float,
+    sweeps: int,
+    seed: int,
+) -> None:
+    """_hessian_refine_codes is monotonic on SPD Hessians and rejects -inf d_obj overflow."""
+    rng = np.random.default_rng(seed)
+    blk = 8
+    wf = mx.array(rng.normal(0.0, 1.0, size=(n_rows, n_groups, blk)).astype(np.float32))
+    scales_f = mx.array(
+        rng.uniform(0.05, 0.5, size=(n_rows, n_groups)).astype(np.float32)
+    )
+    q_init = mx.array(
+        rng.integers(-int(qmax), int(qmax) + 1, size=(n_rows, n_groups, blk)).astype(
+            np.int32
+        )
+    )
+    # Build random symmetric positive-definite block Hessians.
+    a_np = rng.normal(0.0, 0.5, size=(n_groups, blk, blk)).astype(np.float32)
+    h_np = np.matmul(np.swapaxes(a_np, -1, -2), a_np) + 0.5 * np.eye(
+        blk, dtype=np.float32
+    )[None]
+    hessian = mx.array(h_np, dtype=mx.float32)
+
+    q_out = sym_block_int._hessian_refine_codes(
+        wf, scales_f, q_init, hessian, qmax=qmax, sweeps=sweeps
+    )
+    mx.eval(q_out)
+    assert q_out.shape == q_init.shape
+    assert int(np.asarray(mx.min(q_out)).item()) >= -int(qmax)
+    assert int(np.asarray(mx.max(q_out)).item()) <= int(qmax)
+
+    def _quad_obj(q_arr: mx.array) -> float:
+        w_gn = wf.transpose(1, 0, 2)
+        s_gn = scales_f.transpose(1, 0)[..., None]
+        e_gn = w_gn - q_arr.astype(mx.float32).transpose(1, 0, 2) * s_gn
+        val = mx.sum(mx.matmul(e_gn, hessian) * e_gn)
+        mx.eval(val)
+        return float(np.asarray(val).item())
+
+    obj_before = _quad_obj(q_init)
+    obj_after = _quad_obj(q_out)
+    assert math.isfinite(obj_after)
+    assert obj_after <= obj_before + 1e-3 * max(1.0, abs(obj_before))
+
+    # Overflow case: d_obj = -inf must be rejected and preserve q_init exactly.
+    wf_ovf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
+    s_ovf = mx.array([[1e18]], dtype=mx.float32)
+    q_ovf = mx.zeros((1, 1, 4), dtype=mx.int32)
+    h_ovf = mx.eye(4, dtype=mx.float32)[None] * 1e18
+    q_ovf_out = sym_block_int._hessian_refine_codes(
+        wf_ovf, s_ovf, q_ovf, h_ovf, qmax=qmax, sweeps=1
+    )
+    mx.eval(q_ovf_out)
+    assert mx.array_equal(q_ovf_out, q_ovf).item()
+

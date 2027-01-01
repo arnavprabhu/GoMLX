@@ -9764,3 +9764,137 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+def test_live_inv_q51_wls_scale_search_initial_baseline_and_finite_monotonicity():
+    """INV-Q51 live: _search_wls_scales scores init_scales first and rejects non-finite updates."""
+    from omlx.sym_block_int import _search_wls_scales
+
+    s = z3.Solver()
+    e_init, e_cand = z3.Reals("e_init_live e_cand_live")
+    s.add(e_init == 0, e_cand > e_init)
+    assert_sat_counterexample(s, "INV-Q51-live-synth")
+
+    # 1. Exact init_scales (zero error) must not be overwritten by worse or non-finite candidates.
+    wf = mx.array([[1.0, 2.0, -1.0, -2.0], [3.0, -3.0, 1.5, -1.5]], dtype=mx.float32)
+    init_scales = mx.array([1.0, 1.5], dtype=mx.float32)
+    worse = mx.array([2.0, 3.0], dtype=mx.float32)
+    nan_cand = mx.array([float("nan"), float("nan")], dtype=mx.float32)
+    inf_cand = mx.array([float("inf"), float("inf")], dtype=mx.float32)
+
+    def _qfn(x: mx.array) -> mx.array:
+        return mx.clip(mx.round(x), -7.0, 7.0)
+
+    out_s = _search_wls_scales(
+        wf,
+        init_scales,
+        [worse, nan_cand, inf_cand],
+        mx.float32,
+        _qfn,
+        refit_iters=2,
+    )
+    mx.eval(out_s)
+    assert mx.allclose(out_s, init_scales, atol=1e-6).item(), (
+        f"INV-Q51 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
+    )
+
+    # 2. Suboptimal init_scales must still accept strictly better finite candidate.
+    subopt = mx.array([4.0, 6.0], dtype=mx.float32)
+    better = mx.array([1.0, 1.5], dtype=mx.float32)
+    out_better = _search_wls_scales(wf, subopt, [better], mx.float32, _qfn)
+    mx.eval(out_better)
+    assert mx.allclose(out_better, better, atol=1e-6).item()
+
+
+def test_live_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
+    """INV-Q52 live: _validate_cd_sweep_step and _run_gpu_cd_refinement decode rounded LUT indices."""
+    from omlx.sym_block_int import _run_gpu_cd_refinement, _validate_cd_sweep_step
+
+    s = z3.Solver()
+    k = z3.Int("k_live_q52")
+    frac = z3.Real("frac_live_q52")
+    s.add(k == 0, frac == z3.RealVal("0.75"))
+    m = assert_sat_counterexample(s, "INV-Q52-live-synth")
+    cand_scalar = float(eval_int(m, k)) + 0.75
+
+    # LUT = [-1.0, 0.0, 1.0, 2.0]; cand=0.75 -> trunc=0 (-1.0), round=1 (0.0).
+    lut = mx.array([-1.0, 0.0, 1.0, 2.0], dtype=mx.float32)
+    w = mx.full((1, 1, 128), -1.0, dtype=mx.float32)
+    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
+    cand = mx.full((1, 1, 128), cand_scalar, dtype=mx.float32)
+
+    # Residual consistent with rounded index (err = 0.0 - (-1.0) = 1.0), H = I.
+    r_round = s_full * lut[mx.round(cand).astype(mx.int32)] - w
+    accepted, should_stop, updated_last = _validate_cd_sweep_step(
+        cand, s_full, w, r_round, last=1.0, base_scale=1.0, lut=lut
+    )
+    assert not accepted and should_stop and updated_last == 1.0, (
+        f"INV-Q52 violated: fractional LUT candidate accepted via truncation: "
+        f"{(accepted, should_stop, updated_last)}"
+    )
+
+    # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
+    # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
+    init_codes = mx.zeros((1, 1, 128), dtype=mx.float32)  # exact match: lut[0] = -1.0 -> obj = 0
+    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
+    h_b = mx.eye(128, dtype=mx.float32)[None]
+
+    def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
+        new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
+        dw = (lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]) * s_g[:, None]
+        return (new_c, dw)
+
+    out_codes, out_s, _, _ = _run_gpu_cd_refinement(
+        w,
+        init_codes,
+        cur_s,
+        h_b,
+        rounds=1,
+        sweeps_for_round=1,
+        eval_every=1,
+        group_step=_fractional_step,
+        lut=lut,
+    )
+    mx.eval(out_codes, out_s)
+    assert mx.allclose(out_codes, init_codes, atol=1e-6).item(), (
+        "INV-Q52 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
+    )
+
+
+def test_live_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
+    """INV-Q53 live: _hessian_refine_codes rejects float32 -inf d_obj overflow and preserves q."""
+    from omlx.sym_block_int import _hessian_refine_codes
+
+    s = z3.Solver()
+    d_neg_inf = z3.Bool("d_neg_inf_live_q53")
+    s.add(d_neg_inf)
+    assert_sat_counterexample(s, "INV-Q53-live-synth")
+
+    # Construct inputs where g_j = 1e37 and denom = 1e36 are finite, raw_step = +1,
+    # dw = 1e18, and d_obj = dw * (hd_j * dw - 2 * g_j) overflows float32 to -inf.
+    wf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
+    scales_f = mx.array([[1e18]], dtype=mx.float32)
+    q_init = mx.zeros((1, 1, 4), dtype=mx.int32)
+    hessian = mx.eye(4, dtype=mx.float32)[None] * 1e18
+
+    q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
+    mx.eval(q_out)
+    assert mx.array_equal(q_out, q_init).item(), (
+        f"INV-Q53 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
+    )
+
+    # On well-conditioned finite inputs, quadratic objective must not increase.
+    wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
+    scales_ok = mx.array([[0.5]], dtype=mx.float32)
+    q_ok_init = mx.array([[[0, 0, 0, 0]]], dtype=mx.int32)
+    h_ok = mx.eye(4, dtype=mx.float32)[None]
+    q_ok_out = _hessian_refine_codes(
+        wf_ok, scales_ok, q_ok_init, h_ok, qmax=7.0, sweeps=2
+    )
+    mx.eval(q_ok_out)
+    err0 = wf_ok - q_ok_init.astype(mx.float32) * scales_ok[..., None]
+    err1 = wf_ok - q_ok_out.astype(mx.float32) * scales_ok[..., None]
+    obj0 = float(mx.sum(err0 * err0).item())
+    obj1 = float(mx.sum(err1 * err1).item())
+    assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
+

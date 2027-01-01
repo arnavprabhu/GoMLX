@@ -75,7 +75,6 @@ def _search_wls_scales(
     refit_iters: int = 0,
 ) -> mx.array:
     best_s = _cast_sym_scale(init_scales, scale_dtype)
-    best_err = mx.full(best_s.shape, float("inf"), dtype=mx.float32)
 
     def _score(s_c: mx.array) -> mx.array:
         inv_c = mx.where(s_c > 0, 1.0 / mx.maximum(s_c, 1e-30), 0.0)
@@ -85,10 +84,13 @@ def _search_wls_scales(
             return mx.sum(sq_err * chan_weights, axis=-1)
         return mx.mean(sq_err, axis=-1)
 
+    init_err = _score(best_s)
+    best_err = mx.where(mx.isfinite(init_err), init_err, float("inf"))
+
     for s_raw in candidates:
         s_c = _cast_sym_scale(s_raw, scale_dtype)
         err = _score(s_c)
-        take = err < best_err
+        take = mx.isfinite(s_c) & mx.isfinite(err) & (err < best_err)
         best_err = mx.where(take, err, best_err)
         best_s = mx.where(take, s_c, best_s)
 
@@ -104,7 +106,7 @@ def _search_wls_scales(
         s_fit = mx.where(den > 0, mx.maximum(num / mx.maximum(den, 1e-30), 0.0), best_s)
         s_c = _cast_sym_scale(s_fit, scale_dtype)
         err_n = _score(s_c)
-        take = err_n < best_err
+        take = mx.isfinite(s_c) & mx.isfinite(err_n) & (err_n < best_err)
         best_err = mx.where(take, err_n, best_err)
         best_s = mx.where(take, s_c, best_s)
 
@@ -545,7 +547,9 @@ def _hessian_refine_codes(
             step = new_q - old_q
             dw = step * s_j
             d_obj = dw * (hd_j * dw - 2.0 * g_j)
-            accept = (s_j > 0.0) & (step != 0.0) & (d_obj < 0.0)
+            accept = (
+                (s_j > 0.0) & (step != 0.0) & mx.isfinite(d_obj) & (d_obj < 0.0)
+            )
             eff_step = mx.where(accept, step, 0.0)
             eff_dw = eff_step * s_j
             q_gn = q_gn.at[:, :, j].add(eff_step)
@@ -769,7 +773,7 @@ def _validate_cd_sweep_step(
     """
     if lut is not None:
         n_lev = int(lut.shape[0])
-        u_idx = mx.clip(cand.astype(mx.int32), 0, n_lev - 1)
+        u_idx = mx.clip(mx.round(cand).astype(mx.int32), 0, n_lev - 1)
         valid_cand = mx.isfinite(cand) & (cand >= 0.0) & (cand <= float(n_lev - 1))
         q_cand = lut[u_idx]
     elif vq_idx_cand is not None or vq_sgn_cand is not None:
@@ -842,7 +846,8 @@ def _run_gpu_cd_refinement(
 
     def _decode_q(c_arr: mx.array) -> mx.array:
         if lut is not None:
-            return lut[c_arr.astype(mx.int32)]
+            n_lev = int(lut.shape[0])
+            return lut[mx.clip(mx.round(c_arr).astype(mx.int32), 0, n_lev - 1)]
         if is_vq:
             return c_arr
         return c_arr + qmin
