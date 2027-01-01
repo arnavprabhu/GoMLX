@@ -162,8 +162,12 @@ class TestPlanAndExecuteLocalImport:
 
     def test_import_gguf_folder(self, tmp_path, write_gguf):
         src_dir = tmp_path / "gguf-repo"
-        write_gguf(src_dir / "Tiny-Q4_K_M.gguf", {"general.architecture": "llama"}, size=128)
-        write_gguf(src_dir / "mmproj-f16.gguf", {"general.architecture": "clip"}, size=64)
+        write_gguf(
+            src_dir / "Tiny-Q4_K_M.gguf", {"general.architecture": "llama"}, size=128
+        )
+        write_gguf(
+            src_dir / "mmproj-f16.gguf", {"general.architecture": "clip"}, size=64
+        )
         models_dir = tmp_path / "models"
         models_dir.mkdir()
 
@@ -515,7 +519,15 @@ class TestCLIImportCommand:
 
     def test_cli_import_mutually_exclusive_modes(self):
         result = subprocess.run(
-            [sys.executable, "-m", "omlx.cli", "import", "/tmp/m.gguf", "--copy", "--symbolic-link"],
+            [
+                sys.executable,
+                "-m",
+                "omlx.cli",
+                "import",
+                "/tmp/m.gguf",
+                "--copy",
+                "--symbolic-link",
+            ],
             capture_output=True,
             text=True,
             timeout=15,

@@ -3798,8 +3798,8 @@ async def import_local_model(
         plan_local_import,
     )
 
-    global_settings = _get_global_settings()
-    engine_pool = _get_engine_pool()
+    global_settings = _get_global_settings() if callable(_get_global_settings) else None
+    engine_pool = _get_engine_pool() if callable(_get_engine_pool) else None
     if global_settings is None or engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
@@ -9710,15 +9710,15 @@ async def delete_hf_model(
                     "/" in model_name
                     or "\\" in model_name
                     or model_name in ("", ".", "..")
-                    or not (found_path.parent.resolve() / found_path.name).is_relative_to(
-                        parent_resolved
-                    )
+                    or not (
+                        found_path.parent.resolve() / found_path.name
+                    ).is_relative_to(parent_resolved)
                 ):
                     raise HTTPException(status_code=400, detail="Invalid model name")
             elif not found_path.resolve().is_relative_to(parent_resolved):
                 raise HTTPException(status_code=400, detail="Invalid model name")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid model name")
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail="Invalid model name") from err
 
         if not is_symlink_model and not found_path.is_dir():
             raise HTTPException(status_code=400, detail="Not a model directory")

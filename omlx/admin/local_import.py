@@ -308,9 +308,15 @@ def _paths_overlap(source: Path, dest: Path) -> bool:
         return True
     if dest.exists() and not dest.is_symlink():
         dst_res = dest.resolve()
-        if dst_res == src_res or dst_res.is_relative_to(src_res) or src_res.is_relative_to(dst_res):
+        if (
+            dst_res == src_res
+            or dst_res.is_relative_to(src_res)
+            or src_res.is_relative_to(dst_res)
+        ):
             return True
-    return bool(dst_lexical.is_relative_to(src_res) or src_res.is_relative_to(dst_lexical))
+    return bool(
+        dst_lexical.is_relative_to(src_res) or src_res.is_relative_to(dst_lexical)
+    )
 
 
 def _parse_import_mode(mode: str) -> ImportMode:
@@ -343,9 +349,7 @@ def plan_local_import(
 
     source = Path(raw_source).expanduser()
     if not source.exists():
-        raise LocalImportError(
-            f"Source path does not exist: {source}", status_code=404
-        )
+        raise LocalImportError(f"Source path does not exist: {source}", status_code=404)
 
     resolved_source = source.resolve()
 

@@ -1580,7 +1580,9 @@ def _import_impl(args) -> int:
         print(f"  Model ID:    {', '.join(str(m) for m in model_ids)}")
         print(f"  Format:      {fmt}")
         print(f"  Mode:        {resolved_mode}")
-        print(f"  Source:      {data.get('source_path', abs_path)} ({len(source_files)} file(s))")
+        print(
+            f"  Source:      {data.get('source_path', abs_path)} ({len(source_files)} file(s))"
+        )
         print(f"  Destination: {dest_path}")
         return 0
 
