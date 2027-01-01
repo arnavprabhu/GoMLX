@@ -2938,10 +2938,15 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
     )
     assert "function omlxRestoreFocus(" in dialog_focus
     assert "global.omlxRestoreFocus = omlxRestoreFocus;" in dialog_focus
-    assert (
-        "module.exports = { syncModalDialog, trapDialogFocus, omlxRestoreFocus };"
-        in dialog_focus
+    exports_match = re.search(
+        r"module\.exports\s*=\s*\{(?P<body>[^}]*)\};", dialog_focus, re.S
     )
+    assert exports_match is not None, "dialog_focus.js missing module.exports"
+    exports_body = exports_match.group("body")
+    for exported_name in ("syncModalDialog", "trapDialogFocus", "omlxRestoreFocus"):
+        assert (
+            exported_name in exports_body
+        ), f"dialog_focus.js module.exports missing {exported_name}"
 
     # Shared macros in components/ui.html
     assert "{% macro inline_confirm(" in UI_MACROS
@@ -2998,7 +3003,7 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
         encoding="utf-8"
     )
     assert "dismiss_expr='dismissDashboardStatusBanner()'" in dashboard_tpl
-    assert "dismiss_focus_fallback=\"'#main-content'\"" in dashboard_tpl
+    assert "dismiss_focus_targets=\"['#main-content']\"" in dashboard_tpl
 
     # 9. Status tab dismissible banners (kernel warning + onboarding first & ready)
     status_tpl = (ROOT / "omlx_web/templates/dashboard/_status.html").read_text(
