@@ -4310,9 +4310,9 @@ function createDiffusionPayloadOverrides() {
             // stale values. Intentionally does NOT touch model_alias / model_type_override
             // / is_pinned / is_default / turboquant_* / dflash_* / specprefill_* / index_cache_*.
             const ms = this.modelSettings;
-            for (const key of PRESET_APPLICABLE_RESET_KEYS) {
+            PRESET_APPLICABLE_RESET_KEYS.forEach((key) => {
                 ms[key] = MODEL_SETTINGS_DEFAULTS[key];
-            }
+            });
             ms.ctKwargEntries = [];
         },
 
