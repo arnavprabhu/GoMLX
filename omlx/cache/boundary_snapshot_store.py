@@ -577,7 +577,7 @@ class BoundarySnapshotSSDStore:
                 except OSError:
                     shutil.copyfile(file_path, detached_path)
             else:
-                os.replace(file_path, detached_path)
+                file_path.replace(detached_path)
             # Do not tidy the (possibly empty) request directory here. The
             # writer thread creates it with ``mkdir(exist_ok=True)`` and only
             # then writes the staging file for a later boundary; an ``rmdir``
@@ -990,7 +990,7 @@ class BoundarySnapshotSSDStore:
                         file_path,
                     )
                     return False
-                os.replace(str(temp_path), str(file_path))
+                temp_path.replace(file_path)
                 _fsync_parent_dir(file_path)
                 wrote_file = True
                 if self._is_cancelled(pw_key[0]):
@@ -1210,7 +1210,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            os.rename(str(temp_path), str(file_path))
+            temp_path.rename(file_path)
             _fsync_parent_dir(file_path)
 
             # Cleanup may race with a queued write; remove any late file.

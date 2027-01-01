@@ -13,7 +13,7 @@ def normalize_tls_path(value: str) -> str:
     text = value.strip()
     if not text:
         return ""
-    return os.path.abspath(os.path.expanduser(text))
+    return os.path.normpath(Path(text).expanduser().absolute())
 
 
 def tls_config_error(enabled: bool, cert_file: str, key_file: str) -> str | None:

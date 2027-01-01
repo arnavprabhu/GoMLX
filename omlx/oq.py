@@ -1668,7 +1668,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     finally:
         if temp_name is not None:
             with contextlib.suppress(OSError):
-                os.unlink(temp_name)
+                Path(temp_name).unlink()
 
 
 def _write_mtp_shard_and_merge_index(
@@ -9699,7 +9699,7 @@ class _OQRefineWriter:
         mx.eval(list(tensors.values()))
         tmp = path.with_name(f".refine-{shard}")
         mx.save_safetensors(str(tmp), tensors, metadata={"format": "mlx"})
-        os.replace(tmp, path)
+        tmp.replace(path)
         mx.clear_cache()
 
 

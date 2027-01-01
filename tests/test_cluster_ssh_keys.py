@@ -76,19 +76,19 @@ def test_failed_private_key_replace_restores_the_live_public_key(monkeypatch, tm
         Path(str(generated_path) + ".pub").write_text("ssh-ed25519 AQID new")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    original_replace = ssh_keys.os.replace
+    original_replace = Path.replace
     replace_calls = 0
 
-    def fail_private_replace(source, destination):
+    def fail_private_replace(self, target):
         nonlocal replace_calls
         replace_calls += 1
         if replace_calls == 2:
             raise OSError("private key replace failed")
-        original_replace(source, destination)
+        return original_replace(self, target)
 
     monkeypatch.setattr(ssh_keys, "_ssh_keygen_executable", lambda: "ssh-keygen")
     monkeypatch.setattr(ssh_keys.subprocess, "run", run)
-    monkeypatch.setattr(ssh_keys.os, "replace", fail_private_replace)
+    monkeypatch.setattr(Path, "replace", fail_private_replace)
 
     with pytest.raises(OSError, match="private key replace failed"):
         ssh_keys.generate_ssh_key_pair(

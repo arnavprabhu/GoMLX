@@ -267,7 +267,7 @@ class PairingAuditLog:
                 with self.path.open("a", encoding="utf-8") as stream:
                     stream.write(line + "\n")
                 if fresh:
-                    os.chmod(self.path, 0o600)
+                    self.path.chmod(0o600)
             except OSError:
                 # Auditing must never break a pairing state transition.
                 logger.exception("could not append to the pairing audit log")
@@ -662,7 +662,7 @@ def default_revocation_driver(revocation: dict[str, Any]) -> dict[str, Any]:
                     authorized_keys.write_text(
                         "".join(line + "\n" for line in kept), encoding="utf-8"
                     )
-                    os.chmod(authorized_keys, 0o600)
+                    authorized_keys.chmod(0o600)
                     result["authorized_key_removed"] = True
         except OSError as exc:
             result["errors"].append(f"authorized_keys: {exc}")

@@ -1338,7 +1338,7 @@ class GlobalSettings:
                 f"{path.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
             )
             try:
-                os.replace(path, backup)
+                path.replace(backup)
                 logger.error(
                     f"Settings file {path} is corrupt ({e}); moved it to "
                     f"{backup} and continuing with defaults. Restore it or "
@@ -1761,7 +1761,7 @@ class GlobalSettings:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temp_file, settings_file)
+            temp_file.replace(settings_file)
             logger.info(f"Saved settings to {settings_file}")
         except OSError as e:
             logger.error(f"Failed to save settings to {settings_file}: {e}")

@@ -119,7 +119,7 @@ class ModelStore:
         if total != size:
             part.unlink()
             raise FileError(f"{file}: got {total} of {size} bytes")
-        os.replace(part, path)
+        part.replace(path)
 
     def close(self) -> None:
         if self._open is not None:
@@ -134,7 +134,7 @@ class ModelStore:
             real = os.path.realpath(path)
             if (
                 path.is_symlink()
-                or os.path.dirname(real) != root
+                or str(Path(real).parent) != root
                 or real == running
                 or not (path / _COPY_MARKER).exists()
             ):

@@ -319,7 +319,7 @@ def collect_known_secrets(
 
 
 def _redact_home_prefix(text: str) -> str:
-    home = os.path.expanduser("~").rstrip("/")
+    home = str(Path("~").expanduser()).rstrip("/")
     if not home or home in {"~", "/"}:
         return text
     # Only a real path boundary counts, so /Users/alice is not rewritten

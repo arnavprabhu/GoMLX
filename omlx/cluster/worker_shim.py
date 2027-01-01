@@ -102,7 +102,7 @@ def ensure_cluster_python_shim(
             return target
         temporary.write_text(script, encoding="utf-8")
         temporary.chmod(_SHIM_MODE)
-        os.replace(temporary, target)
+        temporary.replace(target)
     except OSError as exc:
         logger.warning(
             "Could not publish %s for %s: %r", CLUSTER_PYTHON_SHIM, executable, exc

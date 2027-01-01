@@ -11,11 +11,11 @@ recipe and optimal-settings admin endpoints in ``routes.py``.
 
 import base64
 import json
-import os
 import re
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -158,7 +158,7 @@ def drop_group(snapshot: dict, group: FeatureGroup) -> dict:
 
 
 def _leaf(value: str) -> str:
-    return os.path.basename(value.rstrip("/")) or value
+    return Path(value.rstrip("/")).name or value
 
 
 def resolve_draft_reference(

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import queue
 import socket
 import subprocess
@@ -942,7 +941,7 @@ class PrefillHelperManager:
                 self.speeds_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = self.speeds_path.with_suffix(".tmp")
                 temporary.write_text(json.dumps(data, indent=1))
-                os.replace(temporary, self.speeds_path)
+                temporary.replace(self.speeds_path)
             except OSError as error:
                 logger.warning("Could not save prefill helper speeds: %s", error)
                 return

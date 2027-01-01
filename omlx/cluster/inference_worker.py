@@ -874,7 +874,7 @@ def _write_cancel_request(
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(payload, stream, sort_keys=True)
-        os.replace(temporary, path)
+        temporary.replace(path)
     except OSError as exc:
         logger.warning("Could not write the rank cancel request: %s", exc)
 

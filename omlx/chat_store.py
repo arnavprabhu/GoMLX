@@ -124,7 +124,7 @@ def _parse_iso_ts(value: object) -> float:
 
 
 def _sanitize_filename(name: str) -> str:
-    cleaned = os.path.basename(name or "").replace("\r", "").replace("\n", "")
+    cleaned = Path(name or "").name.replace("\r", "").replace("\n", "")
     cleaned = cleaned.replace('"', "").replace("\\", "").strip()
     return cleaned or "attachment"
 
@@ -456,7 +456,7 @@ class ChatStore:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
-            os.replace(tmp_path, target)
+            tmp_path.replace(target)
         except Exception:
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
@@ -515,7 +515,7 @@ class ChatStore:
             if entry.name in known_ids:
                 continue
             try:
-                os.unlink(entry.path)
+                Path(entry.path).unlink()
                 removed += 1
             except OSError as exc:
                 logger.warning(

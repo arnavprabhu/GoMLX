@@ -8,7 +8,6 @@ real-time progress reporting via SSE events.
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from collections.abc import Callable
@@ -455,7 +454,7 @@ def _filter_uploaded_settings(
             continue
         value = raw[key]
         if key in _PATH_VALUED_SETTING_FIELDS and isinstance(value, str):
-            value = os.path.basename(value.rstrip("/")) or value
+            value = Path(value.rstrip("/")).name or value
         filtered[key] = value
     if model_type is not None:
         for key in list(filtered):
@@ -2234,7 +2233,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 "type": "features",
                 "features": run.feature_flags,
                 "drafter": (
-                    os.path.basename(draft_path.rstrip("/"))
+                    Path(draft_path.rstrip("/")).name
                     if draft_path is not None
                     else None
                 ),
@@ -2286,7 +2285,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 metrics,
                 requested_pp=pp_len if chat is not None else None,
             )
-
 
         # Phase 4: Batch tests
         # Each request has a unique UUID prefix (no cache hits)

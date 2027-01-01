@@ -13,6 +13,7 @@ import time
 import urllib.error
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Protocol
 
 from ._net_helpers import build_no_redirect_opener, parse_ip_address, strip_ip_scope
@@ -328,7 +329,7 @@ def _rdma_fabric_caps(
     # embedders); only the production subprocess runner depends on these paths
     # existing on the current host.
     if runner is subprocess.run and not (
-        os.path.exists(rdma_ctl) and os.path.exists(ibv_devices)
+        Path(rdma_ctl).exists() and Path(ibv_devices).exists()
     ):
         return
     try:

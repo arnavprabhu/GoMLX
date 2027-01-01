@@ -11,6 +11,8 @@ import os
 import re
 import subprocess
 import tempfile
+from contextlib import suppress
+from pathlib import Path
 
 _CODE_START = ("def ", "class ", "import ", "from ", "#")
 
@@ -79,10 +81,8 @@ def run_sandboxed_python(
     except Exception as e:
         return "", False, str(e)[:500]
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        with suppress(OSError):
+            Path(tmp_path).unlink()
 
 
 def limited_python_command(

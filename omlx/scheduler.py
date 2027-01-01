@@ -9901,11 +9901,9 @@ class Scheduler:
             return ct if isinstance(ct, str) else str(ct)
 
         # Try reading the .jinja file from model directory
-        import os
-
         model_path = getattr(self.config, "model_path", None) or ""
-        jinja_path = os.path.join(model_path, "chat_template.jinja")
-        if os.path.isfile(jinja_path):
+        jinja_path = Path(model_path) / "chat_template.jinja"
+        if jinja_path.is_file():
             try:
                 with open(jinja_path, encoding="utf-8") as f:
                     return f.read()

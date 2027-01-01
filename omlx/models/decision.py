@@ -13,7 +13,6 @@ import copy
 import hashlib
 import json
 import logging
-import os
 import tempfile
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator
@@ -167,7 +166,7 @@ def _backbone_files(path: Path) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="omlx-decision-") as view:
         for entry in path.iterdir():
             if entry.name not in heads:
-                os.symlink(entry.absolute(), Path(view) / entry.name)
+                (Path(view) / entry.name).symlink_to(entry.absolute())
         yield Path(view)
 
 

@@ -107,10 +107,10 @@ def test_failed_replacement_preserves_existing_sidecar(tmp_path, monkeypatch):
         replacement = tmp_path / "replacement.stage"
         replacement.write_bytes(b"n" * 15)
 
-        def fail_replace(_source, _destination):
+        def fail_replace(self, _target):
             raise OSError("simulated promotion failure")
 
-        monkeypatch.setattr(os, "replace", fail_replace)
+        monkeypatch.setattr(Path, "replace", fail_replace)
         assert (
             manager.commit_gdn_checkpoint_file(
                 source_hash,
