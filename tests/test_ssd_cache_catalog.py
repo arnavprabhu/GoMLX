@@ -26,7 +26,9 @@ from omlx.model_settings import ModelSettings
 from omlx.scheduler import SchedulerConfig
 
 
-def _make_kv_data(num_layers: int = 2, seq_len: int = 8) -> list[tuple[mx.array, mx.array]]:
+def _make_kv_data(
+    num_layers: int = 2, seq_len: int = 8
+) -> list[tuple[mx.array, mx.array]]:
     return [
         (
             mx.ones((1, 2, seq_len, 4), dtype=mx.float16) * (i + 1),
@@ -103,8 +105,7 @@ class TestSSDCacheSQLiteCatalog:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             assert mode.lower() == "wal"
             cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(blocks)").fetchall()
+                row[1] for row in conn.execute("PRAGMA table_info(blocks)").fetchall()
             }
             assert cols == {
                 "block_hash",
@@ -167,8 +168,12 @@ class TestSSDCacheSQLiteCatalog:
         mgr.save_block(h1, _make_kv_data(), token_count=8, model_name="m")
         mgr.save_block(h2, _make_kv_data(), token_count=8, model_name="m")
         assert mgr.wait_for_pending_writes(10.0)
-        p1 = mgr.get_block_metadata(h1).file_path
-        p2 = mgr.get_block_metadata(h2).file_path
+        m1 = mgr.get_block_metadata(h1)
+        m2 = mgr.get_block_metadata(h2)
+        assert m1 is not None
+        assert m2 is not None
+        p1 = m1.file_path
+        p2 = m2.file_path
         mgr.close()
 
         # Produce a valid third block in a separate directory, then copy it in externally.
@@ -178,7 +183,9 @@ class TestSSDCacheSQLiteCatalog:
         )
         other_mgr.save_block(h3, _make_kv_data(), token_count=8, model_name="m")
         assert other_mgr.wait_for_pending_writes(10.0)
-        src_p3 = other_mgr.get_block_metadata(h3).file_path
+        m3 = other_mgr.get_block_metadata(h3)
+        assert m3 is not None
+        src_p3 = m3.file_path
         other_mgr.close()
 
         dst_p3 = cache_dir / h3.hex()[0] / f"{h3.hex()}.safetensors"
@@ -231,7 +238,9 @@ class TestSSDCacheSQLiteCatalog:
         mgr = PagedSSDCacheManager(cache_dir=cache_dir, max_size_bytes=64 * 1024 * 1024)
         mgr.save_block(h1, _make_kv_data(seq_len=8), token_count=8, model_name="m")
         assert mgr.wait_for_pending_writes(10.0)
-        p1 = mgr.get_block_metadata(h1).file_path
+        m1 = mgr.get_block_metadata(h1)
+        assert m1 is not None
+        p1 = m1.file_path
         orig_stat = p1.stat()
         mgr.close()
 
@@ -241,9 +250,13 @@ class TestSSDCacheSQLiteCatalog:
         other_mgr = PagedSSDCacheManager(
             cache_dir=other_dir, max_size_bytes=64 * 1024 * 1024
         )
-        other_mgr.save_block(h1, _make_kv_data(seq_len=16), token_count=16, model_name="m")
+        other_mgr.save_block(
+            h1, _make_kv_data(seq_len=16), token_count=16, model_name="m"
+        )
         assert other_mgr.wait_for_pending_writes(10.0)
-        p1.write_bytes(other_mgr.get_block_metadata(h1).file_path.read_bytes())
+        other_m1 = other_mgr.get_block_metadata(h1)
+        assert other_m1 is not None
+        p1.write_bytes(other_m1.file_path.read_bytes())
         other_mgr.close()
         os.utime(p1, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
         assert p1.stat().st_size != orig_stat.st_size
@@ -279,7 +292,9 @@ class TestSSDCacheSQLiteCatalog:
         db_path = cache_dir / _CATALOG_FILENAME
         db_path.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE" * 16)
 
-        mgr2 = PagedSSDCacheManager(cache_dir=cache_dir, max_size_bytes=64 * 1024 * 1024)
+        mgr2 = PagedSSDCacheManager(
+            cache_dir=cache_dir, max_size_bytes=64 * 1024 * 1024
+        )
         try:
             for h in hashes:
                 assert mgr2.has_block(h)
@@ -342,7 +357,9 @@ class TestSSDCacheSQLiteCatalog:
         )
         mgr_a.save_block(ha, _make_kv_data(), token_count=8, model_name="model-a")
         assert mgr_a.wait_for_pending_writes(10.0)
-        pa = mgr_a.get_block_metadata(ha).file_path
+        meta_a = mgr_a.get_block_metadata(ha)
+        assert meta_a is not None
+        pa = meta_a.file_path
 
         mgr_b = PagedSSDCacheManager(
             cache_dir=cache_dir,
@@ -386,7 +403,9 @@ class TestSSDCacheSQLiteCatalog:
 
         # Touch A so LRU order becomes: B (oldest), C, A (newest).
         assert mgr.load_block(ha) is not None
-        block_size = mgr.get_block_metadata(ha).file_size
+        meta_a = mgr.get_block_metadata(ha)
+        assert meta_a is not None
+        block_size = meta_a.file_size
         mgr.close()
 
         # Reopen with budget fitting 2 blocks: B must be evicted first, A and C kept.
@@ -489,9 +508,7 @@ class TestSSDCacheSQLiteCatalog:
         )
         try:
             assert mgr2.has_block(h_kv)
-            changed = mgr2.set_expected_layer_signature(
-                ["KVCache", "RotatingKVCache"]
-            )
+            changed = mgr2.set_expected_layer_signature(["KVCache", "RotatingKVCache"])
             assert changed is True
             swept = mgr2.invalidate_stale_layer_signature()
             assert swept == 1
@@ -596,9 +613,7 @@ class TestStartupScanOffloadedOffMLXExecutor:
             patch(
                 "omlx.engine.batched.BatchedEngine._apply_common_attention_and_moe_patches"
             ),
-            patch(
-                "omlx.engine.batched.BatchedEngine._wire_scheduler_offload_and_tq"
-            ),
+            patch("omlx.engine.batched.BatchedEngine._wire_scheduler_offload_and_tq"),
             patch("omlx.engine_core.AsyncEngineCore", _FakeAsyncEngineCore),
         ):
             start_task = asyncio.create_task(engine.start())
@@ -617,8 +632,9 @@ class TestStartupScanOffloadedOffMLXExecutor:
             finally:
                 release_scan.set()
             await start_task
-            if engine._engine is not None and engine._engine._manager is not None:
-                engine._engine._manager.close()
+            manager = getattr(engine._engine, "_manager", None)
+            if manager is not None:
+                manager.close()
 
         assert len(scan_thread_ids) == 1
         assert scan_thread_ids[0] != mlx_tid
@@ -751,8 +767,9 @@ class TestStartupScanOffloadedOffMLXExecutor:
             finally:
                 release_scan.set()
             await start_task
-            if engine._engine is not None and engine._engine._manager is not None:
-                engine._engine._manager.close()
+            manager = getattr(engine._engine, "_manager", None)
+            if manager is not None:
+                manager.close()
 
         assert len(scan_thread_ids) == 1
         assert scan_thread_ids[0] != mlx_tid

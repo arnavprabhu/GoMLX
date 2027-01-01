@@ -18410,9 +18410,7 @@ class Scheduler:
             return True
 
         self._disable_paged_cache_components()
-        logger.info(
-            "oMLX cache disabled after paged SSD cache initialization failed"
-        )
+        logger.info("oMLX cache disabled after paged SSD cache initialization failed")
         return False
 
     def _init_tiered_cache(self) -> bool:

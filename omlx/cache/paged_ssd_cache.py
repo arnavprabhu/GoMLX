@@ -2123,7 +2123,9 @@ class _SSDCatalog:
         self._pending_block_upserts: dict[bytes, PagedSSDBlockMetadata] = {}
         self._pending_block_deletes: set[bytes] = set()
         self._pending_block_touches: dict[bytes, tuple[float, int | None]] = {}
-        self._pending_sidecar_upserts: dict[tuple[str, bytes], GDNCheckpointMetadata] = {}
+        self._pending_sidecar_upserts: dict[
+            tuple[str, bytes], GDNCheckpointMetadata
+        ] = {}
         self._pending_sidecar_deletes: set[tuple[str, bytes]] = set()
         self._pending_sidecar_touches: dict[
             tuple[str, bytes], tuple[float, int | None]
@@ -2174,7 +2176,9 @@ class _SSDCatalog:
                     pending.mtime_ns = mtime_ns
                 return
             prev = self._pending_block_touches.get(block_hash)
-            effective_mtime = mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            effective_mtime = (
+                mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            )
             self._pending_block_touches[block_hash] = (last_access, effective_mtime)
 
     def enqueue_sidecar_upsert(self, metadata: GDNCheckpointMetadata) -> None:
@@ -2212,7 +2216,9 @@ class _SSDCatalog:
                     pending.mtime_ns = mtime_ns
                 return
             prev = self._pending_sidecar_touches.get(key)
-            effective_mtime = mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            effective_mtime = (
+                mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            )
             self._pending_sidecar_touches[key] = (last_access, effective_mtime)
 
     def _quarantine_corrupt_locked(self) -> None:
@@ -2235,8 +2241,7 @@ class _SSDCatalog:
                     src.unlink()
 
     def _create_schema_locked(self, conn: sqlite3.Connection) -> None:
-        conn.executescript(
-            f"""
+        conn.executescript(f"""
             CREATE TABLE IF NOT EXISTS blocks (
                 block_hash BLOB PRIMARY KEY,
                 file_path TEXT NOT NULL,
@@ -2270,8 +2275,7 @@ class _SSDCatalog:
                 PRIMARY KEY (cache_signature_digest, source_block_hash)
             );
             PRAGMA user_version = {_CATALOG_SCHEMA_VERSION};
-            """
-        )
+            """)
 
     def _open_fresh_locked(self) -> sqlite3.Connection:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2289,9 +2293,7 @@ class _SSDCatalog:
 
             check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
             if not check_row or check_row[0] != "ok":
-                raise sqlite3.DatabaseError(
-                    f"SQLite quick_check failed: {check_row!r}"
-                )
+                raise sqlite3.DatabaseError(f"SQLite quick_check failed: {check_row!r}")
 
             version_row = conn.execute("PRAGMA user_version").fetchone()
             user_version = int(version_row[0]) if version_row else 0
@@ -2468,7 +2470,7 @@ class _SSDCatalog:
                         last_access,
                     ) = row
                     src_bytes = src_hash if type(src_hash) is bytes else bytes(src_hash)
-                    meta = GDNCheckpointMetadata(
+                    sidecar_meta = GDNCheckpointMetadata(
                         source_block_hash=src_bytes,
                         cache_signature_digest=digest,
                         file_path=Path(fp),
@@ -2481,7 +2483,7 @@ class _SSDCatalog:
                         mtime_ns=mtime_ns,
                         ctime_ns=ctime_ns,
                     )
-                    sidecars[meta.key] = (fp, meta)
+                    sidecars[sidecar_meta.key] = (fp, sidecar_meta)
             except sqlite3.DatabaseError as e:
                 logger.warning(
                     "Corrupt SSD cache catalog during load (%s); quarantining and rebuilding",
@@ -2573,9 +2575,7 @@ class _SSDCatalog:
                 with_mtime = [
                     (la, mt, bh) for bh, la, mt in block_touches if mt is not None
                 ]
-                without_mtime = [
-                    (la, bh) for bh, la, mt in block_touches if mt is None
-                ]
+                without_mtime = [(la, bh) for bh, la, mt in block_touches if mt is None]
                 if with_mtime:
                     conn.executemany(
                         "UPDATE blocks SET last_access = ?, mtime_ns = ? WHERE block_hash = ?",
@@ -2604,9 +2604,7 @@ class _SSDCatalog:
                 )
             if sidecar_touches:
                 sc_with_mtime = [
-                    (la, mt, d, h)
-                    for d, h, la, mt in sidecar_touches
-                    if mt is not None
+                    (la, mt, d, h) for d, h, la, mt in sidecar_touches if mt is not None
                 ]
                 sc_without_mtime = [
                     (la, d, h) for d, h, la, mt in sidecar_touches if mt is None
@@ -3480,7 +3478,10 @@ class PagedSSDCacheManager:
         directory can safely serve multiple loaded models without one model's
         startup scan deleting another model's cache.
         """
-        logger.info(f"Scanning SSD cache directory: {self._cache_dir}")
+        cache_dir = self._cache_dir
+        if cache_dir is None:
+            return
+        logger.info(f"Scanning SSD cache directory: {cache_dir}")
 
         scanned = 0
         indexed = 0
@@ -3492,7 +3493,9 @@ class PagedSSDCacheManager:
         unreadable_orphans = 0
 
         catalog_blocks: dict[bytes, tuple[str, PagedSSDBlockMetadata]] = {}
-        catalog_sidecars: dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] = {}
+        catalog_sidecars: dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] = (
+            {}
+        )
         if self._catalog is not None:
             # Flush any pending writes from another manager sharing this directory
             # before loading the catalog snapshot.
@@ -3512,7 +3515,7 @@ class PagedSSDCacheManager:
         _fromhex = bytes.fromhex
         try:
             for subdir in self.SUBDIR_CHARS:
-                subdir_path = self._cache_dir / subdir
+                subdir_path = cache_dir / subdir
                 try:
                     dir_iter = os.scandir(subdir_path)
                 except OSError:
@@ -3717,8 +3720,9 @@ class PagedSSDCacheManager:
 
     def _scan_existing_gdn_sidecars(
         self,
-        catalog_sidecars: dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]]
-        | None = None,
+        catalog_sidecars: (
+            dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] | None
+        ) = None,
     ) -> tuple[
         int,
         int,
