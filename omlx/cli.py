@@ -2479,14 +2479,23 @@ Example directory structure:
     )
     run_parser.add_argument(
         "model_id",
+        nargs="?",
+        default=None,
         type=str,
-        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or owner/model[:QUANT])",
+        help="Model ID or repository ID to run (omit in a TTY to select interactively)",
     )
     run_parser.add_argument(
         "prompt",
         nargs="?",
         default=None,
         help="Optional prompt for one-shot mode (omit for interactive chat)",
+    )
+    run_parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        metavar="NAME_OR_PATH",
+        help="Resume a saved chat session by name (under ~/.omlx/sessions/) or JSON file path",
     )
     run_parser.add_argument(
         "--system",
@@ -2511,6 +2520,55 @@ Example directory structure:
         type=int,
         default=None,
         help="Maximum number of tokens to generate",
+    )
+    run_parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Nucleus sampling probability (0 < top_p <= 1)",
+    )
+    run_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling limit (non-negative integer)",
+    )
+    run_parser.add_argument(
+        "--min-p",
+        type=float,
+        default=None,
+        help="Minimum token probability threshold (0 <= min_p <= 1)",
+    )
+    run_parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=None,
+        help="Repetition penalty (> 0)",
+    )
+    run_parser.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=None,
+        help="Presence penalty (-2 to 2)",
+    )
+    run_parser.add_argument(
+        "--frequency-penalty",
+        type=float,
+        default=None,
+        help="Frequency penalty (-2 to 2)",
+    )
+    run_parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed for reproducible generation",
+    )
+    run_parser.add_argument(
+        "--stop",
+        action="append",
+        default=None,
+        metavar="SEQUENCE",
+        help="Stop sequence (repeatable)",
     )
     run_parser.add_argument(
         "--image",
@@ -2578,7 +2636,7 @@ Example directory structure:
         help="GGUF quantization to download when auto-pulling (e.g. Q4_K_M)",
     )
     run_parser.add_argument(
-        "--file",
+        "--pull-file",
         action="append",
         dest="files",
         default=None,
