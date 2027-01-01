@@ -246,12 +246,260 @@ final class QuantizationScreenVMTests: XCTestCase {
         XCTAssertFalse(vm.symExpertsLockedOn)
         XCTAssertFalse(vm.effectiveSymQuantizeExperts)
     }
+
+    func testLoadModelsFailureAndRetryRecovery() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = QuantizationScreenVM()
+        XCTAssertEqual(vm.modelsLoadState, .idle)
+        XCTAssertFalse(vm.isModelsLoadFailed)
+
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (503, Data("server restarting".utf8))
+            }
+            return (404, Data())
+        }
+
+        await vm.loadModels(client: client)
+
+        if case .failed(let message) = vm.modelsLoadState {
+            XCTAssertTrue(message.contains("HTTP 503"))
+            XCTAssertTrue(message.contains("server restarting"))
+        } else {
+            XCTFail("Expected .failed modelsLoadState, got \(vm.modelsLoadState)")
+        }
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertTrue(vm.activeSourceModels.isEmpty)
+        let loadError = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(loadError.contains("HTTP 503"))
+        XCTAssertTrue(loadError.contains("server restarting"))
+        XCTAssertFalse(loadError.contains("http(status:"))
+
+        // Retry recovers to .loaded, populates activeSourceModels, and clears lastError.
+        let modelsPayload = Data("""
+        {
+          "models": [
+            {
+              "path": "/Users/test/models/Qwen3-32B",
+              "name": "Qwen3-32B",
+              "source_repo_id": "Qwen/Qwen3-32B",
+              "size": 65000000000,
+              "size_formatted": "60.5 GB",
+              "model_type": "qwen3",
+              "is_quantized": false,
+              "is_mlx_quantized": false,
+              "is_vlm": false,
+              "has_mtp_heads": false
+            }
+          ],
+          "all_models": [
+            {
+              "path": "/Users/test/models/Qwen3-32B",
+              "name": "Qwen3-32B",
+              "source_repo_id": "Qwen/Qwen3-32B",
+              "size": 65000000000,
+              "size_formatted": "60.5 GB",
+              "model_type": "qwen3",
+              "is_quantized": false,
+              "is_mlx_quantized": false,
+              "is_vlm": false,
+              "has_mtp_heads": false
+            }
+          ]
+        }
+        """.utf8)
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (200, modelsPayload)
+            }
+            return (404, Data())
+        }
+
+        await vm.retryLoadModels()
+
+        XCTAssertEqual(vm.modelsLoadState, .loaded)
+        XCTAssertFalse(vm.isModelsLoadFailed)
+        XCTAssertEqual(vm.activeSourceModels.count, 1)
+        XCTAssertEqual(vm.activeSourceModels.first?.path, "/Users/test/models/Qwen3-32B")
+        XCTAssertNil(vm.lastError)
+    }
+
+    func testCanRetryModelsLoadClearsWhenBannerErrorIsOverwrittenOrDismissed() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = QuantizationScreenVM()
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Initial models load failure enables Retry.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (503, Data("server restarting".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.loadModels(client: client)
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertTrue(vm.canRetryModelsLoad)
+
+        // Another action failing overwrites lastError: Retry must disappear even
+        // though modelsLoadState is still .failed.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/upload/cancel/upload-1" {
+                return (500, Data("cancel rejected".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.performCancelUpload(taskId: "upload-1", client: client)
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertTrue(vm.lastError?.contains("Cancel failed") == true)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Re-failing loadModels restores the load error banner and Retry.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (503, Data("server restarting".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.loadModels(client: client)
+        XCTAssertTrue(vm.canRetryModelsLoad)
+
+        // Dismissing the banner clears Retry eligibility while the load state
+        // remains .failed.
+        vm.lastError = nil
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Successful retry leaves Retry disabled.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (200, Data(#"{"models": [], "all_models": []}"#.utf8))
+            }
+            return (404, Data())
+        }
+        await vm.retryLoadModels()
+        XCTAssertEqual(vm.modelsLoadState, .loaded)
+        XCTAssertFalse(vm.isModelsLoadFailed)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+    }
+
+    func testUploadCancelAndRemoveRouteErrorsToLastError() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = QuantizationScreenVM()
+
+        // Cancel upload failure routes to lastError with omlxDescription and leaves lastUploadError nil.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/upload/cancel/upload-1" {
+                return (500, Data("cancel rejected".utf8))
+            }
+            return (404, Data())
+        }
+
+        await vm.performCancelUpload(taskId: "upload-1", client: client)
+
+        let cancelError = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(cancelError.contains("HTTP 500"))
+        XCTAssertTrue(cancelError.contains("cancel rejected"))
+        XCTAssertFalse(cancelError.contains("http(status:"))
+        XCTAssertNil(vm.lastUploadError)
+
+        // Remove upload failure routes to lastError with omlxDescription and leaves lastUploadError nil.
+        vm.lastError = nil
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/upload/task/upload-2" {
+                return (502, Data("remove rejected".utf8))
+            }
+            return (404, Data())
+        }
+
+        await vm.performRemoveUpload(taskId: "upload-2", client: client)
+
+        let removeError = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(removeError.contains("HTTP 502"))
+        XCTAssertTrue(removeError.contains("remove rejected"))
+        XCTAssertFalse(removeError.contains("http(status:"))
+        XCTAssertNil(vm.lastUploadError)
+    }
+
+    func testAllSixCatchBlocksFormatErrorsWithOmlxDescription() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = QuantizationScreenVM()
+        vm.selectedModelPath = "/Users/test/models/Qwen3-32B"
+        let expectedDescription = "Could not connect to the server."
+        let networkError = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotConnectToHost,
+            userInfo: [NSLocalizedDescriptionKey: expectedDescription]
+        )
+
+        // Using an NSError with NSLocalizedDescriptionKey proves error.omlxDescription is used
+        // instead of raw "\(error)" (which would contain "Error Domain=" and "UserInfo=").
+        QuantizationMockURLProtocol.setError(networkError)
+
+        // 1. loadModels
+        await vm.loadModels(client: client)
+        let loadErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(loadErr.contains(expectedDescription))
+        XCTAssertFalse(loadErr.contains("Error Domain="))
+        XCTAssertFalse(loadErr.contains("UserInfo="))
+        XCTAssertEqual(vm.modelsLoadState, .failed(expectedDescription))
+
+        // 2. submitQuantization
+        vm.lastError = nil
+        await vm.submitQuantization(client: client)
+        let startErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(startErr.contains(expectedDescription))
+        XCTAssertFalse(startErr.contains("Error Domain="))
+        XCTAssertFalse(startErr.contains("UserInfo="))
+
+        // 3. cancelTask
+        vm.lastError = nil
+        await vm.performCancelTask(taskId: "task-1", client: client)
+        let cancelTaskErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(cancelTaskErr.contains(expectedDescription))
+        XCTAssertFalse(cancelTaskErr.contains("Error Domain="))
+        XCTAssertFalse(cancelTaskErr.contains("UserInfo="))
+
+        // 4. removeTask
+        vm.lastError = nil
+        await vm.performRemoveTask(taskId: "task-2", client: client)
+        let removeTaskErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(removeTaskErr.contains(expectedDescription))
+        XCTAssertFalse(removeTaskErr.contains("Error Domain="))
+        XCTAssertFalse(removeTaskErr.contains("UserInfo="))
+
+        // 5. cancelUpload
+        vm.lastError = nil
+        await vm.performCancelUpload(taskId: "upload-1", client: client)
+        let cancelUploadErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(cancelUploadErr.contains(expectedDescription))
+        XCTAssertFalse(cancelUploadErr.contains("Error Domain="))
+        XCTAssertFalse(cancelUploadErr.contains("UserInfo="))
+        XCTAssertNil(vm.lastUploadError)
+
+        // 6. removeUpload
+        vm.lastError = nil
+        await vm.performRemoveUpload(taskId: "upload-2", client: client)
+        let removeUploadErr = try XCTUnwrap(vm.lastError)
+        XCTAssertTrue(removeUploadErr.contains(expectedDescription))
+        XCTAssertFalse(removeUploadErr.contains("Error Domain="))
+        XCTAssertFalse(removeUploadErr.contains("UserInfo="))
+        XCTAssertNil(vm.lastUploadError)
+    }
 }
 
 private final class QuantizationMockURLProtocol: URLProtocol, @unchecked Sendable {
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         var handler: (@Sendable (URLRequest) -> (Int, Data))?
+        var error: Error?
         var requests: [(url: URL, body: Data?)] = []
     }
 
@@ -259,7 +507,15 @@ private final class QuantizationMockURLProtocol: URLProtocol, @unchecked Sendabl
 
     static func setHandler(_ handler: @escaping @Sendable (URLRequest) -> (Int, Data)) {
         state.lock.withLock {
+            state.error = nil
             state.handler = handler
+        }
+    }
+
+    static func setError(_ error: Error) {
+        state.lock.withLock {
+            state.handler = nil
+            state.error = error
         }
     }
 
@@ -278,6 +534,7 @@ private final class QuantizationMockURLProtocol: URLProtocol, @unchecked Sendabl
     static func reset() {
         state.lock.withLock {
             state.handler = nil
+            state.error = nil
             state.requests.removeAll()
         }
     }
@@ -294,9 +551,13 @@ private final class QuantizationMockURLProtocol: URLProtocol, @unchecked Sendabl
             return
         }
         let body = request.bodyData()
-        let handler: (@Sendable (URLRequest) -> (Int, Data))? = Self.state.lock.withLock {
+        let (handler, configuredError): ((@Sendable (URLRequest) -> (Int, Data))?, Error?) = Self.state.lock.withLock {
             Self.state.requests.append((url: url, body: body))
-            return Self.state.handler
+            return (Self.state.handler, Self.state.error)
+        }
+        if let configuredError {
+            client?.urlProtocol(self, didFailWithError: configuredError)
+            return
         }
         guard let handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))

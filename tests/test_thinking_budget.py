@@ -466,6 +466,222 @@ class TestThinkingBudgetProcessor:
         forced = proc(_make_tokens(10, 20, self.THINK_START_ID), _make_logits())
         assert forced[0, self.THINK_END_ID].item() == 0.0
 
+    # --- Leading-only and zero-budget permanent disarm ---
+
+    def test_leading_only_stays_disarmed_after_forced_close(self):
+        """With leading_only=True and budget=3, quoting <think> after forced close is a no-op."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=3,
+            think_start_token_id=self.THINK_START_ID,
+            trailing_token_ids=[self.NEWLINE_ID],
+            leading_only=True,
+        )
+        history = [10]
+        assert mx.array_equal(
+            proc(_make_tokens(*history), _make_logits()), _make_logits()
+        )
+        history.append(20)
+        assert mx.array_equal(
+            proc(_make_tokens(*history), _make_logits()), _make_logits()
+        )
+        history.append(30)
+        forced_end = proc(_make_tokens(*history), _make_logits())
+        assert forced_end[0, self.THINK_END_ID].item() == 0.0
+
+        history.append(self.THINK_END_ID)
+        forced_nl = proc(_make_tokens(*history), _make_logits())
+        assert forced_nl[0, self.NEWLINE_ID].item() == 0.0
+
+        history.append(self.NEWLINE_ID)
+        after_close = proc(_make_tokens(*history), _make_logits())
+        assert proc._done is True
+        assert proc._in_thinking is False
+        assert mx.array_equal(after_close, _make_logits())
+
+        # Quoting <think> and subsequent tokens must not re-arm or alter logits.
+        for tok in (self.THINK_START_ID, 50, 51, 52, 53):
+            history.append(tok)
+            logits = _make_logits()
+            out = proc(_make_tokens(*history), logits)
+            assert proc._done is True
+            assert proc._in_thinking is False
+            assert proc._forcing is False
+            assert mx.array_equal(out, logits)
+
+    def test_leading_only_stays_disarmed_after_natural_close(self):
+        """With leading_only=True and budget=3, quoting <think> after natural close is a no-op."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=3,
+            think_start_token_id=self.THINK_START_ID,
+            leading_only=True,
+        )
+        history = [10]
+        proc(_make_tokens(*history), _make_logits())
+        history.append(self.THINK_END_ID)
+        proc(_make_tokens(*history), _make_logits())
+        assert proc._done is True
+        assert proc._in_thinking is False
+
+        for tok in (self.THINK_START_ID, 50, 51, 52):
+            history.append(tok)
+            logits = _make_logits()
+            out = proc(_make_tokens(*history), logits)
+            assert proc._done is True
+            assert proc._in_thinking is False
+            assert mx.array_equal(out, logits)
+
+    def test_leading_only_multi_token_jump_does_not_rearm(self):
+        """A single call receiving [</think>, <think>] must stay permanently disarmed."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=3,
+            think_start_token_id=self.THINK_START_ID,
+            leading_only=True,
+        )
+        proc(_make_tokens(10), _make_logits())
+        logits = _make_logits()
+        out = proc(_make_tokens(10, self.THINK_END_ID, self.THINK_START_ID), logits)
+        assert proc._done is True
+        assert proc._in_thinking is False
+        assert mx.array_equal(out, logits)
+
+    def test_leading_only_dormant_start_closes_once_then_disarms(self):
+        """Dormant leading_only processor enforces its first block, then disarms."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=1,
+            think_start_token_id=self.THINK_START_ID,
+            start_in_thinking=False,
+            leading_only=True,
+        )
+        history = [10]
+        assert mx.array_equal(
+            proc(_make_tokens(*history), _make_logits()), _make_logits()
+        )
+
+        history.append(self.THINK_START_ID)
+        forced = proc(_make_tokens(*history), _make_logits())
+        assert forced[0, self.THINK_END_ID].item() == 0.0
+
+        history.append(self.THINK_END_ID)
+        assert mx.array_equal(
+            proc(_make_tokens(*history), _make_logits()), _make_logits()
+        )
+        assert proc._done is True
+
+        history.append(self.THINK_START_ID)
+        logits = _make_logits()
+        out = proc(_make_tokens(*history), logits)
+        assert proc._done is True
+        assert proc._in_thinking is False
+        assert mx.array_equal(out, logits)
+
+    @pytest.mark.parametrize("leading_only", [False, True])
+    def test_zero_budget_stays_permanently_disarmed_after_close(self, leading_only):
+        """With budget=0, quoting <think> after the initial forced close leaves logits unchanged."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=0,
+            think_start_token_id=self.THINK_START_ID,
+            trailing_token_ids=[self.NEWLINE_ID],
+            leading_only=leading_only,
+        )
+        history = [10]
+        forced_end = proc(_make_tokens(*history), _make_logits())
+        assert forced_end[0, self.THINK_END_ID].item() == 0.0
+
+        history.append(self.THINK_END_ID)
+        forced_nl = proc(_make_tokens(*history), _make_logits())
+        assert forced_nl[0, self.NEWLINE_ID].item() == 0.0
+
+        history.append(self.NEWLINE_ID)
+        assert mx.array_equal(
+            proc(_make_tokens(*history), _make_logits()), _make_logits()
+        )
+        assert proc._done is True
+        assert proc._in_thinking is False
+
+        for tok in (self.THINK_START_ID, 50, self.THINK_START_ID):
+            history.append(tok)
+            logits = _make_logits()
+            out = proc(_make_tokens(*history), logits)
+            assert proc._done is True
+            assert proc._in_thinking is False
+            assert proc._forcing is False
+            assert mx.array_equal(out, logits)
+
+    @pytest.mark.parametrize(
+        ("budget", "leading_only"),
+        [(3, True), (0, False), (0, True)],
+    )
+    def test_inert_for_is_unconditionally_true_after_permanent_disarm(
+        self, budget, leading_only
+    ):
+        """Once _done is True with re-entry disabled, inert_for(n) is True for any n > 0."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=budget,
+            think_start_token_id=self.THINK_START_ID,
+            leading_only=leading_only,
+        )
+        proc(_make_tokens(10), _make_logits())
+        proc(_make_tokens(10, self.THINK_END_ID), _make_logits())
+        assert proc._done is True
+        for positions in (1, 3, 10, 100):
+            assert proc.inert_for(positions) is True
+
+    @pytest.mark.parametrize(
+        ("budget", "leading_only"),
+        [(3, True), (0, False)],
+    )
+    def test_snapshot_restore_parity_across_disarm_boundary(self, budget, leading_only):
+        """Speculative rewind before or after permanent disarm preserves exact behavior."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=budget,
+            think_start_token_id=self.THINK_START_ID,
+            leading_only=leading_only,
+        )
+        # Checkpoint after first step (still in thinking / forcing)
+        first_logits = proc(_make_tokens(10), _make_logits())
+        snap_before_done = proc.snapshot_state()
+
+        # Advance to _done and checkpoint again
+        proc(_make_tokens(10, self.THINK_END_ID), _make_logits())
+        assert proc._done is True
+        snap_after_done = proc.snapshot_state()
+
+        # Speculate through quoted <think> while disarmed
+        disarmed_1 = proc(
+            _make_tokens(10, self.THINK_END_ID, self.THINK_START_ID), _make_logits()
+        )
+        assert mx.array_equal(disarmed_1, _make_logits())
+        assert proc._done is True
+
+        # Rewind to before _done: must resume active enforcement on a new branch
+        proc.restore_state(snap_before_done)
+        assert proc._done is False
+        assert proc._in_thinking is True
+        if budget == 0:
+            replayed = proc(_make_tokens(10), _make_logits())
+            assert mx.array_equal(replayed, first_logits)
+        else:
+            proc(_make_tokens(10, 20), _make_logits())
+            forced = proc(_make_tokens(10, 20, 30), _make_logits())
+            assert forced[0, self.THINK_END_ID].item() == 0.0
+
+        # Rewind to after _done: must stay disarmed identically
+        proc.restore_state(snap_after_done)
+        assert proc._done is True
+        assert proc.inert_for(10) is True
+        disarmed_2 = proc(
+            _make_tokens(10, self.THINK_END_ID, self.THINK_START_ID), _make_logits()
+        )
+        assert mx.array_equal(disarmed_2, _make_logits())
+        assert proc._done is True
+
 
 # ---------------------------------------------------------------------------
 # ModelSettings serialization
@@ -704,7 +920,7 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler.tokenizer.think_start_id = None
         request = self._make_request()
         request.needs_think_prefix = True
-        request.sampling_params.thinking_budget = 0
+        request.sampling_params.thinking_budget = 1
 
         _, processors = scheduler._build_sampler_and_processors(
             request.sampling_params, request
@@ -795,6 +1011,95 @@ class TestParserBackedThinkingBudgetWiring:
         assert mx.array_equal(budget(tokens, zeros), zeros)
         tokens.append(41)
         assert mx.argmax(budget(tokens, zeros)).item() == 42
+
+    @pytest.mark.parametrize(
+        ("tokenizer_attrs", "expected_leading_only"),
+        [
+            ({"name_or_path": "Qwen/Qwen3-8B"}, True),
+            ({"name_or_path": "Qwen/Qwen4-30B-A3B"}, True),
+            ({"name_or_path": "google/gemma-4-12b-it"}, True),
+            (
+                {"think_start": "<mm:think>", "name_or_path": "MiniMaxAI/MiniMax-M3"},
+                True,
+            ),
+            ({"name_or_path": "deepseek-ai/DeepSeek-R1"}, False),
+            ({"name_or_path": "openai/gpt-oss-20b"}, False),
+        ],
+    )
+    def test_scheduler_wires_leading_only_from_tokenizer(
+        self, tokenizer_attrs, expected_leading_only
+    ):
+        scheduler = self._make_scheduler(None, {"<think>": [41], "</think>": [42]})
+        scheduler.tokenizer.think_start_id = 41
+        scheduler.tokenizer.think_end_id = 42
+        for attr, value in tokenizer_attrs.items():
+            setattr(scheduler.tokenizer, attr, value)
+
+        request = self._make_request()
+        request.needs_think_prefix = True
+        request.sampling_params.thinking_budget = 3
+
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        assert budget._leading_only is expected_leading_only
+
+    @pytest.mark.parametrize(
+        ("tokenizer_attrs", "expected_leading_only"),
+        [
+            ({"name_or_path": "Qwen/Qwen3-8B"}, True),
+            ({"name_or_path": "Qwen/Qwen4-30B-A3B"}, True),
+            ({"name_or_path": "google/gemma-4-12b-it"}, True),
+            (
+                {"think_start": "<mm:think>", "name_or_path": "MiniMaxAI/MiniMax-M3"},
+                True,
+            ),
+            ({"name_or_path": "deepseek-ai/DeepSeek-R1"}, False),
+            ({"name_or_path": "openai/gpt-oss-20b"}, False),
+        ],
+    )
+    def test_cluster_worker_wires_leading_only_from_tokenizer(
+        self, tokenizer_attrs, expected_leading_only
+    ):
+        from types import SimpleNamespace
+
+        from omlx.cluster import inference_worker
+
+        class FakeTokenizer:
+            think_end_id = 42
+            think_start_id = 41
+            unk_token_id = 0
+
+        tokenizer = FakeTokenizer()
+        for attr, value in tokenizer_attrs.items():
+            setattr(tokenizer, attr, value)
+
+        class FakeResponseGenerator:
+            def _tokenize(self, req_tokenizer, request, args):
+                return [41], [[41]], ["assistant"], "reasoning"
+
+        class FakeServer:
+            ResponseGenerator = FakeResponseGenerator
+
+            @staticmethod
+            def _make_logits_processors(args):
+                return []
+
+        server = FakeServer()
+        with inference_worker._install_thinking_budget_support(server, tokenizer):
+            generator = server.ResponseGenerator()
+            args = SimpleNamespace(chat_template_kwargs={"thinking_budget": 3})
+            generator._tokenize(
+                tokenizer,
+                SimpleNamespace(request_type="chat", initial_state="reasoning"),
+                args,
+            )
+            processors = server._make_logits_processors(args)
+            budget = next(
+                p for p in processors if isinstance(p, ThinkingBudgetProcessor)
+            )
+            assert budget._leading_only is expected_leading_only
 
 
 # ---------------------------------------------------------------------------
