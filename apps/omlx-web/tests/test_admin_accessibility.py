@@ -3250,8 +3250,12 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
             "data-inline-confirm-yes",
             "data-inline-confirm-cancel",
             "window.omlxRestoreFocus?.",
+            "min-w-6 min-h-6 inline-flex items-center justify-center",
         ):
             assert marker in html, f"Missing {marker} in inline_confirm ({mode_name})"
+        assert (
+            html.count("min-w-6 min-h-6 inline-flex items-center justify-center") == 3
+        )
 
     assert '<template x-if="!(confirming)">' in rendered_if
     assert '<template x-if="confirming">' in rendered_if
@@ -3271,3 +3275,26 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
+
+    # 4. ui.inline_switch enforces min-w-6 min-h-6 on its interactive button
+    rendered_switch = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{{ ui.inline_switch("allowSvg", "setAllowSvg(!allowSvg)", '
+        'track_cls="svg-allow-switch", knob_cls="svg-allow-switch-knob", '
+        'aria_label="Allow SVG") }}'
+    ).render()
+    assert 'class="min-w-6 min-h-6 svg-allow-switch"' in rendered_switch
+
+    # 5. ui.icon_button supports optional caller() block alongside Lucide fallback
+    rendered_icon_caller = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{% call ui.icon_button(click_expr="doCopy()", aria_label="Copy") %}'
+        '<svg aria-hidden="true"></svg>'
+        "{% endcall %}"
+    ).render()
+    assert (
+        "min-w-6 min-h-6 inline-flex items-center justify-center"
+        in rendered_icon_caller
+    )
+    assert '<svg aria-hidden="true"></svg>' in rendered_icon_caller
+    assert "data-lucide=" not in rendered_icon_caller
