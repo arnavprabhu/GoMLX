@@ -33,6 +33,7 @@ from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokeni
 
 import omlx.scheduler as scheduler_module
 from omlx.adapter import gemma4 as gemma4_module
+from omlx.adapter import muse_glimmer
 from omlx.adapter import output_parser as output_parser_module
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
@@ -7555,12 +7556,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7651,9 +7652,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>reasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
@@ -8686,6 +8687,45 @@ class TestStopStringOutputBuffer:
 
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
+
+    @pytest.mark.parametrize(
+        ("last_piece", "finish_reason"),
+        [
+            ('<atem:parameter name="content">x = 1\ny =', "length"),
+            ("</atem:invoke><|eot|>", "tool_calls"),
+        ],
+    )
+    def test_muse_glimmer_call_finish_at_max_tokens(
+        self, mock_model, monkeypatch, last_piece, finish_reason
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: ' to=write<|message|><atem:invoke name="write">\n',
+            101: '<atem:parameter name="path">a.py</atem:parameter>\n',
+            102: last_piece,
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            muse_glimmer,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = muse_glimmer.MuseGlimmerOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        outputs, _ = scheduler._process_batch_responses(
+            [
+                self._response(100),
+                self._response(101),
+                self._response(102, finish_reason="length"),
+            ]
+        )
+
+        assert outputs[-1].finish_reason == finish_reason
 
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)

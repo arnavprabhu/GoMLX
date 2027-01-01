@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -357,6 +358,19 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         generator.completion_batch_size = max(value, generator.prefill_batch_size)
     except Exception:
         logger.warning("Live decode cap update failed", exc_info=True)
+
+
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            pending += (current.__cause__, current.__context__)
 
 
 @dataclass
@@ -1875,11 +1889,10 @@ class EnginePool:
         for model_id, info in discovered.items():
             existing = self._entries.get(model_id)
             if existing is not None and (
-                existing.engine is not None or existing.is_loading
+                existing.engine is not None
+                or existing.is_loading
+                or model_id in self._unloading_models
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
                 existing.sym_block = getattr(info, "sym_block", existing.sym_block)
                 existing.clear_residency_cache()
@@ -1912,7 +1925,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded nor loading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
@@ -1921,6 +1933,7 @@ class EnginePool:
             and self._entries[mid].source_type != "cluster"
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
+            and mid not in self._unloading_models
         ]
         for mid in stale:
             del self._entries[mid]
@@ -3746,6 +3759,21 @@ class EnginePool:
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
 
+    def single_model_swap_pending(self, model_id: str) -> bool:
+        return self.single_model_mode and any(
+            e.engine is not None and not e.is_pinned and self._entry_is_busy(e)
+            for mid, e in self._entries.items()
+            if mid != model_id
+        )
+
+    async def _unload_idle_models_except(self, model_id: str) -> list[str]:
+        unloaded = []
+        while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
+            logger.info(f"Single model mode: unloading '{victim}' for '{model_id}'")
+            await self._unload_engine(victim)
+            unloaded.append(victim)
+        return unloaded
+
     @staticmethod
     def _resolve_scheduler_from_engine(engine: object) -> object | None:
         scheduler = getattr(engine, "scheduler", None)
@@ -4934,11 +4962,14 @@ class EnginePool:
             async def _fallback_start(
                 fallback_cls: type, start_error: Exception, warn_msg: str, err_prefix: str
             ) -> object:
+                nonlocal engine
                 logger.warning(warn_msg, model_id, start_error)
                 try:
                     await engine.stop()
                 except Exception:
                     pass
+                engine = None
+                _clear_traceback_locals(start_error)
                 gc.collect()
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(

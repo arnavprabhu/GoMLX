@@ -96,6 +96,7 @@ from .utils.proc_memory import (
 )
 from .utils.sampling import (
     make_no_repeat_ngram_processor,
+    make_presence_penalty_processor,
     seed_request_stream,
     select_logprobs,
 )
@@ -4472,11 +4473,6 @@ class Scheduler:
             repetition_penalty=(
                 sampling_params.repetition_penalty
                 if sampling_params.repetition_penalty != 1.0
-                else None
-            ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
                 else None
             ),
             frequency_penalty=(
@@ -9551,6 +9547,13 @@ class Scheduler:
         logits_processors = Scheduler._make_penalties_and_suppress_processors(
             self, sampling_params
         )
+        if sampling_params.presence_penalty:
+            logits_processors.append(
+                make_presence_penalty_processor(
+                    sampling_params.presence_penalty,
+                    len(getattr(request, "prompt_token_ids", None) or ()),
+                )
+            )
         if sampling_params.no_repeat_ngram_size:
             logits_processors.append(
                 make_no_repeat_ngram_processor(
@@ -9617,7 +9620,7 @@ class Scheduler:
                 if (sampling_params.thinking_budget != 0 or start_in_thinking) and (
                     start_in_thinking or think_start_ids
                 ):
-                    from .api.thinking import ThinkingBudgetProcessor
+                    from .api.thinking import BudgetTokenPieces, ThinkingBudgetProcessor
 
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
@@ -9640,7 +9643,7 @@ class Scheduler:
                         think_start_token_ids=think_start_ids,
                         leading_token_ids=leading_ids,
                         trailing_token_ids=trailing_ids,
-                        token_to_piece=self._thinking_budget_token_to_piece,
+                        token_to_piece=BudgetTokenPieces(self.tokenizer),
                         start_in_thinking=start_in_thinking,
                     )
                     logits_processors.append(processor)
@@ -9727,46 +9730,6 @@ class Scheduler:
 
         if ids:
             return list(ids)
-        return None
-
-    def _thinking_budget_token_to_piece(self, token_id: int) -> str | bytes | None:
-        """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-        try:
-            token = self.tokenizer.convert_ids_to_tokens(token_id)
-            if token is not None:
-                byte_piece = self._token_piece_to_bytes(token)
-                return byte_piece if byte_piece is not None else token
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
-
-        try:
-            return self.tokenizer.decode([token_id], skip_special_tokens=False)
-        except TypeError:
-            try:
-                return self.tokenizer.decode([token_id])
-            except Exception:
-                return None
-        except Exception:
-            return None
-
-    def _token_piece_to_bytes(self, token: str) -> bytes | None:
-        """Convert byte-fallback tokenizer pieces to raw bytes when possible."""
-        import re
-
-        byte_fallback = re.fullmatch(r"(?:<0x[0-9A-Fa-f]{2}>)+", token)
-        if byte_fallback is not None:
-            return bytes(
-                int(match.group(1), 16)
-                for match in re.finditer(r"<0x([0-9A-Fa-f]{2})>", token)
-            )
-
-        byte_decoder = getattr(self.tokenizer, "byte_decoder", None)
-        if isinstance(byte_decoder, dict) and token:
-            try:
-                return bytes(byte_decoder[ch] for ch in token)
-            except (KeyError, TypeError, ValueError):
-                pass
-
         return None
 
     def _resolve_output_parser_thinking_trailing_ids(self) -> list[int] | None:
@@ -15635,7 +15598,7 @@ class Scheduler:
                 ignore_parser_stop = (
                     parser_result.is_stop and request.sampling_params.ignore_eos
                 )
-                if parser_result.is_stop and not is_finished and not ignore_parser_stop:
+                if parser_result.is_stop and not ignore_parser_stop:
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15896,7 +15859,7 @@ class Scheduler:
                             )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
-                    if final_result.finish_reason:
+                    if final_result.finish_reason and output.finish_reason != "length":
                         output.finish_reason = final_result.finish_reason
                     elif (
                         final_result.tool_call_failed

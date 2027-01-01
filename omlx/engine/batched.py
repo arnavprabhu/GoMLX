@@ -634,6 +634,7 @@ class BatchedEngine(_BatchedEngineBase):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """Chat completion (non-streaming)."""
@@ -650,7 +651,7 @@ class BatchedEngine(_BatchedEngineBase):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -706,6 +707,7 @@ class BatchedEngine(_BatchedEngineBase):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream chat completion token by token."""
@@ -722,7 +724,7 @@ class BatchedEngine(_BatchedEngineBase):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output

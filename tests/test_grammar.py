@@ -499,6 +499,33 @@ class TestCompileWithStructuralTag:
         assert matcher.accept_token(ret)
         assert matcher.is_terminated()
 
+    @requires_xgrammar
+    @pytest.mark.parametrize(
+        "parser,before_json",
+        [
+            ("qwen_3_5", "a" + " " * 40 + "b</think>\n\n"),
+            (
+                "harmony",
+                "<|channel|>analysis<|message|>a" + " " * 40 + "b<|end|>"
+                "<|start|>assistant<|channel|>final<|message|>",
+            ),
+        ],
+        ids=["qwen_3_5", "harmony"],
+    )
+    def test_json_whitespace_is_bounded_after_reasoning(
+        self, tool_compiler, parser, before_json
+    ):
+        fmt = {"type": "json_schema", "json_schema": _TOOL_SCHEMA}
+        compiled = self._call(tool_compiler, fmt, parser)
+
+        accepted = [
+            xgr.GrammarMatcher(compiled).accept_string(
+                before_json + "{" + " " * count + '"answer"'
+            )
+            for count in (32, 33)
+        ]
+        assert accepted == [True, False]
+
 
 class TestInkling2StructuralTag:
     _VOCAB = [
@@ -900,6 +927,67 @@ class TestCompileGrammarForRequest:
         compiler.compile_json_schema.side_effect = RuntimeError("bad schema")
         engine = _make_engine(grammar_compiler=compiler)
         assert self._call(engine, response_format=self._strict_rf(True)) is None
+
+
+@requires_xgrammar
+class TestInkling2ToolCallGrammar:
+    """Inkling2 grammar allows declared tool calls in place of the answer."""
+
+    @staticmethod
+    def _accepts(grammar, text):
+        matcher = xgr.GrammarMatcher(grammar)
+        return matcher.accept_string(text) and matcher.accept_token(256)
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_inkling2_declared_calls_replace_the_answer(self, thinking):
+        vocab = [chr(i) for i in range(256)] + ["<|end_of_text|>"]
+        tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[256])
+        tool_compiler = xgr.GrammarCompiler(tokenizer_info)
+        tool_schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string", "enum": ["yes", "no"]}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }
+        tool_final = '{"answer":"yes"}'
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "check",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ]
+
+        read_tool = {"type": "function", "function": {"name": "read"}}
+
+        def accepts(text, req_tools=[*tools, read_tool]):
+            grammar = _compile_grammar_for_request(
+                _make_engine(grammar_compiler=tool_compiler),
+                structured_outputs={"json": tool_schema},
+                tools=req_tools,
+                reasoning_parser="inkling2",
+                chat_template_kwargs={"enable_thinking": thinking},
+            )
+            thought = "<|message_model|><|content_thinking|>Ok<|end_message|>"
+            return self._accepts(grammar, thought * thinking + text)
+
+        def call(name, payload):
+            return (
+                f"<|message_model|>{name}<|content_invoke_tool_json|>"
+                f"{payload}<|end_message|>"
+            )
+
+        valid = call("check", '{"name":"check","args":{"text":"<|message_model|>"}}')
+        answer = f"<|message_model|><|content_text|>{tool_final}<|end_message|>"
+        free_text = "<|message_model|><|content_text|>Checking.<|end_message|>"
+        assert accepts(answer) and accepts(valid) and accepts(valid * 2)
+        assert accepts(valid + free_text)
+        assert accepts(call("read", "{}"))
+        assert not accepts(free_text)
+        assert not accepts(valid, req_tools=None)
+        assert not accepts(call("other", '{"name":"other","args":{}}'))
 
 
 class TestResponseFormatRequestsStrict:
@@ -1381,9 +1469,8 @@ def _budget_processors(
     scheduler._encode_thinking_marker.side_effect = (
         lambda text: [_BUDGET_VOCAB.index(text.encode())]
     )
-    scheduler._thinking_budget_token_to_piece.side_effect = (
-        lambda token: _BUDGET_VOCAB[token]
-    )
+    scheduler.tokenizer = MagicMock()
+    scheduler.tokenizer.convert_ids_to_tokens.side_effect = _BUDGET_VOCAB.__getitem__
     params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
     request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
     request.needs_think_prefix = True
