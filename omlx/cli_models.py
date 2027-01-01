@@ -772,6 +772,7 @@ def _validate_pull_selectors(
     flag_quant: str | None,
     requested_files: list[str] | None,
     all_files: bool,
+    file_flag: str = "--file",
 ) -> tuple[str | None, list[str] | None]:
     cleaned_flag_quant: str | None = None
     if flag_quant is not None:
@@ -785,7 +786,7 @@ def _validate_pull_selectors(
         for raw_path in requested_files:
             path = raw_path.strip()
             if not path:
-                raise CLIError("--file path cannot be empty.")
+                raise CLIError(f"{file_flag} path cannot be empty.")
             if path not in deduped:
                 deduped.append(path)
         cleaned_files = deduped
@@ -799,12 +800,14 @@ def _validate_pull_selectors(
 
     if source == "ms" and (quant is not None or cleaned_files):
         raise CLIError(
-            "--quant, ':QUANT', and --file are only supported for HuggingFace (--source hf) downloads."
+            f"--quant, ':QUANT', and {file_flag} are only supported for HuggingFace (--source hf) downloads."
         )
     if cleaned_files and quant is not None:
-        raise CLIError("Cannot combine --file with --quant or ':QUANT'.")
+        raise CLIError(f"Cannot combine {file_flag} with --quant or ':QUANT'.")
     if all_files and (quant is not None or cleaned_files):
-        raise CLIError("Cannot combine --all-files with --quant, ':QUANT', or --file.")
+        raise CLIError(
+            f"Cannot combine --all-files with --quant, ':QUANT', or {file_flag}."
+        )
 
     return quant, cleaned_files
 
@@ -2176,6 +2179,7 @@ def _ensure_model_available(
         flag_quant=flag_quant,
         requested_files=requested_files,
         all_files=False,
+        file_flag="--pull-file",
     )
 
     _, data = client.request_json("GET", "/admin/api/models")
@@ -2989,19 +2993,12 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     if resume_spec:
         resumed_session = _load_session_file(resume_spec)
 
-    stdin_text = ""
-    if not sys.stdin.isatty():
-        stdin_text = sys.stdin.read().strip()
-
     requested_model_id: str | None = getattr(args, "model_id", None)
     if not requested_model_id and resumed_session is not None:
         requested_model_id = resumed_session.model_id
 
     if not requested_model_id and (
-        prompt_arg is not None
-        or stdin_text
-        or not sys.stdin.isatty()
-        or not sys.stdout.isatty()
+        prompt_arg is not None or not sys.stdin.isatty() or not sys.stdout.isatty()
     ):
         raise CLIError(
             "Model ID is required in non-interactive mode. "
@@ -3125,6 +3122,10 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             response_format=response_format,
             show_loading=show_loading,
         )
+
+    stdin_text = ""
+    if not sys.stdin.isatty():
+        stdin_text = sys.stdin.read().strip()
 
     if prompt_arg is not None or stdin_text:
         for attachment in inline_one_shot_attachments:
