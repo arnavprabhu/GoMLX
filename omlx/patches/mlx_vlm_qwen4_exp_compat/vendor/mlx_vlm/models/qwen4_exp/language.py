@@ -283,6 +283,13 @@ class _QSAIndexerCache:
         self._index_position_ids = value
         self._invalidate_pooled_indexer()
 
+    @property
+    def _indexer_state(self):
+        keys = self.index_keys
+        if self._pooled_index_keys is not None:
+            keys = mx.depends(keys, self._pooled_index_keys)
+        return keys, self.index_position_ids
+
     def _restore_indexer_state(self, keys, position_ids):
         if (keys is None) != (position_ids is None):
             raise ValueError("QSA raw keys and positions must be restored together")
@@ -415,14 +422,21 @@ class _QSAIndexerCache:
         if self._index_keys is None or self._index_position_ids is None:
             raise ValueError("QSA pooled keys require raw indexer state")
         complete_blocks = self._index_offset // compress_ratio
+        tag = self._pooled_index_tag
+        if cache_tag is None:
+            same_tag = tag is None
+        else:
+            same_tag = tag is not None and tag() is cache_tag
         if (
             self._pooled_index_ratio != compress_ratio
-            or self._pooled_index_tag is not cache_tag
+            or not same_tag
             or self._pooled_index_offset > complete_blocks
         ):
             self._invalidate_pooled_indexer()
             self._pooled_index_ratio = compress_ratio
-            self._pooled_index_tag = cache_tag
+            self._pooled_index_tag = (
+                None if cache_tag is None else weakref.ref(cache_tag)
+            )
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
@@ -574,12 +588,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @property
     def state(self):
         if self.keys is None:
-            return None, None, self.index_keys, self.index_position_ids
+            return None, None, *self._indexer_state
         return (
             self.keys[..., : self.offset, :],
             self.values[..., : self.offset, :],
-            self.index_keys,
-            self.index_position_ids,
+            *self._indexer_state,
         )
 
     @state.setter
@@ -1377,6 +1390,28 @@ class BatchQSAKVCache:
                 )
         return cache
 
+    def to_singleton(self):
+        self.realign_tails()
+        kv = self.kv_cache
+        cache = self._new_row_cache()
+        offset = int(kv.offset[0].item()) if isinstance(kv.offset, mx.array) else int(kv.offset)
+        cache.keys, cache.values, cache.offset = kv.keys, kv.values, offset
+        if type(self) is BatchQSAKVCache and getattr(kv, "_rows", None) is not None:
+            cache.keys, cache.values = cache.state[:2]
+            cache.reserve_prefill_capacity(offset + 1)
+        cache.geometric_growth = False
+        cache._index_keys = self._index_keys
+        cache._index_position_ids = self._index_position_ids
+        cache._index_offset = self.index_offset
+        cache._index_capacity_managed = False
+        bank = self._pooled_bank
+        if bank is not None:
+            cache._pooled_index_keys = bank.keys
+            cache._pooled_index_offset = bank.blocks[0]
+            cache._pooled_index_ratio = bank.ratio
+            cache._pooled_index_tag = bank.tag
+        return cache
+
     @classmethod
     def _row_cache_type(cls):
         return QSAKVCache
@@ -1644,7 +1679,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
-        return keys, values, self.index_keys, self.index_position_ids
+        return keys, values, *self._indexer_state
 
     @state.setter
     def state(self, value):
@@ -4151,6 +4186,7 @@ class _SafeTensorMMap:
             "F16": (np.dtype("<f2"), 2),
             "F32": (np.dtype("<f4"), 4),
             "U32": (np.dtype("<u4"), 4),
+            "U8": (np.dtype("u1"), 1),
             "F8_E4M3": (np.dtype("u1"), 1),
         }.get(dtype)
         if dtype_info is None:
@@ -4365,7 +4401,8 @@ class DiskBackedShardedEmbedding(nn.Module):
         self._readers: dict[str, _SafeTensorMMap] = {}
         self._tensor_readers: dict[str, _SafeTensorMMap] = {}
         self._shard_specs: dict[
-            int, tuple[str, str | None, str | None, int | None, int | None]
+            int,
+            tuple[str, str | None, str | None, int | None, int | None, str | None],
         ] = {}
 
         register_ple_resource(self, priority=1)
@@ -4434,6 +4471,33 @@ class DiskBackedShardedEmbedding(nn.Module):
                     None,
                     None,
                     None,
+                    None,
+                )
+                continue
+
+            if scales_key in weight_map and biases_key not in weight_map:
+                # nvfp4: E2M1 values packed in U32, E4M3 group-16 scales as U8.
+                scales_reader = register_reader(scales_key)
+                scales_shape = scales_reader.tensor_shape(scales_key)
+                scales_dtype = scales_reader.tensor_dtype(scales_key)
+                if (
+                    weight_dtype != "U32"
+                    or scales_dtype != "U8"
+                    or weight_shape[1] * 8 != dims
+                    or tuple(scales_shape) != (shard_size, dims // 16)
+                ):
+                    raise ValueError(
+                        f"Unsupported nvfp4 PLE layout for {base}: weight "
+                        f"{weight_dtype}{tuple(weight_shape)}, scales "
+                        f"{scales_dtype}{tuple(scales_shape)}, dims={dims}"
+                    )
+                self._shard_specs[shard_index] = (
+                    weight_key,
+                    scales_key,
+                    None,
+                    4,
+                    16,
+                    "nvfp4",
                 )
                 continue
 
@@ -4490,6 +4554,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 biases_key,
                 bits,
                 group_size,
+                "affine",
             )
 
     def _plan(self, host: np.ndarray):
@@ -4499,19 +4564,24 @@ class DiskBackedShardedEmbedding(nn.Module):
         local = host - offsets[shard]
         touched = [int(index) for index in np.unique(shard)]
         specs = [self._shard_specs[index] for index in touched]
-        bits, group_size = specs[0][3], specs[0][4]
-        families = [0] if bits is None else [0, 1, 2]
+        bits, group_size, mode = specs[0][3:]
+        if bits is None:
+            families = [0]
+        elif specs[0][2] is None:
+            families = [0, 1]
+        else:
+            families = [0, 1, 2]
         dtypes = {
             family: self._tensor_readers[specs[0][family]].tensor_dtype(specs[0][family])
             for family in families
         }
-        if any(spec[3:] != (bits, group_size) for spec in specs) or any(
+        if any(spec[3:] != specs[0][3:] for spec in specs) or any(
             self._tensor_readers[spec[family]].tensor_dtype(spec[family]) != dtypes[family]
             for spec in specs
             for family in families
         ):
             return None
-        return shard, local, touched, specs, families, dtypes, bits, group_size
+        return shard, local, touched, specs, families, dtypes, bits, group_size, mode
 
     def _row_table(self, family: int):
         """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
@@ -4543,8 +4613,15 @@ class DiskBackedShardedEmbedding(nn.Module):
         file instead of one call per row. Every page the rows touch is advised
         before the copy, as ``_assemble`` advises a decode token's rows, so
         evicted pages are read together rather than faulted one by one."""
-        shard, local, _, _, families, dtypes, _, _ = plan
-        np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
+        shard, local, _, _, families, dtypes, _, _, _ = plan
+        np_types = {
+            "BF16": "<u2",
+            "F16": "<f2",
+            "F32": "<f4",
+            "U32": "<u4",
+            "U8": "u1",
+            "F8_E4M3": "u1",
+        }
         reads = []
         for family in families:
             readers, reader_ids, bases, widths = self._row_table(family)
@@ -4591,7 +4668,7 @@ class DiskBackedShardedEmbedding(nn.Module):
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
-        shard, local, touched, specs, families, _, _, _ = plan
+        shard, local, touched, specs, families, _, _, _, _ = plan
         slices = []
         large_shards = 0
         for shard_index, spec in zip(touched, specs):
@@ -4799,7 +4876,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 buffers = self._assemble_small(host, plan)
             if buffers is None:
                 buffers = self._assemble(host, plan)
-        _, _, touched, _, families, dtypes, bits, group_size = plan
+        _, _, touched, _, families, dtypes, bits, group_size, mode = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
         arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
@@ -4809,10 +4886,10 @@ class DiskBackedShardedEmbedding(nn.Module):
             values = mx.dequantize(
                 values,
                 arrays[1],
-                arrays[2],
+                arrays[2] if len(arrays) > 2 else None,
                 group_size=group_size,
                 bits=bits,
-                mode="affine",
+                mode=mode,
             )
         # Decode in the checkpoint's scale dtype. bf16 rows times an fp16
         # scale promote to fp32.
@@ -4838,23 +4915,26 @@ class DiskBackedShardedEmbedding(nn.Module):
             local = [
                 host_indices[i] - self.shard_offsets[shard_index] for i in positions
             ]
-            weight_key, scales_key, biases_key, bits, group_size = self._shard_specs[
-                shard_index
-            ]
+            weight_key, scales_key, biases_key, bits, group_size, mode = (
+                self._shard_specs[shard_index]
+            )
             values = self._tensor_readers[weight_key].rows(weight_key, local)
             if bits is not None:
                 assert scales_key is not None
-                assert biases_key is not None
                 assert group_size is not None
                 scales = self._tensor_readers[scales_key].rows(scales_key, local)
-                biases = self._tensor_readers[biases_key].rows(biases_key, local)
+                biases = (
+                    self._tensor_readers[biases_key].rows(biases_key, local)
+                    if biases_key is not None
+                    else None
+                )
                 values = mx.dequantize(
                     values,
                     scales,
                     biases,
                     group_size=group_size,
                     bits=bits,
-                    mode="affine",
+                    mode=mode,
                 )
             values = values.astype(self.weight_scale.dtype) * self.weight_scale
             self.rows_read += len(local)
