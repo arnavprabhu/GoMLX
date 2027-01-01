@@ -93,6 +93,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
+    var modelAlias: String? = nil
     /// GoMLX symmetric block-integer quantization metadata when the model uses SymBlock.
     var symBlock: SymBlockMetadataDTO? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document

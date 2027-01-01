@@ -43,6 +43,7 @@ final class AskAIController {
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
     private(set) var maxPanelHeight: CGFloat = 600
+    private var modelNames: [String: String] = [:]
 
     /// True while a popover or file picker owns focus over the floating panel.
     var suppressesAutoHide: Bool { showsHistory || isPickingFiles }
@@ -538,10 +539,22 @@ final class AskAIController {
         return try await client.listModels().models
     }
 
+    func displayName(for modelID: String) -> String {
+        modelNames[modelID] ?? modelID
+    }
+
+    func updateModelMetadata(from models: [ModelDTO]) {
+        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        modelNames = Dictionary(models.map { ($0.id, $0.apiModelName) },
+                                uniquingKeysWith: { first, _ in first })
+    }
+
     private func dropModelTypesIfServerChanged() {
         let current = currentEndpoint()
         if current != modelTypesSource {
             modelTypes = [:]
+            modelNames = [:]
             availableModels = []
             modelTypesSource = current
         }
@@ -689,20 +702,21 @@ final class AskAIController {
         if modelTypes[model] == nil {
             await refreshAvailableModels()
         }
+        let name = displayName(for: model)
         switch modelTypes[model] {
         case .some("vlm"):
             return nil
         case .none:
             return Notice(text: String(
                 localized: "askai.notice.model_type_unknown",
-                defaultValue: "Couldn't check whether \(model) reads images. Make sure the server is running.",
+                defaultValue: "Couldn't check whether \(name) reads images. Make sure the server is running.",
                 comment: "Shown when the model list cannot be loaded to check image support"
             ))
         default:
             let visionModel = Self.preferredVisionModel(in: availableModels)?.id
             return Notice(text: String(
                 localized: "askai.notice.model_no_images",
-                defaultValue: "\(model) can't read images. Use a vision (VLM) model for questions with images.",
+                defaultValue: "\(name) can't read images. Use a vision (VLM) model for questions with images.",
                 comment: "Shown when an image is pasted or sent but the target model is not a vision model"
             ), offersSettings: visionModel == nil, suggestedVisionModel: visionModel)
         }
@@ -710,14 +724,14 @@ final class AskAIController {
 
     func applyFetchedModels(_ models: [ModelDTO]) {
         availableModels = models.filter { Self.isChatModel($0) }
-        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
-                                uniquingKeysWith: { first, _ in first })
+        updateModelMetadata(from: models)
     }
 
     func refreshAvailableModels() async {
         dropModelTypesIfServerChanged()
         guard let endpoint = currentEndpoint(),
               let models = try? await listModels(on: endpoint) else { return }
+        guard currentEndpoint() == endpoint else { return }
         modelTypesSource = endpoint
         applyFetchedModels(models)
     }
