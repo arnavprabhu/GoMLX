@@ -747,6 +747,9 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
     )
     assert "language_model.lm_head" in streamed.entries
     assert streamed.entries.keys() == resident.keys()
+    if kind == "flash":
+        indexer = "language_model.model.layers.0.self_attn.compressed_indexer"
+        assert f"{indexer}.query_projection" in streamed.entries
     for name, entry in resident.items():
         np.testing.assert_array_equal(streamed.entries[name].counts, entry.counts)
         np.testing.assert_allclose(
@@ -1384,3 +1387,18 @@ def test_verify_sliding_append_reuses_template_across_lengths(monkeypatch):
     assert templates
     assert all(template == templates[0] for template in templates)
     assert not templates[0]
+
+
+@pytest.mark.parametrize("config", [_hy4_config, _flash_config])
+def test_short_context_leaves_no_unread_index_history(config):
+    import io
+
+    lm = _model(config()).language_model
+    cache = lm.make_cache()
+    for token in (11, 12, 13, 14, 15, 16):
+        mx.eval(lm(mx.array([[token]]), cache=cache).logits)
+    index = cache[0].caches[1]
+    for array in (index.keys, index.values):
+        graph = io.StringIO()
+        mx.export_to_dot(graph, array)
+        assert graph.getvalue().count("SliceUpdate") <= 1

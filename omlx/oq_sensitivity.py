@@ -243,6 +243,24 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         )
     ),
     (
+        "omlx.patches.m5_gather_qmm",
+        "_on_nax_host",
+        lambda m: _while_measuring(lambda: False, m._on_nax_host),
+    ),
+    *(
+        (
+            module,
+            name,
+            lambda m, name=name: _while_measuring(
+                lambda *a, **k: None, getattr(m, name)
+            ),
+        )
+        for module, name in (
+            ("omlx.utils.nax_attention", "nax_banded_sink_attention"),
+            ("omlx.utils.fast_attention", "nax_mixed_head_dim_attention"),
+        )
+    ),
+    (
         "omlx.patches.hy_v4.kernels",
         "available",
         lambda m: _while_measuring(lambda: False, m.available),
@@ -506,6 +524,7 @@ def _recorded(targets, calls, eps) -> Iterator[dict]:
     for cls in {type(block) for block, _ in targets.values()}:
         originals[cls] = cls.__call__
 
+        @functools.wraps(originals[cls])
         def hooked(self, *args, _call=originals[cls], **kwargs):
             layer = blocks.get(id(self))
             if layer is None:
