@@ -3441,6 +3441,32 @@ def _emit_progress(
         callback(phase, pct)
 
 
+def _make_imatrix_progress_cb(
+    progress_callback,
+    progress_start: float,
+    progress_end: float,
+    label: str,
+    *,
+    extra_meta=None,
+):
+    """Build a linear-progress callback for imatrix calibration passes."""
+    span = progress_end - progress_start
+
+    def _progress(done: int, total: int, *args) -> None:
+        if progress_callback is None:
+            return
+        meta = extra_meta(done, total, *args) if extra_meta is not None else None
+        _emit_progress(
+            progress_callback,
+            "imatrix",
+            progress_start + span * done / max(total, 1),
+            f"{label} {done}/{total}",
+            meta,
+        )
+
+    return _progress
+
+
 def _system_available_memory_bytes() -> int:
     try:
         import psutil
@@ -5164,6 +5190,35 @@ def _imatrix_expert_coverage_sufficient(
         int(stats.get("zero_count_experts", 0)) == 0
         and float(stats.get(required_key, 0.0)) >= _OQE_MIN_EXPERT_COUNT
     )
+
+
+def _build_checkpoint_imatrix_metadata(
+    entries: dict[str, OQImatrixEntry],
+    *,
+    forward: str,
+    processed_samples: int,
+    coverage: dict[str, Any] | None = None,
+    requires_expert_counts: bool = True,
+    uncalibrated_policy: str = "preserve_source_precision",
+    include_sufficiency: bool = False,
+) -> dict[str, Any]:
+    """Assemble the shared metadata dict for checkpoint imatrix collectors."""
+    if coverage is None:
+        coverage = _imatrix_expert_coverage_stats(entries)
+    metadata: dict[str, Any] = {
+        "forward": forward,
+        "processed_samples": processed_samples,
+        "coverage": coverage,
+        "requires_expert_counts": requires_expert_counts,
+        "uncalibrated_policy": uncalibrated_policy,
+    }
+    if include_sufficiency:
+        sufficient = _imatrix_expert_coverage_sufficient(
+            coverage, require_expert_counts=requires_expert_counts
+        )
+        metadata["coverage_sufficient"] = sufficient
+        metadata["collection_sufficient"] = sufficient
+    return metadata
 
 
 def _imatrix_coverage_stalled(rounds: list[dict[str, Any]]) -> bool:
@@ -9799,7 +9854,9 @@ def _float_experts(module, first: int, stop: int) -> mx.array:
     ).astype(mx.float32)
 
 
-def _refine_expert_grams(output, weight_map, quantization, names, grams, progress):
+def _refine_expert_grams(
+    output, weight_map, quantization, names, grams, progress
+) -> dict[str, Any]:
     expert_map = {k: v for k, v in weight_map.items() if k.rsplit(".", 1)[0] in names}
     writer = _OQRefineWriter(Path(output), expert_map, quantization)
     layer_count = len({_extract_layer_index(name) for name in names})
@@ -9826,6 +9883,54 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
     gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
     logger.info("oQe expert refine: %d tensors refined (%d kept), Hessian error -%.1f%%", stats["tensors"], stats["kept"], 100.0 * gain)
     return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
+
+
+def _iter_layerwise_expert_grams(
+    layers,
+    states,
+    target_layers,
+    forward_layer,
+    select_layer_targets,
+    *,
+    clear_cache: bool = True,
+):
+    """Yield (layer_index, modules, collector) for target layers in a layerwise pass."""
+    for index, layer in layers:
+        if index not in target_layers:
+            states = forward_layer(index, states)
+            continue
+        target_module, name_prefix, modules, skip = select_layer_targets(index, layer)
+        collector = _OQGramCollector(skip) if skip else _OQGramCollector()
+        collector.install(target_module, name_prefix=name_prefix)
+        try:
+            states = forward_layer(index, states, collector.begin_forward)
+        finally:
+            collector.restore(target_module)
+        yield index, modules, collector
+        collector.switch_rows.clear()
+        if clear_cache:
+            mx.clear_cache()
+
+
+def _run_affine_expert_refinement(
+    output,
+    weight_map,
+    quantization,
+    names,
+    grams_factory,
+    progress,
+) -> dict[str, Any]:
+    """Skip refinement when no affine routed experts exist; otherwise refine from Grams."""
+    if not names:
+        return {"status": "skipped", "reason": "no affine routed experts"}
+    return _refine_expert_grams(
+        output,
+        weight_map,
+        quantization,
+        names,
+        grams_factory(names),
+        progress,
+    )
 
 
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
@@ -10928,6 +11033,33 @@ def _build_streaming_proxy_for_sensitivity(
         source, output, config, quantization_config, per_layer_config, dtype,
         preserve_mtp=preserve_mtp,
     )
+
+
+def _measure_layerwise_sensitivity(
+    layers,
+    states,
+    forward_layer,
+    perturb_layer,
+    *,
+    extract_tensor=None,
+) -> dict[int, float]:
+    """Measure per-layer relative L2 output error after perturbing each layer."""
+    scores: dict[int, float] = {}
+    for index, layer in layers:
+        outputs = forward_layer(index, states)
+        if perturb_layer(index, layer) is not False:
+            perturbed = forward_layer(index, states)
+            error = power = 0.0
+            for reference, actual in zip(outputs, perturbed):
+                if extract_tensor is not None:
+                    reference = extract_tensor(reference)
+                    actual = extract_tensor(actual)
+                reference = reference.astype(mx.float32)
+                error += mx.sum(mx.square(reference - actual)).item()
+                power += mx.sum(mx.square(reference)).item()
+            scores[index] = error / max(power, 1e-10)
+        states = outputs
+    return scores
 
 
 def _measure_sensitivity_from_quantized_model(

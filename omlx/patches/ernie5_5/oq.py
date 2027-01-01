@@ -139,23 +139,18 @@ def collect_checkpoint_imatrix(
 ):
     """oQe imatrix of a release checkpoint, as oQ's collector returns it."""
     model, tokens = _calibration(model_path, calib_dataset, num_samples, seq_length)
-
-    def progress(done, total):
-        oq._emit_progress(
-            progress_callback,
-            "imatrix",
-            progress_start + (progress_end - progress_start) * done / total,
-            f"ERNIE 5.5 calibration layer {done}/{total}",
-        )
-
+    progress = oq._make_imatrix_progress_cb(
+        progress_callback,
+        progress_start,
+        progress_end,
+        "ERNIE 5.5 calibration layer",
+    )
     entries = collect_imatrix(model, tokens, progress)
-    return entries, {
-        "forward": "layerwise_cached_forward",
-        "processed_samples": len(tokens),
-        "coverage": oq._imatrix_expert_coverage_stats(entries),
-        "requires_expert_counts": True,
-        "uncalibrated_policy": "preserve_source_precision",
-    }
+    return entries, oq._build_checkpoint_imatrix_metadata(
+        entries,
+        forward="layerwise_cached_forward",
+        processed_samples=len(tokens),
+    )
 
 
 def _requantize(experts, bits):
@@ -188,22 +183,20 @@ def measure_sensitivity(
     """Relative layer output error with the routed experts at ``bits``."""
     model, tokens = _calibration(model_path, calib_dataset, num_samples, seq_length)
     language = model.language_model
-    hidden = _embedded(language, tokens)
-    scores = {}
-    for index, layer in enumerate(language.layers):
-        outputs = _forward(language, index, hidden)
+
+    def perturb(_index, layer):
         experts = _experts(layer)
-        if experts is not None:
-            _requantize(experts, bits)
-            perturbed = _forward(language, index, hidden)
-            error = power = 0.0
-            for reference, actual in zip(outputs, perturbed):
-                reference = reference.astype(mx.float32)
-                error += mx.sum(mx.square(reference - actual)).item()
-                power += mx.sum(mx.square(reference)).item()
-            scores[index] = error / max(power, 1e-10)
-        hidden = outputs
-    return scores
+        if experts is None:
+            return False
+        _requantize(experts, bits)
+        return True
+
+    return oq._measure_layerwise_sensitivity(
+        enumerate(language.layers),
+        _embedded(language, tokens),
+        lambda index, hidden: _forward(language, index, hidden),
+        perturb,
+    )
 
 
 def _expert_grams(source, layers):
@@ -214,22 +207,21 @@ def _expert_grams(source, layers):
         oq._OQE_REFINE_SEQ_LENGTH,
     )
     language = model.language_model
-    hidden = _embedded(language, tokens)
-    for index, layer in enumerate(language.layers):
-        if index not in layers:
-            hidden = _forward(language, index, hidden)
-            continue
-        experts = layer.ffn.switch_mlp
-        collector = oq._OQGramCollector()
-        collector.install(experts, name_prefix=_prefix(index))
-        hidden = _forward(language, index, hidden, collector.begin_forward)
-        collector.restore(experts)
-        modules = {
-            _prefix(index) + name: getattr(experts, name) for name in _PROJECTIONS
-        }
-        yield index, modules, collector
-        collector.switch_rows.clear()
-        mx.clear_cache()
+
+    def select(index, layer):
+        experts, prefix = layer.ffn.switch_mlp, _prefix(index)
+        modules = {prefix + name: getattr(experts, name) for name in _PROJECTIONS}
+        return experts, prefix, modules, frozenset()
+
+    return oq._iter_layerwise_expert_grams(
+        enumerate(language.layers),
+        _embedded(language, tokens),
+        layers,
+        lambda index, hidden, before_row=None: _forward(
+            language, index, hidden, before_row
+        ),
+        select,
+    )
 
 
 def write_oqh(source, writer, stats, progress):
@@ -245,14 +237,13 @@ def write_oqh(source, writer, stats, progress):
 def refine_experts(source, output, weight_map, quantization, *, progress):
     """oQe code refinement of the affine routed experts, against source Grams."""
     names = {match[1] for key in weight_map if (match := _AFFINE_EXPERT.fullmatch(key))}
-    if not names:
-        return {"status": "skipped", "reason": "no affine routed experts"}
-    layers = {oq._extract_layer_index(name) for name in names}
-    return oq._refine_expert_grams(
+    return oq._run_affine_expert_refinement(
         output,
         weight_map,
         quantization,
         names,
-        _expert_grams(source, layers),
+        lambda matched: _expert_grams(
+            source, {oq._extract_layer_index(name) for name in matched}
+        ),
         progress,
     )

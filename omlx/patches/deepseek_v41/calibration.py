@@ -102,21 +102,21 @@ def collect_checkpoint_imatrix(
     progress_end=18.0,
 ):
     """Adapter for the official oQ collector, including cancellation cleanup."""
-    from ...oq import _emit_progress, _imatrix_expert_coverage_sufficient
+    from ...oq import _build_checkpoint_imatrix_metadata, _make_imatrix_progress_cb
     from .loading import load
 
     model, processor = load(model_path, engram_ssd_offload=True)
     try:
-
-        def progress(done, total, entries):
-            _emit_progress(
-                progress_callback,
-                "imatrix",
-                progress_start + (progress_end - progress_start) * done / total,
-                f"V4.1 calibration {done}/{total}",
-                {"entry_count": len(entries), "processed_samples": done},
-            )
-
+        progress = _make_imatrix_progress_cb(
+            progress_callback,
+            progress_start,
+            progress_end,
+            "V4.1 calibration",
+            extra_meta=lambda done, _total, entries: {
+                "entry_count": len(entries),
+                "processed_samples": done,
+            },
+        )
         entries, metadata = collect_imatrix(
             model,
             processor.tokenizer,
@@ -126,16 +126,14 @@ def collect_checkpoint_imatrix(
             progress=progress,
             adaptive=True,
         )
-        coverage = metadata["expert_coverage"]
-        sufficient = _imatrix_expert_coverage_sufficient(
-            coverage, require_expert_counts=True
-        )
         metadata.update(
-            coverage=coverage,
-            requires_expert_counts=True,
-            coverage_sufficient=sufficient,
-            collection_sufficient=sufficient,
-            uncalibrated_policy="preserve_source_precision",
+            _build_checkpoint_imatrix_metadata(
+                entries,
+                forward=metadata["forward"],
+                processed_samples=metadata["processed_samples"],
+                coverage=metadata["expert_coverage"],
+                include_sufficiency=True,
+            )
         )
         return entries, metadata
     finally:

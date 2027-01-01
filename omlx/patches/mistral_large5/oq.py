@@ -376,28 +376,27 @@ def collect_checkpoint_imatrix(
     collector = oq.OQImatrixCollector()
     states = _embedded(language, tokens)
     total = len(language.layers)
+    progress = oq._make_imatrix_progress_cb(
+        progress_callback,
+        progress_start,
+        progress_end,
+        "Mistral Large 5 calibration layer",
+    )
     for index, layer in blocks:
         collector.install(layer, name_prefix=_layer_prefix(index))
         states = _forward(language, index, states)
         collector.restore(layer)
-        oq._emit_progress(
-            progress_callback,
-            "imatrix",
-            progress_start + (progress_end - progress_start) * (index + 1) / total,
-            f"Mistral Large 5 calibration layer {index + 1}/{total}",
-        )
+        progress(index + 1, total)
     readout, norm = language.model.wide_residual_readout, language.model.norm
     for streams, _ in states:
         head_input = readout.read_normed(streams, norm)
         collector.collect_dense(f"{_PREFIX}lm_head", language.lm_head, head_input)
     entries = collector.entries
-    return entries, {
-        "forward": "layerwise_forward",
-        "processed_samples": len(tokens),
-        "coverage": oq._imatrix_expert_coverage_stats(entries),
-        "requires_expert_counts": True,
-        "uncalibrated_policy": "preserve_source_precision",
-    }
+    return entries, oq._build_checkpoint_imatrix_metadata(
+        entries,
+        forward="layerwise_forward",
+        processed_samples=len(tokens),
+    )
 
 
 def _perturb(layer, prefix, config, oq_level):
@@ -436,20 +435,13 @@ def measure_sensitivity(
     language, blocks, tokens = _calibration(
         model_path, config, calib_dataset, num_samples, seq_length
     )
-    states = _embedded(language, tokens)
-    scores = {}
-    for index, layer in blocks:
-        outputs = _forward(language, index, states)
-        _perturb(layer, _layer_prefix(index), config, oq_level)
-        perturbed = _forward(language, index, states)
-        error = power = 0.0
-        for (reference, _), (actual, _) in zip(outputs, perturbed):
-            reference = reference.astype(mx.float32)
-            error += mx.sum(mx.square(reference - actual)).item()
-            power += mx.sum(mx.square(reference)).item()
-        scores[index] = error / max(power, 1e-10)
-        states = outputs
-    return scores
+    return oq._measure_layerwise_sensitivity(
+        blocks,
+        _embedded(language, tokens),
+        lambda index, states: _forward(language, index, states),
+        lambda index, layer: _perturb(layer, _layer_prefix(index), config, oq_level),
+        extract_tensor=lambda state: state[0],
+    )
 
 
 def _layer_grams(source, config, names):
@@ -460,23 +452,24 @@ def _layer_grams(source, config, names):
         oq._OQE_REFINE_SAMPLES,
         oq._OQE_REFINE_SEQ_LENGTH,
     )
-    states = _embedded(language, tokens)
-    layers = {oq._extract_layer_index(name) for name in names}
-    for index, layer in blocks:
-        if index not in layers:
-            states = _forward(language, index, states)
-            continue
+    target_layers = {oq._extract_layer_index(name) for name in names}
+
+    def select(index, layer):
         prefix = _layer_prefix(index)
         children = dict(layer.named_modules())
-        collector = oq._OQGramCollector(
-            frozenset(prefix + n for n in children if prefix + n not in names)
-        )
-        collector.install(layer, name_prefix=prefix)
-        states = _forward(language, index, states, collector.begin_forward)
-        collector.restore(layer)
+        skip = frozenset(prefix + n for n in children if prefix + n not in names)
         modules = {n: children[n[len(prefix) :]] for n in names if n.startswith(prefix)}
-        yield index, modules, collector
-        collector.switch_rows.clear()
+        return layer, prefix, modules, skip
+
+    return oq._iter_layerwise_expert_grams(
+        blocks,
+        _embedded(language, tokens),
+        target_layers,
+        lambda index, states, before_row=None: _forward(
+            language, index, states, before_row
+        ),
+        select,
+    )
 
 
 def refine_experts(
@@ -484,14 +477,11 @@ def refine_experts(
 ) -> dict | None:
     """oQe code refinement of the affine routed experts, against release Grams."""
     names = {match[1] for key in weight_map if (match := _AFFINE_EXPERT.fullmatch(key))}
-    if not names:
-        return {"status": "skipped", "reason": "no affine routed experts"}
-    res = oq._refine_expert_grams(
+    return oq._run_affine_expert_refinement(
         output,
         weight_map,
         quantization,
         names,
-        _layer_grams(source, config, names),
+        lambda matched: _layer_grams(source, config, matched),
         progress,
     )
-    return dict(res) if isinstance(res, dict) else None

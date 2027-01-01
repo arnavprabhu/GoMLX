@@ -26,7 +26,7 @@ import numpy as np
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
-    _refine_expert_grams,
+    _run_affine_expert_refinement,
 )
 from ...oqh import format as oqh_format
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
@@ -401,33 +401,22 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
         and ".ffn.experts." in name
         and spec.get("mode") == "affine"
     }
-    if not names:
-        return {"status": "skipped", "reason": "no affine routed experts"}
-    grams = iter_expert_grams(
-        source,
-        {expert_layer(name) for name in names},
-        num_samples=_OQE_REFINE_SAMPLES,
-        seq_length=_OQE_REFINE_SEQ_LENGTH,
-    )
-    return _refine_expert_grams(
-        destination,
-        weight_map,
-        quantized,
-        names,
-        (
-            (
-                i,
-                {
-                    f"language_model.layers.{i}.ffn.experts.{part}": getattr(
-                        experts, part
-                    )
-                    for part in ("w1", "w3", "w2")
-                },
-                collector,
-            )
-            for i, experts, collector in grams
-        ),
-        progress,
+
+    def grams(matched):
+        for i, experts, collector in iter_expert_grams(
+            source,
+            {expert_layer(name) for name in matched},
+            num_samples=_OQE_REFINE_SAMPLES,
+            seq_length=_OQE_REFINE_SEQ_LENGTH,
+        ):
+            modules = {
+                f"language_model.layers.{i}.ffn.experts.{part}": getattr(experts, part)
+                for part in ("w1", "w3", "w2")
+            }
+            yield i, modules, collector
+
+    return _run_affine_expert_refinement(
+        destination, weight_map, quantized, names, grams, progress
     )
 
 
