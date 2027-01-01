@@ -21,6 +21,22 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 ATTACHMENT_URL_PREFIX = "/admin/api/chats/attachments/"
+SYSTEM_DEFAULT_PROFILE_NAME = "System Default"
+MAX_PROMPT_PROFILES = 200
+MAX_PROMPT_PROFILE_NAME_LEN = 200
+MAX_PROMPT_PROFILE_CONTENT_BYTES = 256 * 1024
+MAX_PROMPT_PROFILE_IMPORT_BYTES = 2 * 1024 * 1024
+_VALID_STRUCTURED_OUTPUT_MODES = frozenset({"text", "json_object", "json_schema"})
+_CREATE_PROMPT_PROFILES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS prompt_profiles (
+    name TEXT PRIMARY KEY,
+    content TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    structured_output_json TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+)
+"""
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ATTACHMENT_URL_RE = re.compile(
     r"^/admin/api/chats/attachments/([0-9a-f]{64})(?:[/?#].*)?$"
@@ -322,6 +338,103 @@ def _safe_json_loads(raw: str | None, default):
         return default
 
 
+def _validate_profile_name(raw_name: object) -> str:
+    if not isinstance(raw_name, str):
+        raise ValueError("Profile name must be a string")
+    name = raw_name.strip()
+    if not name:
+        raise ValueError("Profile name must not be empty")
+    if len(name) > MAX_PROMPT_PROFILE_NAME_LEN:
+        raise ValueError(
+            f"Profile name exceeds maximum length ({MAX_PROMPT_PROFILE_NAME_LEN} characters)"
+        )
+    if "\x00" in name:
+        raise ValueError("Profile name must not contain null bytes")
+    return name
+
+
+def _normalize_structured_output(raw: object) -> dict[str, object] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Profile structuredOutput must be an object")
+    mode = raw.get("mode", "text")
+    if not isinstance(mode, str) or mode not in _VALID_STRUCTURED_OUTPUT_MODES:
+        raise ValueError("Profile structuredOutput.mode is invalid")
+    name = raw.get("name", "response")
+    if not isinstance(name, str):
+        raise ValueError("Profile structuredOutput.name must be a string")
+    schema_text = raw.get("schemaText", "")
+    if not isinstance(schema_text, str):
+        raise ValueError("Profile structuredOutput.schemaText must be a string")
+    if len(schema_text.encode("utf-8")) > MAX_PROMPT_PROFILE_CONTENT_BYTES:
+        raise ValueError("Profile structuredOutput.schemaText exceeds size limit")
+    strict = raw.get("strict", True)
+    if not isinstance(strict, bool):
+        raise ValueError("Profile structuredOutput.strict must be a boolean")
+    if mode == "text" and not schema_text and name == "response" and strict is True:
+        return None
+    return {
+        "mode": mode,
+        "name": name,
+        "schemaText": schema_text,
+        "strict": strict,
+    }
+
+
+def _normalize_prompt_profile(profile_data: object) -> dict[str, object]:
+    if not isinstance(profile_data, dict):
+        raise ValueError("Each prompt profile must be an object")
+    name = _validate_profile_name(profile_data.get("name"))
+    raw_content = profile_data.get("content", "")
+    if raw_content is None:
+        raw_content = ""
+    if not isinstance(raw_content, str):
+        raise ValueError("Profile content must be a string")
+    if len(raw_content.encode("utf-8")) > MAX_PROMPT_PROFILE_CONTENT_BYTES:
+        raise ValueError("Profile content exceeds maximum allowed size")
+
+    raw_params = profile_data.get("params")
+    if raw_params is None:
+        params: dict[str, object] = {}
+    elif isinstance(raw_params, dict):
+        try:
+            encoded_params = json.dumps(raw_params)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Profile params must be JSON-serializable") from exc
+        if len(encoded_params.encode("utf-8")) > MAX_PROMPT_PROFILE_CONTENT_BYTES:
+            raise ValueError("Profile params exceed maximum allowed size")
+        params = dict(raw_params)
+    else:
+        raise ValueError("Profile params must be an object")
+
+    if name == SYSTEM_DEFAULT_PROFILE_NAME:
+        params = {}
+
+    structured_output = _normalize_structured_output(
+        profile_data.get("structuredOutput")
+    )
+
+    raw_updated = profile_data.get("updatedAt")
+    if raw_updated is not None and not isinstance(raw_updated, str):
+        raise ValueError("Profile updatedAt must be a string")
+    updated_at = (
+        raw_updated.strip()
+        if isinstance(raw_updated, str) and raw_updated.strip()
+        else _now_iso()
+    )
+
+    normalized: dict[str, object] = {
+        "name": name,
+        "content": raw_content,
+        "params": params,
+        "updatedAt": updated_at,
+    }
+    if structured_output is not None:
+        normalized["structuredOutput"] = structured_output
+    return normalized
+
+
 class ChatStore:
     """SQLite and content-addressed file storage for Web Chat conversations.
 
@@ -375,7 +488,7 @@ class ChatStore:
         connection.row_factory = sqlite3.Row
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise ValueError("Unsupported chat store schema version")
             if version == 0:
                 connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -428,7 +541,15 @@ class ChatStore:
                         CREATE INDEX idx_chat_attachments_attachment_id
                         ON chat_attachments(attachment_id)
                         """)
-                    connection.execute("PRAGMA user_version=1")
+                    connection.execute(_CREATE_PROMPT_PROFILES_TABLE_SQL)
+                    self._seed_system_default_profile(connection)
+                    connection.execute("PRAGMA user_version=2")
+            elif version == 1:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(_CREATE_PROMPT_PROFILES_TABLE_SQL)
+                    self._seed_system_default_profile(connection)
+                    connection.execute("PRAGMA user_version=2")
             return connection
         except Exception:
             connection.close()
@@ -1146,4 +1267,436 @@ class ChatStore:
                 max_documents_per_message=max_documents_per_message,
             )
             imported += 1
+        return imported
+
+    @staticmethod
+    def _seed_system_default_profile(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO prompt_profiles (
+                name, content, params_json, structured_output_json, position, updated_at
+            )
+            VALUES (?, '', '{}', NULL, 0, ?)
+            """,
+            (SYSTEM_DEFAULT_PROFILE_NAME, _now_iso()),
+        )
+
+    @staticmethod
+    def _row_to_prompt_profile(row: sqlite3.Row) -> dict[str, object]:
+        params = _safe_json_loads(row["params_json"], {})
+        if not isinstance(params, dict):
+            params = {}
+        profile: dict[str, object] = {
+            "name": row["name"],
+            "content": row["content"] or "",
+            "params": {} if row["name"] == SYSTEM_DEFAULT_PROFILE_NAME else params,
+            "updatedAt": row["updated_at"],
+        }
+        structured = _safe_json_loads(row["structured_output_json"], None)
+        if isinstance(structured, dict):
+            profile["structuredOutput"] = structured
+        return profile
+
+    def list_prompt_profiles(self) -> list[dict[str, object]]:
+        """Return all persisted prompt profiles, guaranteeing System Default exists first."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """
+                SELECT name, content, params_json, structured_output_json, position, updated_at
+                FROM prompt_profiles
+                ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, position ASC, name ASC
+                """,
+                (SYSTEM_DEFAULT_PROFILE_NAME,),
+            ).fetchall()
+            has_default = any(
+                row["name"] == SYSTEM_DEFAULT_PROFILE_NAME for row in rows
+            )
+        finally:
+            connection.close()
+
+        if not has_default:
+            with self._lock:
+                connection = self._connect()
+                try:
+                    with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        self._seed_system_default_profile(connection)
+                        rows = connection.execute(
+                            """
+                            SELECT name, content, params_json, structured_output_json, position, updated_at
+                            FROM prompt_profiles
+                            ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, position ASC, name ASC
+                            """,
+                            (SYSTEM_DEFAULT_PROFILE_NAME,),
+                        ).fetchall()
+                finally:
+                    connection.close()
+
+        return [self._row_to_prompt_profile(row) for row in rows]
+
+    def get_prompt_profile(self, name: str) -> dict[str, object] | None:
+        """Return a single persisted prompt profile by name, or ``None`` if missing."""
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                """
+                SELECT name, content, params_json, structured_output_json, position, updated_at
+                FROM prompt_profiles
+                WHERE name = ?
+                """,
+                (name,),
+            ).fetchone()
+        finally:
+            connection.close()
+        return self._row_to_prompt_profile(row) if row is not None else None
+
+    def create_prompt_profile(self, profile_data: dict) -> dict[str, object]:
+        """Create a new prompt profile, rejecting duplicates and enforcing profile count limits."""
+        normalized = _normalize_prompt_profile(profile_data)
+        name = str(normalized["name"])
+        structured_json = (
+            json.dumps(normalized["structuredOutput"])
+            if "structuredOutput" in normalized
+            else None
+        )
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._seed_system_default_profile(connection)
+                    existing = connection.execute(
+                        "SELECT 1 FROM prompt_profiles WHERE name = ?", (name,)
+                    ).fetchone()
+                    if existing is not None:
+                        raise FileExistsError(f"Profile '{name}' already exists")
+                    count = connection.execute(
+                        "SELECT COUNT(*) FROM prompt_profiles"
+                    ).fetchone()[0]
+                    if count >= MAX_PROMPT_PROFILES:
+                        raise ValueError(
+                            f"Maximum number of prompt profiles ({MAX_PROMPT_PROFILES}) reached"
+                        )
+                    max_pos = connection.execute(
+                        "SELECT COALESCE(MAX(position), 0) FROM prompt_profiles"
+                    ).fetchone()[0]
+                    connection.execute(
+                        """
+                        INSERT INTO prompt_profiles (
+                            name, content, params_json, structured_output_json, position, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            name,
+                            normalized["content"],
+                            json.dumps(normalized["params"]),
+                            structured_json,
+                            int(max_pos) + 1,
+                            normalized["updatedAt"],
+                        ),
+                    )
+                    row = connection.execute(
+                        """
+                        SELECT name, content, params_json, structured_output_json, position, updated_at
+                        FROM prompt_profiles
+                        WHERE name = ?
+                        """,
+                        (name,),
+                    ).fetchone()
+            finally:
+                connection.close()
+        assert row is not None
+        return self._row_to_prompt_profile(row)
+
+    def upsert_prompt_profile(self, profile_data: dict) -> dict[str, object]:
+        """Create or update a persisted prompt profile."""
+        normalized = _normalize_prompt_profile(profile_data)
+        name = str(normalized["name"])
+        structured_json = (
+            json.dumps(normalized["structuredOutput"])
+            if "structuredOutput" in normalized
+            else None
+        )
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._seed_system_default_profile(connection)
+                    existing = connection.execute(
+                        "SELECT position FROM prompt_profiles WHERE name = ?", (name,)
+                    ).fetchone()
+                    if existing is None:
+                        count = connection.execute(
+                            "SELECT COUNT(*) FROM prompt_profiles"
+                        ).fetchone()[0]
+                        if count >= MAX_PROMPT_PROFILES:
+                            raise ValueError(
+                                f"Maximum number of prompt profiles ({MAX_PROMPT_PROFILES}) reached"
+                            )
+                        max_pos = connection.execute(
+                            "SELECT COALESCE(MAX(position), 0) FROM prompt_profiles"
+                        ).fetchone()[0]
+                        position = (
+                            0
+                            if name == SYSTEM_DEFAULT_PROFILE_NAME
+                            else int(max_pos) + 1
+                        )
+                    else:
+                        position = int(existing["position"])
+                    connection.execute(
+                        """
+                        INSERT INTO prompt_profiles (
+                            name, content, params_json, structured_output_json, position, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(name) DO UPDATE SET
+                            content = excluded.content,
+                            params_json = excluded.params_json,
+                            structured_output_json = excluded.structured_output_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            name,
+                            normalized["content"],
+                            json.dumps(normalized["params"]),
+                            structured_json,
+                            position,
+                            normalized["updatedAt"],
+                        ),
+                    )
+                    row = connection.execute(
+                        """
+                        SELECT name, content, params_json, structured_output_json, position, updated_at
+                        FROM prompt_profiles
+                        WHERE name = ?
+                        """,
+                        (name,),
+                    ).fetchone()
+            finally:
+                connection.close()
+        assert row is not None
+        return self._row_to_prompt_profile(row)
+
+    def rename_prompt_profile(self, old_name: str, new_name: str) -> dict[str, object]:
+        """Rename a prompt profile and update matching chats.active_profile in one transaction."""
+        old_clean = _validate_profile_name(old_name)
+        new_clean = _validate_profile_name(new_name)
+        if old_clean == SYSTEM_DEFAULT_PROFILE_NAME:
+            raise ValueError("Cannot rename System Default profile")
+        if new_clean == SYSTEM_DEFAULT_PROFILE_NAME:
+            raise ValueError("Cannot rename a profile to System Default")
+
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._seed_system_default_profile(connection)
+                    existing = connection.execute(
+                        """
+                        SELECT name, content, params_json, structured_output_json, position, updated_at
+                        FROM prompt_profiles
+                        WHERE name = ?
+                        """,
+                        (old_clean,),
+                    ).fetchone()
+                    if existing is None:
+                        raise KeyError(f"Profile '{old_clean}' not found")
+                    if old_clean == new_clean:
+                        return self._row_to_prompt_profile(existing)
+                    conflict = connection.execute(
+                        "SELECT 1 FROM prompt_profiles WHERE name = ?", (new_clean,)
+                    ).fetchone()
+                    if conflict is not None:
+                        raise FileExistsError(f"Profile '{new_clean}' already exists")
+                    updated_at = _now_iso()
+                    connection.execute(
+                        """
+                        UPDATE prompt_profiles
+                        SET name = ?, updated_at = ?
+                        WHERE name = ?
+                        """,
+                        (new_clean, updated_at, old_clean),
+                    )
+                    connection.execute(
+                        "UPDATE chats SET active_profile = ? WHERE active_profile = ?",
+                        (new_clean, old_clean),
+                    )
+                    row = connection.execute(
+                        """
+                        SELECT name, content, params_json, structured_output_json, position, updated_at
+                        FROM prompt_profiles
+                        WHERE name = ?
+                        """,
+                        (new_clean,),
+                    ).fetchone()
+            finally:
+                connection.close()
+        assert row is not None
+        return self._row_to_prompt_profile(row)
+
+    def delete_prompt_profile(self, name: str) -> bool:
+        """Delete a prompt profile and clear matching chats.active_profile in one transaction."""
+        clean_name = _validate_profile_name(name)
+        if clean_name == SYSTEM_DEFAULT_PROFILE_NAME:
+            raise ValueError("Cannot delete System Default profile")
+
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    cursor = connection.execute(
+                        "DELETE FROM prompt_profiles WHERE name = ?", (clean_name,)
+                    )
+                    deleted = cursor.rowcount > 0
+                    if deleted:
+                        connection.execute(
+                            "UPDATE chats SET active_profile = NULL WHERE active_profile = ?",
+                            (clean_name,),
+                        )
+            finally:
+                connection.close()
+        return deleted
+
+    def export_prompt_profiles(self) -> list[dict[str, object]]:
+        """Export all persisted prompt profiles in display order."""
+        return self.list_prompt_profiles()
+
+    def import_prompt_profiles(
+        self,
+        profiles: object,
+        *,
+        only_missing: bool = False,
+    ) -> int:
+        """Validate and merge a batch of prompt profiles into SQLite."""
+        if not isinstance(profiles, list):
+            raise ValueError("Import payload 'profiles' must be a list")
+        if len(profiles) > MAX_PROMPT_PROFILES:
+            raise ValueError(
+                f"Import payload exceeds maximum profile count ({MAX_PROMPT_PROFILES})"
+            )
+        try:
+            encoded_payload = json.dumps(profiles)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Import payload must be valid JSON") from exc
+        if len(encoded_payload.encode("utf-8")) > MAX_PROMPT_PROFILE_IMPORT_BYTES:
+            raise ValueError(
+                f"Import payload exceeds maximum allowed size ({MAX_PROMPT_PROFILE_IMPORT_BYTES} bytes)"
+            )
+
+        normalized_entries: list[dict[str, object]] = []
+        seen_names: set[str] = set()
+        for entry in profiles:
+            normalized = _normalize_prompt_profile(entry)
+            name = str(normalized["name"])
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            has_explicit_ts = (
+                isinstance(entry, dict)
+                and isinstance(entry.get("updatedAt"), str)
+                and bool(entry.get("updatedAt", "").strip())
+            )
+            normalized_entries.append(
+                {
+                    "profile": normalized,
+                    "has_explicit_ts": has_explicit_ts,
+                }
+            )
+
+        if not normalized_entries:
+            return 0
+
+        imported = 0
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._seed_system_default_profile(connection)
+                    existing_rows = connection.execute("""
+                        SELECT name, content, params_json, structured_output_json, position, updated_at
+                        FROM prompt_profiles
+                        """).fetchall()
+                    existing_map = {row["name"]: row for row in existing_rows}
+                    current_count = len(existing_map)
+                    max_pos = max(
+                        (int(row["position"]) for row in existing_rows), default=0
+                    )
+
+                    for item in normalized_entries:
+                        profile = item["profile"]
+                        assert isinstance(profile, dict)
+                        has_explicit_ts = bool(item["has_explicit_ts"])
+                        name = str(profile["name"])
+                        structured_json = (
+                            json.dumps(profile["structuredOutput"])
+                            if "structuredOutput" in profile
+                            else None
+                        )
+                        existing = existing_map.get(name)
+                        if existing is not None:
+                            is_blank_default = (
+                                name == SYSTEM_DEFAULT_PROFILE_NAME
+                                and not (existing["content"] or "")
+                                and existing["structured_output_json"] is None
+                            )
+                            incoming_has_default_data = bool(
+                                profile["content"] or structured_json is not None
+                            )
+                            if only_missing:
+                                if not (is_blank_default and incoming_has_default_data):
+                                    continue
+                            else:
+                                if is_blank_default and incoming_has_default_data:
+                                    pass
+                                elif not has_explicit_ts or _parse_iso_ts(
+                                    profile["updatedAt"]
+                                ) <= _parse_iso_ts(existing["updated_at"]):
+                                    continue
+                            connection.execute(
+                                """
+                                UPDATE prompt_profiles
+                                SET content = ?, params_json = ?, structured_output_json = ?, updated_at = ?
+                                WHERE name = ?
+                                """,
+                                (
+                                    profile["content"],
+                                    json.dumps(profile["params"]),
+                                    structured_json,
+                                    profile["updatedAt"],
+                                    name,
+                                ),
+                            )
+                            imported += 1
+                        else:
+                            if current_count >= MAX_PROMPT_PROFILES:
+                                raise ValueError(
+                                    f"Maximum number of prompt profiles ({MAX_PROMPT_PROFILES}) reached"
+                                )
+                            max_pos += 1
+                            connection.execute(
+                                """
+                                INSERT INTO prompt_profiles (
+                                    name, content, params_json, structured_output_json, position, updated_at
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    name,
+                                    profile["content"],
+                                    json.dumps(profile["params"]),
+                                    structured_json,
+                                    max_pos,
+                                    profile["updatedAt"],
+                                ),
+                            )
+                            current_count += 1
+                            imported += 1
+            finally:
+                connection.close()
         return imported
