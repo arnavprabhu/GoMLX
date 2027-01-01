@@ -80,6 +80,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
+from .adapter.muse_glimmer import (
+    MUSE_GLIMMER_MODEL_TYPES,
+    compile_muse_glimmer_grammar,
+)
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -7065,11 +7069,18 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
+        return "muse_glimmer"
     return reasoning_parser
 
 
 def _compile_with_structural_tag(
-    compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
+    compiler,
+    fmt: dict,
+    reasoning_parser: str,
+    chat_template_kwargs: dict | None,
+    *,
+    tools=None,
 ):
     """Compile a grammar wrapped in an xgrammar builtin structural tag.
 
@@ -7099,6 +7110,13 @@ def _compile_with_structural_tag(
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
+    if reasoning_parser == "muse_glimmer":
+        return compile_muse_glimmer_grammar(
+            compiler,
+            fmt,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            tools=tools,
+        )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
     else:
@@ -7125,7 +7143,7 @@ def _compile_with_structural_tag(
 
 
 _JSON_SCHEMA_MAX_WHITESPACE_CNT = 32
-_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2", "muse_glimmer"})
 
 
 def _grammar_tool_markers(
@@ -7307,7 +7325,7 @@ def _compile_grammar_for_request(
         tool_markers = _grammar_tool_markers(engine, reasoning_parser)
         if tool_markers is not None:
             fmt = with_tool_call_alternative(fmt, *tool_markers)
-        elif structured_outputs is None:
+        elif structured_outputs is None and reasoning_parser != "muse_glimmer":
             if response_format is not None:
                 _warn_response_format_not_enforced(response_format)
             return None
@@ -7350,6 +7368,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                tools=tools,
             )
         return _compile_bare_grammar(compiler, fmt)
     except Exception as e:

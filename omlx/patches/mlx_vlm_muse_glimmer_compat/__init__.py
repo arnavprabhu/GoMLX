@@ -13,9 +13,22 @@ logger = logging.getLogger(__name__)
 _MODEL_TYPE = "muse_glimmer"
 _APPLIED = False
 
+_BF16_ONLY_PREFIXES = (
+    "vision_tower.",
+    "vision_adapter.",
+    "vision_projection.",
+)
+
+_NESTED_VISION_PREFIXES = (
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "model.perception_emb_norm.",
+)
+
 
 def apply_mlx_vlm_muse_glimmer_compat_patch() -> bool:
-    """Attach oMLX's ``Model.encode_image``, prompt format, and ``use_ij_pos_encoding``."""
+    """Attach oMLX's Muse Glimmer runtime patches against upstream mlx-vlm."""
     global _APPLIED
     if _APPLIED:
         return False
@@ -23,14 +36,24 @@ def apply_mlx_vlm_muse_glimmer_compat_patch() -> bool:
     try:
         import mlx_vlm.prompt_utils as prompt_utils
 
-        module = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}")
-        model_cls = module.Model
+        module: Any = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}")
+        muse_mod: Any = importlib.import_module(
+            f"mlx_vlm.models.{_MODEL_TYPE}.muse_glimmer"
+        )
+        model_cls: Any = module.Model
         if not hasattr(model_cls, "encode_image"):
 
             def encode_image(self, pixel_values, image_grid_thw=None, **kwargs):
                 return self._encode_image(pixel_values, image_grid_thw=image_grid_thw)
 
             model_cls.encode_image = encode_image
+
+        _patch_model_runtime(muse_mod, model_cls)
+
+        proc_module: Any = importlib.import_module(
+            f"mlx_vlm.models.{_MODEL_TYPE}.processing_muse_glimmer"
+        )
+        _patch_processor_add_special_tokens(proc_module)
 
         config_module = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}.config")
         vision_module = importlib.import_module(f"mlx_vlm.models.{_MODEL_TYPE}.vision")
@@ -44,6 +67,66 @@ def apply_mlx_vlm_muse_glimmer_compat_patch() -> bool:
     _APPLIED = True
     logger.info("Muse Glimmer mlx-vlm compatibility patch applied")
     return True
+
+
+def _patch_model_runtime(muse_mod: Any, model_cls: Any) -> None:
+    """Patch bf16_only_prefixes, row-wise masked_scatter, and text-only sanitize."""
+    from ..mlx_vlm_masked_scatter import masked_scatter
+
+    if not getattr(model_cls, "bf16_only_prefixes", None):
+        model_cls.bf16_only_prefixes = _BF16_ONLY_PREFIXES
+
+    muse_mod.masked_scatter = masked_scatter
+
+    if not getattr(model_cls, "_omlx_sanitize_patched", False):
+
+        def _sanitize(self, weights):
+            sanitized = {}
+            for key, value in weights.items():
+                if "rotary_emb.inv_freq" in key:
+                    continue
+                if key.startswith("model.language_model."):
+                    key = key.replace(
+                        "model.language_model.", "language_model.model.", 1
+                    )
+                elif key.startswith(_NESTED_VISION_PREFIXES):
+                    key = key[len("model.") :]
+                elif key.startswith(("model.", "lm_head.")):
+                    key = "language_model." + key
+                sanitized[key] = value
+            return sanitized
+
+        model_cls.sanitize = _sanitize
+        model_cls._omlx_sanitize_patched = True
+
+
+def _patch_processor_add_special_tokens(proc_module: Any) -> None:
+    """Forward ``add_special_tokens=False`` to ``MuseGlimmerProcessor.tokenizer``."""
+    proc_cls: Any = getattr(proc_module, "MuseGlimmerProcessor", None)
+    if proc_cls is None or getattr(proc_cls, "_omlx_add_special_tokens_patched", False):
+        return
+    orig_call = proc_cls.__call__
+    sig = inspect.signature(orig_call)
+    if "add_special_tokens" in sig.parameters:
+        return
+
+    def _patched_call(
+        self,
+        images=None,
+        text=None,
+        add_special_tokens: bool = False,
+        **kwargs,
+    ):
+        return orig_call(
+            self,
+            images=images,
+            text=text,
+            add_special_tokens=add_special_tokens,
+            **kwargs,
+        )
+
+    proc_cls.__call__ = _patched_call
+    proc_cls._omlx_add_special_tokens_patched = True
 
 
 def _patch_use_ij_pos_encoding(config_module: Any, vision_module: Any) -> None:

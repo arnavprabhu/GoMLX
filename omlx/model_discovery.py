@@ -1274,6 +1274,20 @@ def estimate_model_size(
     return int(total_size * overhead_factor)
 
 
+# Invariant: mlx-lm can load these too, so a failed VLM load falls back to the LLM engine.
+TEXT_ONLY_VLM_ENGINE_MODEL_TYPES = QWEN4_EXP_MODEL_TYPES | {"muse_glimmer"}
+
+GLIMMER_VISION_PREFIXES = tuple(
+    prefix + component + "."
+    for prefix in ("", "model.")
+    for component in (
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+        "perception_emb_norm",
+    )
+)
+
 # Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
 # VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
 # ``model.visual.*``; the projector/vision-model spellings cover the other
@@ -2205,7 +2219,10 @@ def _register_model(
         config_model_type = _config.get("model_type", "")
         is_helper = is_helper_model_config(_config) if _config else False
 
-        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+        if (
+            model_type == "llm"
+            and config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+        ):
             engine_type = "vlm"
         elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"

@@ -2060,3 +2060,86 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     out_prompt, out_ids = _BatchedEngineBase.prepare_chat_prompt(stub, inj_msgs)
     assert out_prompt == rendered
     assert out_ids == inj_ids
+
+
+@given(
+    seq_len=st.integers(min_value=2, max_value=12),
+    hidden_size=st.integers(min_value=2, max_value=8),
+    num_img=st.integers(min_value=1, max_value=4),
+    add_special=st.booleans(),
+)
+def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
+    seq_len: int,
+    hidden_size: int,
+    num_img: int,
+    add_special: bool,
+) -> None:
+    """Property (14bd6543, 918d4a19, cc16b807, 98a43306): runtime compat & text-only sanitize."""
+    import mlx.core as mx
+    import mlx_vlm.models.muse_glimmer.muse_glimmer as muse_mod
+
+    from omlx.model_discovery import TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+    from omlx.patches.mlx_vlm_masked_scatter import masked_scatter
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    assert "muse_glimmer" in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+    assert muse_mod.Model.bf16_only_prefixes == (
+        "vision_tower.",
+        "vision_adapter.",
+        "vision_projection.",
+    )
+    assert muse_mod.masked_scatter is masked_scatter
+
+    k = min(num_img, seq_len)
+    mask_1d = [i < k for i in range(seq_len)]
+    emb = mx.zeros((1, seq_len, hidden_size), dtype=mx.float32)
+    mask = mx.broadcast_to(mx.array([[mask_1d]]).transpose(0, 2, 1), emb.shape)
+    feats = mx.ones((k, hidden_size), dtype=mx.float32) * 3.0
+    out = masked_scatter(emb, mask, feats)
+    mx.eval(out)
+    assert out.shape == (1, seq_len, hidden_size)
+    assert float(out[0, 0, 0].item()) == 3.0
+    if k < seq_len:
+        assert float(out[0, seq_len - 1, 0].item()) == 0.0
+
+    # Verify sanitize routes nested vision vs text-only prefixes cleanly
+    dummy = SimpleNamespace()
+    sanitized = muse_mod.Model.sanitize(
+        dummy,
+        {
+            "model.vision_tower.w": 1,
+            "model.language_model.x": 2,
+            "model.layers.0.y": 3,
+            "lm_head.weight": 4,
+            "rotary_emb.inv_freq": 5,
+        },
+    )
+    assert sanitized == {
+        "vision_tower.w": 1,
+        "language_model.model.x": 2,
+        "language_model.model.layers.0.y": 3,
+        "language_model.lm_head.weight": 4,
+    }
+
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerProcessor,
+    )
+
+    seen_kwargs: list[dict] = []
+
+    class _FakeTok:
+        def convert_tokens_to_ids(self, _tok: str) -> int:
+            return 10
+
+        def __call__(
+            self, text: object, **kwargs: object
+        ) -> dict[str, list[list[int]]]:
+            seen_kwargs.append(dict(kwargs))
+            return {"input_ids": [[1, 2]]}
+
+    proc = MuseGlimmerProcessor(image_processor=None, tokenizer=_FakeTok())
+    proc(text="hello", add_special_tokens=add_special)
+    assert seen_kwargs[-1]["add_special_tokens"] is add_special

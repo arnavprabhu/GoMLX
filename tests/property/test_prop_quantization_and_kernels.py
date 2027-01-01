@@ -4180,3 +4180,44 @@ def test_prop_sym_block_sensitivity_monotonicity_and_default_yaqa(
             scored["model.layers.1.mlp.switch_mlp.down_proj"]
             >= scored["model.layers.0.mlp.switch_mlp.down_proj"]
         )
+
+
+@given(
+    explicit_eps=st.one_of(
+        st.none(),
+        st.floats(
+            min_value=1e-7, max_value=1e-3, allow_nan=False, allow_infinity=False
+        ),
+    ),
+    is_muse=st.booleans(),
+)
+def test_muse_glimmer_oqe_output_head_eps_and_weighted_chunk_invariants(
+    explicit_eps: float | None,
+    is_muse: bool,
+) -> None:
+    """Property (778f3d32): Muse Glimmer oQe output-head eps rule, signature, and weighted chunk bound."""
+    model_type = "muse_glimmer" if is_muse else "qwen3_5"
+    text_cfg: dict[str, object] = {}
+    if explicit_eps is not None:
+        text_cfg["rms_norm_eps"] = explicit_eps
+    config: dict[str, object] = {"model_type": model_type, "text_config": text_cfg}
+
+    eps = oq._stream_final_norm_eps(config)
+    if explicit_eps is not None:
+        assert eps == float(explicit_eps)
+    else:
+        assert eps == (1e-5 if is_muse else 1e-6)
+
+    assert oq._WEIGHTED_QUANTIZE_CHUNK_ELEMS == (1 << 23)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_muse_sig_"))
+    try:
+        (tmp_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        sig = oq._source_imatrix_signature(
+            tmp_dir, config, num_samples=1, seq_length=16, calib_dataset="wikitext"
+        )
+        if is_muse:
+            assert sig["layer_walk"] == "muse_glimmer_lm_head_v1"
+        else:
+            assert sig["layer_walk"] != "muse_glimmer_lm_head_v1"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

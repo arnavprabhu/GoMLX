@@ -4389,6 +4389,7 @@ def _metal_max_buffer_bytes() -> int:
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
+_WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 23
 
 
 class _VirtualTensor(NamedTuple):
@@ -4961,6 +4962,8 @@ def _source_imatrix_signature(
         walk = "glm5_next_hc_moe_lm_head_v4"
     elif mt in _NEMOTRON_H_MODEL_TYPES or (isinstance(llm_cfg, dict) and str(llm_cfg.get("model_type", "")).lower() in _NEMOTRON_H_MODEL_TYPES):
         walk = "nemotron_h_ssm_mask_lm_head_v1"
+    elif root_mt == "muse_glimmer":
+        walk = "muse_glimmer_lm_head_v1"
     else:
         walk = "native_inputs_v1"
 
@@ -5709,6 +5712,8 @@ def _quantize_chunked(w, group_size, bits, mode, importance=None):
     if importance is not None and _importance_is_uniform(importance):
         importance = None
     weighted = importance is not None and mode == "affine"
+    if weighted:
+        max_elems = min(max_elems, _WEIGHTED_QUANTIZE_CHUNK_ELEMS)
     if not isinstance(w, _LazyTensor) and w.size <= max_elems:
         if weighted:
             return _weighted_affine_quantize(w, group_size, bits, importance)
@@ -8115,7 +8120,12 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
+    if model_type not in (
+        "glm5_next",
+        "flint",
+        "muse_glimmer",
+        *_HY_V4_MODEL_TYPES,
+    ):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)
@@ -9207,9 +9217,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     collapse = _streamed_hy_v4_hc_head(plan, config) if _is_hy_v4_config(config) else None
     head_weight = plan.pop(head_key)
     norm_weight = plan.pop(norm_key)
-    text_config = config.get("text_config") or config
     hidden_size = int(head_weight.shape[1])
-    norm = nn.RMSNorm(hidden_size, eps=float(text_config.get("rms_norm_eps") or 1e-6))
+    norm = nn.RMSNorm(hidden_size, eps=_stream_final_norm_eps(config))
     norm.weight = norm_weight
     head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
     head.weight = head_weight
@@ -9464,28 +9473,47 @@ def _collect_imatrix_streaming(
             frac = (round_start + round_span * layer_frac) / max(max_samples, 1)
             pct = progress_start + min(max(frac, 0.0), 1.0) * (progress_end - progress_start)
             _emit_progress(
-                progress_callback, "imatrix", pct,
+                progress_callback,
+                "imatrix",
+                pct,
                 f"oQe imatrix streaming round {round_index + 1}: layer {layer_idx + 1}/{total_layers or '?'}",
                 {
-                    "round": round_index + 1, "layer": layer_idx,
-                    "processed_samples": processed_samples, "round_samples": round_span,
-                    "max_samples": max_samples, "micro_batch_size": micro_batch_size,
+                    "round": round_index + 1,
+                    "layer": layer_idx,
+                    "processed_samples": processed_samples,
+                    "round_samples": round_span,
+                    "max_samples": max_samples,
+                    "micro_batch_size": micro_batch_size,
                     "active_memory_bytes": int(active),
                 },
             )
 
-        if is_qwen4_exp or is_glm5_next or is_hy_v4 or model_type == "flint":
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or model_type in ("flint", "muse_glimmer")
+        ):
             if is_qwen4_exp:
-                head_entries = _collect_streamed_qwen4_exp_final(source, config, collector, working)
+                head_entries = _collect_streamed_qwen4_exp_final(
+                    source, config, collector, working
+                )
             else:
-                head_entries = _collect_streamed_untied_lm_head(source, config, collector, working)
+                head_entries = _collect_streamed_untied_lm_head(
+                    source, config, collector, working
+                )
             if round_index == 0:
                 installed += head_entries
 
         if collect_mtp:
             collect_head = (
-                _collect_streamed_glm5_next_mtp if is_glm5_next
-                else (_collect_streamed_qwen3_5_mtp if _is_qwen3_5_stream(config) else _collect_streamed_qwen4_mtp)
+                _collect_streamed_glm5_next_mtp
+                if is_glm5_next
+                else (
+                    _collect_streamed_qwen3_5_mtp
+                    if _is_qwen3_5_stream(config)
+                    else _collect_streamed_qwen4_mtp
+                )
             )
             head_installed = collect_head(source, config, collector, calib_data, working, ranges)
             if round_index == 0:
@@ -10622,6 +10650,12 @@ class _StreamedHead(nn.Module):
         return self._tail(hidden)
 
 
+def _stream_final_norm_eps(config: dict) -> float:
+    text = config.get("text_config") or config
+    default = 1e-5 if _stream_source_model_type(config) == "muse_glimmer" else 1e-6
+    return float(text.get("rms_norm_eps") or default)
+
+
 def _streamed_output_head(source, config: dict) -> nn.Module:
     model_type = _stream_source_model_type(config)
     if is_qwen4_exp_model_type(model_type):
@@ -10640,7 +10674,7 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
     weight = plan.pop(head_key)
     text = config.get("text_config") or config
     width = int(weight.shape[1])
-    norm = nn.RMSNorm(width, eps=float(text.get("rms_norm_eps") or 1e-6))
+    norm = nn.RMSNorm(width, eps=_stream_final_norm_eps(config))
     norm.weight = plan.pop(f"{base}model.norm.weight")
     if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
         norm.weight = 1.0 + norm.weight.astype(mx.float32)

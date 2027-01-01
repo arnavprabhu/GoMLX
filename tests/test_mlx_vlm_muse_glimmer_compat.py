@@ -1101,3 +1101,79 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+def test_processor_forwards_add_special_tokens(applied):
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerProcessor,
+    )
+
+    seen: list[dict] = []
+
+    class _FakeTokenizer:
+        def convert_tokens_to_ids(self, _tok):
+            return 10
+
+        def __call__(self, text, **kwargs):
+            seen.append(dict(kwargs))
+            return {"input_ids": [[1, 2, 3]]}
+
+    proc = MuseGlimmerProcessor(image_processor=None, tokenizer=_FakeTokenizer())
+    proc(text="hello")
+    assert seen[-1]["add_special_tokens"] is False
+    proc(text="hello", add_special_tokens=True)
+    assert seen[-1]["add_special_tokens"] is True
+
+
+def test_model_bf16_only_prefixes_and_masked_scatter(applied):
+    import mlx_vlm.models.muse_glimmer.muse_glimmer as muse_mod
+
+    from omlx.patches.mlx_vlm_masked_scatter import masked_scatter
+
+    assert muse_mod.Model.bf16_only_prefixes == (
+        "vision_tower.",
+        "vision_adapter.",
+        "vision_projection.",
+    )
+    assert muse_mod.masked_scatter is masked_scatter
+
+    emb = mx.zeros((1, 4, 2), dtype=mx.float32)
+    mask = mx.broadcast_to(mx.array([[[False], [True], [False], [True]]]), emb.shape)
+    feats = mx.array([[1.0, 2.0], [3.0, 4.0]], dtype=mx.float32)
+    out = masked_scatter(emb, mask, feats)
+    mx.eval(out)
+    assert out[0, 1].tolist() == [1.0, 2.0]
+    assert out[0, 3].tolist() == [3.0, 4.0]
+
+
+def test_text_only_sanitize_and_export_detection(applied, tmp_path):
+    import json
+
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches.muse_glimmer_loading import is_text_only_export
+
+    model = Model(_tiny_config())
+    weights = {
+        "model.language_model.embed_tokens.weight": mx.zeros((2, 2)),
+        "model.vision_tower.weight": mx.zeros((2, 2)),
+        "model.layers.0.weight": mx.zeros((2, 2)),
+        "lm_head.weight": mx.zeros((2, 2)),
+        "model.layers.0.rotary_emb.inv_freq": mx.zeros((2,)),
+    }
+    sanitized = model.sanitize(weights)
+    assert "language_model.model.embed_tokens.weight" in sanitized
+    assert "vision_tower.weight" in sanitized
+    assert "language_model.model.layers.0.weight" in sanitized
+    assert "language_model.lm_head.weight" in sanitized
+    assert not any("rotary_emb.inv_freq" in k for k in sanitized)
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "muse_glimmer"}), encoding="utf-8"
+    )
+    assert is_text_only_export(str(tmp_path)) is True
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "muse_glimmer", "vision_config": {"hidden_size": 8}}),
+        encoding="utf-8",
+    )
+    assert is_text_only_export(str(tmp_path)) is False
