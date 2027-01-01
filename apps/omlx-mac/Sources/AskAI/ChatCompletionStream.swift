@@ -179,6 +179,37 @@ enum ChatStreamError: LocalizedError, Equatable {
     }
 }
 
+/// OpenAI-compatible `response_format` payload for `/v1/chat/completions`.
+enum ChatResponseFormat: Encodable, Equatable, Sendable {
+    case jsonObject
+    case jsonSchema(name: String, schema: [String: JSONValue], strict: Bool)
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case jsonSchema
+    }
+
+    private struct JSONSchemaPayload: Encodable {
+        let name: String
+        let schema: [String: JSONValue]
+        let strict: Bool
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .jsonObject:
+            try container.encode("json_object", forKey: .type)
+        case let .jsonSchema(name, schema, strict):
+            try container.encode("json_schema", forKey: .type)
+            try container.encode(
+                JSONSchemaPayload(name: name, schema: schema, strict: strict),
+                forKey: .jsonSchema
+            )
+        }
+    }
+}
+
 struct ChatCompletionBody: Encodable {
     /// Plain string content, or OpenAI content parts when images or files are attached.
     struct Message: Encodable {
@@ -267,12 +298,25 @@ struct ChatCompletionBody: Encodable {
     let chatTemplateKwargs: TemplateKwargs?
     let gpuPowerLimitW: Int?
     let tools: [Tool]?
+    let temperature: Double?
+    let topP: Double?
+    let maxTokens: Int?
+    let responseFormat: ChatResponseFormat?
 
     /// Thinking off sends `enable_thinking: false`. Thinking on sends nothing,
     /// so the model's own setting applies. The server ignores the value for
     /// models whose template forces it.
-    init(model: String, messages: [ChatMessage], allowThinking: Bool, gpuPowerLimitW: Int? = nil,
-         tools: [ChatTool] = []) {
+    init(
+        model: String,
+        messages: [ChatMessage],
+        allowThinking: Bool,
+        gpuPowerLimitW: Int? = nil,
+        tools: [ChatTool] = [],
+        temperature: Double? = nil,
+        topP: Double? = nil,
+        maxTokens: Int? = nil,
+        responseFormat: ChatResponseFormat? = nil
+    ) {
         self.model = model
         self.messages = messages.map {
             Message(role: $0.role.rawValue, content: $0.content, imageURLs: $0.imageURLs,
@@ -281,6 +325,10 @@ struct ChatCompletionBody: Encodable {
         self.chatTemplateKwargs = allowThinking ? nil : TemplateKwargs(enableThinking: false)
         self.gpuPowerLimitW = gpuPowerLimitW
         self.tools = tools.isEmpty ? nil : tools.map(Tool.init)
+        self.temperature = AskAISampling.clampedTemperature(temperature)
+        self.topP = AskAISampling.clampedTopP(topP)
+        self.maxTokens = AskAISampling.clampedMaxTokens(maxTokens)
+        self.responseFormat = responseFormat
     }
 
     func encoded() throws -> Data {
