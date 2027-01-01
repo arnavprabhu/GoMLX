@@ -70,7 +70,7 @@ struct QuantizationScreen: View {
                 variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
                 canStart: vm.canStartQuantization,
-                modelsLoaded: vm.modelsLoaded,
+                modelsLoadState: vm.modelsLoadState,
                 symPresetLabel: { vm.symPresetLabel(for: $0) },
                 onStart: { vm.startQuantization(client: services.client) }
             )
@@ -121,9 +121,16 @@ struct QuantizationScreen: View {
                 .padding(.bottom, 12)
             }
 
-            MessageBanner(error: vm.lastError, success: vm.lastSuccess)
+            ErrorBanner(
+                message: vm.lastError,
+                onRetry: vm.canRetryModelsLoad
+                    ? { Task { await vm.retryLoadModels(client: services.client) } }
+                    : nil,
+                onDismiss: { vm.lastError = nil }
+            )
+            MessageBanner(success: vm.lastSuccess)
 
-            if vm.modelsLoaded && vm.activeSourceModels.isEmpty {
+            if vm.modelsLoadState == .loaded && vm.activeSourceModels.isEmpty {
                 HintLine(text: (vm.quantFormat == .gomlxSym && vm.symIsHybridPreset)
                          ? String(localized: "quant.empty_mlx_quantized_models",
                                   defaultValue: "No MLX-quantized models found on disk. Download an MLX-quantized model first to use hybrid Dense W6S/W8S presets.",
@@ -222,26 +229,38 @@ private struct SourceModelSection: View {
     let variantSuffix: String
     let isStarting: Bool
     let canStart: Bool
-    let modelsLoaded: Bool
+    let modelsLoadState: QuantizationScreenVM.ModelsLoadState
     let symPresetLabel: (OQSymPresetInfo) -> String
     let onStart: () -> Void
+
+    private var subtitleText: String {
+        switch modelsLoadState {
+        case .idle, .loading:
+            return String(localized: "quant.source.subtitle.loading",
+                          defaultValue: "Loading…",
+                          comment: "Subtitle while the source model list is loading")
+        case .loaded:
+            if quantFormat == .gomlxSym && symIsHybridPreset {
+                return String(localized: "quant.source.subtitle.available_mlx",
+                              defaultValue: "MLX-quantized models available: \(models.count)",
+                              comment: "Subtitle for Source Model section when hybrid SymBlock preset is selected")
+            }
+            return String(localized: "quant.source.subtitle.available",
+                          defaultValue: "Full-precision models available: \(models.count)",
+                          comment: "Subtitle for Source Model section. Placeholder is the full-precision model count")
+        case .failed:
+            return String(localized: "quant.source.subtitle.failed",
+                          defaultValue: "Failed to load models",
+                          comment: "Subtitle for Source Model section when listing source models failed")
+        }
+    }
 
     var body: some View {
         SectionHeader(
             String(localized: "quant.source.title",
                    defaultValue: "Source Model",
                    comment: "Section heading for the source-model picker on the Quantization screen"),
-            subtitle: modelsLoaded
-                ? ((quantFormat == .gomlxSym && symIsHybridPreset)
-                    ? String(localized: "quant.source.subtitle.available_mlx",
-                             defaultValue: "MLX-quantized models available: \(models.count)",
-                             comment: "Subtitle for Source Model section when hybrid SymBlock preset is selected")
-                    : String(localized: "quant.source.subtitle.available",
-                             defaultValue: "Full-precision models available: \(models.count)",
-                             comment: "Subtitle for Source Model section. Placeholder is the full-precision model count"))
-                : String(localized: "quant.source.subtitle.loading",
-                         defaultValue: "Loading…",
-                         comment: "Subtitle while the source model list is loading")
+            subtitle: subtitleText
         ) {
             Segmented(
                 selection: $quantFormat,

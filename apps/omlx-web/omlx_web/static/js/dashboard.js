@@ -2923,7 +2923,6 @@
                     const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
-                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
                     if (ok) {
                         const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
@@ -2949,7 +2948,6 @@
                 try {
                     const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
-                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
                     if (ok && !this.mcpError) {
                         const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);

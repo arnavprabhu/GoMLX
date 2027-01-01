@@ -42,7 +42,12 @@ struct AboutScreen: View {
         isExportingDiagnostics = true
         defer { isExportingDiagnostics = false }
         do {
-            _ = try await DiagnosticBundleExporter.export(client: services.client)
+            _ = try await DiagnosticBundleExporter.export(
+                client: services.client,
+                serverState: services.serverState,
+                config: services.config,
+                logURL: services.serverLogURL
+            )
             exportError = nil
         } catch {
             exportError = error.omlxDescription
