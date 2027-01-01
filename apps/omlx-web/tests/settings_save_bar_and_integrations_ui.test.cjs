@@ -573,7 +573,10 @@ test('templates wire sticky save bar, rail dots, Idle Timeout batching, and tran
     assert.equal(matches.length, 17);
 
     // Sticky bar switches Save button label to Retry Save when saveError is set.
-    assert.match(settingsTemplate, /saveError \? window\.t\('settings\.save\.retry'\) : window\.t\('settings\.save\.button'\)/);
+    assert.match(
+        settingsTemplate,
+        /saveError \? window\.t\('settings\.save\.retry'\) : window\.t\('settings\.save\.button'\)/,
+    );
     assert.equal(enJson['settings.save.retry'], 'Retry Save');
 });
 
@@ -583,21 +586,35 @@ test('saveGlobalSettings preserves edits and dirty state on HTTP 400, HTTP 500, 
         fetchHandler: async (url, reqOpts, payload) => {
             if (url === '/admin/api/global-settings' && reqOpts.method === 'POST') {
                 if (mode === 'http400') {
-                    return { ok: false, status: 400, json: async () => ({ detail: 'Invalid MCP config: file not found' }) };
+                    return {
+                        ok: false,
+                        status: 400,
+                        json: async () => ({ detail: 'Invalid MCP config: file not found' }),
+                    };
                 }
                 if (mode === 'http500') {
-                    return { ok: false, status: 500, json: async () => ({ detail: 'Disk write failed' }) };
+                    return {
+                        ok: false,
+                        status: 500,
+                        json: async () => ({ detail: 'Disk write failed' }),
+                    };
                 }
                 if (mode === 'network') {
                     throw new Error('Network offline');
                 }
-                return { ok: true, status: 200, json: async () => ({ success: true, message: 'Saved' }) };
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ success: true, message: 'Saved' }),
+                };
             }
             return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
         },
     });
     await state.loadGlobalSettings();
-    const initialGets = requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length;
+    const initialGets = requests.filter(
+        (r) => r.url === '/admin/api/global-settings' && r.method === 'GET',
+    ).length;
     assert.equal(initialGets, 1);
 
     // Edit Server, Cache, and MCP sections.
@@ -614,7 +631,10 @@ test('saveGlobalSettings preserves edits and dirty state on HTTP 400, HTTP 500, 
     assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
     assert.equal(state.globalSettingsDirty, true);
     assert.deepEqual(JSON.parse(JSON.stringify(state.globalSettingsSnapshot)), snapshotBefore);
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 
     // HTTP 500 preserves all edits and dirty state without re-fetching GET.
     mode = 'http500';
@@ -624,7 +644,10 @@ test('saveGlobalSettings preserves edits and dirty state on HTTP 400, HTTP 500, 
     assert.equal(state.globalSettings.cache.ssd_cache_max_size, '50GB');
     assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
     assert.equal(state.globalSettingsDirty, true);
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 
     // Network error preserves all edits and dirty state without re-fetching GET.
     mode = 'network';
@@ -634,7 +657,10 @@ test('saveGlobalSettings preserves edits and dirty state on HTTP 400, HTTP 500, 
     assert.equal(state.globalSettings.cache.ssd_cache_max_size, '50GB');
     assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
     assert.equal(state.globalSettingsDirty, true);
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 });
 
 test('Retry Save clears stale saveError and persists preserved edits after fixing rejected field', async () => {
@@ -647,12 +673,20 @@ test('Retry Save clears stale saveError and persists preserved edits after fixin
                 postedPayloads.push(body);
                 attempt += 1;
                 if (attempt === 1) {
-                    return { ok: false, status: 400, json: async () => ({ detail: 'Invalid MCP config' }) };
+                    return {
+                        ok: false,
+                        status: 400,
+                        json: async () => ({ detail: 'Invalid MCP config' }),
+                    };
                 }
                 payload.server.port = body.port;
                 payload.cache.ssd_cache_max_size = body.ssd_cache_max_size;
                 payload.mcp.config_path = body.mcp_config;
-                return { ok: true, status: 200, json: async () => ({ success: true, message: 'Saved' }) };
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ success: true, message: 'Saved' }),
+                };
             }
             return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
         },
@@ -685,7 +719,11 @@ test('Discard after save error restores saved snapshot, clears saveError, and hi
     const { state } = createDashboardFixture({
         fetchHandler: async (url, reqOpts, payload) => {
             if (url === '/admin/api/global-settings' && reqOpts.method === 'POST') {
-                return { ok: false, status: 400, json: async () => ({ detail: 'Invalid MCP config' }) };
+                return {
+                    ok: false,
+                    status: 400,
+                    json: async () => ({ detail: 'Invalid MCP config' }),
+                };
             }
             return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
         },
@@ -730,14 +768,20 @@ test('createSubKey and deleteSubKey update sub_keys inline without wiping unsave
         },
     });
     await state.loadGlobalSettings();
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 
     // Edit Server and Cache before managing sub-keys.
     state.globalSettings.server.port = 8888;
     state.globalSettings.cache.enabled = false;
     assert.equal(state.globalSettingsDirty, true);
     assert.equal(state.globalSettingsChangedCount, 2);
-    assert.deepEqual(Array.from(state.globalSettingsDirtySections), ['settings-server', 'settings-cache']);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
 
     // Create a sub-key inline.
     state.newSubKeyValue = 'omlx-cirunner1234';
@@ -756,8 +800,14 @@ test('createSubKey and deleteSubKey update sub_keys inline without wiping unsave
     assert.equal(state.globalSettings.cache.enabled, false);
     assert.equal(state.globalSettingsDirty, true);
     assert.equal(state.globalSettingsChangedCount, 2);
-    assert.deepEqual(Array.from(state.globalSettingsDirtySections), ['settings-server', 'settings-cache']);
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 
     // Create a second sub-key, then delete only the first one.
     state.newSubKeyValue = 'omlx-keepkey5678';
@@ -778,6 +828,12 @@ test('createSubKey and deleteSubKey update sub_keys inline without wiping unsave
     assert.equal(state.globalSettings.cache.enabled, false);
     assert.equal(state.globalSettingsDirty, true);
     assert.equal(state.globalSettingsChangedCount, 2);
-    assert.deepEqual(Array.from(state.globalSettingsDirtySections), ['settings-server', 'settings-cache']);
-    assert.equal(requests.filter(r => r.url === '/admin/api/global-settings' && r.method === 'GET').length, 1);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 });
