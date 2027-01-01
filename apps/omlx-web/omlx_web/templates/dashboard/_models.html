@@ -466,8 +466,8 @@
                                                             {{ ui.icon_button('settings-2', 'openModelSettingsFromManager(model.name)', aria_label_expr="window.t('models.manager.settings_tooltip')", title_expr="window.t('models.manager.settings_tooltip')", cls='min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 flex items-center justify-center p-1.5 text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4') }}
                                                         </template>
                                                         {{ ui.inline_confirm(
-                                                            is_open_expr="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm === model.name",
-                                                            trigger_show_expr="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && hfDeleteConfirm !== model.name",
+                                                            is_open_expr="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && !deletingModels[model.name] && hfDeleteConfirm === model.name",
+                                                            trigger_show_expr="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && !deletingModels[model.name] && hfDeleteConfirm !== model.name",
                                                             open_expr='hfDeleteConfirm = model.name',
                                                             confirm_expr='deleteHFModel(model.name, $el)',
                                                             cancel_expr='hfDeleteConfirm = null',
@@ -486,6 +486,16 @@
                                                             confirm_group_cls='flex items-center gap-1.5 flex-wrap justify-end',
                                                             use_if=True
                                                         ) }}
+                                                        <template x-if="!model.virtual && model.has_disk_entry && model.source_type !== 'ollama' && model.source_type !== 'lmstudio' && deletingModels[model.name]">
+                                                            <button type="button"
+                                                                    disabled
+                                                                    aria-busy="true"
+                                                                    :aria-label="window.t('models.manager.delete_tooltip')"
+                                                                    :title="window.t('models.manager.delete_tooltip')"
+                                                                    class="min-w-[36px] min-h-[36px] sm:min-w-6 sm:min-h-6 inline-flex items-center justify-center p-1.5 text-red-500 opacity-60 cursor-not-allowed rounded-lg">
+                                                                <svg aria-hidden="true" focusable="false" class="w-4 h-4 animate-spin" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                                            </button>
+                                                        </template>
                                                         <template x-if="model.virtual">
                                                             <span class="hidden sm:inline text-xs text-neutral-300">—</span>
                                                         </template>

@@ -864,6 +864,8 @@
             hfTokenInvalid: false,
             _hfRefreshTimer: null,
             hfDeleteConfirm: null,
+            deletingModels: {},
+            _timedErrorTimers: {},
             // Lowercased repo ID -> {files, size} from the last update check.
             hfUpdates: {},
             hfUpdatesChecking: false,
@@ -3328,6 +3330,9 @@
                 this.clearModelActionError(modelId);
                 if (err && err.action === 'unload') {
                     return this.unloadModel(modelId);
+                }
+                if (err && err.action === 'delete') {
+                    return this.deleteHFModel(modelId);
                 }
                 return this.loadModel(modelId);
             },
@@ -7015,9 +7020,10 @@
             async _clearCache(url, confirmField, errKey, sourceEl = null) {
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
-                    method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
+                    method: 'POST', redirectOn401: true, fallbackErrorKey: errKey, alertError: true,
                 });
                 this[confirmField] = false;
+                if (res.redirected) return;
                 if (res.ok) await this.loadStats();
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
@@ -7028,11 +7034,11 @@
             },
 
             async clearStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', 'js.error.clear_stats_failed', sourceEl);
             },
 
             async clearAlltimeStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', 'js.error.clear_alltime_stats_failed', sourceEl);
             },
 
             async clearSsdCache(sourceEl = null) {
@@ -7040,7 +7046,7 @@
             },
 
             async clearHotCache(sourceEl = null) {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', 'js.error.clear_hot_cache_failed', sourceEl);
             },
 
             isTelemetryPaused() {
@@ -10491,6 +10497,7 @@
             },
 
             async deleteHFModel(modelName, sourceEl = null) {
+                if (!modelName || this.deletingModels[modelName]) return;
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const row = sourceEl?.closest?.('[data-model-row]') || null;
                 const listEl = row?.closest?.('[data-model-list]')
@@ -10500,27 +10507,41 @@
                 const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
                 const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
                 const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
-                this.hfDeleteConfirm = null;
+                this.clearModelActionError(modelName);
+                if (this.hfDeleteConfirm === modelName) {
+                    this.hfDeleteConfirm = null;
+                }
+                this.deletingModels = { ...this.deletingModels, [modelName]: true };
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     '#main-content',
                 ], { nextTick });
+                let redirected = false;
                 try {
-                    const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
+                    const res = await this._apiJson(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
+                        redirectOn401: true,
+                        fallbackErrorKey: 'js.error.delete_model_failed',
                     });
-                    if (response.ok) {
+                    if (res.redirected) {
+                        redirected = true;
+                        return;
+                    }
+                    if (res.ok) {
                         await this.refreshManagerModels({ silent: true });
                     } else {
-                        const data = await response.json();
-                        this.hfError = data.detail || window.t('js.error.delete_model_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        this.setModelActionError(
+                            modelName,
+                            'delete',
+                            res.errorMessage || window.t('js.error.delete_model_failed'),
+                        );
                     }
-                } catch (err) {
-                    console.error('Failed to delete model:', err);
-                    this.hfError = window.t('js.error.delete_model_connection');
-                    setTimeout(() => { this.hfError = ''; }, 5000);
+                } finally {
+                    const next = { ...this.deletingModels };
+                    delete next[modelName];
+                    this.deletingModels = next;
                 }
+                if (redirected) return;
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     () => {
@@ -11235,8 +11256,18 @@
             // =================================================================
 
             setTimedError(field, message) {
+                if (!this._timedErrorTimers) this._timedErrorTimers = {};
+                if (this._timedErrorTimers[field]) {
+                    clearTimeout(this._timedErrorTimers[field]);
+                    delete this._timedErrorTimers[field];
+                }
                 this[field] = message;
-                setTimeout(() => { this[field] = ''; }, 5000);
+                if (message) {
+                    this._timedErrorTimers[field] = setTimeout(() => {
+                        delete this._timedErrorTimers[field];
+                        this[field] = '';
+                    }, 5000);
+                }
             },
 
             async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {
