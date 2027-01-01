@@ -101,6 +101,8 @@ def test_tier_reserve_bytes_and_ceilings_monotonic_bounds(
     assert 0 < enforcer._soft_threshold <= enforcer._hard_threshold <= 1.0
     assert 0 < soft_b <= hard_b <= final_c
     assert abort_b >= final_c
+    if tier == "custom" and custom_gb > 0:
+        assert abort_b == final_c
 
 
 @given(
