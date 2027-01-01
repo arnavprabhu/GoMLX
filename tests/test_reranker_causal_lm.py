@@ -1749,4 +1749,3 @@ class TestSharedEncoderAlignment:
         assert engine.processor == "tok"
         assert engine.get_model_info()["compiled"] is True
         mock_model.load.assert_called_once()
-
