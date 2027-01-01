@@ -8,6 +8,13 @@ final class QuantizationScreenVM {
         case gomlxSym = "gomlx_sym"
     }
 
+    enum ModelsLoadState: Equatable, Sendable {
+        case idle
+        case loading
+        case loaded
+        case failed(String)
+    }
+
     enum EstimateState: Equatable, Sendable {
         case idle
         case loading
@@ -41,7 +48,7 @@ final class QuantizationScreenVM {
     private(set) var models: [OQModelInfo] = []
     private(set) var allModels: [OQModelInfo] = []
     private(set) var symPresets: [OQSymPresetInfo] = OQSymPresetInfo.fallbackManifest
-    private(set) var modelsLoaded: Bool = false
+    private(set) var modelsLoadState: ModelsLoadState = .idle
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimateState: EstimateState = .idle
 
@@ -72,11 +79,18 @@ final class QuantizationScreenVM {
     private var estimateDebounceTask: Task<Void, Never>?
     @ObservationIgnored
     private var successClearTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastModelsLoadError: String?
 
     // Settings (no Codable persistence — form lives only while screen is open).
     private static let groupSize = 64
 
     // MARK: Derived
+
+    var isModelsLoadFailed: Bool {
+        if case .failed = modelsLoadState { return true }
+        return false
+    }
 
     var currentSymPresetInfo: OQSymPresetInfo? {
         symPresets.first(where: { $0.id == symPreset }) ?? symPresets.first
@@ -326,8 +340,13 @@ final class QuantizationScreenVM {
 
     // MARK: Loaders
 
-    private func loadModels() async {
+    func loadModels(client overrideClient: OMLXClient? = nil) async {
+        if let overrideClient {
+            self.client = overrideClient
+        }
         guard let client else { return }
+        let previousLoadError = lastModelsLoadError
+        self.modelsLoadState = .loading
         do {
             let resp = try await client.listOQModels()
             self.models = resp.models
@@ -338,13 +357,24 @@ final class QuantizationScreenVM {
                     self.symPreset = manifest[0].id
                 }
             }
-            self.modelsLoaded = true
+            self.modelsLoadState = .loaded
+            self.lastModelsLoadError = nil
+            if let previousLoadError, self.lastError == previousLoadError {
+                self.lastError = nil
+            }
         } catch {
-            self.modelsLoaded = true
-            self.lastError = String(localized: "quant.error.load_models",
-                                    defaultValue: "Failed to load models: \(error)",
-                                    comment: "Banner error message when listing OQ models fails. Placeholder is the underlying error")
+            let description = error.omlxDescription
+            self.modelsLoadState = .failed(description)
+            let message = String(localized: "quant.error.load_models",
+                                 defaultValue: "Failed to load models: \(description)",
+                                 comment: "Banner error message when listing OQ models fails. Placeholder is the underlying error")
+            self.lastModelsLoadError = message
+            self.lastError = message
         }
+    }
+
+    func retryLoadModels(client overrideClient: OMLXClient? = nil) async {
+        await loadModels(client: overrideClient)
     }
 
     private func loadTasks() async {
@@ -553,38 +583,42 @@ final class QuantizationScreenVM {
             await self.loadTasks()
         } catch {
             self.lastError = String(localized: "quant.error.start_failed",
-                                    defaultValue: "Failed to start: \(error)",
+                                    defaultValue: "Failed to start: \(error.omlxDescription)",
                                     comment: "Banner error when starting a quant job throws. Placeholder is the underlying error")
         }
     }
 
     func cancelTask(taskId: String, client: OMLXClient) {
         Task { [weak self] in
-            do {
-                _ = try await client.cancelOQTask(taskId: taskId)
-                await self?.loadTasks()
-            } catch {
-                await MainActor.run {
-                    self?.lastError = String(localized: "quant.error.cancel_failed",
-                                             defaultValue: "Cancel failed: \(error)",
-                                             comment: "Banner error when cancelling a quant task throws. Placeholder is the underlying error")
-                }
-            }
+            await self?.performCancelTask(taskId: taskId, client: client)
+        }
+    }
+
+    func performCancelTask(taskId: String, client: OMLXClient) async {
+        do {
+            _ = try await client.cancelOQTask(taskId: taskId)
+            await self.loadTasks()
+        } catch {
+            self.lastError = String(localized: "quant.error.cancel_failed",
+                                    defaultValue: "Cancel failed: \(error.omlxDescription)",
+                                    comment: "Banner error when cancelling a quant task throws. Placeholder is the underlying error")
         }
     }
 
     func removeTask(taskId: String, client: OMLXClient) {
         Task { [weak self] in
-            do {
-                _ = try await client.removeOQTask(taskId: taskId)
-                await self?.loadTasks()
-            } catch {
-                await MainActor.run {
-                    self?.lastError = String(localized: "quant.error.remove_failed",
-                                             defaultValue: "Remove failed: \(error)",
-                                             comment: "Banner error when removing a quant task throws. Placeholder is the underlying error")
-                }
-            }
+            await self?.performRemoveTask(taskId: taskId, client: client)
+        }
+    }
+
+    func performRemoveTask(taskId: String, client: OMLXClient) async {
+        do {
+            _ = try await client.removeOQTask(taskId: taskId)
+            await self.loadTasks()
+        } catch {
+            self.lastError = String(localized: "quant.error.remove_failed",
+                                    defaultValue: "Remove failed: \(error.omlxDescription)",
+                                    comment: "Banner error when removing a quant task throws. Placeholder is the underlying error")
         }
     }
 
@@ -651,31 +685,35 @@ final class QuantizationScreenVM {
 
     func cancelUpload(taskId: String, client: OMLXClient) {
         Task { [weak self] in
-            do {
-                _ = try await client.cancelHFUploadTask(taskId: taskId)
-                await self?.loadUploadTasks()
-            } catch {
-                await MainActor.run {
-                    self?.lastUploadError = String(localized: "quant.upload.error.cancel_failed",
-                                                   defaultValue: "Cancel failed: \(error)",
-                                                   comment: "Error when cancelling an upload task throws. Placeholder is the underlying error")
-                }
-            }
+            await self?.performCancelUpload(taskId: taskId, client: client)
+        }
+    }
+
+    func performCancelUpload(taskId: String, client: OMLXClient) async {
+        do {
+            _ = try await client.cancelHFUploadTask(taskId: taskId)
+            await self.loadUploadTasks()
+        } catch {
+            self.lastError = String(localized: "quant.upload.error.cancel_failed",
+                                    defaultValue: "Cancel failed: \(error.omlxDescription)",
+                                    comment: "Error when cancelling an upload task throws. Placeholder is the underlying error")
         }
     }
 
     func removeUpload(taskId: String, client: OMLXClient) {
         Task { [weak self] in
-            do {
-                _ = try await client.removeHFUploadTask(taskId: taskId)
-                await self?.loadUploadTasks()
-            } catch {
-                await MainActor.run {
-                    self?.lastUploadError = String(localized: "quant.upload.error.remove_failed",
-                                                   defaultValue: "Remove failed: \(error)",
-                                                   comment: "Error when removing an upload task throws. Placeholder is the underlying error")
-                }
-            }
+            await self?.performRemoveUpload(taskId: taskId, client: client)
+        }
+    }
+
+    func performRemoveUpload(taskId: String, client: OMLXClient) async {
+        do {
+            _ = try await client.removeHFUploadTask(taskId: taskId)
+            await self.loadUploadTasks()
+        } catch {
+            self.lastError = String(localized: "quant.upload.error.remove_failed",
+                                    defaultValue: "Remove failed: \(error.omlxDescription)",
+                                    comment: "Error when removing an upload task throws. Placeholder is the underlying error")
         }
     }
 
