@@ -3784,7 +3784,6 @@ class TestCLIModelCommands:
             )
 
 
-
 class TestCLIModelCommandsEndToEnd:
     """End-to-end CLI model command tests against a local mock HTTP server."""
 
