@@ -236,22 +236,38 @@ def test_inv_q3_fwht_128_involution_and_orthogonality():
         for l in range(16):
             f = regs[l]
             regs[l] = [
-                f[0] + f[1], f[0] - f[1],
-                f[2] + f[3], f[2] - f[3],
-                f[4] + f[5], f[4] - f[5],
-                f[6] + f[7], f[6] - f[7],
+                f[0] + f[1],
+                f[0] - f[1],
+                f[2] + f[3],
+                f[2] - f[3],
+                f[4] + f[5],
+                f[4] - f[5],
+                f[6] + f[7],
+                f[6] - f[7],
             ]
         for l in range(16):
             f = regs[l]
             regs[l] = [
-                f[0] + f[2], f[1] + f[3], f[0] - f[2], f[1] - f[3],
-                f[4] + f[6], f[5] + f[7], f[4] - f[6], f[5] - f[7],
+                f[0] + f[2],
+                f[1] + f[3],
+                f[0] - f[2],
+                f[1] - f[3],
+                f[4] + f[6],
+                f[5] + f[7],
+                f[4] - f[6],
+                f[5] - f[7],
             ]
         for l in range(16):
             f = regs[l]
             regs[l] = [
-                f[0] + f[4], f[1] + f[5], f[2] + f[6], f[3] + f[7],
-                f[0] - f[4], f[1] - f[5], f[2] - f[6], f[3] - f[7],
+                f[0] + f[4],
+                f[1] + f[5],
+                f[2] + f[6],
+                f[3] + f[7],
+                f[0] - f[4],
+                f[1] - f[5],
+                f[2] - f[6],
+                f[3] - f[7],
             ]
         for mask in (1, 2, 4, 8):
             nxt = [[None] * 8 for _ in range(16)]
@@ -305,7 +321,9 @@ def test_bug_q1_and_inv_q4_sym_dequant_contiguity_and_nax_bounds():
     s_pre.add(N == 4, K == 128, bits == 4)
     packed_cols = (K * bits) / 32
     passes_pre_check = z3.And(col_stride_w == 1, row_stride_w >= packed_cols)
-    is_row_contig = z3.And(col_stride_w == 1, z3.Or(N == 1, row_stride_w == packed_cols))
+    is_row_contig = z3.And(
+        col_stride_w == 1, z3.Or(N == 1, row_stride_w == packed_cols)
+    )
     s_pre.add(passes_pre_check, z3.Not(is_row_contig))
 
     # Post-fix INV-Q4: enforce sym_row_contiguous + N%64==0, K%128==0 + NAX index bounds
@@ -1057,7 +1075,9 @@ def test_inv_q7_affine_asymmetric_scale_and_code_bounds():
         c_max = (1 << (bits - 1)) - 1
 
         v_pos = z3_max(z3.RealVal(0), z3_max(z3_max(v[0], v[1]), z3_max(v[2], v[3])))
-        v_neg = z3_max(z3.RealVal(0), z3_max(z3_max(-v[0], -v[1]), z3_max(-v[2], -v[3])))
+        v_neg = z3_max(
+            z3.RealVal(0), z3_max(z3_max(-v[0], -v[1]), z3_max(-v[2], -v[3]))
+        )
         all_zero = z3.And(*[x == 0 for x in v])
 
         def build_violation(use_asymmetric_denom: bool):
@@ -1678,7 +1698,9 @@ def test_bug_q3_and_inv_q11_oq_q8_centering_exactness_and_layout():
     # Pre-fix BUG-Q3: layout=0 [M, G] passes size check while kernel reads [G, M]
     s_pre = z3.Solver()
     M2, G2, g_idx, m_idx = z3.Ints("M2 G2 g_idx m_idx")
-    s_pre.add(M2 >= 2, G2 >= 2, M2 != G2, g_idx >= 0, g_idx < G2, m_idx >= 0, m_idx < M2)
+    s_pre.add(
+        M2 >= 2, G2 >= 2, M2 != G2, g_idx >= 0, g_idx < G2, m_idx >= 0, m_idx < M2
+    )
     s_pre.add(g_idx * M2 + m_idx != m_idx * G2 + g_idx)
 
     # Post-fix INV-Q11
@@ -1799,7 +1821,9 @@ def test_bug_q5_and_inv_q14_t5_wide_kernel_dispatch():
     s_pre.add(M >= 1, M <= 16)
     n_tiles = (M + 4) / 5
     vecs_per_tg = (M + n_tiles - 1) / n_tiles
-    valid_nv = z3.Or(vecs_per_tg == 2, vecs_per_tg == 3, vecs_per_tg == 4, vecs_per_tg == 5)
+    valid_nv = z3.Or(
+        vecs_per_tg == 2, vecs_per_tg == 3, vecs_per_tg == 4, vecs_per_tg == 5
+    )
     s_pre.add(z3.Not(valid_nv))
 
     # Post-fix INV-Q14
@@ -1940,7 +1964,9 @@ def test_inv_q18_split_n_affine_nax_tile_bounds():
 
 def test_inv_q19_oq_quantized_bytes_and_bpw_nonsingularity():
     """INV-Q19B: _tensor_quantized_bytes >= 0 and _estimate_effective_bpw never divides by zero."""
-    rows, cols, bits, gs, total_params = z3.Ints("rows_q19b cols_q19b bits_q19b gs_q19b tp_q19b")
+    rows, cols, bits, gs, total_params = z3.Ints(
+        "rows_q19b cols_q19b bits_q19b gs_q19b tp_q19b"
+    )
     premises = [
         rows >= 0,
         cols >= 0,
@@ -1988,8 +2014,16 @@ def test_bug_a1_and_inv_a1_thinking_parser_tags_and_finish():
     in_thinking, close_seen, content_emitted, has_acc, has_buf = z3.Bools(
         "in_t_a1 cls_seen_a1 cnt_emit_a1 has_acc_a1 has_buf_a1"
     )
-    s_pre2.add(in_thinking, z3.Not(close_seen), z3.Not(content_emitted), z3.Not(has_acc), has_buf)
-    recovered_pre = z3.And(in_thinking, z3.Not(close_seen), z3.Not(content_emitted), has_acc)
+    s_pre2.add(
+        in_thinking,
+        z3.Not(close_seen),
+        z3.Not(content_emitted),
+        z3.Not(has_acc),
+        has_buf,
+    )
+    recovered_pre = z3.And(
+        in_thinking, z3.Not(close_seen), z3.Not(content_emitted), has_acc
+    )
     s_pre2.add(z3.Not(recovered_pre))
 
     # Post-fix INV-A1: 5-step BMC
@@ -2011,16 +2045,21 @@ def test_bug_a1_and_inv_a1_thinking_parser_tags_and_finish():
         non_tag_in[0] == 0,
     ]
     for t in range(steps):
-        premises.extend([
-            inp[t] >= 0,
-            inp[t] <= 3,
-            in_t[t + 1] == z3.If(inp[t] == 0, True, z3.If(inp[t] == 1, False, in_t[t])),
-            cls_s[t + 1] == z3.Or(cls_s[t], inp[t] == 1),
-            buf_len[t + 1] == z3.If(inp[t] == 3, 1, 0),
-            t_chars[t + 1] == t_chars[t] + z3.If(z3.And(inp[t] == 2, in_t[t]), 1, 0),
-            c_chars[t + 1] == c_chars[t] + z3.If(z3.And(inp[t] == 2, z3.Not(in_t[t])), 1, 0),
-            non_tag_in[t + 1] == non_tag_in[t] + z3.If(inp[t] == 2, 1, 0),
-        ])
+        premises.extend(
+            [
+                inp[t] >= 0,
+                inp[t] <= 3,
+                in_t[t + 1]
+                == z3.If(inp[t] == 0, True, z3.If(inp[t] == 1, False, in_t[t])),
+                cls_s[t + 1] == z3.Or(cls_s[t], inp[t] == 1),
+                buf_len[t + 1] == z3.If(inp[t] == 3, 1, 0),
+                t_chars[t + 1]
+                == t_chars[t] + z3.If(z3.And(inp[t] == 2, in_t[t]), 1, 0),
+                c_chars[t + 1]
+                == c_chars[t] + z3.If(z3.And(inp[t] == 2, z3.Not(in_t[t])), 1, 0),
+                non_tag_in[t + 1] == non_tag_in[t] + z3.If(inp[t] == 2, 1, 0),
+            ]
+        )
     recovered = z3.And(
         in_t[steps],
         z3.Not(cls_s[steps]),
@@ -2056,7 +2095,9 @@ def test_inv_a2_leading_only_tags_done_monotonicity():
     steps = 5
 
     def build_bmc(gate_open_by_tags_done: bool):
-        tags_done = [z3.Bool(f"td_{gate_open_by_tags_done}_{t}") for t in range(steps + 1)]
+        tags_done = [
+            z3.Bool(f"td_{gate_open_by_tags_done}_{t}") for t in range(steps + 1)
+        ]
         in_t = [z3.Bool(f"it_{gate_open_by_tags_done}_{t}") for t in range(steps + 1)]
         ev = [z3.Int(f"ev_{gate_open_by_tags_done}_{t}") for t in range(steps)]
         t_delta = [z3.Bool(f"tdel_{gate_open_by_tags_done}_{t}") for t in range(steps)]
@@ -2071,11 +2112,14 @@ def test_inv_a2_leading_only_tags_done_monotonicity():
             )
             closes = z3.And(z3.Not(tags_done[t]), ev[t] == 1)
             emits_content_non_ws = z3.And(z3.Not(in_t[t]), ev[t] == 2)
-            premises.extend([
-                in_t[t + 1] == z3.If(can_open, True, z3.If(closes, False, in_t[t])),
-                tags_done[t + 1] == z3.Or(tags_done[t], closes, emits_content_non_ws),
-                t_delta[t] == z3.And(in_t[t], z3.Or(ev[t] == 2, ev[t] == 3)),
-            ])
+            premises.extend(
+                [
+                    in_t[t + 1] == z3.If(can_open, True, z3.If(closes, False, in_t[t])),
+                    tags_done[t + 1]
+                    == z3.Or(tags_done[t], closes, emits_content_non_ws),
+                    t_delta[t] == z3.And(in_t[t], z3.Or(ev[t] == 2, ev[t] == 3)),
+                ]
+            )
 
         bad = []
         for t in range(steps):
@@ -2131,7 +2175,9 @@ def test_bug_a2_and_inv_a4_tool_filter_eof_unwind_and_embedded_close():
     in_str, depth_pos, in_cdata = z3.Bools("in_str_a4 depth_pos_a4 in_cdata_a4")
     marker_seen = z3.Bool("marker_seen_a4")
     complete_env_eof = z3.Bool("complete_env_eof_a4")
-    closes_live = z3.And(marker_seen, z3.Not(in_str), z3.Not(depth_pos), z3.Not(in_cdata))
+    closes_live = z3.And(
+        marker_seen, z3.Not(in_str), z3.Not(depth_pos), z3.Not(in_cdata)
+    )
     recorded_post = complete_env_eof
     saw_envelope = z3.Or(closes_live, recorded_post)
 
@@ -2154,12 +2200,24 @@ def test_inv_a5_bounded_envelope_queue_and_index_bijection():
     overflowed = z3.Bool("overflowed")
     max_cap = 16
     max_bytes = 2 * 1024 * 1024
-    premises = [q_len >= 0, q_len <= max_cap, q_bytes >= 0, q_bytes <= max_bytes, new_bytes > 0]
+    premises = [
+        q_len >= 0,
+        q_len <= max_cap,
+        q_bytes >= 0,
+        q_bytes <= max_bytes,
+        new_bytes > 0,
+    ]
 
     def build_violation(guard_overflow: bool):
-        will_overflow = z3.Or(overflowed, q_len + 1 > max_cap, q_bytes + new_bytes > max_bytes)
+        will_overflow = z3.Or(
+            overflowed, q_len + 1 > max_cap, q_bytes + new_bytes > max_bytes
+        )
         q_len_next = z3.If(will_overflow, 0, q_len + 1) if guard_overflow else q_len + 1
-        q_bytes_next = z3.If(will_overflow, 0, q_bytes + new_bytes) if guard_overflow else q_bytes + new_bytes
+        q_bytes_next = (
+            z3.If(will_overflow, 0, q_bytes + new_bytes)
+            if guard_overflow
+            else q_bytes + new_bytes
+        )
         overflowed_next = will_overflow
         return z3.Or(
             q_len_next > max_cap,
@@ -2183,7 +2241,9 @@ def test_inv_a6_naked_function_orphan_wrapper_suppression():
     premises = [after_naked, ws_len >= 0, prose_len >= 0]
 
     def build_violation(suppress_ws_on_orphan: bool):
-        emitted_ws = z3.If(has_orphan_close, 0, ws_len) if suppress_ws_on_orphan else ws_len
+        emitted_ws = (
+            z3.If(has_orphan_close, 0, ws_len) if suppress_ws_on_orphan else ws_len
+        )
         emitted_prose = prose_len
         return z3.Or(
             z3.And(has_orphan_close, emitted_ws != 0),
@@ -2222,9 +2282,11 @@ def test_inv_a7_withheld_recovery_vs_incomplete_failure_mutex():
             z3.Not(has_calls),
             z3.Not(has_streamed),
             z3.Not(has_other_err),
-            z3.Not(z3.And(content_payload, z3.Not(finish_is_len)))
-            if block_prose_on_content_failure
-            else z3.BoolVal(True),
+            (
+                z3.Not(z3.And(content_payload, z3.Not(finish_is_len)))
+                if block_prose_on_content_failure
+                else z3.BoolVal(True)
+            ),
             z3.Not(
                 z3.And(
                     z3.Or(has_incomplete_err, has_other_err),
@@ -2326,7 +2388,9 @@ def test_inv_a11_reasoning_aware_matcher_copy_and_reset():
     orig_after_clone_adv = orig_prefix
 
     def build_violation(reset_on_close: bool):
-        prefix_after_close = z3.If(think_just_closed, 0, orig_prefix) if reset_on_close else orig_prefix
+        prefix_after_close = (
+            z3.If(think_just_closed, 0, orig_prefix) if reset_on_close else orig_prefix
+        )
         return z3.Or(
             orig_after_clone_adv != orig_prefix,
             clone_after_adv == orig_after_clone_adv,
@@ -2447,11 +2511,13 @@ def test_bug_a5_and_inv_a14_anthropic_sse_block_lifecycle():
         premises.extend([kind[t] >= 0, kind[t] <= 2])
         need_switch = z3.Or(z3.Not(open_block[t]), active_type[t] != kind[t])
         opened_idx = z3.If(need_switch, next_idx[t], next_idx[t] - 1)
-        premises.extend([
-            open_block[t + 1],
-            active_type[t + 1] == kind[t],
-            next_idx[t + 1] == z3.If(need_switch, next_idx[t] + 1, next_idx[t]),
-        ])
+        premises.extend(
+            [
+                open_block[t + 1],
+                active_type[t + 1] == kind[t],
+                next_idx[t + 1] == z3.If(need_switch, next_idx[t] + 1, next_idx[t]),
+            ]
+        )
         type_mismatches.append(active_type[t + 1] != kind[t])
         idx_errors.append(z3.Or(opened_idx < 0, opened_idx >= next_idx[t + 1]))
 
@@ -2477,8 +2543,14 @@ def test_bug_a6_and_inv_a15_responses_api_delta_done_equivalence():
     delta_concat_len = z3.Int("delta_concat_len")
     json_extracted_len = z3.Int("json_extracted_len")
     has_response_format = z3.Bool("has_response_format")
-    s_pre.add(has_response_format, delta_concat_len > json_extracted_len, json_extracted_len >= 2)
-    final_text_len_pre = z3.If(has_response_format, json_extracted_len, delta_concat_len)
+    s_pre.add(
+        has_response_format,
+        delta_concat_len > json_extracted_len,
+        json_extracted_len >= 2,
+    )
+    final_text_len_pre = z3.If(
+        has_response_format, json_extracted_len, delta_concat_len
+    )
     s_pre.add(final_text_len_pre != delta_concat_len)
 
     # Post-fix INV-A15
@@ -2571,7 +2643,9 @@ def test_inv_a17_reasoning_effort_harmony_normalization():
             z3.And(
                 is_harmony,
                 inp != 5,
-                z3.Not(z3.Or(harmony_mapped == 0, harmony_mapped == 1, harmony_mapped == 2)),
+                z3.Not(
+                    z3.Or(harmony_mapped == 0, harmony_mapped == 1, harmony_mapped == 2)
+                ),
             ),
             z3.And(is_harmony, inp == 5, harmony_mapped != -1),
             attempts > 3,
@@ -2596,7 +2670,10 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
     # 1. W2N (bits=2): 16 codes in [0, 3] -> 1 uint32 + SWAR LUT {-10, -3, 3, 10}
     u2 = [z3.BitVec(f"u2_{i}", 32) for i in range(16)]
     premises_2 = [z3.ULE(x, 3) for x in u2]
-    b2 = [u2[c] | (u2[4 + c] << 2) | (u2[8 + c] << 4) | (u2[12 + c] << 6) for c in range(4)]
+    b2 = [
+        u2[c] | (u2[4 + c] << 2) | (u2[8 + c] << 4) | (u2[12 + c] << 6)
+        for c in range(4)
+    ]
     w0_2 = b2[0] | (b2[1] << 8) | (b2[2] << 16) | (b2[3] << 24)
     lut2 = [z3.BitVecVal(v, 32) for v in (-10, -3, 3, 10)]
     mismatches_2 = []
@@ -2659,7 +2736,10 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
     premises_3 = [z3.ULE(x, 7) for x in u3]
     lo3 = [x & 3 for x in u3]
     hi3 = [z3.LShR(x, 2) & 1 for x in u3]
-    b0_3 = [lo3[c] | (lo3[4 + c] << 2) | (lo3[8 + c] << 4) | (lo3[12 + c] << 6) for c in range(4)]
+    b0_3 = [
+        lo3[c] | (lo3[4 + c] << 2) | (lo3[8 + c] << 4) | (lo3[12 + c] << 6)
+        for c in range(4)
+    ]
     b1_3 = [
         lo3[16 + c] | (lo3[20 + c] << 2) | (lo3[24 + c] << 4) | (lo3[28 + c] << 6)
         for c in range(4)
@@ -2844,7 +2924,9 @@ def test_inv_q25_v4_nonuniform_and_vq_bitpacking_bijectivity():
         w_runs.append(bs[0] | (bs[1] << 8) | (bs[2] << 16) | (bs[3] << 24))
         h2 = [z3.LShR(g25[rx * 4 + t], 2) & 3 for t in range(4)]
         hi_bytes.append(h2[0] | (h2[1] << 2) | (h2[2] << 4) | (h2[3] << 6))
-    w_hi25 = hi_bytes[0] | (hi_bytes[1] << 8) | (hi_bytes[2] << 16) | (hi_bytes[3] << 24)
+    w_hi25 = (
+        hi_bytes[0] | (hi_bytes[1] << 8) | (hi_bytes[2] << 16) | (hi_bytes[3] << 24)
+    )
     mm25 = []
     mm25_bad = []
     for rx in range(4):
@@ -5514,6 +5596,8 @@ def test_inv_q50_singleton_merge_donor_isolation_and_offset_conservation():
         violation=build_violation(copy_on_write=True),
         mutated_violation=build_violation(copy_on_write=False),
     )
+
+
 def test_inv_a30_sensitivity_bit_allocation_budget_and_routed_tiebreak():
     """INV-A30: Greedy bit reinvestment conserves affine byte budget and ranks routed targets by routed_scores."""
     budget, delta_0, delta_1 = z3.Ints("budget delta_0 delta_1")
@@ -5604,6 +5688,8 @@ def test_inv_a29_context_scoped_native_dispatch_bypass_restoration():
         violation=violation,
         mutated_violation=mutated_violation,
     )
+
+
 def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
     """INV-A28: GGUF tensor_bytes alignment padding and offset bounds, plus _Reader.skip stream limit."""
     # Part 1: alignment padding and non-negative bounded tensor span
@@ -5667,3 +5753,41 @@ def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
         mutated_premises=base_seek,
     )
     assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)
+
+
+def test_inv_a31_optional_thinking_budget_channel_guard():
+    """INV-A31: When parser_factory.thinking_optional is True and needs_think_prefix is False,
+    start_in_thinking is False so non-reasoning channel tokens are never charged to thinking_budget.
+    """
+    grammar_optional, factory_optional, needs_think_prefix = z3.Bools(
+        "grammar_optional_a31 factory_optional_a31 needs_think_prefix_a31"
+    )
+    answer_tokens = z3.Int("answer_tokens_a31")
+    premises = [answer_tokens >= 1]
+
+    def build_violation(honor_factory_optional: bool) -> z3.BoolRef:
+        optional_thinking = (
+            z3.Or(
+                grammar_optional,
+                z3.And(factory_optional, z3.Not(needs_think_prefix)),
+            )
+            if honor_factory_optional
+            else grammar_optional
+        )
+        start_in_thinking = z3.And(needs_think_prefix, z3.Not(optional_thinking))
+        # Model emits answer_tokens before any reasoning start marker; if
+        # start_in_thinking were True (or optional_thinking False while factory_optional
+        # without prefix), answer tokens would be misclassified as thinking.
+        miscounted = z3.And(
+            factory_optional,
+            z3.Not(needs_think_prefix),
+            z3.Or(z3.Not(optional_thinking), start_in_thinking),
+        )
+        return miscounted
+
+    assert_proven_invariant(
+        name="INV-A31-optional-thinking-channel-guard",
+        premises=premises,
+        violation=build_violation(honor_factory_optional=True),
+        mutated_violation=build_violation(honor_factory_optional=False),
+    )

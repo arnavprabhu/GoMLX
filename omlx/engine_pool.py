@@ -54,6 +54,7 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
     format_size,
@@ -90,40 +91,46 @@ from .utils.proc_memory import get_phys_footprint
 logger = logging.getLogger(__name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    'BaseEngine': ('.engine', 'BaseEngine'),
-    'BatchedEngine': ('.engine', 'BatchedEngine'),
-    'DecisionEngine': ('.engine.decision', 'DecisionEngine'),
-    'EXTERNAL_ENGINES': ('.engine.splash', 'EXTERNAL_ENGINES'),
-    'EmbeddingEngine': ('.engine.embedding', 'EmbeddingEngine'),
-    'OCR_MODEL_GENERATION_DEFAULTS': ('.engine.vlm', 'OCR_MODEL_GENERATION_DEFAULTS'),
-    'RerankerEngine': ('.engine.reranker', 'RerankerEngine'),
-    'STSEngine': ('.engine.sts', 'STSEngine'),
-    'STTEngine': ('.engine.stt', 'STTEngine'),
-    'SplashEngine': ('.engine.splash', 'SplashEngine'),
-    'SplashOptions': ('.engine.splash', 'SplashOptions'),
-    'SplashTarget': ('.engine.splash', 'SplashTarget'),
-    'TRANSFORMERS_ENGINE': ('.engine.transformers_engine', 'TRANSFORMERS_ENGINE'),
-    'TTSEngine': ('.engine.tts', 'TTSEngine'),
-    'TransformersLLMEngine': ('.engine.transformers_llm', 'TransformersLLMEngine'),
-    'VLMBatchedEngine': ('.engine.vlm', 'VLMBatchedEngine'),
-    'attach_specprefill_draft': ('.specprefill.draft', 'attach_specprefill_draft'),
-    'bundled_dflash_draft': ('.utils.model_loading', 'bundled_dflash_draft'),
-    'bundled_dspark_path': ('.patches.minimax_m3_dspark', 'bundled_dspark_path'),
-    'context_bytes_per_row': ('.speculative.dflash', 'context_bytes_per_row'),
-    'dflash_batched_supported': ('.utils.model_loading', 'dflash_batched_supported'),
-    'dflash_draft_for': ('.utils.model_loading', 'dflash_draft_for'),
-    'ernie5_5_draft_head_bytes': ('.patches.ernie5_5.loading', 'draft_head_bytes'),
-    'find_splash_binary': ('.engine.splash', 'find_splash_binary'),
-    'lightning_mtp_supported': ('.utils.model_loading', 'lightning_mtp_supported'),
-    'load_dflash_drafter': ('.speculative.dflash', 'load_dflash_drafter'),
-    'load_minimax_dspark_drafter': ('.patches.minimax_m3_dspark', 'load_minimax_dspark_drafter'),
-    'resolve_splash_target': ('.engine.splash', 'resolve_splash_target'),
-    'scan_splash_ssd_cache': ('.engine.splash', 'scan_ssd_cache'),
-    'splash_draft_to_download': ('.engine.splash', 'splash_draft_to_download'),
-    'splash_memory_estimate': ('.engine.splash', 'splash_memory_estimate'),
-    'splash_repo_id': ('.engine.splash', 'splash_repo_id'),
-    'transformers_engine_problem': ('.engine.transformers_engine', 'transformers_engine_problem'),
-    'yarn_factor': ('.patches.qwen35_yarn', 'yarn_factor'),
+    "BaseEngine": (".engine", "BaseEngine"),
+    "BatchedEngine": (".engine", "BatchedEngine"),
+    "DecisionEngine": (".engine.decision", "DecisionEngine"),
+    "EXTERNAL_ENGINES": (".engine.splash", "EXTERNAL_ENGINES"),
+    "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
+    "OCR_MODEL_GENERATION_DEFAULTS": (".engine.vlm", "OCR_MODEL_GENERATION_DEFAULTS"),
+    "RerankerEngine": (".engine.reranker", "RerankerEngine"),
+    "STSEngine": (".engine.sts", "STSEngine"),
+    "STTEngine": (".engine.stt", "STTEngine"),
+    "SplashEngine": (".engine.splash", "SplashEngine"),
+    "SplashOptions": (".engine.splash", "SplashOptions"),
+    "SplashTarget": (".engine.splash", "SplashTarget"),
+    "TRANSFORMERS_ENGINE": (".engine.transformers_engine", "TRANSFORMERS_ENGINE"),
+    "TTSEngine": (".engine.tts", "TTSEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
+    "VLMBatchedEngine": (".engine.vlm", "VLMBatchedEngine"),
+    "attach_specprefill_draft": (".specprefill.draft", "attach_specprefill_draft"),
+    "bundled_dflash_draft": (".utils.model_loading", "bundled_dflash_draft"),
+    "bundled_dspark_path": (".patches.minimax_m3_dspark", "bundled_dspark_path"),
+    "context_bytes_per_row": (".speculative.dflash", "context_bytes_per_row"),
+    "dflash_batched_supported": (".utils.model_loading", "dflash_batched_supported"),
+    "dflash_draft_for": (".utils.model_loading", "dflash_draft_for"),
+    "ernie5_5_draft_head_bytes": (".patches.ernie5_5.loading", "draft_head_bytes"),
+    "find_splash_binary": (".engine.splash", "find_splash_binary"),
+    "lightning_mtp_supported": (".utils.model_loading", "lightning_mtp_supported"),
+    "load_dflash_drafter": (".speculative.dflash", "load_dflash_drafter"),
+    "load_minimax_dspark_drafter": (
+        ".patches.minimax_m3_dspark",
+        "load_minimax_dspark_drafter",
+    ),
+    "resolve_splash_target": (".engine.splash", "resolve_splash_target"),
+    "scan_splash_ssd_cache": (".engine.splash", "scan_ssd_cache"),
+    "splash_draft_to_download": (".engine.splash", "splash_draft_to_download"),
+    "splash_memory_estimate": (".engine.splash", "splash_memory_estimate"),
+    "splash_repo_id": (".engine.splash", "splash_repo_id"),
+    "transformers_engine_problem": (
+        ".engine.transformers_engine",
+        "transformers_engine_problem",
+    ),
+    "yarn_factor": (".patches.qwen35_yarn", "yarn_factor"),
 }
 
 
@@ -694,18 +701,18 @@ class EnginePool:
         if qwen4_estimate is not None:
             base = min(
                 base,
-                qwen4_estimate.mmap_bytes
-                if qwen4_offload
-                else qwen4_estimate.resident_bytes,
+                (
+                    qwen4_estimate.mmap_bytes
+                    if qwen4_offload
+                    else qwen4_estimate.resident_bytes
+                ),
             )
         v41_offload, _, v41_estimate = self._deepseek_v41_engram_offload_status(
             entry, runtime_settings, log_decision=log_decision
         )
         if v41_estimate is not None:
             base = (
-                v41_estimate.mmap_bytes
-                if v41_offload
-                else v41_estimate.resident_bytes
+                v41_estimate.mmap_bytes if v41_offload else v41_estimate.resident_bytes
             )
         if (
             entry.engine_type == "vlm"
@@ -719,7 +726,7 @@ class EnginePool:
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
         if (
-            entry.config_model_type == "mistral_large5"
+            entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
             and entry.text_only_size
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
@@ -781,7 +788,7 @@ class EnginePool:
                     mtp_resident=mtp_resident,
                 )
         drafter_id = self._entry_dflash_draft_for(entry, runtime_settings)
-        if drafter_id and _lazy_import('dflash_batched_supported')(
+        if drafter_id and _lazy_import("dflash_batched_supported")(
             entry.config_model_type, entry.engine_type
         ):
             extra += self._dflash_drafter_estimated_bytes(drafter_id, runtime_settings)
@@ -790,7 +797,7 @@ class EnginePool:
         ):
             # Lightning MTP loads MiniMax's bundled DSpark draft, which takes
             # neither the DFlash quantization nor the window setting.
-            dspark_path = _lazy_import('bundled_dspark_path')(entry.model_path)
+            dspark_path = _lazy_import("bundled_dspark_path")(entry.model_path)
             if dspark_path is not None:
                 extra += self._dflash_drafter_estimated_bytes(str(dspark_path), None)
         elif (
@@ -805,7 +812,7 @@ class EnginePool:
             getattr(runtime_settings, "mtp_enabled", False)
             and entry.config_model_type == "ernie5_5_moe"
         ):
-            extra += _lazy_import('ernie5_5_draft_head_bytes')(entry.model_path)
+            extra += _lazy_import("ernie5_5_draft_head_bytes")(entry.model_path)
         lora_path = getattr(runtime_settings, "lora_adapter", None)
         if lora_path and (info := adapter_info(lora_path)) is not None:
             extra += info.resident_bytes
@@ -831,7 +838,9 @@ class EnginePool:
             runtime_settings
         )
         if quantizes and not config.get("quantization"):
-            bits = int(getattr(runtime_settings, "dflash_draft_quant_weight_bits", 0) or 4)
+            bits = int(
+                getattr(runtime_settings, "dflash_draft_quant_weight_bits", 0) or 4
+            )
             # bf16 checkpoints shrink by bits/16 plus scales; the selector
             # codebooks stay unquantized, so keep a third as headroom.
             weights = int(weights * max(bits / 16 + 0.05, 0.34))
@@ -1022,7 +1031,9 @@ class EnginePool:
                 ceiling / 1e9,
                 estimate.mmap_bytes / 1e9,
             )
-        requested = bool(settings is not None and getattr(settings, setting_name, False))
+        requested = bool(
+            settings is not None and getattr(settings, setting_name, False)
+        )
         return requested or forced, forced, estimate if estimate.supported else None
 
     @staticmethod
@@ -1588,7 +1599,7 @@ class EnginePool:
                 "deepseek_v41_ced_prefill_enabled",
                 ced_prefill_on(settings),
             )
-            factor = _lazy_import('yarn_factor')(
+            factor = _lazy_import("yarn_factor")(
                 entry.config_model_type,
                 entry.model_context_length,
                 data.get("max_context_window"),
@@ -1657,8 +1668,14 @@ class EnginePool:
                 "qwen35_ane_prefill_fused_down",
                 data.get("qwen35_ane_prefill_fused_down", False),
             )
-            add("qwen35_ane_prefill_max_layers", data.get("qwen35_ane_prefill_max_layers", 64))
-            add("qwen35_ane_prefill_dual_ane", data.get("qwen35_ane_prefill_dual_ane", True))
+            add(
+                "qwen35_ane_prefill_max_layers",
+                data.get("qwen35_ane_prefill_max_layers", 64),
+            )
+            add(
+                "qwen35_ane_prefill_dual_ane",
+                data.get("qwen35_ane_prefill_dual_ane", True),
+            )
             causal_active = bool(data.get("qwen35_ane_prefill_causal_pipeline", False))
             if causal_active:
                 add("qwen35_ane_prefill_causal_pipeline", True)
@@ -1758,7 +1775,7 @@ class EnginePool:
         """Return the draft these settings need on the loaded engine."""
         if (
             not hasattr(entry.engine, "specprefill_draft_path")
-            or isinstance(entry.engine, _lazy_import('TransformersLLMEngine'))
+            or isinstance(entry.engine, _lazy_import("TransformersLLMEngine"))
             or self._entry_is_diffusion_model(entry)
         ):
             return None
@@ -1771,7 +1788,7 @@ class EnginePool:
     async def _attach_specprefill_draft(self, entry: EngineEntry, draft: str) -> None:
         engine = entry.engine
         task = asyncio.get_running_loop().run_in_executor(
-            get_mlx_executor(), _lazy_import('attach_specprefill_draft'), engine, draft
+            get_mlx_executor(), _lazy_import("attach_specprefill_draft"), engine, draft
         )
         # A cancelled request still waits, so that no other load overlaps this one.
         cancelled = False
@@ -1809,7 +1826,7 @@ class EnginePool:
             self._scheduler_config.embedding_batch_size = batch_size
             for entry in list(self._entries.values()):
                 engine = entry.engine if entry is not None else None
-                if isinstance(engine, _lazy_import('EmbeddingEngine')):
+                if isinstance(engine, _lazy_import("EmbeddingEngine")):
                     engine._batch_size = batch_size
 
     async def apply_max_concurrent_requests(self, value: int) -> None:
@@ -1960,9 +1977,7 @@ class EnginePool:
         model_type = (entry.config_model_type or "").lower().replace("-", "_")
         return model_type == "diffusion_gemma"
 
-    def apply_settings_overrides(
-        self, settings_manager: ModelSettingsManager
-    ) -> None:
+    def apply_settings_overrides(self, settings_manager: ModelSettingsManager) -> None:
         """Apply persisted settings to discovered entries.
 
         Applies model_type_override, then saves the recommended sampling
@@ -2007,7 +2022,7 @@ class EnginePool:
             or cls._entry_is_diffusion_model(entry)
         ):
             return False
-        return _lazy_import('lightning_mtp_supported')(entry.model_path)
+        return _lazy_import("lightning_mtp_supported")(entry.model_path)
 
     @classmethod
     def recommended_sampling_settings(cls, entry: EngineEntry) -> dict:
@@ -2027,7 +2042,9 @@ class EnginePool:
         if cls._entry_is_diffusion_model(entry):
             # The diffusion lane ignores every sampling knob except temperature.
             return {k: v for k, v in values.items() if k == "temperature"}
-        ocr = _lazy_import('OCR_MODEL_GENERATION_DEFAULTS').get(entry.config_model_type, {})
+        ocr = _lazy_import("OCR_MODEL_GENERATION_DEFAULTS").get(
+            entry.config_model_type, {}
+        )
         values.update({k: v for k, v in ocr.items() if k in SAMPLING_SETTING_KEYS})
         return values
 
@@ -2063,8 +2080,7 @@ class EnginePool:
         if len(signatures) > 1:
             raise ValueError(
                 "cluster model path is ambiguous across incompatible public "
-                "model IDs: "
-                + ", ".join(sorted(model_id for model_id, _ in matches))
+                "model IDs: " + ", ".join(sorted(model_id for model_id, _ in matches))
             )
         return min(
             matches,
@@ -2194,7 +2210,10 @@ class EnginePool:
                 f"cluster model '{model_id}' is still loaded and cannot be removed"
             )
         registry = self._cluster_registry
-        if registry is not None and registry.get_for_model(entry.model_path) is not None:
+        if (
+            registry is not None
+            and registry.get_for_model(entry.model_path) is not None
+        ):
             return False
         del self._entries[model_id]
         logger.info("Removed cluster-only model registration %s", model_id)
@@ -2415,7 +2434,7 @@ class EnginePool:
         entry = self._entries.get(model_id)
         return (
             entry is not None
-            and isinstance(entry.engine, _lazy_import('VLMBatchedEngine'))
+            and isinstance(entry.engine, _lazy_import("VLMBatchedEngine"))
             and self._has_mlx_lm_path(entry)
         )
 
@@ -2475,7 +2494,7 @@ class EnginePool:
             return None, f"Model '{model_id}' not found"
         if entry.engine_type not in ("batched", "vlm"):
             return None, "Splash serves language models only"
-        return _lazy_import('resolve_splash_target')(
+        return _lazy_import("resolve_splash_target")(
             entry.model_path,
             get_global_settings().integrations.splash_path,
             self._splash_draft_candidates(model_settings),
@@ -2488,7 +2507,7 @@ class EnginePool:
         entry = self._entries.get(model_id)
         if entry is None:
             return None
-        return _lazy_import('splash_draft_to_download')(
+        return _lazy_import("splash_draft_to_download")(
             entry.model_path,
             get_global_settings().integrations.splash_path,
             self._splash_draft_candidates(model_settings),
@@ -2613,7 +2632,8 @@ class EnginePool:
                 settings = get_settings(model_id)
         if self.external_engine_id(model_id, settings):
             await asyncio.to_thread(
-                _lazy_import('find_splash_binary'), get_global_settings().integrations.splash_path
+                _lazy_import("find_splash_binary"),
+                get_global_settings().integrations.splash_path,
             )
 
     async def external_engine_problem(
@@ -2633,13 +2653,13 @@ class EnginePool:
         external engine when its settings pick none.
         """
         engine_id = getattr(model_settings, "external_engine", None)
-        if engine_id == _lazy_import('TRANSFORMERS_ENGINE'):
+        if engine_id == _lazy_import("TRANSFORMERS_ENGINE"):
             return None
         if engine_id:
             return engine_id
         entry = self._entries.get(model_id)
         if entry is not None and entry.model_format == "gguf":
-            return next(iter(_lazy_import('EXTERNAL_ENGINES')))
+            return next(iter(_lazy_import("EXTERNAL_ENGINES")))
         return None
 
     def _selected_splash_target(
@@ -2656,7 +2676,7 @@ class EnginePool:
         engine_id = self.external_engine_id(entry.model_id, model_settings)
         if not engine_id:
             return None
-        if engine_id not in _lazy_import('EXTERNAL_ENGINES'):
+        if engine_id not in _lazy_import("EXTERNAL_ENGINES"):
             raise ModelLoadingError(
                 entry.model_id, f"Unknown external engine '{engine_id}'"
             )
@@ -2677,9 +2697,11 @@ class EnginePool:
         model_settings: object | None,
         effective_type: str,
     ) -> bool:
-        if getattr(model_settings, "external_engine", None) != _lazy_import('TRANSFORMERS_ENGINE'):
+        if getattr(model_settings, "external_engine", None) != _lazy_import(
+            "TRANSFORMERS_ENGINE"
+        ):
             return False
-        problem = _lazy_import('transformers_engine_problem')(
+        problem = _lazy_import("transformers_engine_problem")(
             effective_type,
             get_global_settings().integrations.transformers_engine_enabled,
             entry.model_path,
@@ -2720,7 +2742,7 @@ class EnginePool:
                 cache_disk_bytes = int(cfg.paged_ssd_cache_max_size)
             else:
                 cache_disk_bytes = int(integrations.splash_ssd_cache_gb * 1024**3)
-            slug = _lazy_import('splash_repo_id')(entry.model_id).split("/", 1)[1]
+            slug = _lazy_import("splash_repo_id")(entry.model_id).split("/", 1)[1]
             cache_dir = Path(cfg.paged_ssd_cache_dir) / "splash" / slug
         # Only an explicit limit goes to Splash; otherwise Splash fits the
         # context to its budget and the server adopts what it planned.
@@ -2788,7 +2810,7 @@ class EnginePool:
         engines += list(self._starting_external.values())
         total = 0
         for engine in engines:
-            if not isinstance(engine, _lazy_import('SplashEngine')):
+            if not isinstance(engine, _lazy_import("SplashEngine")):
                 continue
             try:
                 total += engine.process_memory_bytes()
@@ -2831,9 +2853,9 @@ class EnginePool:
                 model_id,
                 f"Model '{model_id}' did not return a loaded engine.",
             )
-        llm_engine_types = [_lazy_import('BaseEngine')]
-        if isinstance(_lazy_import('VLMBatchedEngine'), type):
-            llm_engine_types.append(_lazy_import('VLMBatchedEngine'))
+        llm_engine_types = [_lazy_import("BaseEngine")]
+        if isinstance(_lazy_import("VLMBatchedEngine"), type):
+            llm_engine_types.append(_lazy_import("VLMBatchedEngine"))
         if isinstance(engine, tuple(llm_engine_types)) and not (
             self._engine_has_usable_tokenizer(engine)
         ):
@@ -3113,7 +3135,7 @@ class EnginePool:
             or entry.is_loading
             or entry.pending_unload_reason
             or model_id in self._unloading_models
-            or (force_lm and isinstance(entry.engine, _lazy_import('VLMBatchedEngine')))
+            or (force_lm and isinstance(entry.engine, _lazy_import("VLMBatchedEngine")))
             or (reload_failed and self._runtime_failed_engine(entry.engine))
         ):
             return None
@@ -3655,7 +3677,8 @@ class EnginePool:
             entries = [
                 entry
                 for entry in self._entries.values()
-                if isinstance(entry.engine, _lazy_import('SplashEngine')) and entry.engine.ssd_cache_dir
+                if isinstance(entry.engine, _lazy_import("SplashEngine"))
+                and entry.engine.ssd_cache_dir
             ]
             for entry in entries:
                 if (
@@ -4217,8 +4240,7 @@ class EnginePool:
         )
         if executor is None or model is None:
             logger.info(
-                "ANE bank release skipped for request %s: %s not resolvable "
-                "on '%s'",
+                "ANE bank release skipped for request %s: %s not resolvable " "on '%s'",
                 request_id,
                 "executor" if executor is None else "model object",
                 model_id,
@@ -4363,7 +4385,7 @@ class EnginePool:
         logger.info(f"Unloading model: {model_id} (immediate abort)")
         distributed = self._distributed_deployment_for_entry(entry) is not None
         # Splash, like cluster ranks, holds its memory in its own process.
-        external = distributed or isinstance(entry.engine, _lazy_import('SplashEngine'))
+        external = distributed or isinstance(entry.engine, _lazy_import("SplashEngine"))
         resident_size = self._entry_resident_size(entry)
         settle_size = (
             entry.runtime_settle_size
@@ -4489,8 +4511,7 @@ class EnginePool:
             # measurable; otherwise an immediate settings reload can fail 507.
             footprint_pending = (
                 0 < min_expected_freed <= pre_unload_footprint
-                and get_phys_footprint()
-                > pre_unload_footprint - min_expected_freed
+                and get_phys_footprint() > pre_unload_footprint - min_expected_freed
             )
             if actual_freed >= min_expected_freed and not footprint_pending:
                 settled = True
@@ -4662,7 +4683,7 @@ class EnginePool:
     @staticmethod
     async def _start_engine(engine) -> None:
         """Drain startup before stopping an engine whose acquisition was cancelled."""
-        if isinstance(engine, _lazy_import('SplashEngine')):
+        if isinstance(engine, _lazy_import("SplashEngine")):
             # Splash stops its subprocess when readiness is cancelled; do not
             # defer that cleanup until its startup timeout expires.
             await engine.start()
@@ -4871,7 +4892,9 @@ class EnginePool:
                 and effective_type != "decision"
             ):
                 dflash_enabled = getattr(model_settings, "dflash_enabled", False)
-                dflash_draft = _lazy_import('dflash_draft_for')(model_settings, entry.model_path)
+                dflash_draft = _lazy_import("dflash_draft_for")(
+                    model_settings, entry.model_path
+                )
                 if dflash_enabled and self._entry_is_diffusion_model(entry):
                     logger.warning(
                         "DFlash is not supported for diffusion models; "
@@ -4885,7 +4908,7 @@ class EnginePool:
                         "enable it.",
                         model_id,
                     )
-                elif dflash_enabled and not _lazy_import('dflash_batched_supported')(
+                elif dflash_enabled and not _lazy_import("dflash_batched_supported")(
                     entry.config_model_type, effective_type
                 ):
                     logger.warning(
@@ -4932,7 +4955,10 @@ class EnginePool:
             }
 
             async def _fallback_start(
-                fallback_cls: type, start_error: Exception, warn_msg: str, err_prefix: str
+                fallback_cls: type,
+                start_error: Exception,
+                warn_msg: str,
+                err_prefix: str,
             ) -> object:
                 logger.warning(warn_msg, model_id, start_error)
                 try:
@@ -4981,13 +5007,13 @@ class EnginePool:
                         deployment.plan_hash[:16],
                     )
                 elif transformers and effective_type in ("batched", "vlm"):
-                    engine = _lazy_import('TransformersLLMEngine')(
+                    engine = _lazy_import("TransformersLLMEngine")(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                     )
                 elif effective_type == "embedding":
-                    engine = _lazy_import('EmbeddingEngine')(
+                    engine = _lazy_import("EmbeddingEngine")(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
@@ -5000,42 +5026,42 @@ class EnginePool:
                         transformers=transformers,
                     )
                 elif effective_type == "reranker":
-                    engine = _lazy_import('RerankerEngine')(
+                    engine = _lazy_import("RerankerEngine")(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
                         transformers=transformers,
                     )
                 elif effective_type == "decision":
-                    engine = _lazy_import('DecisionEngine')(
+                    engine = _lazy_import("DecisionEngine")(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                     )
                 elif effective_type == "vlm":
-                    engine = _lazy_import('VLMBatchedEngine')(**llm_engine_kwargs)
+                    engine = _lazy_import("VLMBatchedEngine")(**llm_engine_kwargs)
                 elif entry.engine_type == "audio_stt":
-                    engine = _lazy_import('STTEngine')(model_name=entry.model_path)
+                    engine = _lazy_import("STTEngine")(model_name=entry.model_path)
                 elif entry.engine_type == "audio_tts":
-                    engine = _lazy_import('TTSEngine')(model_name=entry.model_path)
+                    engine = _lazy_import("TTSEngine")(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":
-                    engine = _lazy_import('STSEngine')(
+                    engine = _lazy_import("STSEngine")(
                         model_name=entry.model_path,
                         config_model_type=entry.config_model_type,
                     )
                 else:
-                    engine = _lazy_import('BatchedEngine')(**llm_engine_kwargs)
+                    engine = _lazy_import("BatchedEngine")(**llm_engine_kwargs)
 
-            if isinstance(engine, _lazy_import('SplashEngine')):
+            if isinstance(engine, _lazy_import("SplashEngine")):
                 self._starting_external[model_id] = engine
             early_helper = hasattr(
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
             try:
                 await self._start_engine(engine)
-                if isinstance(engine, _lazy_import('SplashEngine')):
+                if isinstance(engine, _lazy_import("SplashEngine")):
                     await self._fit_splash_context(entry, model_settings, engine)
             except Exception as start_error:
-                if isinstance(engine, _lazy_import('SplashEngine')):
+                if isinstance(engine, _lazy_import("SplashEngine")):
                     await engine.stop()
                     raise
                 if transformers and (
@@ -5052,7 +5078,7 @@ class EnginePool:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     engine = await _fallback_start(
-                        _lazy_import('VLMBatchedEngine'),
+                        _lazy_import("VLMBatchedEngine"),
                         start_error,
                         "LM loading failed for VLM model %s (force_lm=True), "
                         "falling back to VLM engine: %s",
@@ -5064,7 +5090,7 @@ class EnginePool:
                     )
                 elif entry.engine_type == "vlm" and self._has_mlx_lm_path(entry):
                     engine = await _fallback_start(
-                        _lazy_import('BatchedEngine'),
+                        _lazy_import("BatchedEngine"),
                         start_error,
                         "VLM loading failed for %s, falling back to LLM: %s",
                         f"VLM load failed: {start_error}; LLM fallback also failed",
@@ -5096,7 +5122,10 @@ class EnginePool:
                 )
 
             self._validate_llm_engine_ready(model_id, engine)
-            if isinstance(engine, _lazy_import('SplashEngine')) and engine.reserved_bytes() > 0:
+            if (
+                isinstance(engine, _lazy_import("SplashEngine"))
+                and engine.reserved_bytes() > 0
+            ):
                 # Splash may grow into the whole budget it planned, so the
                 # pool counts that instead of the weights estimate.
                 resident_size = engine.reserved_bytes()
@@ -5105,18 +5134,22 @@ class EnginePool:
 
             # Batched DFlash: load the block drafter and attach it to the
             # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
-            drafter_id = _lazy_import('dflash_draft_for')(model_settings, entry.model_path)
+            drafter_id = _lazy_import("dflash_draft_for")(
+                model_settings, entry.model_path
+            )
             if (
                 drafter_id
                 and not transformers
-                and _lazy_import('dflash_batched_supported')(entry.config_model_type, effective_type)
+                and _lazy_import("dflash_batched_supported")(
+                    entry.config_model_type, effective_type
+                )
                 and hasattr(engine, "set_dflash_drafter")
             ):
                 drafter_entry = self._entries.get(drafter_id)
                 drafter_path = drafter_entry.model_path if drafter_entry else drafter_id
 
                 def _load_dflash_sync(path: str = drafter_path):
-                    return _lazy_import('load_dflash_drafter')(
+                    return _lazy_import("load_dflash_drafter")(
                         path,
                         engine.prepare_dflash_target(),
                         tokenizer=engine.tokenizer,
@@ -5159,14 +5192,14 @@ class EnginePool:
                 and entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
                 and hasattr(engine, "set_dflash_drafter")
             ):
-                dspark_path = _lazy_import('bundled_dspark_path')(entry.model_path)
+                dspark_path = _lazy_import("bundled_dspark_path")(entry.model_path)
                 fixed = getattr(model_settings, "mtp_fixed_depth", None)
                 depth = fixed or getattr(model_settings, "mtp_adaptive_max_depth", None)
                 if dspark_path is not None:
                     try:
                         drafter = await asyncio.get_running_loop().run_in_executor(
                             get_mlx_executor(),
-                            _lazy_import('load_minimax_dspark_drafter'),
+                            _lazy_import("load_minimax_dspark_drafter"),
                             dspark_path,
                             engine.vlm_model,
                             depth,
@@ -5476,7 +5509,7 @@ class EnginePool:
             deployment = self._distributed_deployment_for_entry(e)
             actual_size = e.actual_size
             external_engine = None
-            if isinstance(e.engine, _lazy_import('SplashEngine')):
+            if isinstance(e.engine, _lazy_import("SplashEngine")):
                 # Report the live footprint of the Splash process group.
                 external_engine = "splash"
                 actual_size = e.engine.process_memory_bytes() or actual_size
@@ -5546,9 +5579,7 @@ class EnginePool:
             "strategy": (
                 "tensor"
                 if tensor_parallel_size == world_size
-                else "pipeline"
-                if tensor_parallel_size == 1
-                else "hybrid"
+                else "pipeline" if tensor_parallel_size == 1 else "hybrid"
             ),
             "backend": str(deployment.backend),
             "target_context_tokens": deployment.target_context_tokens,

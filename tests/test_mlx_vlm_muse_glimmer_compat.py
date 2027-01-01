@@ -1177,3 +1177,150 @@ def test_text_only_sanitize_and_export_detection(applied, tmp_path):
         encoding="utf-8",
     )
     assert is_text_only_export(str(tmp_path)) is False
+
+
+def test_glimmer_video_processor_layout_and_token_count(applied, tmp_path):
+    import json
+
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerProcessor,
+    )
+
+    from omlx.utils.video import (
+        NATIVE_VIDEO_MODEL_TYPES,
+        GlimmerVideoProcessor,
+        VideoInfo,
+        attach_native_video_processor,
+        native_video_token_count,
+    )
+
+    assert "muse_glimmer" in NATIVE_VIDEO_MODEL_TYPES
+    settings = {
+        "fps": 2.0,
+        "num_frames": 16,
+        "max_video_frame_tokens": 64,
+        "patch_size": 14,
+        "merge_size": 2,
+        "temporal_patch_size": 2,
+    }
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps({"video_processor": settings}), encoding="utf-8"
+    )
+
+    class _FakeTok:
+        def convert_tokens_to_ids(self, _tok):
+            return 10
+
+    proc = MuseGlimmerProcessor(image_processor=None, tokenizer=_FakeTok())
+    assert attach_native_video_processor(proc, tmp_path) is True
+    assert isinstance(proc.video_processor, GlimmerVideoProcessor)
+
+    info = VideoInfo(frame_count=48, fps=24.0, width=224, height=224)
+    groups, h_patches, w_patches = proc.video_processor.layout(info)
+    assert groups == 2
+    assert h_patches % 2 == 0 and w_patches % 2 == 0
+    assert native_video_token_count(info, proc.video_processor) == groups * (
+        h_patches * w_patches // 4 + 12
+    )
+
+
+def test_muse_glimmer_skip_vision_encoder_estimation_and_guards(tmp_path):
+    from omlx.model_discovery import (
+        SKIP_VISION_ENCODER_MODEL_TYPES,
+        estimate_text_only_model_size,
+    )
+
+    assert "muse_glimmer" in SKIP_VISION_ENCODER_MODEL_TYPES
+
+    shard = tmp_path / "model.safetensors"
+    tensors = {
+        "vision_tower.w": mx.zeros((64, 64), dtype=mx.bfloat16),
+        "vision_adapter.w": mx.zeros((64, 64), dtype=mx.bfloat16),
+        "vision_projection.w": mx.zeros((64, 64), dtype=mx.bfloat16),
+        "perception_emb_norm.w": mx.zeros((64, 64), dtype=mx.bfloat16),
+        "language_model.model.layers.0.w": mx.zeros((256, 256), dtype=mx.bfloat16),
+    }
+    mx.eval(*tensors.values())
+    mx.save_safetensors(str(shard), tensors)
+
+    text_only = estimate_text_only_model_size(tmp_path, "muse_glimmer")
+    assert text_only > 0
+    # Plain default prefixes miss vision_adapter/vision_projection/perception_emb_norm.
+    default_only = estimate_text_only_model_size(tmp_path, "qwen3_vl")
+    assert text_only < default_only
+
+
+def test_muse_glimmer_optional_thinking_factory_and_budget():
+    from omlx.adapter.output_parser import detect_output_parser
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    factory = detect_output_parser(
+        "muse-glimmer-local", None, {"model_type": "muse_glimmer"}
+    )
+    assert factory is not None
+    assert factory.thinking_optional is True
+    assert factory.thinking_start_text == "=self<|message|>"
+
+    proc = ThinkingBudgetProcessor(
+        think_end_token_ids=[99],
+        budget=2,
+        think_start_token_ids=[10, 11],
+        start_in_thinking=False,
+    )
+    logits = mx.zeros((1, 128), dtype=mx.float32)
+    history = [0]
+    proc(history, logits)
+    # Answer tokens before opening =self<|message|> do not consume thinking budget.
+    for tok in (1, 2, 3, 4):
+        history.append(tok)
+        proc(history, logits)
+    assert proc._in_thinking is False
+    assert proc._thinking_tokens == 0
+    # Multi-token start sequence enters thinking.
+    history.append(10)
+    proc(history, logits)
+    assert proc._in_thinking is False
+    history.append(11)
+    proc(history, logits)
+    assert proc._in_thinking is True
+    assert proc._thinking_tokens == 1
+    history.append(20)
+    out = proc(history, logits)
+    mx.eval(out)
+    assert proc._forcing is True
+    assert int(mx.argmax(out, axis=-1).item()) == 99
+
+
+def test_muse_glimmer_streamed_calibration_embed_mask_and_head():
+    from types import SimpleNamespace
+
+    from omlx import oq
+
+    assert oq._stream_calibration_supported("muse_glimmer") is True
+    config = {"model_type": "muse_glimmer", "text_config": {"rms_norm_eps": 1e-5}}
+    embed_w = mx.array([[3.0, 4.0], [0.0, 5.0]], dtype=mx.float32)
+    calib = mx.array([[0, 1]], dtype=mx.int32)
+    emb = oq._streamed_embed(embed_w, calib, config)
+    expected = mx.fast.rms_norm(embed_w[calib], None, 1e-5)
+    mx.eval(emb, expected)
+    assert mx.allclose(emb, expected, atol=1e-5).item()
+
+    sliding_block = SimpleNamespace(
+        is_sliding=True,
+        sliding_window=2,
+        self_attn=SimpleNamespace(sliding_window=2),
+    )
+    full_block = SimpleNamespace(is_sliding=False, self_attn=SimpleNamespace())
+    walk = {
+        "mask": mx.zeros((1, 1, 4, 4), dtype=mx.bool_),
+        "layer_masks": None,
+        "sample_tokens": mx.zeros((1, 4), dtype=mx.int32),
+        "sliding_masks": {},
+        "block_driven_attention_mask": False,
+    }
+    m_sliding = oq._streamed_layer_mask(walk, 0, sliding_block)
+    m_sliding_2 = oq._streamed_layer_mask(walk, 1, sliding_block)
+    m_full = oq._streamed_layer_mask(walk, 2, full_block)
+    assert m_sliding is m_sliding_2
+    assert m_sliding is not walk["mask"]
+    assert m_full is walk["mask"]

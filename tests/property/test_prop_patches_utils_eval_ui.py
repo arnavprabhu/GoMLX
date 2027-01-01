@@ -1940,6 +1940,8 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     )
     assert b_bf16 is not None and b_q8 is not None and b_q4 is not None
     assert b_q4 < b_q8 < b_bf16
+
+
 @profile_settings(ci_max_examples=20)
 @given(
     layer=st.sampled_from([15, 16, 18, 29, 35, 37]),
@@ -2143,3 +2145,49 @@ def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
     proc = MuseGlimmerProcessor(image_processor=None, tokenizer=_FakeTok())
     proc(text="hello", add_special_tokens=add_special)
     assert seen_kwargs[-1]["add_special_tokens"] is add_special
+
+
+@given(
+    frame_count=st.integers(min_value=2, max_value=240),
+    src_fps=st.floats(
+        min_value=1.0, max_value=60.0, allow_nan=False, allow_infinity=False
+    ),
+    width=st.integers(min_value=28, max_value=640),
+    height=st.integers(min_value=28, max_value=640),
+    max_tokens=st.sampled_from([64, 144, 256]),
+)
+def test_glimmer_video_layout_and_token_count_invariants(
+    frame_count: int,
+    src_fps: float,
+    width: int,
+    height: int,
+    max_tokens: int,
+) -> None:
+    """Property (15d507161): GlimmerVideoProcessor layout bounds and token count formula."""
+    from omlx.utils.video import (
+        GlimmerVideoProcessor,
+        VideoInfo,
+        native_video_token_count,
+    )
+
+    vp = GlimmerVideoProcessor(
+        {
+            "fps": 2.0,
+            "num_frames": 64,
+            "max_video_frame_tokens": max_tokens,
+            "patch_size": 14,
+            "merge_size": 2,
+            "temporal_patch_size": 2,
+        }
+    )
+    info = VideoInfo(frame_count=frame_count, fps=src_fps, width=width, height=height)
+    groups, h_patches, w_patches = vp.layout(info)
+    assert groups >= 1
+    assert groups * vp.temporal_patch_size <= max(
+        vp.temporal_patch_size, min(vp.max_frames, frame_count)
+    )
+    assert h_patches % vp.merge_size == 0
+    assert w_patches % vp.merge_size == 0
+    merged = (h_patches // vp.merge_size) * (w_patches // vp.merge_size)
+    assert merged <= max_tokens
+    assert native_video_token_count(info, vp) == groups * (merged + 12)

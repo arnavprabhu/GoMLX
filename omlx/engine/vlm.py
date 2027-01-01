@@ -51,6 +51,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
+from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -96,6 +97,7 @@ from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
+    GlimmerVideoProcessor,
     VideoInfo,
     attach_native_video_processor,
     estimate_native_video_tokens,
@@ -212,6 +214,7 @@ def realtime_voice_capabilities(config: dict) -> dict:
         "input_image": backend_class.accepts_images(config),
         "tools": backend_class.supports_tools,
     }
+
 
 # OCR model types that require special handling.
 # unlimited-ocr keeps its dashed config model_type (mlx-vlm resolves it to the
@@ -991,9 +994,7 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
             model_config, model_class, config, modules
         )
         # Clear the deserialized config; the raw dict must stay valid for quantization.
-        if hasattr(model_config, "vision_config") and not config.get(
-            "vision_config"
-        ):
+        if hasattr(model_config, "vision_config") and not config.get("vision_config"):
             model_config.vision_config = None
         return model_config
 
@@ -1084,9 +1085,7 @@ def _load_optiq_vision_sidecar_on_load(model_dir: Path):
         duplicates = model_keys.intersection(sidecar_weights)
         if duplicates:
             sample = ", ".join(sorted(duplicates)[:3])
-            raise ValueError(
-                f"OptiQ vision sidecar duplicates model weights: {sample}"
-            )
+            raise ValueError(f"OptiQ vision sidecar duplicates model weights: {sample}")
 
         injected = True
         result = original_load_weights(
@@ -1607,8 +1606,10 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
+_PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
+
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -1633,9 +1634,7 @@ def _grid_image_token_starts(
 ) -> list[int]:
     """Locate each grid image in the final, expanded processor token sequence."""
     grid = (
-        image_grid_thw.tolist()
-        if hasattr(image_grid_thw, "tolist")
-        else image_grid_thw
+        image_grid_thw.tolist() if hasattr(image_grid_thw, "tolist") else image_grid_thw
     )
     counts = []
     for t, h, w in grid:
@@ -1763,8 +1762,12 @@ def _derive_image_token_upper_bound(processor: Any) -> int:
 
 
 def _smart_resize_tokens(
-    h: int, w: int, patch_size: int, merge_size: int,
-    min_pixels: int, max_pixels: int,
+    h: int,
+    w: int,
+    patch_size: int,
+    merge_size: int,
+    min_pixels: int,
+    max_pixels: int,
 ) -> int:
     """Real merged-token count for one image of pixel size (h, w), mirroring
     the Qwen image processor's ``smart_resize`` -> grid_thw ->
@@ -1786,7 +1789,7 @@ def _smart_resize_tokens(
         beta = math.sqrt(min_pixels / (h * w))
         h_bar = math.ceil(h * beta / factor) * factor
         w_bar = math.ceil(w * beta / factor) * factor
-    return (h_bar // patch_size) * (w_bar // patch_size) // (merge_size ** 2)
+    return (h_bar // patch_size) * (w_bar // patch_size) // (merge_size**2)
 
 
 def _read_image_dims(part: dict) -> Optional[tuple]:
@@ -1993,9 +1996,7 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
     )
 
     banks = [*moe_offload_caches(model), *slots]
-    scheduler.moe_offload_release = functools.partial(
-        release_moe_offload_slots, banks
-    )
+    scheduler.moe_offload_release = functools.partial(release_moe_offload_slots, banks)
     scheduler.moe_offload_restore = functools.partial(restore_moe_offload_slots, banks)
     scheduler.moe_offload_releasable = functools.partial(
         releasable_moe_offload_bytes, banks
@@ -2134,9 +2135,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         from mlx_vlm.generate.diffusion import is_diffusion_model
 
         config = getattr(self._vlm_model, "config", None)
-        if (
-            getattr(config, "canvas_length", None) is not None
-            and is_diffusion_model(self._vlm_model)
+        if getattr(config, "canvas_length", None) is not None and is_diffusion_model(
+            self._vlm_model
         ):
             return "block"
         return None
@@ -2328,9 +2328,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
                     )
-                with _load_optiq_vision_sidecar_on_load(
-                    Path(self._model_name)
-                ):
+                with _load_optiq_vision_sidecar_on_load(Path(self._model_name)):
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
@@ -2646,8 +2644,18 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 logger.debug("Qwen q4 MLP prefill patch not applied", exc_info=True)
 
         for model_types, mod_path, fn_name, label in (
-            (("flint",), "..patches.flint_decode", "apply_flint_decode_patch", "Flint decode"),
-            (("gemma4",), "..patches.gemma4_moe_decode", "apply_gemma4_moe_decode_patch", "Gemma 4 MoE decode"),
+            (
+                ("flint",),
+                "..patches.flint_decode",
+                "apply_flint_decode_patch",
+                "Flint decode",
+            ),
+            (
+                ("gemma4",),
+                "..patches.gemma4_moe_decode",
+                "apply_gemma4_moe_decode_patch",
+                "Gemma 4 MoE decode",
+            ),
             (
                 ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"),
                 "..patches.lfm3_rope",
@@ -2957,6 +2965,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
             str(getattr(processor, name, None))
             for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels")
         )
+        if isinstance(processor, GlimmerVideoProcessor):
+            sampling += ":glimmer:" + processor.cache_key
         return hashlib.sha256(
             f"video:{sampling}:{','.join(video_hashes)}".encode()
         ).hexdigest()
@@ -3404,7 +3414,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                             inspect.Parameter.POSITIONAL_OR_KEYWORD,
                         )
                     ]
-                    if image_position_ids is not None and len(positional_parameters) >= 2:
+                    if (
+                        image_position_ids is not None
+                        and len(positional_parameters) >= 2
+                    ):
                         return model.encode_image(pixel_values, image_position_ids)
 
             return model.encode_image(pixel_values)
@@ -3472,8 +3485,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         model_type = self.model_type or ""
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
+            model_type not in _PER_IMAGE_VISION_MODELS
             or grid_thw is None
             or pixel_values is None
             or not hasattr(pixel_values, "shape")
@@ -3633,9 +3645,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 miss_grid = miss_inputs.get("image_grid_thw")
                 if miss_pv is None or miss_grid is None:
                     return None
-                miss_grids = [
-                    _grid_row(miss_grid, k) for k in range(len(miss_idx))
-                ]
+                miss_grids = [_grid_row(miss_grid, k) for k in range(len(miss_idx))]
                 if any(g is None for g in miss_grids):
                     return None
 
@@ -3733,12 +3743,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             grid = extra_model_inputs["image_grid_hw"].tolist()
             ratio = self._vlm_model.config.vision_downsample_ratio
             counts = [
-                ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
-                for h, w in grid
+                ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio) for h, w in grid
             ]
             if len(counts) != num_images or sum(counts) != features.shape[0]:
                 raise ValueError("DeepSeek V4 cached features do not match image grids")
-            offsets = [sum(counts[:i + 1]) for i in range(len(counts))]
+            offsets = [sum(counts[: i + 1]) for i in range(len(counts))]
             return list(mx.split(features, offsets[:-1], axis=0))
 
         if num_images <= 1:
@@ -4049,9 +4058,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 self, messages, tools, chat_template_kwargs, model_type=model_type
             )
         )
-        if model_type == COHERE2_MOE_MODEL_TYPE and (
-            num_images > 0 or num_audios > 0
-        ):
+        if model_type == COHERE2_MOE_MODEL_TYPE and (num_images > 0 or num_audios > 0):
             raise InvalidRequestError(
                 "Cohere2 MoE is a text-only model and does not support "
                 "image or audio input.",
@@ -4063,7 +4070,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 field="messages",
             )
         if (
-            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
+            (
+                is_qwen4_exp_model_type(model_type)
+                or model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
@@ -4237,6 +4247,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
+        if videos and model_type == "muse_glimmer":
+            prompt, pixels, grids = self._processor.video_processor.prepare(
+                prompt, [Path(path) for path in videos]
+            )
+            inputs = prepare_inputs(self._processor, prompts=[prompt])
+            inputs["pixel_values_videos"] = mx.array(pixels)
+            inputs["video_grid_thw"] = mx.array(grids)
         if num_audios == 0 and num_videos == 0:
             fast = self._try_build_cached_vision_inputs(
                 prompt, images, image_digests=image_digests
@@ -4453,7 +4470,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
         extra_model_inputs = {
             k: v
             for k, v in inputs.items()
-            if k not in (
+            if k
+            not in (
                 "input_ids",
                 "attention_mask",
                 "pixel_values",

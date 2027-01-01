@@ -115,8 +115,7 @@ _HY_V4_ENGRAM_TABLE = ".engram_layer.multi_head_embedding.embedding"
 
 _QWEN4_EXP_NGRAM_GROUP_SIZE = 32
 _QWEN4_EXP_NGRAM_SHARD_RE = re.compile(
-    r"\.ple\.ple_embedding\.ngram_embedding\."
-    r"(?:shard_\d+|shards\.\d+)$"
+    r"\.ple\.ple_embedding\.ngram_embedding\." r"(?:shard_\d+|shards\.\d+)$"
 )
 
 
@@ -311,7 +310,15 @@ _PROXY_QUANT_BITS = 4
 _PROXY_QUANT_GROUP_SIZE = 64
 
 _LEVEL_BITS: dict[float, int] = {
-    2: 2, 2.5: 2, 2.7: 2, 3: 3, 3.5: 3, 4: 4, 5: 5, 6: 6, 8: 8,
+    2: 2,
+    2.5: 2,
+    2.7: 2,
+    3: 3,
+    3.5: 3,
+    4: 4,
+    5: 5,
+    6: 6,
+    8: 8,
 }
 
 # Fractional levels that reserve a blanket Super Weights floor.
@@ -426,8 +433,7 @@ def _is_vlm_load(config: dict) -> bool:
         # mlx-lm's Inkling 2 module holds the vision tower too.
         return False
     return model_type in VLM_NATIVE_TEXT_MODEL_TYPES or (
-        _has_vision_subconfig(config)
-        and model_type not in MLX_LM_TEXT_ONLY_MODEL_TYPES
+        _has_vision_subconfig(config) and model_type not in MLX_LM_TEXT_ONLY_MODEL_TYPES
     )
 
 
@@ -476,10 +482,15 @@ def _uses_quantized_source_sensitivity(config: dict) -> bool:
 def _is_minimax_m3_config(config: dict) -> bool:
     """Return whether a config resolves to the MiniMax M3 model family."""
     tc = config.get("text_config")
-    mts = (config.get("model_type"), tc.get("model_type") if isinstance(tc, dict) else None)
+    mts = (
+        config.get("model_type"),
+        tc.get("model_type") if isinstance(tc, dict) else None,
+    )
     if any(mt in ("minimax_m3", "minimax_m3_vl") for mt in mts):
         return True
-    archs = list(config.get("architectures") or []) + (list(tc.get("architectures") or []) if isinstance(tc, dict) else [])
+    archs = list(config.get("architectures") or []) + (
+        list(tc.get("architectures") or []) if isinstance(tc, dict) else []
+    )
     return any(str(arch).startswith("MiniMaxM3") for arch in archs)
 
 
@@ -488,15 +499,23 @@ def _uses_minimax_mxfp8_scale_inv_source(config: dict) -> bool:
     if not _is_minimax_m3_config(config):
         return False
     tc = config.get("text_config")
-    qcs = [config.get("quantization_config"), tc.get("quantization_config") if isinstance(tc, dict) else None]
-    return any(isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "mxfp8" for qc in qcs)
+    qcs = [
+        config.get("quantization_config"),
+        tc.get("quantization_config") if isinstance(tc, dict) else None,
+    ]
+    return any(
+        isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "mxfp8"
+        for qc in qcs
+    )
 
 
 def _configure_minimax_shared_expert_layout(config: dict, oq_level: float) -> bool:
     """Force an unpacked MiniMax shared expert for mixed-bit oQ outputs."""
     if not _is_minimax_m3_config(config):
         return False
-    if int(_LEVEL_BITS.get(oq_level, oq_level)) >= 8 and not minimax_nvfp4.has_nvfp4_routed_experts(config):
+    if int(
+        _LEVEL_BITS.get(oq_level, oq_level)
+    ) >= 8 and not minimax_nvfp4.has_nvfp4_routed_experts(config):
         return False
     tc = config.get("text_config")
     if not isinstance(tc, dict) or int(tc.get("n_shared_experts") or 0) <= 0:
@@ -516,15 +535,24 @@ def _normalize_sensitivity_map_override(
         raise ValueError("sensitivity_map_override must be a non-empty dict")
 
     tc = config.get("text_config")
-    num_layers = int(config.get("num_hidden_layers") or (tc.get("num_hidden_layers", 0) if isinstance(tc, dict) else 0) or 0)
+    num_layers = int(
+        config.get("num_hidden_layers")
+        or (tc.get("num_hidden_layers", 0) if isinstance(tc, dict) else 0)
+        or 0
+    )
     if num_layers <= 0:
-        raise ValueError("sensitivity_map_override requires num_hidden_layers in config")
+        raise ValueError(
+            "sensitivity_map_override requires num_hidden_layers in config"
+        )
 
     normalized = {}
     for raw_idx, raw_score in sensitivity_map_override.items():
-        if isinstance(raw_idx, bool) or (isinstance(raw_idx, float) and not raw_idx.is_integer()):
+        if isinstance(raw_idx, bool) or (
+            isinstance(raw_idx, float) and not raw_idx.is_integer()
+        ):
             raise ValueError(
-                "sensitivity layer indices must be integers" if isinstance(raw_idx, bool)
+                "sensitivity layer indices must be integers"
+                if isinstance(raw_idx, bool)
                 else f"invalid sensitivity layer index: {raw_idx!r}"
             )
         try:
@@ -532,13 +560,19 @@ def _normalize_sensitivity_map_override(
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid sensitivity layer index: {raw_idx!r}") from exc
         if layer_idx < 0 or layer_idx >= num_layers:
-            raise ValueError(f"sensitivity layer index {layer_idx} is outside [0, {num_layers})")
+            raise ValueError(
+                f"sensitivity layer index {layer_idx} is outside [0, {num_layers})"
+            )
         try:
             score = float(raw_score)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid sensitivity score for layer {layer_idx}: {raw_score!r}") from exc
+            raise ValueError(
+                f"invalid sensitivity score for layer {layer_idx}: {raw_score!r}"
+            ) from exc
         if not np.isfinite(score) or score <= 0:
-            raise ValueError(f"sensitivity score for layer {layer_idx} must be finite and > 0")
+            raise ValueError(
+                f"sensitivity score for layer {layer_idx} must be finite and > 0"
+            )
         normalized[layer_idx] = score
     return dict(sorted(normalized.items()))
 
@@ -579,10 +613,22 @@ def _indexer_q8_override(path: str, config: dict) -> dict | None:
     norm = _normalize_quant_path(path)
     tc = config.get("text_config")
     tmt = tc.get("model_type") if isinstance(tc, dict) else None
-    is_glm = config.get("model_type") in ("glm_moe_dsa", "glm5_next") or tmt == "glm5_next_text"
+    is_glm = (
+        config.get("model_type") in ("glm_moe_dsa", "glm5_next")
+        or tmt == "glm5_next_text"
+    )
     matched = (
-        (is_glm and ".self_attn.indexer." in norm and norm.endswith(tuple(f".{n}" for n in _GLM_INDEXER_PROJECTIONS)))
-        or (_is_minimax_m3_config(config) and norm.endswith(tuple(f".self_attn.{n}" for n in _MINIMAX_INDEXER_PROJECTIONS)))
+        (
+            is_glm
+            and ".self_attn.indexer." in norm
+            and norm.endswith(tuple(f".{n}" for n in _GLM_INDEXER_PROJECTIONS))
+        )
+        or (
+            _is_minimax_m3_config(config)
+            and norm.endswith(
+                tuple(f".self_attn.{n}" for n in _MINIMAX_INDEXER_PROJECTIONS)
+            )
+        )
         or (_is_hy_v4_config(config) and norm.endswith(_HY_V4_INDEXER_PROJECTIONS))
     )
     return dict(_GLM_INDEXER_Q8) if matched else None
@@ -658,12 +704,29 @@ def _is_lfm3_speech_module(path: str, config: dict) -> bool:
 _SKIP_SSM_SUBSTRINGS = ("ssm_alpha", "ssm_beta", "a_log", "time_decay", "time_faaaa")
 _PREDICATE_BIT_RULES = (
     (8, ("ssm_output", "ssm_out", "lora.2")),
-    (6, ("lm_head", "output.weight", "classifier", "kv_a_proj_with_mqa", "kv_b_proj", "q_a_proj", "q_b_proj")),
+    (
+        6,
+        (
+            "lm_head",
+            "output.weight",
+            "classifier",
+            "kv_a_proj_with_mqa",
+            "kv_b_proj",
+            "q_a_proj",
+            "q_b_proj",
+        ),
+    ),
 )
 _PREDICATE_SENSITIVE_ATTN = ("q_proj", "k_proj", "qkv_proj", "in_proj_qkv", "attn_qkv")
 _PREDICATE_5BIT_SUBSTRINGS = (
-    "in_proj_z", "in_proj_a", "in_proj_b", "delta_net",
-    "mixer.in_proj", "mixer.out_proj", "x_proj", "dt_proj",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "delta_net",
+    "mixer.in_proj",
+    "mixer.out_proj",
+    "x_proj",
+    "dt_proj",
 )
 
 
@@ -712,9 +775,12 @@ def universal_quant_predicate(
     tc = config.get("text_config", {})
     num_layers = config.get("num_hidden_layers") or tc.get("num_hidden_layers", 32)
     num_experts = (
-        config.get("num_local_experts") or tc.get("num_local_experts")
-        or config.get("num_experts") or tc.get("num_experts", 0)
-        or inkling2_layout.n_routed_experts(config) or 0
+        config.get("num_local_experts")
+        or tc.get("num_local_experts")
+        or config.get("num_experts")
+        or tc.get("num_experts", 0)
+        or inkling2_layout.n_routed_experts(config)
+        or 0
     )
     hidden_size = config.get("hidden_size") or tc.get("hidden_size", 0)
     is_moe = num_experts > 0
@@ -723,12 +789,19 @@ def universal_quant_predicate(
 
     def bits(n):
         eff = int(max(n, base_bits))
-        return {"bits": eff, "group_size": _gs_for_mode(eff, raw_gs), "mode": _mode_for_bits(eff)}
+        return {
+            "bits": eff,
+            "group_size": _gs_for_mode(eff, raw_gs),
+            "mode": _mode_for_bits(eff),
+        }
 
     if (
         _is_moe_router(path)
         or ".dash_router." in path
-        or (path.endswith("lm_head") and str(config.get("model_type", "")) == "muse_spark")
+        or (
+            path.endswith("lm_head")
+            and str(config.get("model_type", "")) == "muse_spark"
+        )
         or _is_vision_tensor(path)
         or _is_audio_tensor(path)
         or _is_lfm3_speech_module(path, config)
@@ -779,14 +852,23 @@ def universal_quant_predicate(
         threshold = scores[max(0, len(scores) // 4 - 1)] if scores else 0
         sensitive = sensitivity_map.get(str(layer_idx), 0) >= threshold
     else:
-        sensitive = layer_idx >= 0 and (layer_idx < num_layers // 8 or layer_idx >= 7 * num_layers // 8)
+        sensitive = layer_idx >= 0 and (
+            layer_idx < num_layers // 8 or layer_idx >= 7 * num_layers // 8
+        )
 
-    if (config.get("model_type") in ("inkling", "inkling_mm_model") and "qkvr_proj" in path) or inkling2_layout.is_attention_projection(config, path):
+    if (
+        config.get("model_type") in ("inkling", "inkling_mm_model")
+        and "qkvr_proj" in path
+    ) or inkling2_layout.is_attention_projection(config, path):
         return bits(8)
     if any(p in path for p in ("v_proj", "v_a_proj", "v_b_proj")):
         return bits(6) if sensitive else True
     if any(p in path for p in ("down_proj", "w2", "mlp.fc2", "wo")):
-        if is_moe and "shared_expert" not in path and ("switch_mlp" in path or "experts" in path):
+        if (
+            is_moe
+            and "shared_expert" not in path
+            and ("switch_mlp" in path or "experts" in path)
+        ):
             down_boost = _LEVEL_EXPERT_DOWN_BOOST.get(oq_level)
             return bits(base_bits + down_boost) if down_boost else True
         return bits(6 if sensitive else 5)
@@ -1028,7 +1110,9 @@ def _global_attention_layers(config: dict) -> set[int]:
     layer_types = config.get("layer_types") or text_config.get("layer_types") or []
     if len(set(layer_types)) < 2:
         return set()
-    return {i for i, kind in enumerate(layer_types) if kind in GLOBAL_ATTENTION_LAYER_TYPES}
+    return {
+        i for i, kind in enumerate(layer_types) if kind in GLOBAL_ATTENTION_LAYER_TYPES
+    }
 
 
 def _is_always_on_tensor(path: str, config: dict) -> bool:
@@ -1117,17 +1201,28 @@ class _QuantBudget:
         cur_gs = int(cur.get("group_size", _OQ_DEFAULT_GROUP_SIZE))
         delta = 8 * (
             _tensor_quantized_bytes(shape, bits, cand_gs, cand_mode)
-            - _tensor_quantized_bytes(shape, int(cur["bits"]), cur_gs, cur.get("mode", _mode_for_bits(int(cur["bits"]))))
+            - _tensor_quantized_bytes(
+                shape,
+                int(cur["bits"]),
+                cur_gs,
+                cur.get("mode", _mode_for_bits(int(cur["bits"]))),
+            )
         )
         if delta <= 0:
             return False
-        if check_cap and (self.total_bits + delta) / max(self.total_params, 1) > self.hard_cap_bpw:
+        if (
+            check_cap
+            and (self.total_bits + delta) / max(self.total_params, 1)
+            > self.hard_cap_bpw
+        ):
             return False
         self.boost_map[path] = {"bits": bits, "group_size": cand_gs, "mode": cand_mode}
         self.total_bits += delta
         return True
 
-    def try_group(self, items: list[tuple[str, tuple]], bits: int, gs: int, mode: str) -> bool:
+    def try_group(
+        self, items: list[tuple[str, tuple]], bits: int, gs: int, mode: str
+    ) -> bool:
         delta = 0
         updates = []
         for path, shape in items:
@@ -1146,7 +1241,10 @@ class _QuantBudget:
             if item_delta > 0:
                 delta += item_delta
                 updates.append(path)
-        if not updates or (self.total_bits + delta) / max(self.total_params, 1) > self.hard_cap_bpw:
+        if (
+            not updates
+            or (self.total_bits + delta) / max(self.total_params, 1) > self.hard_cap_bpw
+        ):
             return False
         spec = {"bits": bits, "group_size": gs, "mode": mode}
         for path in updates:
@@ -1241,7 +1339,11 @@ def _try_highest_supported(
 ) -> bool:
     cur_bits = int(budget.spec_for(path)["bits"])
     for cand_bits in levels:
-        if cand_bits in supported_bits and cand_bits > cur_bits and budget.try_set(path, shape, cand_bits):
+        if (
+            cand_bits in supported_bits
+            and cand_bits > cur_bits
+            and budget.try_set(path, shape, cand_bits)
+        ):
             return True
     return False
 
@@ -1258,15 +1360,26 @@ def _build_quant_plan(
     """Allocate byte-budgeted boosts using sensitivity-driven allocation."""
     head_shapes = {p: s for p, s in named_shapes.items() if _is_mtp_tensor(p)}
     if head_shapes:
-        backbone_shapes = {p: s for p, s in named_shapes.items() if p not in head_shapes}
+        backbone_shapes = {
+            p: s for p, s in named_shapes.items() if p not in head_shapes
+        }
         plan = _build_quant_plan(
-            backbone_shapes, config, oq_level,
-            target_bpw=target_bpw, hard_cap_bpw=hard_cap_bpw,
-            fixed_overrides=fixed_overrides, supported_bits=supported_bits,
+            backbone_shapes,
+            config,
+            oq_level,
+            target_bpw=target_bpw,
+            hard_cap_bpw=hard_cap_bpw,
+            fixed_overrides=fixed_overrides,
+            supported_bits=supported_bits,
         )
         return _plan_mtp_head(
-            plan, backbone_shapes, head_shapes, config, oq_level,
-            fixed_overrides or {}, supported_bits,
+            plan,
+            backbone_shapes,
+            head_shapes,
+            config,
+            oq_level,
+            fixed_overrides or {},
+            supported_bits,
         )
 
     base_bits = _base_bits_for_level(oq_level)
@@ -1277,7 +1390,10 @@ def _build_quant_plan(
     fixed_overrides = fixed_overrides or {}
     boost_map: dict[str, dict] = {}
     for path in named_shapes:
-        if path not in fixed_overrides and (ovr := _indexer_q8_override(path, config)) is not None:
+        if (
+            path not in fixed_overrides
+            and (ovr := _indexer_q8_override(path, config)) is not None
+        ):
             boost_map[path] = ovr
 
     layer_scores = config.get("_oq_sensitivity_map") or {}
@@ -1287,7 +1403,11 @@ def _build_quant_plan(
         math.prod(s) for p, s in named_shapes.items() if _is_routed_expert(p)
     )
     current_bpw = _estimate_effective_bpw(
-        named_shapes, base_bits, base_gs, base_mode, overrides={**fixed_overrides, **boost_map}
+        named_shapes,
+        base_bits,
+        base_gs,
+        base_mode,
+        overrides={**fixed_overrides, **boost_map},
     )
     budget = _QuantBudget(
         boost_map=boost_map,
@@ -1303,12 +1423,20 @@ def _build_quant_plan(
     mandatory_pats = _mandatory_boost_patterns(config)
 
     for path, shape in named_shapes.items():
-        if path in fixed_overrides or universal_quant_predicate(path, None, pred_base_cfg, oq_level) is False:
+        if (
+            path in fixed_overrides
+            or universal_quant_predicate(path, None, pred_base_cfg, oq_level) is False
+        ):
             continue
         for pat in mandatory_pats:
             if pat in path:
                 cand_bits = _mandatory_head_bits(
-                    pat, math.prod(shape), total_params, base_bits, tied_embeddings, is_moe
+                    pat,
+                    math.prod(shape),
+                    total_params,
+                    base_bits,
+                    tied_embeddings,
+                    is_moe,
                 )
                 if cand_bits > base_bits:
                     budget.try_set(path, shape, cand_bits)
@@ -1317,22 +1445,45 @@ def _build_quant_plan(
     if not is_moe and base_bits >= 3 and (base_bits + 1) in supported_bits:
         global_layers = _global_attention_layers(config)
         for path, shape in named_shapes.items():
-            if path in boost_map or path in fixed_overrides or _is_mtp_tensor(path) or _is_vision_tensor(path):
+            if (
+                path in boost_map
+                or path in fixed_overrides
+                or _is_mtp_tensor(path)
+                or _is_vision_tensor(path)
+            ):
                 continue
             m = _GLOBAL_ATTENTION_RE.search(path)
-            if m and int(m.group(1)) in global_layers and universal_quant_predicate(path, None, pred_base_cfg, oq_level) is not False:
-                budget.try_set(path, shape, base_bits + 1, _OQ_DEFAULT_GROUP_SIZE, "affine")
+            if (
+                m
+                and int(m.group(1)) in global_layers
+                and universal_quant_predicate(path, None, pred_base_cfg, oq_level)
+                is not False
+            ):
+                budget.try_set(
+                    path, shape, base_bits + 1, _OQ_DEFAULT_GROUP_SIZE, "affine"
+                )
 
     down_boost = _LEVEL_EXPERT_DOWN_BOOST.get(oq_level)
     if down_boost and (base_bits + down_boost) in _VALID_QUANT_BITS:
         for path, shape in named_shapes.items():
-            if path not in boost_map and path not in fixed_overrides and _is_routed_expert(path) and any(p in path for p in ("down_proj", "w2")):
+            if (
+                path not in boost_map
+                and path not in fixed_overrides
+                and _is_routed_expert(path)
+                and any(p in path for p in ("down_proj", "w2"))
+            ):
                 budget.try_set(path, shape, base_bits + down_boost, check_cap=False)
 
     if not is_moe and base_bits < 3:
-        for path, shape in _always_on_candidates(named_shapes, config, oq_level, fixed_overrides, layer_scores):
+        for path, shape in _always_on_candidates(
+            named_shapes, config, oq_level, fixed_overrides, layer_scores
+        ):
             if path not in boost_map:
-                floor_gs = _OQ_DEFAULT_GROUP_SIZE if shape[-1] % _DENSE_FLOOR_GROUP_SIZE else _DENSE_FLOOR_GROUP_SIZE
+                floor_gs = (
+                    _OQ_DEFAULT_GROUP_SIZE
+                    if shape[-1] % _DENSE_FLOOR_GROUP_SIZE
+                    else _DENSE_FLOOR_GROUP_SIZE
+                )
                 budget.try_set(path, shape, _DENSE_FLOOR_BITS, floor_gs, "affine")
 
     for path, shape in named_shapes.items():
@@ -1342,14 +1493,22 @@ def _build_quant_plan(
         if isinstance(floor_pred, dict) and int(floor_pred["bits"]) > base_bits:
             fb = int(floor_pred["bits"])
             budget.try_set(
-                path, shape, fb,
-                int(floor_pred.get("group_size", _gs_for_mode(fb, _OQ_DEFAULT_GROUP_SIZE))),
+                path,
+                shape,
+                fb,
+                int(
+                    floor_pred.get(
+                        "group_size", _gs_for_mode(fb, _OQ_DEFAULT_GROUP_SIZE)
+                    )
+                ),
                 floor_pred.get("mode", _mode_for_bits(fb)),
             )
 
     if expert_params > 0:
         budget.raise_ladder(
-            _always_on_candidates(named_shapes, config, oq_level, fixed_overrides, layer_scores),
+            _always_on_candidates(
+                named_shapes, config, oq_level, fixed_overrides, layer_scores
+            ),
             supported_bits,
         )
 
@@ -1365,11 +1524,17 @@ def _build_quant_plan(
         layer_score = float(layer_scores.get(str(layer_idx), 0.0))
         cur_bits = int(budget.spec_for(path)["bits"])
         ratio = layer_score / max_layer_score if max_layer_score > 0 else 0
-        max_target = 8 if ratio >= 0.5 else min(cur_bits + (2 if ratio >= 0.2 else 1), 8)
+        max_target = (
+            8 if ratio >= 0.5 else min(cur_bits + (2 if ratio >= 0.2 else 1), 8)
+        )
         if max_target > cur_bits:
             candidates.append((layer_score, path, shape, cur_bits, max_target))
-    for _score, path, shape, cur_bits, max_target in sorted(candidates, key=lambda x: x[0], reverse=True):
-        _try_highest_supported(budget, path, shape, range(max_target, cur_bits, -1), supported_bits)
+    for _score, path, shape, cur_bits, max_target in sorted(
+        candidates, key=lambda x: x[0], reverse=True
+    ):
+        _try_highest_supported(
+            budget, path, shape, range(max_target, cur_bits, -1), supported_bits
+        )
 
     if budget.bpw < target_bpw:
         fb_cands = [
@@ -1393,9 +1558,19 @@ def _build_quant_plan(
 
     if budget.bpw < target_bpw:
         budget.total_bits, _ = _apply_routed_layer_boosts(
-            named_shapes, config, oq_level, boost_map, fixed_overrides,
-            base_bits, base_gs, base_mode, budget.total_bits, total_params,
-            budget.bpw, target_bpw, hard_cap_bpw,
+            named_shapes,
+            config,
+            oq_level,
+            boost_map,
+            fixed_overrides,
+            base_bits,
+            base_gs,
+            base_mode,
+            budget.total_bits,
+            total_params,
+            budget.bpw,
+            target_bpw,
+            hard_cap_bpw,
         )
 
     budget.total_bits += _unify_shared_bits(
@@ -1408,16 +1583,29 @@ def _build_quant_plan(
         layer_bits: dict[str, int] = {}
         for k, v in boost_map.items():
             proj = _routed_expert_projection(k)
-            key_lbl = f"{proj}:{v['bits']}bit" if proj else (f"routed_other:{v['bits']}bit" if _is_routed_expert(k) else f"non_expert:{v['bits']}bit")
+            key_lbl = (
+                f"{proj}:{v['bits']}bit"
+                if proj
+                else (
+                    f"routed_other:{v['bits']}bit"
+                    if _is_routed_expert(k)
+                    else f"non_expert:{v['bits']}bit"
+                )
+            )
             route_dist[key_lbl] += 1
             idx = _extract_layer_index(k)
             lbl = f"L{idx}" if idx >= 0 else k.split(".")[-1]
             layer_bits[lbl] = max(layer_bits.get(lbl, 0), v["bits"])
         logger.info(
             "  plan detail: %s | routes: %s | top: %s",
-            ", ".join(f"{b}bit×{c}" for b, c in sorted(bits_dist.items(), reverse=True)),
+            ", ".join(
+                f"{b}bit×{c}" for b, c in sorted(bits_dist.items(), reverse=True)
+            ),
             ", ".join(f"{n}×{c}" for n, c in sorted(route_dist.items())),
-            ", ".join(f"{l}={b}b" for l, b in sorted(layer_bits.items(), key=lambda x: -x[1])[:8]),
+            ", ".join(
+                f"{l}={b}b"
+                for l, b in sorted(layer_bits.items(), key=lambda x: -x[1])[:8]
+            ),
         )
 
     return QuantPlan(
@@ -1453,7 +1641,12 @@ def _plan_mtp_head(
         if (indexer := _indexer_q8_override(path, config)) is not None:
             boost_map[path] = indexer
             continue
-        if universal_quant_predicate(path, None, {**config, "_oq_boost_map": {}}, oq_level) is False:
+        if (
+            universal_quant_predicate(
+                path, None, {**config, "_oq_boost_map": {}}, oq_level
+            )
+            is False
+        ):
             continue
         if floor_bits > base_bits:
             boost_map[path] = {
@@ -1467,16 +1660,26 @@ def _plan_mtp_head(
     named_shapes = {**backbone_shapes, **head_shapes}
     total_params = sum(math.prod(shape) for shape in named_shapes.values())
     cur_bits = total_params * _estimate_effective_bpw(
-        named_shapes, base["bits"], base["group_size"], base["mode"],
+        named_shapes,
+        base["bits"],
+        base["group_size"],
+        base["mode"],
         overrides={**fixed_overrides, **boost_map},
     )
     budget = _QuantBudget(
-        boost_map=boost_map, base=base, total_params=total_params,
-        total_bits=cur_bits, hard_cap_bpw=plan.hard_cap_bpw,
+        boost_map=boost_map,
+        base=base,
+        total_params=total_params,
+        total_bits=cur_bits,
+        hard_cap_bpw=plan.hard_cap_bpw,
     )
     budget.raise_ladder(lift, supported_bits)
-    budget.total_bits += _unify_shared_bits(head_shapes, config, boost_map, fixed_overrides, base)
-    logger.info(f"  MTP head planned after the backbone: bits {sorted({boost_map.get(p, base)['bits'] for p, _ in lift})}")
+    budget.total_bits += _unify_shared_bits(
+        head_shapes, config, boost_map, fixed_overrides, base
+    )
+    logger.info(
+        f"  MTP head planned after the backbone: bits {sorted({boost_map.get(p, base)['bits'] for p, _ in lift})}"
+    )
     return QuantPlan(
         boost_map=boost_map,
         effective_bpw=budget.bpw,
@@ -1579,8 +1782,15 @@ def validate_gemma4_assistant_pair(base_config: dict, assistant_config: dict) ->
         raise ValueError(
             f"Assistant model for a {base_type} base must have model_type {expected!r}, got {assistant_config.get('model_type')!r}"
         )
-    if int((assistant_config.get("text_config") or {}).get("num_hidden_layers", 0) or 0) <= 0:
-        raise ValueError("Assistant model config declares no text_config.num_hidden_layers")
+    if (
+        int(
+            (assistant_config.get("text_config") or {}).get("num_hidden_layers", 0) or 0
+        )
+        <= 0
+    ):
+        raise ValueError(
+            "Assistant model config declares no text_config.num_hidden_layers"
+        )
     base_hidden = (base_config.get("text_config") or {}).get("hidden_size")
     backbone_hidden = assistant_config.get("backbone_hidden_size")
     if base_hidden and backbone_hidden and base_hidden != backbone_hidden:
@@ -1638,8 +1848,7 @@ def combine_gemma4_assistant_mtp(
     _atomic_write_json(output / "config.json", config)
 
     logger.info(
-        "Merged gemma4 assistant MTP head into %s "
-        "(%d tensors, %.2f GB, source=%s)",
+        "Merged gemma4 assistant MTP head into %s " "(%d tensors, %.2f GB, source=%s)",
         output.name,
         len(mtp_weights),
         mtp_size / 1e9,
@@ -1829,7 +2038,9 @@ def _mtplx_head_norms_are_zero_centered(config: dict) -> bool:
     return _is_optiq_mtp_sidecar(config)
 
 
-def _remap_mtp_weights(weights: dict, recipient_prefix: str, *, shift_norms: bool) -> dict:
+def _remap_mtp_weights(
+    weights: dict, recipient_prefix: str, *, shift_norms: bool
+) -> dict:
     remapped = {}
     for key, value in weights.items():
         bare = _strip_mtp_key_prefix(key)
@@ -1865,10 +2076,16 @@ def import_mtplx_sidecar(model_path: Union[str, Path]) -> dict:
         raise ValueError("mtplx_mtp_payload_audit.passed is false")
 
     output_keys = _shard_key_map(output)
-    recipient_prefix = "language_model." if any(k.startswith("language_model.") for k in output_keys) else ""
+    recipient_prefix = (
+        "language_model."
+        if any(k.startswith("language_model.") for k in output_keys)
+        else ""
+    )
     shift_norms = _mtplx_head_norms_are_zero_centered(config)
     sidecar_weights = mx.load(str(sidecar))
-    mtp_weights = _remap_mtp_weights(sidecar_weights, recipient_prefix, shift_norms=shift_norms)
+    mtp_weights = _remap_mtp_weights(
+        sidecar_weights, recipient_prefix, shift_norms=shift_norms
+    )
     if not mtp_weights:
         raise ValueError(f"No mtp.* tensors found in side-car: {sidecar}")
 
@@ -1884,7 +2101,9 @@ def import_mtplx_sidecar(model_path: Union[str, Path]) -> dict:
         merge_mode = "rename"
         if sidecar != shard_path:
             sidecar.replace(shard_path)
-        mtp_size = _write_mtp_shard_and_merge_index(output, mtp_weights, write_shard=False)
+        mtp_size = _write_mtp_shard_and_merge_index(
+            output, mtp_weights, write_shard=False
+        )
     else:
         merge_mode = "remap"
         mx.eval(*mtp_weights.values())
@@ -1892,7 +2111,9 @@ def import_mtplx_sidecar(model_path: Union[str, Path]) -> dict:
         if sidecar.parent == output and sidecar != shard_path:
             sidecar.replace(sidecar.with_name(sidecar.name + ".orig"))
 
-    donor_quant = config.get("mtplx_mtp_quantization") or config.get("quantization") or {}
+    donor_quant = (
+        config.get("mtplx_mtp_quantization") or config.get("quantization") or {}
+    )
     _apply_quant_entries_to_config(
         config,
         _synthesize_mtp_quant_entries(
@@ -1901,11 +2122,16 @@ def import_mtplx_sidecar(model_path: Union[str, Path]) -> dict:
             recipient_prefix=recipient_prefix,
         ),
     )
-    _mtp_text_scope(config)["mtp_num_hidden_layers"] = max(_mtp_declared_layers(config), 1)
+    _mtp_text_scope(config)["mtp_num_hidden_layers"] = max(
+        _mtp_declared_layers(config), 1
+    )
     _atomic_write_json(output / "config.json", config)
     logger.info(
         "Imported MTPLX side-car into %s (%s, %d tensors, %.2f GB)",
-        output.name, merge_mode, len(mtp_weights), mtp_size / 1e9,
+        output.name,
+        merge_mode,
+        len(mtp_weights),
+        mtp_size / 1e9,
     )
     return {"merge_mode": merge_mode, "mtp_tensors": len(mtp_weights)}
 
@@ -2049,23 +2275,39 @@ def validate_mtp_donor_pair(
 
     recipient_family = _mtp_family_token(recipient_config)
     if recipient_family is None:
-        raise ValueError(f"MTP head combine supports Qwen3.5/Qwen3.6 recipients, got model_type={recipient_config.get('model_type')!r}")
+        raise ValueError(
+            f"MTP head combine supports Qwen3.5/Qwen3.6 recipients, got model_type={recipient_config.get('model_type')!r}"
+        )
     donor_family = _mtp_family_token(donor_config)
     if donor_family != recipient_family:
         raise ValueError(
             f"Donor model family ({donor_family or donor_config.get('model_type')!r}) does not match the recipient ({recipient_family})"
         )
-    if _mtp_declared_layers(donor_config) <= 0 or not _checkpoint_has_mtp_weights(donor):
-        raise ValueError("Donor model has no MTP head (mtp_num_hidden_layers missing or mtp.* weights stripped)")
-    donor_geometry, recipient_geometry = _mtp_geometry(donor_config), _mtp_geometry(recipient_config)
+    if _mtp_declared_layers(donor_config) <= 0 or not _checkpoint_has_mtp_weights(
+        donor
+    ):
+        raise ValueError(
+            "Donor model has no MTP head (mtp_num_hidden_layers missing or mtp.* weights stripped)"
+        )
+    donor_geometry, recipient_geometry = _mtp_geometry(donor_config), _mtp_geometry(
+        recipient_config
+    )
     for field in _MTP_GEOMETRY_FIELDS:
         if donor_geometry[field] != recipient_geometry[field]:
-            raise ValueError(f"Donor/recipient geometry mismatch: {field} {donor_geometry[field]} != {recipient_geometry[field]}")
+            raise ValueError(
+                f"Donor/recipient geometry mismatch: {field} {donor_geometry[field]} != {recipient_geometry[field]}"
+            )
     for tok_path in (recipient / "tokenizer.json", donor / "tokenizer.json"):
         if not tok_path.exists():
-            raise ValueError(f"Cannot verify tokenizer identity: tokenizer.json missing in {tok_path.parent}")
-    if _file_sha256(recipient / "tokenizer.json") != _file_sha256(donor / "tokenizer.json"):
-        raise ValueError("Donor and recipient tokenizers differ; the MTP head reuses the recipient's embedding and lm_head, so tokenizers must be byte-identical")
+            raise ValueError(
+                f"Cannot verify tokenizer identity: tokenizer.json missing in {tok_path.parent}"
+            )
+    if _file_sha256(recipient / "tokenizer.json") != _file_sha256(
+        donor / "tokenizer.json"
+    ):
+        raise ValueError(
+            "Donor and recipient tokenizers differ; the MTP head reuses the recipient's embedding and lm_head, so tokenizers must be byte-identical"
+        )
 
 
 def combine_mtp_donor(
@@ -2102,13 +2344,19 @@ def combine_mtp_donor(
         raise ValueError(f"No mtp.* tensors found in donor model: {donor}")
 
     output_keys = _shard_key_map(output)
-    recipient_prefix = "language_model." if any(k.startswith("language_model.") for k in output_keys) else ""
+    recipient_prefix = (
+        "language_model."
+        if any(k.startswith("language_model.") for k in output_keys)
+        else ""
+    )
     donor_is_raw_hf = _checkpoint_has_unsanitized_conv1d(donor, donor_key_map)
     mtp_weights: dict = {}
     for shard in sorted(set(mtp_key_shards.values())):
         shard_weights = mx.load(str(donor / shard))
         mtp_weights.update(
-            _remap_mtp_weights(shard_weights, recipient_prefix, shift_norms=donor_is_raw_hf)
+            _remap_mtp_weights(
+                shard_weights, recipient_prefix, shift_norms=donor_is_raw_hf
+            )
         )
         del shard_weights
 
@@ -2121,7 +2369,9 @@ def combine_mtp_donor(
             recipient_prefix=recipient_prefix,
         ),
     )
-    _mtp_text_scope(config)["mtp_num_hidden_layers"] = _mtp_declared_layers(donor_config)
+    _mtp_text_scope(config)["mtp_num_hidden_layers"] = _mtp_declared_layers(
+        donor_config
+    )
     _atomic_write_json(output / "config.json", config)
 
     logger.info(
@@ -2154,7 +2404,14 @@ class _TrackedTensor:
     """Fake tensor proxy recording shape, dtype, lineage, and transforms without GPU data."""
 
     __slots__ = (
-        "shape", "ndim", "dtype", "sources", "transform", "axis", "recipe", "expr",
+        "shape",
+        "ndim",
+        "dtype",
+        "sources",
+        "transform",
+        "axis",
+        "recipe",
+        "expr",
     )
 
     def __init__(
@@ -2262,7 +2519,9 @@ class _TrackedTensor:
                 expanded.append(part)
         return tuple(expanded)
 
-    def _with_recipe(self, shape, transform, op, axis=None, dtype=None, track_expr=True):
+    def _with_recipe(
+        self, shape, transform, op, axis=None, dtype=None, track_expr=True
+    ):
         if self.transform == "nested_unreplayable":
             return self._unreplayable(shape=shape, dtype=dtype)
         expr = self.as_expr() if track_expr else None
@@ -2340,8 +2599,12 @@ class _TrackedTensor:
         if self.as_expr() is None:
             return self._unreplayable(shape=shape)
         return _TrackedTensor(
-            shape, self.dtype, list(self.sources), f"split_{idx_n}_{total}",
-            axis=axis, recipe=list(self.recipe) + [("slice", sl)],
+            shape,
+            self.dtype,
+            list(self.sources),
+            f"split_{idx_n}_{total}",
+            axis=axis,
+            recipe=list(self.recipe) + [("slice", sl)],
         )
 
     def __getitem__(self, idx):
@@ -2429,10 +2692,15 @@ class _TrackedTensor:
             expr = self._wrap_expr_op(expr, op) if expr is not None else None
             if expr is None:
                 return self._unreplayable(shape=new_shape)
-            return _TrackedTensor(new_shape, self.dtype, list(self.sources), "expr", expr=expr)
+            return _TrackedTensor(
+                new_shape, self.dtype, list(self.sources), "expr", expr=expr
+            )
         return _TrackedTensor(
-            new_shape, self.dtype, list(self.sources),
-            f"moveaxis_{src_ax}_{dst_ax}", recipe=list(self.recipe) + [op],
+            new_shape,
+            self.dtype,
+            list(self.sources),
+            f"moveaxis_{src_ax}_{dst_ax}",
+            recipe=list(self.recipe) + [op],
         )
 
     def transpose(self, *axes):
@@ -2623,8 +2891,12 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
                     new_shape, tensors[0].dtype, all_src, "nested_unreplayable"
                 )
             return _TrackedTensor(
-                new_shape, tensors[0].dtype, all_src, "expr",
-                axis=axis, expr=(op_kind, axis, exprs),
+                new_shape,
+                tensors[0].dtype,
+                all_src,
+                "expr",
+                axis=axis,
+                expr=(op_kind, axis, exprs),
             )
         return _TrackedTensor(new_shape, tensors[0].dtype, all_src, op_kind, axis=axis)
 
@@ -2647,42 +2919,84 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
                 parts.append(
                     tensor._unreplayable(shape=sh)
                     if tensor.transform == "nested_unreplayable"
-                    else _TrackedTensor(sh, tensor.dtype, list(tensor.sources), f"split_{i}_{n}", axis=axis)
+                    else _TrackedTensor(
+                        sh,
+                        tensor.dtype,
+                        list(tensor.sources),
+                        f"split_{i}_{n}",
+                        axis=axis,
+                    )
                 )
             return parts
         axis %= tensor.ndim
         bounds = [0, *indices_or_sections, tensor.shape[axis]]
-        return [tensor[(slice(None),) * axis + (slice(s, e),)] for s, e in zip(bounds, bounds[1:])]
+        return [
+            tensor[(slice(None),) * axis + (slice(s, e),)]
+            for s, e in zip(bounds, bounds[1:])
+        ]
 
     def _fake_moveaxis(tensor, src_ax, dst_ax):
-        return tensor.moveaxis(src_ax, dst_ax) if isinstance(tensor, _TrackedTensor) else _orig["moveaxis"](tensor, src_ax, dst_ax)
+        return (
+            tensor.moveaxis(src_ax, dst_ax)
+            if isinstance(tensor, _TrackedTensor)
+            else _orig["moveaxis"](tensor, src_ax, dst_ax)
+        )
 
     def _fake_transpose(tensor, axes=None):
         if isinstance(tensor, _TrackedTensor):
-            return tensor.transpose(tuple(reversed(range(tensor.ndim)) if axes is None else axes))
+            return tensor.transpose(
+                tuple(reversed(range(tensor.ndim)) if axes is None else axes)
+            )
         return _orig["transpose"](tensor, axes=axes)
 
     def _fake_swapaxes(tensor, axis1, axis2):
-        return tensor.swapaxes(axis1, axis2) if isinstance(tensor, _TrackedTensor) else _orig["swapaxes"](tensor, axis1, axis2)
+        return (
+            tensor.swapaxes(axis1, axis2)
+            if isinstance(tensor, _TrackedTensor)
+            else _orig["swapaxes"](tensor, axis1, axis2)
+        )
 
     def _fake_expand_dims(tensor, axis, **kwargs):
-        return tensor.expand_dims(axis) if isinstance(tensor, _TrackedTensor) else _orig["expand_dims"](tensor, axis=axis, **kwargs)
+        return (
+            tensor.expand_dims(axis)
+            if isinstance(tensor, _TrackedTensor)
+            else _orig["expand_dims"](tensor, axis=axis, **kwargs)
+        )
 
     def _fake_contiguous(tensor, *args, **kwargs):
-        return tensor if isinstance(tensor, _TrackedTensor) else _orig["contiguous"](tensor, *args, **kwargs)
+        return (
+            tensor
+            if isinstance(tensor, _TrackedTensor)
+            else _orig["contiguous"](tensor, *args, **kwargs)
+        )
 
     def _noop(*a, **kw):
         pass
 
     _SF_ALIAS = {
-        "BF16": mx.bfloat16, "F16": mx.float16, "F32": mx.float32, "F64": mx.float32,
-        "F8_E4M3": mx.float16, "F8_E5M2": mx.float16, "F8_E8M0": mx.uint8,
-        "I8": mx.int8, "I16": mx.int16, "I32": mx.int32, "I64": mx.int64,
-        "U8": mx.uint8, "U16": mx.uint16, "U32": mx.uint32, "U64": mx.uint64, "BOOL": mx.bool_,
+        "BF16": mx.bfloat16,
+        "F16": mx.float16,
+        "F32": mx.float32,
+        "F64": mx.float32,
+        "F8_E4M3": mx.float16,
+        "F8_E5M2": mx.float16,
+        "F8_E8M0": mx.uint8,
+        "I8": mx.int8,
+        "I16": mx.int16,
+        "I32": mx.int32,
+        "I64": mx.int64,
+        "U8": mx.uint8,
+        "U16": mx.uint16,
+        "U32": mx.uint32,
+        "U64": mx.uint64,
+        "BOOL": mx.bool_,
     }
 
     def _fake_issubdtype(dtype, category):
-        return _orig["issubdtype"](_SF_ALIAS.get(dtype.upper(), dtype) if isinstance(dtype, str) else dtype, category)
+        return _orig["issubdtype"](
+            _SF_ALIAS.get(dtype.upper(), dtype) if isinstance(dtype, str) else dtype,
+            category,
+        )
 
     def _fake_from_fp8(x, dtype=None, **kw):
         if isinstance(x, _TrackedTensor):
@@ -2695,19 +3009,34 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         new_shape = []
         for i, d in enumerate(x.shape):
             if i < len(pad_width):
-                lo, hi = pad_width[i] if isinstance(pad_width[i], (tuple, list)) else (pad_width[i], pad_width[i])
+                lo, hi = (
+                    pad_width[i]
+                    if isinstance(pad_width[i], (tuple, list))
+                    else (pad_width[i], pad_width[i])
+                )
                 new_shape.append(d + lo + hi)
             else:
                 new_shape.append(d)
         return x._unreplayable(shape=new_shape)
 
     patches = {
-        "stack": _fake_stack, "concatenate": _fake_concatenate, "split": _fake_split,
-        "eval": _noop, "clear_cache": _noop, "synchronize": _noop,
-        "moveaxis": _fake_moveaxis, "transpose": _fake_transpose,
-        "expand_dims": _fake_expand_dims, "issubdtype": _fake_issubdtype,
+        "stack": _fake_stack,
+        "concatenate": _fake_concatenate,
+        "split": _fake_split,
+        "eval": _noop,
+        "clear_cache": _noop,
+        "synchronize": _noop,
+        "moveaxis": _fake_moveaxis,
+        "transpose": _fake_transpose,
+        "expand_dims": _fake_expand_dims,
+        "issubdtype": _fake_issubdtype,
     }
-    for opt, fn in (("swapaxes", _fake_swapaxes), ("contiguous", _fake_contiguous), ("from_fp8", _fake_from_fp8), ("pad", _fake_pad)):
+    for opt, fn in (
+        ("swapaxes", _fake_swapaxes),
+        ("contiguous", _fake_contiguous),
+        ("from_fp8", _fake_from_fp8),
+        ("pad", _fake_pad),
+    ):
         if _orig[opt] is not None:
             patches[opt] = fn
     for name, fn in patches.items():
@@ -2721,35 +3050,73 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
                 setattr(mx, name, fn)
 
     _REPLAYABLE_PREFIXES = (
-        "passthrough", "literal", "stack", "concatenate", "add",
-        "transpose_", "moveaxis_", "split_", "slice", "reshape", "astype", "expand_dims", "mul", "expr",
+        "passthrough",
+        "literal",
+        "stack",
+        "concatenate",
+        "add",
+        "transpose_",
+        "moveaxis_",
+        "split_",
+        "slice",
+        "reshape",
+        "astype",
+        "expand_dims",
+        "mul",
+        "expr",
     )
     plan = {}
     for k, v in result.items():
         if not isinstance(v, _TrackedTensor):
-            plan[k] = {"sources": [], "transform": "literal", "shape": getattr(v, "shape", ()), "axis": None, "value": v}
+            plan[k] = {
+                "sources": [],
+                "transform": "literal",
+                "shape": getattr(v, "shape", ()),
+                "axis": None,
+                "value": v,
+            }
             continue
         t = v.transform
         if not any(t == p or t.startswith(p) for p in _REPLAYABLE_PREFIXES):
-            raise ValueError(f"non-replayable transform {t!r} for {k!r} — falling back to eager sanitize")
+            raise ValueError(
+                f"non-replayable transform {t!r} for {k!r} — falling back to eager sanitize"
+            )
         if t not in ("stack", "concatenate", "expr") and len(v.sources) != 1:
-            raise ValueError(f"single-source transform {t!r} has {len(v.sources)} sources for {k!r} — falling back to eager sanitize")
-        entry = {"sources": v.sources, "transform": t, "shape": v.shape, "axis": v.axis, "recipe": list(v.recipe)}
+            raise ValueError(
+                f"single-source transform {t!r} has {len(v.sources)} sources for {k!r} — falling back to eager sanitize"
+            )
+        entry = {
+            "sources": v.sources,
+            "transform": t,
+            "shape": v.shape,
+            "axis": v.axis,
+            "recipe": list(v.recipe),
+        }
         if t == "expr":
             if v.expr is None:
-                raise ValueError(f"missing replay expression for {k!r} — falling back to eager sanitize")
+                raise ValueError(
+                    f"missing replay expression for {k!r} — falling back to eager sanitize"
+                )
             entry["expr"] = v.expr
         if v.recipe:
             if len(v.sources) != 1:
-                raise ValueError(f"recipe with non-trivial sources for {k!r} — falling back to eager sanitize")
+                raise ValueError(
+                    f"recipe with non-trivial sources for {k!r} — falling back to eager sanitize"
+                )
         elif t in ("reshape", "astype"):
             src_meta = initial_meta.get(v.sources[0]) if len(v.sources) == 1 else None
             if src_meta is None:
-                raise ValueError(f"{t} with non-trivial sources for {k!r} — falling back to eager sanitize")
+                raise ValueError(
+                    f"{t} with non-trivial sources for {k!r} — falling back to eager sanitize"
+                )
             if t == "astype" and tuple(v.shape) != src_meta[0]:
-                raise ValueError(f"astype after a shape-changing op for {k!r} — falling back to eager sanitize")
+                raise ValueError(
+                    f"astype after a shape-changing op for {k!r} — falling back to eager sanitize"
+                )
             if t == "reshape" and v.dtype != src_meta[1]:
-                raise ValueError(f"reshape after a dtype-changing op for {k!r} — falling back to eager sanitize")
+                raise ValueError(
+                    f"reshape after a dtype-changing op for {k!r} — falling back to eager sanitize"
+                )
         if t == "astype":
             entry["dtype"] = v.dtype
         plan[k] = entry
@@ -2852,7 +3219,9 @@ class _DiscoveredPlan:
         partials = []
         chunk = self._STACK_CHUNK
         for base in range(0, len(items), chunk):
-            stk = mx.stack([load_fn(item) for item in items[base : base + chunk]], axis=axis)
+            stk = mx.stack(
+                [load_fn(item) for item in items[base : base + chunk]], axis=axis
+            )
             mx.eval(stk)
             mx.clear_cache()
             partials.append(stk)
@@ -2893,7 +3262,9 @@ class _DiscoveredPlan:
             chunk = self._STACK_CHUNK
             w_parts, s_parts = [], []
             for base in range(0, len(sources), chunk):
-                pairs = [self._lazy._load_packed(src) for src in sources[base : base + chunk]]
+                pairs = [
+                    self._lazy._load_packed(src) for src in sources[base : base + chunk]
+                ]
                 w_stk = mx.stack([p[0] for p in pairs], axis=axis)
                 s_stk = mx.stack([p[1] for p in pairs], axis=axis)
                 mx.eval(w_stk, s_stk)
@@ -2979,7 +3350,11 @@ class _DiscoveredPlan:
             raise KeyError(key)
 
         info = self._plan.pop(key)
-        transform, sources, recipe = info["transform"], info["sources"], info.get("recipe") or []
+        transform, sources, recipe = (
+            info["transform"],
+            info["sources"],
+            info.get("recipe") or [],
+        )
 
         if transform == "literal":
             return info["value"]
@@ -2990,7 +3365,9 @@ class _DiscoveredPlan:
         if transform == "passthrough" and sources:
             return self._materialize_source(sources[0])
         if transform == "stack":
-            return self._chunked_stack(sources, self._materialize_source, info.get("axis", 0))
+            return self._chunked_stack(
+                sources, self._materialize_source, info.get("axis", 0)
+            )
         if transform == "concatenate":
             parts = [self._materialize_source(src) for src in sources]
             result = mx.concatenate(parts, axis=info.get("axis", 0))
@@ -3008,12 +3385,16 @@ class _DiscoveredPlan:
             return mx.transpose(self._materialize_source(sources[0]), axes=axes)
         if transform.startswith("moveaxis_"):
             _, s_ax, d_ax = transform.split("_")
-            return mx.moveaxis(self._materialize_source(sources[0]), int(s_ax), int(d_ax))
+            return mx.moveaxis(
+                self._materialize_source(sources[0]), int(s_ax), int(d_ax)
+            )
         if "split_" in transform:
             parts = transform.split("_")
             arr = self._materialize_source(sources[0])
             if len(parts) == 3:
-                result = self._split_contiguous(arr, int(parts[2]), int(parts[1]), info.get("axis", 0))
+                result = self._split_contiguous(
+                    arr, int(parts[2]), int(parts[1]), info.get("axis", 0)
+                )
                 del arr
                 mx.clear_cache()
                 return result
@@ -3022,7 +3403,9 @@ class _DiscoveredPlan:
             raise ValueError(
                 f"cannot replay arbitrary slice for {key!r} — discovery should fall back to eager sanitize"
             )
-        raise ValueError(f"cannot materialize {key!r}: transform={transform}, no sources")
+        raise ValueError(
+            f"cannot materialize {key!r}: transform={transform}, no sources"
+        )
 
 
 def _is_qat_unquantized_config(qc) -> bool:
@@ -3333,15 +3716,18 @@ def estimate_bpw_and_size(
         num_layers = config.get("num_hidden_layers") or tc.get("num_hidden_layers", 32)
         config["_oq_sensitivity_map"] = {
             str(i): (
-                0.05 if i < num_layers // 8 or i >= 7 * num_layers // 8
+                0.05
+                if i < num_layers // 8 or i >= 7 * num_layers // 8
                 else (0.02 if i < num_layers // 4 or i >= 3 * num_layers // 4 else 0.01)
             )
             for i in range(num_layers)
         }
         plan = _build_quant_plan(
             _budgeted_shapes(named_shapes, config),
-            config, oq_level,
-            target_bpw=_level_targets[0], hard_cap_bpw=_level_targets[1],
+            config,
+            oq_level,
+            target_bpw=_level_targets[0],
+            hard_cap_bpw=_level_targets[1],
             fixed_overrides=fixed_overrides,
         )
         config["_oq_boost_map"] = plan.boost_map
@@ -3659,17 +4045,24 @@ def _oqe_calibration_batch_plan(
         config, ("hidden_size_per_layer_input",), default=0
     )
     gemma4_state_bytes = 0
-    if model_type.startswith("gemma4") and (num_kv_shared_layers > 0 or per_layer_input_size > 0):
+    if model_type.startswith("gemma4") and (
+        num_kv_shared_layers > 0 or per_layer_input_size > 0
+    ):
         persistent_width = max(0, num_hidden_layers) * max(0, per_layer_input_size)
         non_shared = max(0, num_hidden_layers - num_kv_shared_layers)
         num_kv_heads = _nested_config_int(config, ("num_key_value_heads",), default=1)
         head_dim = _nested_config_int(config, ("head_dim",), default=0)
-        global_head_dim = _nested_config_int(config, ("global_head_dim",), default=head_dim)
+        global_head_dim = _nested_config_int(
+            config, ("global_head_dim",), default=head_dim
+        )
         layer_types = text_config.get("layer_types")
         if not isinstance(layer_types, list):
             layer_types = config.get("layer_types")
         kv_head_dims = (
-            sum(global_head_dim if lt == "full_attention" else head_dim for lt in layer_types[:non_shared])
+            sum(
+                global_head_dim if lt == "full_attention" else head_dim
+                for lt in layer_types[:non_shared]
+            )
             if isinstance(layer_types, list) and len(layer_types) >= non_shared
             else non_shared * max(head_dim, global_head_dim)
         )
@@ -3679,11 +4072,24 @@ def _oqe_calibration_batch_plan(
 
     system_available = _system_available_memory_bytes()
     metal_available = _metal_available_memory_bytes()
-    live_available = min((b for b in (system_available, metal_available) if b > 0), default=0)
+    live_available = min(
+        (b for b in (system_available, metal_available) if b > 0), default=0
+    )
     model_bytes = max(0, int(model_bytes))
     remaining_available = max(0, live_available - model_bytes)
-    capture_budget = min(768 * 1024**2, remaining_available // 100) if live_available > 0 else 256 * 1024**2
-    micro_batch_size = max(1, min(int(requested_samples), capture_budget // sample_bytes, 16 if num_experts > 0 else 32))
+    capture_budget = (
+        min(768 * 1024**2, remaining_available // 100)
+        if live_available > 0
+        else 256 * 1024**2
+    )
+    micro_batch_size = max(
+        1,
+        min(
+            int(requested_samples),
+            capture_budget // sample_bytes,
+            16 if num_experts > 0 else 32,
+        ),
+    )
     return {
         "micro_batch_size": int(micro_batch_size),
         "estimated_sample_bytes": int(sample_bytes),
@@ -3693,7 +4099,9 @@ def _oqe_calibration_batch_plan(
         "live_available_bytes": int(live_available),
         "model_bytes": int(model_bytes),
         "remaining_available_bytes": int(remaining_available),
-        "fits_one_sample": bool(live_available <= 0 or remaining_available >= sample_bytes),
+        "fits_one_sample": bool(
+            live_available <= 0 or remaining_available >= sample_bytes
+        ),
         "hidden_size": int(hidden_size),
         "num_experts": int(num_experts),
         "top_k": int(top_k),
@@ -3937,11 +4345,27 @@ def _build_model_sanitizer(
             logger.warning("Qwen4-Exp quantization patch not applied: %s", patch_err)
 
     _VLM_COMPAT_PATCHES = (
-        ({"minimax_m3", "minimax_m3_vl"}, "omlx.patches.mlx_vlm_minimax_m3_compat", "apply_mlx_vlm_minimax_m3_compat_patch"),
-        ({"inkling", "inkling_mm_model"}, "omlx.patches.mlx_vlm_inkling_compat", "apply_mlx_vlm_inkling_compat_patch"),
-        ({"muse_glimmer"}, "omlx.patches.mlx_vlm_muse_glimmer_compat", "apply_mlx_vlm_muse_glimmer_compat_patch"),
+        (
+            {"minimax_m3", "minimax_m3_vl"},
+            "omlx.patches.mlx_vlm_minimax_m3_compat",
+            "apply_mlx_vlm_minimax_m3_compat_patch",
+        ),
+        (
+            {"inkling", "inkling_mm_model"},
+            "omlx.patches.mlx_vlm_inkling_compat",
+            "apply_mlx_vlm_inkling_compat_patch",
+        ),
+        (
+            {"muse_glimmer"},
+            "omlx.patches.mlx_vlm_muse_glimmer_compat",
+            "apply_mlx_vlm_muse_glimmer_compat_patch",
+        ),
         (set(_HY_V4_MODEL_TYPES), "omlx.patches.hy_v4", "apply_patch"),
-        ({"glm5_next"}, "omlx.patches.mlx_vlm_glm5_next_compat", "apply_mlx_vlm_glm5_next_compat_patch"),
+        (
+            {"glm5_next"},
+            "omlx.patches.mlx_vlm_glm5_next_compat",
+            "apply_mlx_vlm_glm5_next_compat_patch",
+        ),
     )
 
     if is_vlm:
@@ -3951,30 +4375,51 @@ def _build_model_sanitizer(
             text_mt = text_cfg.get("model_type") if isinstance(text_cfg, dict) else None
             for types_set, mod_path, fn_name in _VLM_COMPAT_PATCHES:
                 if raw_mt in types_set or text_mt in types_set:
-                    _apply_optional_patch(mod_path, fn_name, "mlx-vlm compatibility patch")
+                    _apply_optional_patch(
+                        mod_path, fn_name, "mlx-vlm compatibility patch"
+                    )
             if raw_mt == "glm5_next" and preserve_mtp:
                 try:
                     from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
 
                     glm5_next_vlm_runtime.apply()
                 except Exception as patch_err:
-                    logger.warning("mlx-vlm compatibility patch not applied: %s", patch_err)
+                    logger.warning(
+                        "mlx-vlm compatibility patch not applied: %s", patch_err
+                    )
 
             from mlx_vlm.utils import get_model_and_args, sanitize_weights
 
-            _apply_optional_patch("omlx.patches.mlx_vlm_mtp", "apply_mlx_vlm_mtp_patch", "mlx-vlm MTP patch")
-            _apply_optional_patch("omlx.patches.qwen3_6_nested_visual", "apply_qwen3_6_nested_visual_patch", "qwen3_6 nested-visual patch")
+            _apply_optional_patch(
+                "omlx.patches.mlx_vlm_mtp",
+                "apply_mlx_vlm_mtp_patch",
+                "mlx-vlm MTP patch",
+            )
+            _apply_optional_patch(
+                "omlx.patches.qwen3_6_nested_visual",
+                "apply_qwen3_6_nested_visual_patch",
+                "qwen3_6 nested-visual patch",
+            )
 
             model_module, _ = get_model_and_args(config)
             model_config = model_module.ModelConfig.from_dict(config)
             if isinstance(model_config.vision_config, dict):
-                model_config.vision_config = model_module.VisionConfig.from_dict(model_config.vision_config)
+                model_config.vision_config = model_module.VisionConfig.from_dict(
+                    model_config.vision_config
+                )
             if isinstance(model_config.text_config, dict):
-                model_config.text_config = model_module.TextConfig.from_dict(model_config.text_config)
+                model_config.text_config = model_module.TextConfig.from_dict(
+                    model_config.text_config
+                )
             audio_config = getattr(model_config, "audio_config", None)
             if isinstance(audio_config, dict) and hasattr(model_module, "AudioConfig"):
-                model_config.audio_config = model_module.AudioConfig.from_dict(audio_config)
-            vision_config, text_config = model_config.vision_config, model_config.text_config
+                model_config.audio_config = model_module.AudioConfig.from_dict(
+                    audio_config
+                )
+            vision_config, text_config = (
+                model_config.vision_config,
+                model_config.text_config,
+            )
 
             has_audio = config.get("audio_config") is not None
             _AUDIO_SENTINEL = object() if has_audio else None
@@ -3989,10 +4434,16 @@ def _build_model_sanitizer(
 
                     def __getattr__(self, name):
                         attr = getattr(model_module.Model, name)
-                        return attr.__get__(self, type(self)) if callable(attr) else attr
+                        return (
+                            attr.__get__(self, type(self)) if callable(attr) else attr
+                        )
 
                 proxy_cls = (
-                    type("_ModelProxy", (_Proxy, model_module.Model), {"__init__": lambda self: None})
+                    type(
+                        "_ModelProxy",
+                        (_Proxy, model_module.Model),
+                        {"__init__": lambda self: None},
+                    )
                     if sanitize_uses_super
                     else _Proxy
                 )
@@ -4002,7 +4453,9 @@ def _build_model_sanitizer(
                     proxy.vision_tower = proxy.embed_vision = object()
                 if model_type == "diffusion_gemma":
                     proxy.model = SimpleNamespace(
-                        encoder=SimpleNamespace(vision_tower=object() if has_vision else None)
+                        encoder=SimpleNamespace(
+                            vision_tower=object() if has_vision else None
+                        )
                     )
                 _lm_proxy = SimpleNamespace(args=text_config)
                 if model_type == "glm5_next":
@@ -4012,9 +4465,15 @@ def _build_model_sanitizer(
                             for _ in range(text_config.num_hidden_layers)
                         ]
                     )
-                    _lm_proxy.sanitize = lambda weights: model_module.LanguageModel.sanitize(_lm_proxy, weights)
+                    _lm_proxy.sanitize = (
+                        lambda weights: model_module.LanguageModel.sanitize(
+                            _lm_proxy, weights
+                        )
+                    )
                     proxy.vision_model = SimpleNamespace(
-                        sanitize=lambda weights: model_module.VisionModel.sanitize(weights)
+                        sanitize=lambda weights: model_module.VisionModel.sanitize(
+                            weights
+                        )
                     )
                 proxy.language_model = _lm_proxy
                 _san = model_module.Model.sanitize
@@ -4054,11 +4513,36 @@ def _build_model_sanitizer(
     try:
         raw_mt = str(config.get("model_type", ""))
         _LM_PATCHES = (
-            (raw_mt == "glm_moe_dsa", "omlx.patches.glm_moe_dsa", "apply_glm_moe_dsa_patch", "glm_moe_dsa patch"),
-            (raw_mt.startswith("deepseek_v4"), "omlx.patches.deepseek_v4", "apply_deepseek_v4_patch", "deepseek_v4 base patch"),
-            (raw_mt == "laguna", "omlx.patches.laguna", "apply_laguna_patch", "laguna patch"),
-            (raw_mt in {"mimo_v2", "mimo_v2_flash"}, "omlx.patches.mimo_v2", "apply_mimo_v2_patch", "mimo_v2 patch"),
-            (raw_mt == "bailing_hybrid", "omlx.patches.bailing_hybrid", "apply_bailing_hybrid_patch", "bailing_hybrid patch"),
+            (
+                raw_mt == "glm_moe_dsa",
+                "omlx.patches.glm_moe_dsa",
+                "apply_glm_moe_dsa_patch",
+                "glm_moe_dsa patch",
+            ),
+            (
+                raw_mt.startswith("deepseek_v4"),
+                "omlx.patches.deepseek_v4",
+                "apply_deepseek_v4_patch",
+                "deepseek_v4 base patch",
+            ),
+            (
+                raw_mt == "laguna",
+                "omlx.patches.laguna",
+                "apply_laguna_patch",
+                "laguna patch",
+            ),
+            (
+                raw_mt in {"mimo_v2", "mimo_v2_flash"},
+                "omlx.patches.mimo_v2",
+                "apply_mimo_v2_patch",
+                "mimo_v2 patch",
+            ),
+            (
+                raw_mt == "bailing_hybrid",
+                "omlx.patches.bailing_hybrid",
+                "apply_bailing_hybrid_patch",
+                "bailing_hybrid patch",
+            ),
         )
         for cond, mod_path, fn_name, label in _LM_PATCHES:
             if cond:
@@ -4458,9 +4942,12 @@ class _LazyTensorIndex:
             for k, meta in header.items():
                 if k != "__metadata__":
                     self._index[k] = (
-                        sf_path, data_offset,
-                        meta["data_offsets"][0], meta["data_offsets"][1],
-                        tuple(meta["shape"]), meta["dtype"],
+                        sf_path,
+                        data_offset,
+                        meta["data_offsets"][0],
+                        meta["data_offsets"][1],
+                        tuple(meta["shape"]),
+                        meta["dtype"],
                     )
         self._fp8_pairs = {}
         self._fp8_scale_keys = set()
@@ -4555,7 +5042,12 @@ class _LazyTensorIndex:
         s_shape, s_dtype = self._index[sk][4], self._index[sk][5]
         if self._modelopt_nvfp4_experts and sk.endswith("_weight_scale"):
             cols = w_shape[-1] * 2
-            if w_dtype != "U8" or s_dtype != "F8_E4M3" or cols % 16 or tuple(s_shape) != (*w_shape[:-1], cols // 16):
+            if (
+                w_dtype != "U8"
+                or s_dtype != "F8_E4M3"
+                or cols % 16
+                or tuple(s_shape) != (*w_shape[:-1], cols // 16)
+            ):
                 raise ValueError(f"Invalid ModelOpt NVFP4 weight/scale pair: {wk}")
             return {"kind": "nvfp4", "bits": 4, "group_size": 16, "mode": "nvfp4"}
         if len(w_shape) != 2 or len(s_shape) != 2:
@@ -4569,22 +5061,40 @@ class _LazyTensorIndex:
             self._allow_mxfp8_scale_inv_passthrough
             and sk.endswith(".weight_scale_inv")
             and (w_dtype, s_dtype) == ("F8_E4M3", "U8")
-            and cols % 32 == 0 and cols % 4 == 0
+            and cols % 32 == 0
+            and cols % 4 == 0
             and tuple(s_shape) == (rows, cols // 32)
         ):
-            return {"kind": "minimax_mxfp8", "bits": 8, "group_size": 32, "mode": "mxfp8"}
+            return {
+                "kind": "minimax_mxfp8",
+                "bits": 8,
+                "group_size": 32,
+                "mode": "mxfp8",
+            }
         if self._ernie5_5 and sk.endswith("_scale_inv"):
             if (w_dtype, s_dtype) == ("F8_E4M3", "F32"):
-                return {"kind": "fp8_ue8m0", "bits": 8, "group_size": 32, "mode": "mxfp8"}
+                return {
+                    "kind": "fp8_ue8m0",
+                    "bits": 8,
+                    "group_size": 32,
+                    "mode": "mxfp8",
+                }
         elif not sk.endswith(".scale"):
             return None
-        if (w_dtype, s_dtype) == ("I8", "F8_E8M0") and cols % 16 == 0 and tuple(s_shape) == (rows, cols // 16):
+        if (
+            (w_dtype, s_dtype) == ("I8", "F8_E8M0")
+            and cols % 16 == 0
+            and tuple(s_shape) == (rows, cols // 16)
+        ):
             return {"kind": "mxfp4", "bits": 4, "group_size": 32, "mode": "mxfp4"}
         if (
             (w_dtype, s_dtype) == ("F8_E4M3", "F8_E8M0")
-            and s_shape[0] > 0 and s_shape[1] > 0
-            and rows % s_shape[0] == 0 and cols % s_shape[1] == 0
-            and (cols // s_shape[1]) % 32 == 0 and cols % 4 == 0
+            and s_shape[0] > 0
+            and s_shape[1] > 0
+            and rows % s_shape[0] == 0
+            and cols % s_shape[1] == 0
+            and (cols // s_shape[1]) % 32 == 0
+            and cols % 4 == 0
         ):
             return {"kind": "fp8_block", "bits": 8, "group_size": 32, "mode": "mxfp8"}
         return None
@@ -4598,8 +5108,12 @@ class _LazyTensorIndex:
         info = self._src_quant.get(wk)
         if info is not None and info["kind"] in ("mxfp4", "nvfp4"):
             weight = mx.dequantize(
-                weight_raw.view(mx.uint32), scale_raw, None,
-                group_size=info["group_size"], bits=4, mode=info["kind"],
+                weight_raw.view(mx.uint32),
+                scale_raw,
+                None,
+                group_size=info["group_size"],
+                bits=4,
+                mode=info["kind"],
             ).astype(mx.bfloat16)
         else:
             weight = _block_dequant_fp8(weight_raw, scale_raw, w_meta[5], s_meta[5])
@@ -4675,11 +5189,16 @@ class _LazyTensorIndex:
         return sum(1 for _ in self)
 
     def __contains__(self, k):
-        return (k in self._index and self._is_visible(k)) or k in self._virtual or k in self._overrides
+        return (
+            (k in self._index and self._is_visible(k))
+            or k in self._virtual
+            or k in self._overrides
+        )
 
     def nbytes(self):
         return sum(
-            e - s for k, (_, _, s, e, _, _) in self._index.items()
+            e - s
+            for k, (_, _, s, e, _, _) in self._index.items()
             if k not in self._fp8_scale_keys
         )
 
@@ -4797,7 +5316,11 @@ class _LazyTensor:
         epc = max_rows * self._epr
         for s in range(0, arr.size, epc):
             sub = arr[s : s + epc]
-            t = mx.array(sub).view(self._mlx_dt).reshape((sub.size // self._epr, *self.shape[1:]))
+            t = (
+                mx.array(sub)
+                .view(self._mlx_dt)
+                .reshape((sub.size // self._epr, *self.shape[1:]))
+            )
             mx.eval(t)
             parts.append(t)
             mx.clear_cache()
@@ -4810,7 +5333,11 @@ class _LazyTensor:
             with open(self._sf_path, "rb") as f:
                 f.seek(self._data_offset + self._start)
                 raw = f.read(self._end - self._start)
-            t = mx.array(_np.frombuffer(raw, dtype=self._np_dt)).view(self._mlx_dt).reshape(())
+            t = (
+                mx.array(_np.frombuffer(raw, dtype=self._np_dt))
+                .view(self._mlx_dt)
+                .reshape(())
+            )
             mx.eval(t)
             return t
         return self._load_rows(0, self.shape[0])
@@ -4931,16 +5458,27 @@ def _source_imatrix_signature(
 ) -> dict[str, Any]:
     """Build a cheap invalidation signature for an oQe imatrix cache."""
     stable_config = {k: v for k, v in config.items() if not str(k).startswith("_oq_")}
-    h = hashlib.sha256(json.dumps(stable_config, sort_keys=True, default=str).encode("utf-8"))
+    h = hashlib.sha256(
+        json.dumps(stable_config, sort_keys=True, default=str).encode("utf-8")
+    )
     for sf in _source_weight_files(source):
         st = sf.stat()
         h.update(str(sf.relative_to(source)).encode("utf-8"))
         h.update(f"{st.st_size}:{int(st.st_mtime_ns)}".encode("ascii"))
     calib_file = (
-        "oqe_calibration_data.json" if calib_dataset == _OQE_CALIB_DATASET
-        else ("oq_calibration_data.json" if calib_dataset in ("code_multilingual", "code", "multilingual") else None)
+        "oqe_calibration_data.json"
+        if calib_dataset == _OQE_CALIB_DATASET
+        else (
+            "oq_calibration_data.json"
+            if calib_dataset in ("code_multilingual", "code", "multilingual")
+            else None
+        )
     )
-    calib_hash = _file_sha256(Path(__file__).parent / calib_file) if calib_file and (Path(__file__).parent / calib_file).exists() else ""
+    calib_hash = (
+        _file_sha256(Path(__file__).parent / calib_file)
+        if calib_file and (Path(__file__).parent / calib_file).exists()
+        else ""
+    )
 
     tc = config.get("text_config")
     tc = tc if isinstance(tc, dict) else {}
@@ -4960,7 +5498,10 @@ def _source_imatrix_signature(
         walk = "deepseek_v41_full_forward_v1"
     elif root_mt == "glm5_next":
         walk = "glm5_next_hc_moe_lm_head_v4"
-    elif mt in _NEMOTRON_H_MODEL_TYPES or (isinstance(llm_cfg, dict) and str(llm_cfg.get("model_type", "")).lower() in _NEMOTRON_H_MODEL_TYPES):
+    elif mt in _NEMOTRON_H_MODEL_TYPES or (
+        isinstance(llm_cfg, dict)
+        and str(llm_cfg.get("model_type", "")).lower() in _NEMOTRON_H_MODEL_TYPES
+    ):
         walk = "nemotron_h_ssm_mask_lm_head_v1"
     elif root_mt == "muse_glimmer":
         walk = "muse_glimmer_lm_head_v1"
@@ -5089,7 +5630,9 @@ def _normalised_imatrix_values(entry: OQImatrixEntry) -> np.ndarray:
     return values.reshape(sums.shape)
 
 
-def _imatrix_expert_coverage_stats(entries: dict[str, OQImatrixEntry]) -> dict[str, Any]:
+def _imatrix_expert_coverage_stats(
+    entries: dict[str, OQImatrixEntry],
+) -> dict[str, Any]:
     """Summarise expert coverage across collected SwitchLinear entries."""
     expert_counts = [
         np.asarray(e.counts, dtype=np.int64).reshape(-1)
@@ -5105,9 +5648,15 @@ def _imatrix_expert_coverage_stats(entries: dict[str, OQImatrixEntry]) -> dict[s
     if not expert_counts:
         return {
             **base,
-            "total_experts": 0, "active_experts": 0, "zero_count_experts": 0,
-            "active_ratio": 1.0, "min_count": 0, "p05_count": 0.0,
-            "p10_count": 0.0, "median_count": 0.0, "max_count": 0,
+            "total_experts": 0,
+            "active_experts": 0,
+            "zero_count_experts": 0,
+            "active_ratio": 1.0,
+            "min_count": 0,
+            "p05_count": 0.0,
+            "p10_count": 0.0,
+            "median_count": 0.0,
+            "max_count": 0,
         }
     counts = np.concatenate(expert_counts)
     total = int(counts.size)
@@ -5195,7 +5744,9 @@ def _lookup_imatrix_importance(
 ):
     if imatrix is None or not tensor_name.endswith(".weight"):
         return None
-    if (config is not None and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)) or _is_token_embedding_tensor(tensor_name):
+    if (
+        config is not None and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
+    ) or _is_token_embedding_tensor(tensor_name):
         return None
 
     base = tensor_name[: -len(".weight")]
@@ -5203,7 +5754,9 @@ def _lookup_imatrix_importance(
     if entry is None and config is not None:
         tc = config.get("text_config")
         tmt = tc.get("model_type") if isinstance(tc, dict) else None
-        if (config.get("model_type") == "glm5_next" or tmt == "glm5_next_text") and base.endswith(".self_attn.indexer.weights_proj"):
+        if (
+            config.get("model_type") == "glm5_next" or tmt == "glm5_next_text"
+        ) and base.endswith(".self_attn.indexer.weights_proj"):
             entry = imatrix.entries.get(base[: -len("weights_proj")] + "wk")
     if entry is None:
         if report is not None:
@@ -5215,20 +5768,31 @@ def _lookup_imatrix_importance(
     values = _normalised_imatrix_values(entry)
     in_dim = int(shape[-1])
     if (values.ndim == 1 and values.shape[0] == in_dim) or (
-        values.ndim == 2 and values.shape[-1] == in_dim and len(shape) >= 3 and int(shape[0]) == int(values.shape[0])
+        values.ndim == 2
+        and values.shape[-1] == in_dim
+        and len(shape) >= 3
+        and int(shape[0]) == int(values.shape[0])
     ):
         if report is not None:
             report["applied"].append(base)
             if values.ndim == 2:
-                report["zero_count_experts"] += int((np.asarray(entry.counts) <= 0).sum())
+                report["zero_count_experts"] += int(
+                    (np.asarray(entry.counts) <= 0).sum()
+                )
         return mx.array(values)
 
     if report is not None:
         report["mismatched"].append(
-            {"tensor": base, "weight_shape": list(shape), "imatrix_shape": list(values.shape)}
+            {
+                "tensor": base,
+                "weight_shape": list(shape),
+                "imatrix_shape": list(values.shape),
+            }
         )
     if strict:
-        raise RuntimeError(f"oQe imatrix shape mismatch for {base}: weight={shape}, imatrix={values.shape}")
+        raise RuntimeError(
+            f"oQe imatrix shape mismatch for {base}: weight={shape}, imatrix={values.shape}"
+        )
     return None
 
 
@@ -5497,13 +6061,19 @@ def _weighted_affine_quantize(w, group_size: int, bits: int, importance):
         imp = mx.broadcast_to(imp[:, None, :], orig)
     else:
         imp = mx.broadcast_to(imp, orig)
-    imp = mx.maximum(imp.reshape(grouped_f.shape).astype(mx.float32), mx.array(1e-8, mx.float32))
+    imp = mx.maximum(
+        imp.reshape(grouped_f.shape).astype(mx.float32), mx.array(1e-8, mx.float32)
+    )
 
     n_bins = mx.array((1 << bits) - 1, mx.float32)
     eps, zero = mx.array(1e-7, mx.float32), mx.array(0.0, mx.float32)
     best_scales, best_biases = _affine_minmax_params(grouped_f, bits)
     best_codes = mx.clip(mx.round((grouped_f - best_biases) / best_scales), 0, n_bins)
-    best_err = mx.sum(imp * (grouped_f - (best_codes * best_scales + best_biases)) ** 2, axis=-1, keepdims=True)
+    best_err = mx.sum(
+        imp * (grouped_f - (best_codes * best_scales + best_biases)) ** 2,
+        axis=-1,
+        keepdims=True,
+    )
 
     w_min = mx.min(grouped_f, axis=-1, keepdims=True)
     w_max = mx.max(grouped_f, axis=-1, keepdims=True)
@@ -5514,17 +6084,34 @@ def _weighted_affine_quantize(w, group_size: int, bits: int, importance):
         biases = mx.where(q0 == 0, zero, edge)
         for factor in (0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25):
             scales = scale0 * mx.array(factor, mx.float32)
-            recon = mx.clip(mx.round((grouped_f - biases) / scales), 0, n_bins) * scales + biases
+            recon = (
+                mx.clip(mx.round((grouped_f - biases) / scales), 0, n_bins) * scales
+                + biases
+            )
             err = mx.sum(imp * (grouped_f - recon) ** 2, axis=-1, keepdims=True)
             take = err < best_err
-            best_err, best_scales, best_biases = mx.where(take, err, best_err), mx.where(take, scales, best_scales), mx.where(take, biases, best_biases)
+            best_err, best_scales, best_biases = (
+                mx.where(take, err, best_err),
+                mx.where(take, scales, best_scales),
+                mx.where(take, biases, best_biases),
+            )
 
-    refit = _weighted_lsq_refit_metal if group_size in (32, 64, 128) and mx.default_device() == mx.gpu else _weighted_lsq_refit
-    best_scales, best_biases = refit(grouped_f, imp, best_scales, best_biases, bits, w.dtype)
+    refit = (
+        _weighted_lsq_refit_metal
+        if group_size in (32, 64, 128) and mx.default_device() == mx.gpu
+        else _weighted_lsq_refit
+    )
+    best_scales, best_biases = refit(
+        grouped_f, imp, best_scales, best_biases, bits, w.dtype
+    )
 
-    packed = _pack_affine_codes(grouped_f.reshape(orig), best_scales, best_biases, group_size, bits)
+    packed = _pack_affine_codes(
+        grouped_f.reshape(orig), best_scales, best_biases, group_size, bits
+    )
     scale_shape = (*orig[:-1], orig[-1] // group_size)
-    scales, biases = best_scales.reshape(scale_shape).astype(w.dtype), best_biases.reshape(scale_shape).astype(w.dtype)
+    scales, biases = best_scales.reshape(scale_shape).astype(
+        w.dtype
+    ), best_biases.reshape(scale_shape).astype(w.dtype)
     mx.eval(packed, scales, biases)
     return packed, scales, biases
 
@@ -5622,9 +6209,17 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
                     r[..., c0:c1].reshape(n_exp * n_rows, group_size),
                     h[:, c0:c1, c0:c1],
                 ],
-                template=[("T", n_exp * n_rows), ("GS", group_size), ("ROWS", n_rows), ("QMAX", qmax), ("PASSES", _OQE_REFINE_PASSES)],
-                grid=(n_exp * n_rows, 1, 1), threadgroup=(min(256, n_exp * n_rows), 1, 1),
-                output_shapes=[(n_exp * n_rows, group_size)] * 2, output_dtypes=[mx.float32, mx.float32],
+                template=[
+                    ("T", n_exp * n_rows),
+                    ("GS", group_size),
+                    ("ROWS", n_rows),
+                    ("QMAX", qmax),
+                    ("PASSES", _OQE_REFINE_PASSES),
+                ],
+                grid=(n_exp * n_rows, 1, 1),
+                threadgroup=(min(256, n_exp * n_rows), 1, 1),
+                output_shapes=[(n_exp * n_rows, group_size)] * 2,
+                output_dtypes=[mx.float32, mx.float32],
             )
             r = r + delta.reshape(n_exp, n_rows, group_size) @ h[:, c0:c1, :]
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
@@ -5655,7 +6250,9 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     lead, in_dim = weight.shape[:-1], int(weight.shape[-1])
     w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
     n_exp, n_rows = int(w3.shape[0]), int(w3.shape[1])
-    codes = _unpack_affine_codes(packed, bits, group_size, in_dim).reshape(n_exp, n_rows, in_dim)
+    codes = _unpack_affine_codes(packed, bits, group_size, in_dim).reshape(
+        n_exp, n_rows, in_dim
+    )
     s_all = scales.astype(mx.float32).reshape(n_exp, n_rows, -1)
     b_all = biases.astype(mx.float32).reshape(n_exp, n_rows, -1)
     rows = max(1, _OQE_REFINE_CHUNK_ELEMS // (n_exp * in_dim))
@@ -5663,8 +6260,13 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     for r0 in range(0, n_rows, rows):
         r1 = min(n_rows, r0 + rows)
         q, b0, b1 = _refine_code_block(
-            w3[:, r0:r1].astype(mx.float32), codes[:, r0:r1], s_all[:, r0:r1], b_all[:, r0:r1],
-            hessian, bits, group_size,
+            w3[:, r0:r1].astype(mx.float32),
+            codes[:, r0:r1],
+            s_all[:, r0:r1],
+            b_all[:, r0:r1],
+            hessian,
+            bits,
+            group_size,
         )
         mx.eval(q)
         out.append(q)
@@ -5673,7 +6275,13 @@ def _refine_affine_codes(weight, packed, scales, biases, hessian, bits, group_si
     if not (math.isfinite(after) and after <= before):
         return None
     one = mx.ones((1, 1, 1), mx.float32)
-    new_packed = _pack_affine_codes(mx.concatenate(out, axis=1).reshape(-1, in_dim), one, mx.zeros_like(one), group_size, bits).reshape(*lead, -1)
+    new_packed = _pack_affine_codes(
+        mx.concatenate(out, axis=1).reshape(-1, in_dim),
+        one,
+        mx.zeros_like(one),
+        group_size,
+        bits,
+    ).reshape(*lead, -1)
     mx.eval(new_packed)
     return new_packed, before, after
 
@@ -5727,14 +6335,19 @@ def _quantize_chunked(w, group_size, bits, mode, importance=None):
         if weighted:
             imp = (
                 importance[r0:r1]
-                if isinstance(importance, mx.array) and importance.ndim > 1 and importance.shape[0] == orig[0]
+                if isinstance(importance, mx.array)
+                and importance.ndim > 1
+                and importance.shape[0] == orig[0]
                 else importance
             )
             cqw, csc, cbi = _weighted_affine_quantize(chunk, group_size, bits, imp)
             mx.eval(cqw, csc, cbi)
         else:
             cqw, csc, *crest = mx.quantize(
-                chunk.reshape(-1, chunk.shape[-1]), group_size=group_size, bits=bits, mode=mode
+                chunk.reshape(-1, chunk.shape[-1]),
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
             )
             cbi = crest[0] if crest else None
             mx.eval(cqw, csc)
@@ -5895,7 +6508,9 @@ def _discover_or_fallback_sanitize(
 
 
 class _ShardWriter:
-    def __init__(self, output: Path, upstream_writer=None, log_prefix: str | None = None):
+    def __init__(
+        self, output: Path, upstream_writer=None, log_prefix: str | None = None
+    ):
         self.output = output
         self.upstream_writer = upstream_writer
         self.log_prefix = log_prefix
@@ -5997,7 +6612,8 @@ def _stream_quantize_tensors(
             continue
 
         skip_by_filter = (
-            text_only and (_is_vision_tensor(tensor_name) or _is_audio_tensor(tensor_name))
+            text_only
+            and (_is_vision_tensor(tensor_name) or _is_audio_tensor(tensor_name))
         ) or (not preserve_mtp and _is_mtp_tensor(tensor_name))
         ngram_exempt = preserve_ngram_table and _is_qwen4_exp_ngram_embedding_tensor(
             tensor_name, config
@@ -6085,7 +6701,11 @@ def _stream_quantize_tensors(
                     qw, scales, biases = _quantize_chunked(
                         w_mx, gs, bits, qmode, importance=importance
                     )
-                    base = tensor_name[:-7] if tensor_name.endswith(".weight") else tensor_name
+                    base = (
+                        tensor_name[:-7]
+                        if tensor_name.endswith(".weight")
+                        else tensor_name
+                    )
                     writer.data[f"{base}.weight"] = qw
                     writer.data[f"{base}.scales"] = scales
                     if biases is not None:
@@ -6456,7 +7076,9 @@ def quantize_oq_streaming(
             or now - float(_progress_last_log["time"]) >= 10.0
             or (detail and detail != _progress_last_log["detail"])
         ):
-            logger.info("oQ%s progress %.1f%%: %s", f"{oq_level:g}", pct, detail or phase)
+            logger.info(
+                "oQ%s progress %.1f%%: %s", f"{oq_level:g}", pct, detail or phase
+            )
             _progress_last_log.update({"time": now, "pct": pct, "detail": detail})
 
     config = source_config(source)
@@ -6482,16 +7104,25 @@ def quantize_oq_streaming(
         from .patches.deepseek_v41.oq import quantize as quantize_v41
 
         return quantize_v41(
-            source, output,
-            oq_level=oq_level, enhanced=enhanced, group_size=group_size,
+            source,
+            output,
+            oq_level=oq_level,
+            enhanced=enhanced,
+            group_size=group_size,
             sensitivity_model_path=sensitivity_model_path,
             sensitivity_map_override=sensitivity_map_override,
             imatrix_cache_path=imatrix_cache_path,
-            imatrix_reuse_cache=imatrix_reuse_cache, imatrix_strict=imatrix_strict,
-            imatrix_num_samples=imatrix_num_samples, imatrix_seq_length=imatrix_seq_length,
-            preserve_mtp=preserve_mtp, target_bpw=target_bpw,
-            hard_cap_bpw=hard_cap_bpw, text_only=text_only, dtype=dtype,
-            progress_callback=progress_callback, preserve_ngram_table=preserve_ngram_table,
+            imatrix_reuse_cache=imatrix_reuse_cache,
+            imatrix_strict=imatrix_strict,
+            imatrix_num_samples=imatrix_num_samples,
+            imatrix_seq_length=imatrix_seq_length,
+            preserve_mtp=preserve_mtp,
+            target_bpw=target_bpw,
+            hard_cap_bpw=hard_cap_bpw,
+            text_only=text_only,
+            dtype=dtype,
+            progress_callback=progress_callback,
+            preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
         )
     if (
@@ -6515,7 +7146,10 @@ def quantize_oq_streaming(
                 "Decision 3.0 reads images with its vision tower; text-only "
                 "output is not supported"
             )
-        if json.loads((source / D3_DECISION_CONFIG).read_text()).get("attention_mode") == "noncausal_full_attention":
+        if (
+            json.loads((source / D3_DECISION_CONFIG).read_text()).get("attention_mode")
+            == "noncausal_full_attention"
+        ):
             config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
@@ -6575,7 +7209,9 @@ def quantize_oq_streaming(
     _calibration_budget = _calibration_memory_budget(
         _calibration_bytes,
         fallback_system_bytes=_get_system_memory(),
-        model_fraction=1.0 if inkling2_layout.is_inkling2(config) else _MAX_MODEL_RAM_FRACTION,
+        model_fraction=(
+            1.0 if inkling2_layout.is_inkling2(config) else _MAX_MODEL_RAM_FRACTION
+        ),
     )
     _model_requires_proxy = bool(_calibration_budget["requires_proxy"])
     if _model_requires_proxy and static_sensitivity_map is None:
@@ -6615,8 +7251,12 @@ def quantize_oq_streaming(
                 f"full-model calibration limit. Building a uniform {_PROXY_QUANT_BITS}-bit proxy on disk for the calibration passes."
             )
             candidate = _build_proxy_for_sensitivity(
-                model_path, config=config, dtype=dtype, working_dir=str(output.parent),
-                trust_remote_code=trust_remote_code, preserve_mtp=preserve_mtp,
+                model_path,
+                config=config,
+                dtype=dtype,
+                working_dir=str(output.parent),
+                trust_remote_code=trust_remote_code,
+                preserve_mtp=preserve_mtp,
             )
             proxy_bytes = _checkpoint_storage_bytes(candidate.glob("*.safetensors"))
             proxy_resident = _calibration_resident_checkpoint_bytes(candidate, config)
@@ -6640,7 +7280,9 @@ def quantize_oq_streaming(
         nonlocal _ram_safe_proxy_dir
         if _ram_safe_proxy_dir is not None and _ram_safe_proxy_dir.exists():
             shutil.rmtree(_ram_safe_proxy_dir, ignore_errors=True)
-            logger.info(f"oQ{oq_level:g}: cleaned up calibration proxy at {_ram_safe_proxy_dir}")
+            logger.info(
+                f"oQ{oq_level:g}: cleaned up calibration proxy at {_ram_safe_proxy_dir}"
+            )
         _ram_safe_proxy_dir = None
 
     _ensure_ram_safe_proxy, _cleanup_ram_safe_proxy = _build_proxy, _cleanup_proxy
@@ -6662,7 +7304,8 @@ def quantize_oq_streaming(
             raise ValueError("imatrix_seq_length must be >= 1")
         if not imatrix_cache_path:
             imatrix_cache_path = str(
-                output.parent / ".oqe_imatrix"
+                output.parent
+                / ".oqe_imatrix"
                 / f"{source.name}-oQe-s{int(imatrix_num_samples)}-l{int(imatrix_seq_length)}.npz"
             )
         cb("imatrix", 13.0, "Preparing oQe imatrix calibration")
@@ -6711,10 +7354,15 @@ def quantize_oq_streaming(
             "cache_path": imatrix_data.path,
             "cache_reused": imatrix_data.reused,
             "entry_count": len(imatrix_data.entries),
-            "calib_dataset": imatrix_data.metadata.get("calib_dataset", _OQE_CALIB_DATASET),
+            "calib_dataset": imatrix_data.metadata.get(
+                "calib_dataset", _OQE_CALIB_DATASET
+            ),
             "collection": imatrix_data.metadata.get("collection", {}),
             "expert_coverage": imatrix_data.metadata.get("expert_coverage", {}),
-            "applied": [], "missing": [], "mismatched": [], "zero_count_experts": 0,
+            "applied": [],
+            "missing": [],
+            "mismatched": [],
+            "zero_count_experts": 0,
         }
 
     sensitivity_map = _resolve_quant_sensitivity_map(
@@ -6750,9 +7398,13 @@ def quantize_oq_streaming(
     if is_qwen4_exp_model_type(source_model_type):
         _qwen4_exp_apply_compat_patch()
     all_weights, cast_predicate, had_sanitizer = _discover_or_fallback_sanitize(
-        all_weights, config,
-        source=source, text_only=text_only, preserve_mtp=preserve_mtp,
-        oq_level=oq_level, allow_eager=True,
+        all_weights,
+        config,
+        source=source,
+        text_only=text_only,
+        preserve_mtp=preserve_mtp,
+        oq_level=oq_level,
+        allow_eager=True,
         model_requires_proxy=_model_requires_proxy,
         calibration_bytes=_calibration_bytes,
         model_limit_bytes=int(_calibration_budget["model_limit_bytes"]),
@@ -6777,7 +7429,8 @@ def quantize_oq_streaming(
     named_shapes = _collect_named_weight_shapes_from_weights(all_weights)
     if text_only:
         named_shapes = {
-            k: v for k, v in named_shapes.items()
+            k: v
+            for k, v in named_shapes.items()
             if not _is_vision_tensor(k) and not _is_audio_tensor(k)
         }
     if not preserve_mtp:
@@ -6797,9 +7450,12 @@ def quantize_oq_streaming(
     if _level_targets is not None:
         plan = _build_quant_plan(
             _budgeted_shapes(named_shapes, config),
-            config, oq_level,
+            config,
+            oq_level,
             target_bpw=target_bpw if target_bpw is not None else _level_targets[0],
-            hard_cap_bpw=hard_cap_bpw if hard_cap_bpw is not None else _level_targets[1],
+            hard_cap_bpw=(
+                hard_cap_bpw if hard_cap_bpw is not None else _level_targets[1]
+            ),
             fixed_overrides=fixed_overrides,
         )
         config["_oq_boost_map"] = plan.boost_map
@@ -6822,7 +7478,10 @@ def quantize_oq_streaming(
     if hadamard:
         oqh_plan = _plan_oqh_bits(
             _budgeted_shapes(named_shapes, config),
-            config, oq_level, group_size, all_weights.source_quant_info,
+            config,
+            oq_level,
+            group_size,
+            all_weights.source_quant_info,
         )
         oqh_group = oqh_targets.scheme_for(config).group_size(oq_level)
         logger.info(
@@ -6858,13 +7517,19 @@ def quantize_oq_streaming(
             eta_secs = max(0.0, elapsed / frac * (1.0 - frac))
             mins, secs = int(eta_secs // 60), int(eta_secs % 60)
             cb(
-                f"quantizing_eta|{display_pct}|100|{mins}:{secs:02d}", pct,
+                f"quantizing_eta|{display_pct}|100|{mins}:{secs:02d}",
+                pct,
                 f"Quantized {display_pct}% of tensor bytes; ETA {mins}:{secs:02d}",
-                {"processed_bytes": processed, "total_bytes": total_bytes, "eta_seconds": int(eta_secs)},
+                {
+                    "processed_bytes": processed,
+                    "total_bytes": total_bytes,
+                    "eta_seconds": int(eta_secs),
+                },
             )
         else:
             cb(
-                f"quantizing_eta|{display_pct}|100|", pct,
+                f"quantizing_eta|{display_pct}|100|",
+                pct,
                 f"Quantized {display_pct}% of tensor bytes",
                 {"processed_bytes": processed, "total_bytes": total_bytes},
             )
@@ -6876,16 +7541,27 @@ def quantize_oq_streaming(
             config,
             centered_norms=not muse_spark_layout.is_upstream_layout(all_weights.keys()),
         )
-    writer = _ShardWriter(output, upstream_writer=upstream_writer, log_prefix=f"oQ{oq_level:g}")
+    writer = _ShardWriter(
+        output, upstream_writer=upstream_writer, log_prefix=f"oQ{oq_level:g}"
+    )
     per_layer_config = _stream_quantize_tensors(
-        all_weights, writer, config,
-        target_dtype=target_dtype, cast_predicate=cast_predicate,
+        all_weights,
+        writer,
+        config,
+        target_dtype=target_dtype,
+        cast_predicate=cast_predicate,
         base_spec=(base_bits, _gs_for_mode(base_bits, group_size), base_mode),
-        get_spec=lambda name, _shape: _get_predicate_bits(name, config, oq_level, group_size),
-        text_only=text_only, preserve_mtp=preserve_mtp,
-        preserve_ngram_table=preserve_ngram_table, oqh_plan=oqh_plan,
-        imatrix_data=imatrix_data, imatrix_strict=imatrix_strict,
-        imatrix_report=imatrix_report, folded_scales=folded_scales,
+        get_spec=lambda name, _shape: _get_predicate_bits(
+            name, config, oq_level, group_size
+        ),
+        text_only=text_only,
+        preserve_mtp=preserve_mtp,
+        preserve_ngram_table=preserve_ngram_table,
+        oqh_plan=oqh_plan,
+        imatrix_data=imatrix_data,
+        imatrix_strict=imatrix_strict,
+        imatrix_report=imatrix_report,
+        folded_scales=folded_scales,
         on_tensor=_on_tensor,
     )
 
@@ -6951,13 +7627,25 @@ def quantize_oq_streaming(
     if total_shards > 1 or has_decision_head:
         writer.write_index()
 
-    bundled_draft = inkling2_layout.is_inkling2(config) and inkling2_layout.has_bundled_draft(source)
+    bundled_draft = inkling2_layout.is_inkling2(
+        config
+    ) and inkling2_layout.has_bundled_draft(source)
     _finalize_quant_config(
-        source, output, config, quantization_config, per_layer_config, dtype,
-        preserve_mtp=preserve_mtp, text_only=text_only, bundled_draft=bundled_draft,
-        resolve_eos=True, trust_remote_code=trust_remote_code,
-        upstream_writer=upstream_writer, oqh_report=oqh_report,
-        imatrix_report=imatrix_report, minimax_nvfp4_experts=minimax_nvfp4_experts,
+        source,
+        output,
+        config,
+        quantization_config,
+        per_layer_config,
+        dtype,
+        preserve_mtp=preserve_mtp,
+        text_only=text_only,
+        bundled_draft=bundled_draft,
+        resolve_eos=True,
+        trust_remote_code=trust_remote_code,
+        upstream_writer=upstream_writer,
+        oqh_report=oqh_report,
+        imatrix_report=imatrix_report,
+        minimax_nvfp4_experts=minimax_nvfp4_experts,
     )
     for name in DECISION_SIDECAR_FILES:
         if (source / name).is_file():
@@ -6994,11 +7682,11 @@ _OQE_SWITCH_LINEAR_CLASSES = {"SwitchLinear", "QuantizedSwitchLinear", "ExpertPr
 
 
 def _is_oqe_switch_module(module) -> bool:
-    return (
-        type(module).__name__ in _OQE_SWITCH_LINEAR_CLASSES
-        or (type(module).__name__ == "QuantizedProjection"
-            and getattr(module.weight, "ndim", 0) == 3)
+    return type(module).__name__ in _OQE_SWITCH_LINEAR_CLASSES or (
+        type(module).__name__ == "QuantizedProjection"
+        and getattr(module.weight, "ndim", 0) == 3
     )
+
 
 _OQE_MULTI_LINEAR_CLASSES = {"MultiLinear", "QuantizedMultiLinear"}
 _SENS_CODE_ROW_SHARE = 0.25
@@ -7207,7 +7895,14 @@ def _load_hf_calibration(tokenizer, dataset: str, num_samples: int, seq_length: 
 
     logger.info(f"Loading calibration dataset: {dataset}")
 
-    def _stream_texts(path: str, name: str, split: str, field: str, limit: int, warn: str | None = None):
+    def _stream_texts(
+        path: str,
+        name: str,
+        split: str,
+        field: str,
+        limit: int,
+        warn: str | None = None,
+    ):
         try:
             ds = load_dataset(path, name, split=split, streaming=True)
             return [item[field] for i, item in enumerate(ds) if i < limit]
@@ -7233,18 +7928,28 @@ def _load_hf_calibration(tokenizer, dataset: str, num_samples: int, seq_length: 
             t
             for lang in langs
             for t in _stream_texts(
-                "uonlp/CulturaX", lang, "train", "text", per_lang * 2,
+                "uonlp/CulturaX",
+                lang,
+                "train",
+                "text",
+                per_lang * 2,
                 f"Failed to load CulturaX/{lang}, skipping",
             )
         )
     elif dataset == "code_multilingual":
         half = max(1, num_samples // 2)
         all_t = _stream_texts(
-            "bigcode/starcoderdata", "python", "train", "content", half * 2,
+            "bigcode/starcoderdata",
+            "python",
+            "train",
+            "content",
+            half * 2,
             "Failed to load code dataset",
         )
         for lang in ("en", "ko", "zh", "ja"):
-            all_t.extend(_stream_texts("uonlp/CulturaX", lang, "train", "text", half // 2))
+            all_t.extend(
+                _stream_texts("uonlp/CulturaX", lang, "train", "text", half // 2)
+            )
         texts = "\n".join(all_t)
     else:
         raise ValueError(f"Unknown calibration dataset: {dataset}")
@@ -7258,8 +7963,14 @@ def _load_hf_calibration(tokenizer, dataset: str, num_samples: int, seq_length: 
         raise ValueError(f"Not enough tokens from {dataset} (got {tokens.size})")
     tokens = tokens[:usable].reshape(-1, seq_length)
     if num_samples > 0 and tokens.shape[0] > num_samples:
-        tokens = tokens[mx.random.permutation(tokens.shape[0], key=mx.random.key(_CALIB_SAMPLE_SEED))[:num_samples]]
-    logger.info(f"Calibration: {tokens.shape[0]} samples × {seq_length} tokens from {dataset}")
+        tokens = tokens[
+            mx.random.permutation(
+                tokens.shape[0], key=mx.random.key(_CALIB_SAMPLE_SEED)
+            )[:num_samples]
+        ]
+    logger.info(
+        f"Calibration: {tokens.shape[0]} samples × {seq_length} tokens from {dataset}"
+    )
     return tokens
 
 
@@ -7287,7 +7998,8 @@ def _find_model_layers(model):
     if lm_inner is not None and hasattr(lm_inner, "embed_tokens"):
         embed_fn = (
             lm_inner.embed
-            if callable(getattr(lm_inner, "embed", None)) and getattr(lm_inner, "embed_norm", None) is not None
+            if callable(getattr(lm_inner, "embed", None))
+            and getattr(lm_inner, "embed_norm", None) is not None
             else lm_inner.embed_tokens
         )
         return embed_fn, lm_inner.layers
@@ -7354,10 +8066,16 @@ def _object_config_int(config, key: str, default: int = 0) -> int:
 def _prepare_gemma4_layer_inputs(model, layers, calib_data, inputs):
     """Build the stateful Gemma 4 layer-walk inputs."""
     layer_model = _find_layer_model(model, layers)
-    layer_config = getattr(layer_model, "config", None) if layer_model is not None else None
+    layer_config = (
+        getattr(layer_model, "config", None) if layer_model is not None else None
+    )
     if layer_config is None:
         return None
-    mt = (layer_config.get("model_type", "") if isinstance(layer_config, dict) else getattr(layer_config, "model_type", "")).lower()
+    mt = (
+        layer_config.get("model_type", "")
+        if isinstance(layer_config, dict)
+        else getattr(layer_config, "model_type", "")
+    ).lower()
     if not mt.startswith("gemma4"):
         return None
     num_layers = len(layers)
@@ -7377,7 +8095,9 @@ def _prepare_gemma4_layer_inputs(model, layers, calib_data, inputs):
             get_pli = getattr(layer_model, "_get_per_layer_inputs", None)
             proj_pli = getattr(layer_model, "_project_per_layer_inputs", None)
             if not (callable(get_pli) and callable(proj_pli)):
-                raise RuntimeError(f"Gemma 4 calibration cannot build per-layer inputs for {type(layer_model).__name__}")
+                raise RuntimeError(
+                    f"Gemma 4 calibration cannot build per-layer inputs for {type(layer_model).__name__}"
+                )
             pli = proj_pli(inputs, get_pli(calib_data, raw_inputs))
         if getattr(pli, "ndim", 0) != 4 or int(pli.shape[2]) != num_layers:
             raise RuntimeError(
@@ -7389,19 +8109,29 @@ def _prepare_gemma4_layer_inputs(model, layers, calib_data, inputs):
 
     make_masks = getattr(layer_model, "_make_masks", None)
     if not callable(make_masks):
-        raise RuntimeError("Gemma 4 calibration cannot build the model attention-mask schedule")
+        raise RuntimeError(
+            "Gemma 4 calibration cannot build the model attention-mask schedule"
+        )
     layer_masks = list(make_masks(inputs, [None] * num_layers))
     if len(layer_masks) != num_layers:
-        raise RuntimeError(f"Gemma 4 calibration produced an invalid mask schedule: masks={len(layer_masks)}, layers={num_layers}")
+        raise RuntimeError(
+            f"Gemma 4 calibration produced an invalid mask schedule: masks={len(layer_masks)}, layers={num_layers}"
+        )
     previous_kvs = list(getattr(layer_model, "previous_kvs", range(num_layers)))
-    if len(previous_kvs) != num_layers or any(not 0 <= int(p) <= idx for idx, p in enumerate(previous_kvs)):
+    if len(previous_kvs) != num_layers or any(
+        not 0 <= int(p) <= idx for idx, p in enumerate(previous_kvs)
+    ):
         raise RuntimeError("Gemma 4 calibration produced an invalid shared-KV schedule")
-    return inputs, layer_masks, {
-        "kind": _GEMMA4_LAYER_STATE_KIND,
-        "per_layer_inputs": per_layer_inputs,
-        "previous_kvs": previous_kvs,
-        "intermediates": [(None, None)] * num_layers,
-    }
+    return (
+        inputs,
+        layer_masks,
+        {
+            "kind": _GEMMA4_LAYER_STATE_KIND,
+            "per_layer_inputs": per_layer_inputs,
+            "previous_kvs": previous_kvs,
+            "intermediates": [(None, None)] * num_layers,
+        },
+    )
 
 
 def _expand_hc_streams(inputs, hc_mult: int):
@@ -7422,7 +8152,11 @@ def _qwen4_exp_walk_state(
     *,
     from_layers: bool = False,
 ):
-    if hc_count <= 0 or hidden_size <= 0 or (not from_layers and not layer_types_or_layers):
+    if (
+        hc_count <= 0
+        or hidden_size <= 0
+        or (not from_layers and not layer_types_or_layers)
+    ):
         raise RuntimeError(
             "Qwen4-Exp calibration requires positive hc_count, hidden_size and layer_types"
         )
@@ -7435,7 +8169,9 @@ def _qwen4_exp_walk_state(
             f"{int(inputs.shape[-1])} (expected {hidden_size} or {expected_width})"
         )
     seq_len = int(calib_data.shape[1])
-    causal = nn.MultiHeadAttention.create_additive_causal_mask(seq_len).astype(inputs.dtype)
+    causal = nn.MultiHeadAttention.create_additive_causal_mask(seq_len).astype(
+        inputs.dtype
+    )
     if from_layers:
         layer_masks = [
             None if bool(getattr(layer, "is_linear", False)) else causal
@@ -7469,11 +8205,15 @@ def _prepare_qwen4_exp_layer_inputs(model, layers, calib_data, inputs):
         inputs,
         from_layers=True,
     )
-    return inputs, layer_masks, {
-        "kind": _QWEN4_EXP_LAYER_STATE_KIND,
-        "input_ids": calib_data,
-        "position_ids": position_ids,
-    }
+    return (
+        inputs,
+        layer_masks,
+        {
+            "kind": _QWEN4_EXP_LAYER_STATE_KIND,
+            "input_ids": calib_data,
+            "position_ids": position_ids,
+        },
+    )
 
 
 def _prepare_embedding_gemma2_layer_inputs(model, layers, calib_data, inputs):
@@ -7497,8 +8237,7 @@ def _prepare_embedding_gemma2_layer_inputs(model, layers, calib_data, inputs):
         mx.abs(positions[:, None] - positions[None, :]) <= config.sliding_window
     )
     layer_masks = [
-        sliding if kind == "sliding_attention" else full
-        for kind in config.layer_types
+        sliding if kind == "sliding_attention" else full for kind in config.layer_types
     ]
     state = {
         "kind": _EMBEDDING_GEMMA2_LAYER_STATE_KIND,
@@ -7628,11 +8367,27 @@ def _run_layer_kind(kind: str, block, inputs, mask, state, layer_idx):
             raise RuntimeError("Gemma 4 calibration requires a layer index")
         return _forward_gemma4_layer_result(block, inputs, mask, state, int(layer_idx))
     if kind == _QWEN4_EXP_LAYER_STATE_KIND:
-        return _unpack_layer_result(block(inputs, state["input_ids"], mask=mask, cache=None, position_ids=state["position_ids"]))
+        return _unpack_layer_result(
+            block(
+                inputs,
+                state["input_ids"],
+                mask=mask,
+                cache=None,
+                position_ids=state["position_ids"],
+            )
+        )
     if kind == _EMBEDDING_GEMMA2_LAYER_STATE_KIND:
         if layer_idx is None:
             raise RuntimeError("EmbeddingGemma 2 calibration requires a layer index")
-        return block(inputs, mask, state["position_ids"], state["per_layer_inputs"][int(layer_idx)]), None
+        return (
+            block(
+                inputs,
+                mask,
+                state["position_ids"],
+                state["per_layer_inputs"][int(layer_idx)],
+            ),
+            None,
+        )
     if kind == _GLM5_NEXT_LAYER_STATE_KIND:
         return _unpack_layer_result(block(inputs, mask=mask, cache=None))
     if kind == _KIMI_K3_LAYER_STATE_KIND:
@@ -7641,14 +8396,20 @@ def _run_layer_kind(kind: str, block, inputs, mask, state, layer_idx):
     if kind == _INKLING2_LAYER_STATE_KIND:
         return inkling2_layout.walk_step(block, state, layer_idx, inputs)
     if kind == _LLAMA4_SCALED_LAYER_STATE_KIND:
-        return _unpack_layer_result(block(inputs, state["attn_scale"], mask, cache=None), keep_aux=False)
+        return _unpack_layer_result(
+            block(inputs, state["attn_scale"], mask, cache=None), keep_aux=False
+        )
     if kind == _DEEPSEEK_V4_LAYER_STATE_KIND:
         if layer_idx is None:
             raise RuntimeError("DeepSeek V4 calibration requires a layer index")
         cache = state["make_cache"]()[int(layer_idx)]
-        return _unpack_layer_result(block(inputs, mask, cache, state["input_ids"]), keep_aux=False)
+        return _unpack_layer_result(
+            block(inputs, mask, cache, state["input_ids"]), keep_aux=False
+        )
     if kind == "glm_moe_dsa":
-        return _unpack_layer_result(block(inputs, mask, None, state.get("prev_topk_indices")))
+        return _unpack_layer_result(
+            block(inputs, mask, None, state.get("prev_topk_indices"))
+        )
     if kind == "inkling":
         return _unpack_layer_result(block(inputs))
     return None
@@ -7673,22 +8434,39 @@ def _forward_layer_result(block, inputs, mask, position_ids, layer_idx=None):
         if kind == _GEMMA4_LAYER_STATE_KIND:
             if layer_idx is None:
                 raise RuntimeError("Gemma 4 calibration requires a layer index")
-            return _forward_gemma4_layer_result(block, inputs, mask, position_ids, int(layer_idx))
+            return _forward_gemma4_layer_result(
+                block, inputs, mask, position_ids, int(layer_idx)
+            )
         if kind in ("glm_moe_dsa", "inkling"):
             try:
-                return _run_layer_kind(kind, block, inputs, mask, position_ids, layer_idx)
+                return _run_layer_kind(
+                    kind, block, inputs, mask, position_ids, layer_idx
+                )
             except (TypeError, ValueError, RuntimeError, AttributeError) as e:
-                logger.debug("_forward_layer: %s signature failed for %s: %s", kind, type(block).__name__, e)
+                logger.debug(
+                    "_forward_layer: %s signature failed for %s: %s",
+                    kind,
+                    type(block).__name__,
+                    e,
+                )
                 return None, None
         if kind in _LAYER_KIND_LABELS or kind == _FLINT_LAYER_STATE_KIND:
             try:
-                return _run_layer_kind(kind, block, inputs, mask, position_ids, layer_idx)
+                return _run_layer_kind(
+                    kind, block, inputs, mask, position_ids, layer_idx
+                )
             except (TypeError, ValueError, RuntimeError, AttributeError) as e:
                 suffix = f" at layer {layer_idx}" if layer_idx is not None else ""
-                raise RuntimeError(f"{_LAYER_KIND_LABELS.get(kind, kind)} calibration forward failed{suffix}: {e}") from e
+                raise RuntimeError(
+                    f"{_LAYER_KIND_LABELS.get(kind, kind)} calibration forward failed{suffix}: {e}"
+                ) from e
 
-    if muse_spark_layout is not None and isinstance(block, muse_spark_layout.muse_spark.TransformerBlock):
-        return _unpack_layer_result(block(inputs, mask=mask, cache=None), keep_aux=False)
+    if muse_spark_layout is not None and isinstance(
+        block, muse_spark_layout.muse_spark.TransformerBlock
+    ):
+        return _unpack_layer_result(
+            block(inputs, mask=mask, cache=None), keep_aux=False
+        )
 
     try:
         result = _call_layer_by_name(block, inputs, mask, position_ids)
@@ -7708,7 +8486,9 @@ def _call_layer_by_name(block, inputs, mask, position_ids):
         return block(inputs, mask)
     kwargs = {}
     for p in params:
-        if p.name in _LAYER_MASK_PARAMS and kwargs.keys().isdisjoint(_LAYER_MASK_PARAMS):
+        if p.name in _LAYER_MASK_PARAMS and kwargs.keys().isdisjoint(
+            _LAYER_MASK_PARAMS
+        ):
             kwargs[p.name] = mask
         elif p.name == "position_ids":
             kwargs[p.name] = position_ids
@@ -7724,7 +8504,11 @@ def _forward_layer(block, inputs, mask, position_ids):
 
 def _is_recurrent_layer(layer) -> bool:
     """Linear-attention or SSM layer of a hybrid stack."""
-    for attr, flip in (("is_linear", False), ("is_global", True), ("is_attention_layer", True)):
+    for attr, flip in (
+        ("is_linear", False),
+        ("is_global", True),
+        ("is_attention_layer", True),
+    ):
         if hasattr(layer, attr):
             val = bool(getattr(layer, attr))
             return not val if flip else val
@@ -7732,8 +8516,12 @@ def _is_recurrent_layer(layer) -> bool:
 
 
 _SLIDING_LAYER_FLAGS = (
-    "is_sliding", "use_sliding", "use_sliding_window",
-    "is_sliding_window", "is_local", "is_local_attention",
+    "is_sliding",
+    "use_sliding",
+    "use_sliding_window",
+    "is_sliding_window",
+    "is_local",
+    "is_local_attention",
 )
 
 
@@ -7749,13 +8537,34 @@ def _layer_masks_for_model(model, layers, inputs):
     """Build the per-layer mask schedule used by the original model."""
     text_model = _find_layer_model(model, layers)
     args = getattr(text_model, "args", None) or getattr(text_model, "config", None)
-    layer_types = getattr(text_model, "layer_types", None) or getattr(args, "layer_types", None) or []
-    window = getattr(text_model, "window_size", None) or getattr(text_model, "sliding_window", None) or getattr(args, "sliding_window", None)
+    layer_types = (
+        getattr(text_model, "layer_types", None)
+        or getattr(args, "layer_types", None)
+        or []
+    )
+    window = (
+        getattr(text_model, "window_size", None)
+        or getattr(text_model, "sliding_window", None)
+        or getattr(args, "sliding_window", None)
+    )
     causal = create_attention_mask(inputs, None, return_array=True)
-    sliding = create_attention_mask(inputs, None, window_size=window, return_array=True) if window else causal
+    sliding = (
+        create_attention_mask(inputs, None, window_size=window, return_array=True)
+        if window
+        else causal
+    )
     return [
-        None if _is_recurrent_layer(layer)
-        else (sliding if _is_sliding_layer(layer, layer_types[idx] if idx < len(layer_types) else None) else causal)
+        (
+            None
+            if _is_recurrent_layer(layer)
+            else (
+                sliding
+                if _is_sliding_layer(
+                    layer, layer_types[idx] if idx < len(layer_types) else None
+                )
+                else causal
+            )
+        )
         for idx, layer in enumerate(layers)
     ]
 
@@ -7815,38 +8624,73 @@ def _noncausal_attention(config: dict) -> bool:
 
 def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False):
     """Model-specific (inputs, per-layer masks, 4th forward arg) for block walks."""
-    position_ids = mx.broadcast_to(mx.arange(calib_data.shape[1])[None, :], calib_data.shape)
+    position_ids = mx.broadcast_to(
+        mx.arange(calib_data.shape[1])[None, :], calib_data.shape
+    )
     if noncausal:
         return inputs, [None] * len(layers), position_ids
     model_type = str(
         getattr(model, "model_type", "")
         or getattr(getattr(model, "args", None), "model_type", "")
-        or getattr(getattr(getattr(model, "model", None), "args", None), "model_type", "")
+        or getattr(
+            getattr(getattr(model, "model", None), "args", None), "model_type", ""
+        )
     )
     if model_type == "flint":
         return inputs, [None] * len(layers), {"kind": _FLINT_LAYER_STATE_KIND}
     if inkling2_layout.is_inkling2_model(model):
-        return inputs, [None] * len(layers), {"kind": _INKLING2_LAYER_STATE_KIND, **inkling2_layout.walk_state(model)}
-    for prep in (_prepare_gemma4_layer_inputs, _prepare_qwen4_exp_layer_inputs, _prepare_embedding_gemma2_layer_inputs):
+        return (
+            inputs,
+            [None] * len(layers),
+            {"kind": _INKLING2_LAYER_STATE_KIND, **inkling2_layout.walk_state(model)},
+        )
+    for prep in (
+        _prepare_gemma4_layer_inputs,
+        _prepare_qwen4_exp_layer_inputs,
+        _prepare_embedding_gemma2_layer_inputs,
+    ):
         if (res := prep(model, layers, calib_data, inputs)) is not None:
             return res
     if model_type in _HY_V4_MODEL_TYPES:
         return _prepare_hy_v4_layer_inputs(model, calib_data, inputs)
     if model_type == "glm5_next":
-        hc_mult = _object_config_int(getattr(getattr(model, "language_model", None), "args", None), "hc_mult")
+        hc_mult = _object_config_int(
+            getattr(getattr(model, "language_model", None), "args", None), "hc_mult"
+        )
         if hc_mult <= 0:
             raise RuntimeError("GLM-5.3 calibration requires a positive hc_mult")
         attn_mask = create_attention_mask(inputs, None, return_array=True)
-        masks = [None if bool(getattr(layer, "is_linear", False)) else attn_mask for layer in layers]
-        return _expand_hc_streams(inputs, hc_mult), masks, {"kind": _GLM5_NEXT_LAYER_STATE_KIND}
+        masks = [
+            None if bool(getattr(layer, "is_linear", False)) else attn_mask
+            for layer in layers
+        ]
+        return (
+            _expand_hc_streams(inputs, hc_mult),
+            masks,
+            {"kind": _GLM5_NEXT_LAYER_STATE_KIND},
+        )
     if model_type.startswith("deepseek_v4"):
         args = model.args
         h = _expand_hc_streams(inputs, args.hc_mult)
-        mask = create_attention_mask(h[:, :, 0, :], None, window_size=args.sliding_window, return_array=True)
-        return h, [mask] * len(layers), {"kind": _DEEPSEEK_V4_LAYER_STATE_KIND, "input_ids": calib_data, "make_cache": model.make_cache}
+        mask = create_attention_mask(
+            h[:, :, 0, :], None, window_size=args.sliding_window, return_array=True
+        )
+        return (
+            h,
+            [mask] * len(layers),
+            {
+                "kind": _DEEPSEEK_V4_LAYER_STATE_KIND,
+                "input_ids": calib_data,
+                "make_cache": model.make_cache,
+            },
+        )
     if model_type == "glm_moe_dsa":
         mask = create_attention_mask(inputs, None, return_array=True)
-        return inputs, [mask] * len(layers), {"kind": "glm_moe_dsa", "prev_topk_indices": None}
+        return (
+            inputs,
+            [mask] * len(layers),
+            {"kind": "glm_moe_dsa", "prev_topk_indices": None},
+        )
     if model_type in ("inkling", "inkling_mm_model"):
         return inputs, [None] * len(layers), {"kind": "inkling"}
 
@@ -7857,14 +8701,25 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
     if model_type == "kimi_k3":
         blocks = None
         if getattr(text_model, "use_attn_res", False):
-            blocks = sys.modules[type(text_model).__module__].ResidualBlocks(text_model.args.rms_norm_eps)
+            blocks = sys.modules[type(text_model).__module__].ResidualBlocks(
+                text_model.args.rms_norm_eps
+            )
         return inputs, masks, {"kind": _KIMI_K3_LAYER_STATE_KIND, "blocks": blocks}
     text_args = getattr(text_model, "args", None) or getattr(text_model, "config", None)
     rope_parameters = getattr(text_args, "rope_parameters", None) or {}
     if "llama_4_scaling_beta" in rope_parameters:
         pos = mx.arange(calib_data.shape[1])
-        scale = 1 + rope_parameters["llama_4_scaling_beta"] * mx.log(1 + mx.floor(pos / rope_parameters["original_max_position_embeddings"]))
-        return inputs, masks, {"kind": _LLAMA4_SCALED_LAYER_STATE_KIND, "attn_scale": scale[:, None].astype(inputs.dtype)}
+        scale = 1 + rope_parameters["llama_4_scaling_beta"] * mx.log(
+            1 + mx.floor(pos / rope_parameters["original_max_position_embeddings"])
+        )
+        return (
+            inputs,
+            masks,
+            {
+                "kind": _LLAMA4_SCALED_LAYER_STATE_KIND,
+                "attn_scale": scale[:, None].astype(inputs.dtype),
+            },
+        )
     return inputs, masks, position_ids
 
 
@@ -7897,10 +8752,7 @@ class _ImatrixCaptureWrapper(nn.Module):
 
     def __call__(self, *args, **kwargs):
         if args:
-            if (
-                _is_oqe_switch_module(self._module)
-                and len(args) >= 2
-            ):
+            if _is_oqe_switch_module(self._module) and len(args) >= 2:
                 self._collector.collect_switch(
                     self._name, self._module, args[0], args[1]
                 )
@@ -7943,13 +8795,19 @@ class OQImatrixCollector:
     @staticmethod
     def _module_in_dim(module) -> int:
         w, bits = module.weight, getattr(module, "bits", None)
-        return int(w.shape[-1] * 32 // int(bits)) if bits and w.dtype == mx.uint32 else int(w.shape[-1])
+        return (
+            int(w.shape[-1] * 32 // int(bits))
+            if bits and w.dtype == mx.uint32
+            else int(w.shape[-1])
+        )
 
     def install(self, model, name_prefix: str = "") -> int:
         """Wrap capture modules; entry names get ``name_prefix`` prepended."""
         replacements = []
         for name, module in model.named_modules():
-            if type(module).__name__ == "Glm5NextLinearAttention" and bool(getattr(module, "fuse_in", False)):
+            if type(module).__name__ == "Glm5NextLinearAttention" and bool(
+                getattr(module, "fuse_in", False)
+            ):
                 self._saved_attributes.append((module, "fuse_in", module.fuse_in))
                 module.fuse_in = False
             if not name or not self._is_capture_module(module):
@@ -7958,7 +8816,9 @@ class OQImatrixCollector:
             if full_name in self._skip:
                 continue
             cls = type(module).__name__
-            self.capture_module_classes[cls] = self.capture_module_classes.get(cls, 0) + 1
+            self.capture_module_classes[cls] = (
+                self.capture_module_classes.get(cls, 0) + 1
+            )
             if _is_oqe_switch_module(module):
                 self.switch_capture_modules += 1
             self._original_modules[name] = module
@@ -7970,7 +8830,9 @@ class OQImatrixCollector:
 
     def restore(self, model) -> None:
         if self._original_modules:
-            model.update_modules(tree_unflatten(list(self._original_modules.items())), strict=False)
+            model.update_modules(
+                tree_unflatten(list(self._original_modules.items())), strict=False
+            )
             self._original_modules.clear()
         self._prefixed_modules.clear()
         for module, attribute, value in self._saved_attributes:
@@ -8032,14 +8894,21 @@ class OQImatrixCollector:
         try:
             n_heads, in_dim = int(module.weight.shape[0]), self._module_in_dim(module)
             if getattr(q, "shape", ()) and int(q.shape[-1]) == n_heads * in_dim:
-                self.collect_multi(embed_name, module, q.reshape(*q.shape[:-1], n_heads, in_dim))
+                self.collect_multi(
+                    embed_name, module, q.reshape(*q.shape[:-1], n_heads, in_dim)
+                )
         except Exception as e:
-            logger.debug("oQe GLM-5.3 embed_q capture skipped for %s: %s", embed_name, e)
+            logger.debug(
+                "oQe GLM-5.3 embed_q capture skipped for %s: %s", embed_name, e
+            )
 
     @staticmethod
     def _accumulate_switch(
-        entry: OQImatrixEntry, idx_flat: np.ndarray, x_np: np.ndarray,
-        n_experts: int, token_ids: np.ndarray | None = None,
+        entry: OQImatrixEntry,
+        idx_flat: np.ndarray,
+        x_np: np.ndarray,
+        n_experts: int,
+        token_ids: np.ndarray | None = None,
     ) -> None:
         entry.counts += np.bincount(idx_flat, minlength=n_experts)[:n_experts]
         x_sq = np.square(x_np, dtype=np.float32)
@@ -8052,14 +8921,23 @@ class OQImatrixCollector:
         order = np.argsort(idx_flat, kind="stable")
         idx_sorted = idx_flat[order]
         boundaries = np.flatnonzero(np.diff(idx_sorted)) + 1
-        for start, end in zip(np.concatenate(([0], boundaries)), np.concatenate((boundaries, [idx_sorted.shape[0]]))):
-            entry.in_sum2[int(idx_sorted[start])] += x_sq[source_rows[order[start:end]]].sum(axis=0)
+        for start, end in zip(
+            np.concatenate(([0], boundaries)),
+            np.concatenate((boundaries, [idx_sorted.shape[0]])),
+        ):
+            entry.in_sum2[int(idx_sorted[start])] += x_sq[
+                source_rows[order[start:end]]
+            ].sum(axis=0)
 
     def collect_switch(self, name: str, module, x, indices) -> None:
         try:
             w_shape = getattr(module.weight, "shape", ())
             n_experts = int(getattr(module, "num_experts", w_shape[0]))
-            in_dim = self._module_in_dim(module) if inkling2_layout.is_expert_carrier(module) else int(getattr(module, "input_dims", w_shape[-1]))
+            in_dim = (
+                self._module_in_dim(module)
+                if inkling2_layout.is_expert_carrier(module)
+                else int(getattr(module, "input_dims", w_shape[-1]))
+            )
             if getattr(x, "shape", ()) and int(x.shape[-1]) != in_dim:
                 return
             mx.eval(x, indices)
@@ -8075,7 +8953,9 @@ class OQImatrixCollector:
                 idx_2d = idx_np.reshape(-1, idx_np.shape[-1])
                 idx_flat = idx_2d.reshape(-1)
                 if x_np.shape[0] == idx_2d.shape[0]:
-                    token_ids = np.repeat(np.arange(idx_2d.shape[0], dtype=np.int64), idx_2d.shape[1])
+                    token_ids = np.repeat(
+                        np.arange(idx_2d.shape[0], dtype=np.int64), idx_2d.shape[1]
+                    )
                 elif x_np.shape[0] == idx_2d.size:
                     token_ids = None
                 else:
@@ -8085,7 +8965,8 @@ class OQImatrixCollector:
                 return
             entry = self._ensure_entry(name, (n_experts, in_dim), (n_experts,))
             self._accumulate_switch(
-                entry, idx_flat[valid],
+                entry,
+                idx_flat[valid],
                 x_np if token_ids is not None else x_np[valid],
                 n_experts,
                 token_ids[valid] if token_ids is not None else None,
@@ -8190,15 +9071,23 @@ def _collect_mtp_head_imatrix(model, batch, hidden, dspark_hiddens=None) -> bool
         return False
     try:
         dspark_cal = getattr(inner, "dspark_calibration_forward", None)
-        if getattr(inner, "_omlx_dspark_decode_enabled", False) and callable(dspark_cal) and dspark_hiddens:
+        if (
+            getattr(inner, "_omlx_dspark_decode_enabled", False)
+            and callable(dspark_cal)
+            and dspark_hiddens
+        ):
             out = dspark_cal(mx.concatenate(dspark_hiddens, axis=-1), batch)
             mx.eval(out)
             return True
         if str(getattr(model, "model_type", "")) == "glm5_next":
-            _run_glm5_next_mtp_blocks(mtp, hidden, inner.model.embed_tokens, batch[:, 1:])
+            _run_glm5_next_mtp_blocks(
+                mtp, hidden, inner.model.embed_tokens, batch[:, 1:]
+            )
             return True
         if isinstance(mtp, (list, tuple)):
-            out = inner.mtp_forward(hidden[:, :-1], batch[:, 1:], inner.make_mtp_cache())
+            out = inner.mtp_forward(
+                hidden[:, :-1], batch[:, 1:], inner.make_mtp_cache()
+            )
             mx.eval(out)
             return True
         core = getattr(inner, "model", None) or inner
@@ -8207,7 +9096,11 @@ def _collect_mtp_head_imatrix(model, batch, hidden, dspark_hiddens=None) -> bool
         if type(mtp).__name__ == "Qwen4ExpMTPModule":
             if embed is None:
                 return False
-            mtp_cache = make_cache() if callable(make_cache) else [None for _ in getattr(mtp, "layers", ())]
+            mtp_cache = (
+                make_cache()
+                if callable(make_cache)
+                else [None for _ in getattr(mtp, "layers", ())]
+            )
             out = mtp(hidden[:, :-1, :], batch[:, 1:], embed, mtp_cache)
             mx.eval(*out) if isinstance(out, tuple) else mx.eval(out)
             return True
@@ -8220,7 +9113,11 @@ def _collect_mtp_head_imatrix(model, batch, hidden, dspark_hiddens=None) -> bool
             from mlx_lm.models.cache import KVCache
 
             mtp_cache = [KVCache() for _ in mtp.layers]
-        h = hidden[:, :-1, :] if getattr(inner, "_omlx_mtp_head_prenorm", False) else norm(hidden[:, :-1, :])
+        h = (
+            hidden[:, :-1, :]
+            if getattr(inner, "_omlx_mtp_head_prenorm", False)
+            else norm(hidden[:, :-1, :])
+        )
         out = mtp(h, batch[:, 1:], embed, mtp_cache)
         mx.eval(out)
         return True
@@ -8334,18 +9231,24 @@ def _record_imatrix_round(
     coverage, cov_ok, col_ok = _imatrix_round_status(
         collector.entries, processed_samples, num_samples, require_expert_counts
     )
-    rounds.append({
-        "processed_samples": processed_samples,
-        "coverage_sufficient": cov_ok,
-        "collection_sufficient": col_ok,
-        "coverage": coverage,
-    })
+    rounds.append(
+        {
+            "processed_samples": processed_samples,
+            "coverage_sufficient": cov_ok,
+            "collection_sufficient": col_ok,
+            "coverage": coverage,
+        }
+    )
     if round_label is not None:
         logger.info(
             "%s: %s, %d/%d samples, zero experts=%d, p05=%.1f, sufficient=%s",
-            log_prefix, round_label, processed_samples, max_samples,
+            log_prefix,
+            round_label,
+            processed_samples,
+            max_samples,
             int(coverage.get("zero_count_experts", 0)),
-            float(coverage.get("p05_count", 0.0)), col_ok,
+            float(coverage.get("p05_count", 0.0)),
+            col_ok,
         )
     return coverage, cov_ok, col_ok
 
@@ -8361,7 +9264,9 @@ def _check_stream_active_memory(stage: str, layer_idx: int) -> int:
     return active
 
 
-def _warn_missing_expert_counts(prefix: str, require_expert_counts: bool, coverage: dict[str, Any]) -> None:
+def _warn_missing_expert_counts(
+    prefix: str, require_expert_counts: bool, coverage: dict[str, Any]
+) -> None:
     if require_expert_counts and not coverage.get("has_expert_counts", False):
         logger.warning(
             "%s: model config expects routed experts, but no expert activation counts were captured",
@@ -8384,44 +9289,71 @@ def _collect_imatrix_from_model(
 ) -> tuple[dict[str, OQImatrixEntry], dict[str, Any]]:
     adaptive_max_samples, step_samples = _adaptive_sample_bounds(num_samples)
     calib_data = _load_calibration_data(
-        tokenizer, dataset=calib_dataset, num_samples=adaptive_max_samples, seq_length=seq_length
+        tokenizer,
+        dataset=calib_dataset,
+        num_samples=adaptive_max_samples,
+        seq_length=seq_length,
     )
     if calib_data is None:
         return {}, {
-            "dataset": calib_dataset, "processed_samples": 0,
-            "failure_stage": "dataset", "failure_reason": "calibration dataset produced no usable samples",
+            "dataset": calib_dataset,
+            "processed_samples": 0,
+            "failure_stage": "dataset",
+            "failure_reason": "calibration dataset produced no usable samples",
         }
 
     embed_fn, layers = _find_model_layers(model)
     model_cls = f"{type(model).__module__}.{type(model).__name__}"
     if embed_fn is None or layers is None:
         return {}, {
-            "dataset": calib_dataset, "processed_samples": 0, "model_class": model_cls,
-            "failure_stage": "layer_discovery", "failure_reason": "no embedding function or decoder layers found",
+            "dataset": calib_dataset,
+            "processed_samples": 0,
+            "model_class": model_cls,
+            "failure_stage": "layer_discovery",
+            "failure_reason": "no embedding function or decoder layers found",
         }
 
     layer_model = _find_layer_model(model, layers)
-    layer_args, layer_cfg = getattr(layer_model, "args", None), getattr(layer_model, "config", None)
-    layer_model_type = str(
-        getattr(layer_args, "model_type", "") or getattr(layer_cfg, "model_type", "") or getattr(model, "model_type", "") or ""
+    layer_args, layer_cfg = getattr(layer_model, "args", None), getattr(
+        layer_model, "config", None
     )
-    layer_model_cls = f"{type(layer_model).__module__}.{type(layer_model).__name__}" if layer_model is not None else None
+    layer_model_type = str(
+        getattr(layer_args, "model_type", "")
+        or getattr(layer_cfg, "model_type", "")
+        or getattr(model, "model_type", "")
+        or ""
+    )
+    layer_model_cls = (
+        f"{type(layer_model).__module__}.{type(layer_model).__name__}"
+        if layer_model is not None
+        else None
+    )
     layer_count = len(layers)
 
-    collector = OQImatrixCollector(skip=config.get("_oq_imatrix_capture_skip", frozenset()))
+    collector = OQImatrixCollector(
+        skip=config.get("_oq_imatrix_capture_skip", frozenset())
+    )
     installed = collector.install(model)
     if installed == 0:
         return {}, {
-            "dataset": calib_dataset, "installed_modules": 0, "processed_samples": 0,
-            "model_class": model_cls, "layer_model_class": layer_model_cls,
-            "layer_model_type": layer_model_type, "layer_count": layer_count,
-            "failure_stage": "collector_install", "failure_reason": "no supported capture modules found",
+            "dataset": calib_dataset,
+            "installed_modules": 0,
+            "processed_samples": 0,
+            "model_class": model_cls,
+            "layer_model_class": layer_model_cls,
+            "layer_model_type": layer_model_type,
+            "layer_count": layer_count,
+            "failure_stage": "collector_install",
+            "failure_reason": "no supported capture modules found",
         }
 
     available_samples = int(calib_data.shape[0])
     max_samples = min(available_samples, adaptive_max_samples)
     batch_plan = _oqe_calibration_batch_plan(
-        config, requested_samples=step_samples, seq_length=seq_length, model_bytes=model_bytes
+        config,
+        requested_samples=step_samples,
+        seq_length=seq_length,
+        model_bytes=model_bytes,
     )
     if not batch_plan["fits_one_sample"]:
         collector.restore(model)
@@ -8436,7 +9368,9 @@ def _collect_imatrix_from_model(
     layer_state_kind = None
     successful_layer_forwards = skipped_layer_forwards = mtp_head_forwards = 0
     rounds: list[dict[str, Any]] = []
-    require_expert_counts = _imatrix_requires_expert_counts(config, collector.switch_capture_modules)
+    require_expert_counts = _imatrix_requires_expert_counts(
+        config, collector.switch_capture_modules
+    )
     coverage, coverage_sufficient, collection_sufficient = _imatrix_round_status(
         collector.entries, 0, num_samples, require_expert_counts
     )
@@ -8459,7 +9393,11 @@ def _collect_imatrix_from_model(
                 if int(batch.shape[0]) == 0:
                     break
                 inputs, layer_masks, position_ids = _prepare_layer_inputs(
-                    model, layers, batch, embed_fn(batch), noncausal=_noncausal_attention(config)
+                    model,
+                    layers,
+                    batch,
+                    embed_fn(batch),
+                    noncausal=_noncausal_attention(config),
                 )
                 if isinstance(position_ids, dict):
                     layer_state_kind = position_ids.get("kind")
@@ -8467,12 +9405,24 @@ def _collect_imatrix_from_model(
                     layer_state_kind = "generic"
 
                 inner = getattr(model, "language_model", None) or model
-                dspark_target_ids = set(getattr(getattr(inner, "args", None), "dspark_target_layer_ids", ()) or ())
+                dspark_target_ids = set(
+                    getattr(getattr(inner, "args", None), "dspark_target_layer_ids", ())
+                    or ()
+                )
                 dspark_hiddens = []
                 for layer_idx, block in enumerate(layers):
-                    layer_mask = layer_masks[layer_idx] if layer_idx < len(layer_masks) else None
-                    prev_aux = position_ids.get("prev_topk_indices") if isinstance(position_ids, dict) and position_ids.get("kind") == "glm_moe_dsa" else None
-                    out, aux = _forward_layer_result(block, inputs, layer_mask, position_ids, layer_idx=layer_idx)
+                    layer_mask = (
+                        layer_masks[layer_idx] if layer_idx < len(layer_masks) else None
+                    )
+                    prev_aux = (
+                        position_ids.get("prev_topk_indices")
+                        if isinstance(position_ids, dict)
+                        and position_ids.get("kind") == "glm_moe_dsa"
+                        else None
+                    )
+                    out, aux = _forward_layer_result(
+                        block, inputs, layer_mask, position_ids, layer_idx=layer_idx
+                    )
                     if out is None:
                         skipped_layer_forwards += 1
                         continue
@@ -8480,8 +9430,12 @@ def _collect_imatrix_from_model(
                     mx.eval(out)
                     inputs = out
                     if layer_idx + 1 in dspark_target_ids:
-                        dspark_hiddens.append(out.mean(axis=2) if out.ndim == 4 else out)
-                    _commit_layer_forward_aux(position_ids, layer_idx, aux, fallback=prev_aux)
+                        dspark_hiddens.append(
+                            out.mean(axis=2) if out.ndim == 4 else out
+                        )
+                    _commit_layer_forward_aux(
+                        position_ids, layer_idx, aux, fallback=prev_aux
+                    )
                     mx.synchronize()
                     mx.clear_cache()
 
@@ -8489,34 +9443,52 @@ def _collect_imatrix_from_model(
                 if _is_qwen4_exp_config(config):
                     _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
-                _collect_inkling2_lm_head_imatrix(model, inputs, position_ids, collector)
-                if _collect_mtp_head_imatrix(model, batch, inputs, dspark_hiddens=dspark_hiddens):
+                _collect_inkling2_lm_head_imatrix(
+                    model, inputs, position_ids, collector
+                )
+                if _collect_mtp_head_imatrix(
+                    model, batch, inputs, dspark_hiddens=dspark_hiddens
+                ):
                     mtp_head_forwards += 1
                     mx.synchronize()
                     mx.clear_cache()
 
                 processed_samples = micro_next
                 micro_batches += 1
-                coverage, coverage_sufficient, collection_sufficient = _imatrix_round_status(
-                    collector.entries, processed_samples, num_samples, require_expert_counts
+                coverage, coverage_sufficient, collection_sufficient = (
+                    _imatrix_round_status(
+                        collector.entries,
+                        processed_samples,
+                        num_samples,
+                        require_expert_counts,
+                    )
                 )
                 frac = min(max(processed_samples / max(max_samples, 1), 0.0), 1.0)
                 _emit_progress(
-                    progress_callback, "imatrix", progress_start + frac * (progress_end - progress_start),
+                    progress_callback,
+                    "imatrix",
+                    progress_start + frac * (progress_end - progress_start),
                     f"oQe imatrix {processed_samples}/{max_samples} samples (micro-batch {int(batch.shape[0])}, zero experts {coverage.get('zero_count_experts', 0)})",
                     {
-                        "processed_samples": processed_samples, "max_samples": max_samples,
-                        "requested_samples": int(num_samples), "micro_batch_size": micro_batch_size,
-                        "micro_batches": micro_batches, "coverage_sufficient": coverage_sufficient,
+                        "processed_samples": processed_samples,
+                        "max_samples": max_samples,
+                        "requested_samples": int(num_samples),
+                        "micro_batch_size": micro_batch_size,
+                        "micro_batches": micro_batches,
+                        "coverage_sufficient": coverage_sufficient,
                         "collection_sufficient": collection_sufficient,
-                        "requires_expert_counts": require_expert_counts, "coverage": coverage,
+                        "requires_expert_counts": require_expert_counts,
+                        "coverage": coverage,
                     },
                 )
                 logger.info(
                     "oQe imatrix: %d/%d samples, zero experts=%d, p05=%.1f, expert_coverage=%s, sufficient=%s",
-                    processed_samples, max_samples,
-                    int(coverage.get("zero_count_experts", 0)), float(coverage.get("p05_count", 0.0)),
-                    coverage_sufficient, collection_sufficient,
+                    processed_samples,
+                    max_samples,
+                    int(coverage.get("zero_count_experts", 0)),
+                    float(coverage.get("p05_count", 0.0)),
+                    coverage_sufficient,
+                    collection_sufficient,
                 )
                 if collection_sufficient:
                     break
@@ -8525,9 +9497,16 @@ def _collect_imatrix_from_model(
 
             if int(processed_samples) == 0:
                 break
-            coverage, coverage_sufficient, collection_sufficient = _record_imatrix_round(
-                collector, processed_samples, max_samples, num_samples,
-                require_expert_counts, rounds, "oQe imatrix",
+            coverage, coverage_sufficient, collection_sufficient = (
+                _record_imatrix_round(
+                    collector,
+                    processed_samples,
+                    max_samples,
+                    num_samples,
+                    require_expert_counts,
+                    rounds,
+                    "oQe imatrix",
+                )
             )
             if collection_sufficient or _imatrix_coverage_stalled(rounds):
                 break
@@ -8542,18 +9521,29 @@ def _collect_imatrix_from_model(
     _warn_missing_expert_counts("oQe imatrix", require_expert_counts, coverage)
 
     metadata = _build_imatrix_metadata(
-        calib_dataset=calib_dataset, num_samples=num_samples, seq_length=seq_length,
-        step_samples=step_samples, max_samples=max_samples, available_samples=available_samples,
-        micro_batch_size=micro_batch_size, micro_batches=micro_batches, batch_plan=batch_plan,
-        processed_samples=processed_samples, installed=installed,
+        calib_dataset=calib_dataset,
+        num_samples=num_samples,
+        seq_length=seq_length,
+        step_samples=step_samples,
+        max_samples=max_samples,
+        available_samples=available_samples,
+        micro_batch_size=micro_batch_size,
+        micro_batches=micro_batches,
+        batch_plan=batch_plan,
+        processed_samples=processed_samples,
+        installed=installed,
         capture_module_classes=collector.capture_module_classes,
         switch_capture_modules=collector.switch_capture_modules,
         require_expert_counts=require_expert_counts,
-        coverage_sufficient=coverage_sufficient, collection_sufficient=collection_sufficient,
-        coverage=coverage, rounds=rounds,
+        coverage_sufficient=coverage_sufficient,
+        collection_sufficient=collection_sufficient,
+        coverage=coverage,
+        rounds=rounds,
         extra={
-            "model_class": model_cls, "layer_model_class": layer_model_cls,
-            "layer_model_type": layer_model_type, "layer_count": layer_count,
+            "model_class": model_cls,
+            "layer_model_class": layer_model_cls,
+            "layer_model_type": layer_model_type,
+            "layer_count": layer_count,
             "layer_state_kind": layer_state_kind,
             "successful_layer_forwards": successful_layer_forwards,
             "skipped_layer_forwards": skipped_layer_forwards,
@@ -8561,7 +9551,9 @@ def _collect_imatrix_from_model(
         },
     )
     if not collector.entries:
-        metadata["failure_stage"] = "layer_forward" if successful_layer_forwards == 0 else "capture"
+        metadata["failure_stage"] = (
+            "layer_forward" if successful_layer_forwards == 0 else "capture"
+        )
         metadata["failure_reason"] = (
             "no decoder layer forward completed successfully"
             if successful_layer_forwards == 0
@@ -8594,7 +9586,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -8607,8 +9599,20 @@ def _stream_calibration_supported(model_type: str | None) -> bool:
 
 
 _STREAMED_TEXT_CLS_MAP = {
-    "flint": ("mlx_vlm.models.flint.config", "ModelConfig", "mlx_vlm.models.flint.language", "DecoderLayer", False),
-    "glm5_next": ("mlx_vlm.models.glm5_next.config", "TextConfig", "mlx_vlm.models.glm5_next.language", "Glm5NextDecoderLayer", True),
+    "flint": (
+        "mlx_vlm.models.flint.config",
+        "ModelConfig",
+        "mlx_vlm.models.flint.language",
+        "DecoderLayer",
+        False,
+    ),
+    "glm5_next": (
+        "mlx_vlm.models.glm5_next.config",
+        "TextConfig",
+        "mlx_vlm.models.glm5_next.language",
+        "Glm5NextDecoderLayer",
+        True,
+    ),
 }
 
 
@@ -8616,7 +9620,9 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
     """Resolve decoder classes without loading or dequantizing the checkpoint."""
     from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
-    settings = _calibration_model_settings(config, has_mtp_heads=False, has_mtp_weights=False)
+    settings = _calibration_model_settings(
+        config, has_mtp_heads=False, has_mtp_weights=False
+    )
     is_qwen3_5 = _is_qwen3_5_stream(config)
     maybe_apply_pre_load_patches(
         str(model_path),
@@ -8631,19 +9637,33 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
 
         return ModelConfig.from_dict(config).text_config, DecoderLayer
     if _is_muse_spark(config):
-        return muse_spark_layout.calibration_args(config), muse_spark_layout.calibration_block
+        return (
+            muse_spark_layout.calibration_args(config),
+            muse_spark_layout.calibration_block,
+        )
     mt = _stream_source_model_type(config)
+    if mt == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+        from mlx_vlm.models.muse_glimmer.language import DecoderLayer
+
+        return ModelConfig.from_dict(config).text_config, DecoderLayer
     if is_qwen4_exp_model_type(mt):
         cfg_mod, cfg_cls, lyr_mod, lyr_cls, use_tc = (
-            "mlx_vlm.models.qwen4_exp.config", "TextConfig",
-            "mlx_vlm.models.qwen4_exp.language", "Qwen4ExpDecoderLayer", True,
+            "mlx_vlm.models.qwen4_exp.config",
+            "TextConfig",
+            "mlx_vlm.models.qwen4_exp.language",
+            "Qwen4ExpDecoderLayer",
+            True,
         )
     elif mt in _STREAMED_TEXT_CLS_MAP:
         cfg_mod, cfg_cls, lyr_mod, lyr_cls, use_tc = _STREAMED_TEXT_CLS_MAP[mt]
     else:
         cfg_mod, cfg_cls, lyr_mod, lyr_cls, use_tc = (
-            "mlx_vlm.models.minimax_m3_vl.config", "TextConfig",
-            "mlx_vlm.models.minimax_m3_vl.language", "MiniMaxDecoderLayer", True,
+            "mlx_vlm.models.minimax_m3_vl.config",
+            "TextConfig",
+            "mlx_vlm.models.minimax_m3_vl.language",
+            "MiniMaxDecoderLayer",
+            True,
         )
     args_cls = getattr(importlib.import_module(cfg_mod), cfg_cls)
     layer_cls = getattr(importlib.import_module(lyr_mod), lyr_cls)
@@ -8805,8 +9825,8 @@ def _streamed_embed_weight(source, config: dict):
 def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
     embedded = embed_weight[calib_data]
-    if _stream_source_model_type(config) == "muse_spark":
-        # Muse Spark normalizes the token embeddings with a scaleless RMSNorm.
+    if _stream_source_model_type(config) in ("muse_spark", "muse_glimmer"):
+        # Muse Spark and Muse Glimmer normalize token embeddings with a scaleless RMSNorm.
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
         embedded = mx.fast.rms_norm(embedded, None, eps)
     return embedded
@@ -9014,6 +10034,8 @@ def _prepare_streamed_walk_inputs(
         "inputs": inputs if embed_inputs else None,
         "mask": masks[0],
         "layer_masks": None,
+        "sample_tokens": calib_data[:1],
+        "sliding_masks": {},
         "position_ids": position_ids,
         "slot_states": (
             (lambda ranges: [position_ids[lo:hi] for lo, hi in ranges])
@@ -9024,12 +10046,34 @@ def _prepare_streamed_walk_inputs(
     }
 
 
+def _streamed_block_mask(block, full_mask, sample_tokens, sliding_masks: dict):
+    if _is_recurrent_layer(block):
+        return None
+    if full_mask is not None and _is_sliding_layer(block, None):
+        window = getattr(block, "sliding_window", None) or getattr(
+            getattr(block, "self_attn", None), "sliding_window", None
+        )
+        if window:
+            mask = sliding_masks.get(window)
+            if mask is None:
+                mask = create_attention_mask(
+                    sample_tokens, None, window_size=window, return_array=True
+                )
+                sliding_masks[window] = mask
+            return mask
+    return full_mask
+
+
 def _streamed_layer_mask(walk: dict[str, Any], layer_idx: int, block):
     if walk.get("block_driven_attention_mask"):
         return None if bool(getattr(block, "is_linear", False)) else walk["mask"]
     layer_masks = walk.get("layer_masks")
     if layer_masks is not None:
         return layer_masks[layer_idx]
+    sample_tokens = walk.get("sample_tokens")
+    sliding_masks = walk.get("sliding_masks")
+    if sample_tokens is not None and sliding_masks is not None:
+        return _streamed_block_mask(block, walk["mask"], sample_tokens, sliding_masks)
     if _is_recurrent_layer(block):
         return None
     return walk["mask"]
@@ -9121,14 +10165,10 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
     return head
 
 
-_QWEN4_EXP_FINAL_MIXER_PREFIX = (
-    "language_model.model.hyper_connection_mixer."
-)
+_QWEN4_EXP_FINAL_MIXER_PREFIX = "language_model.model.hyper_connection_mixer."
 
 
-def _streamed_qwen4_exp_final_modules(
-    source, config, *, materialize_head: bool = True
-):
+def _streamed_qwen4_exp_final_modules(source, config, *, materialize_head: bool = True):
     from mlx_vlm.models.qwen4_exp.config import TextConfig
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
 
@@ -9141,10 +10181,7 @@ def _streamed_qwen4_exp_final_modules(
         TextConfig.from_dict(config.get("text_config") or config), use_combine=False
     )
     mixer.load_weights(
-        [
-            (key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key))
-            for key in keys
-        ],
+        [(key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key)) for key in keys],
         strict=True,
     )
     if materialize_head:
@@ -9162,9 +10199,7 @@ def _streamed_qwen4_exp_final_modules(
 
 
 def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
-    built = _streamed_qwen4_exp_final_modules(
-        source, config, materialize_head=False
-    )
+    built = _streamed_qwen4_exp_final_modules(source, config, materialize_head=False)
     if built is None:
         return 0
     mixer, head = built
@@ -9214,7 +10249,9 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     head_key = "language_model.lm_head.weight"
     if head_key not in plan or norm_key not in plan:
         return 0
-    collapse = _streamed_hy_v4_hc_head(plan, config) if _is_hy_v4_config(config) else None
+    collapse = (
+        _streamed_hy_v4_hc_head(plan, config) if _is_hy_v4_config(config) else None
+    )
     head_weight = plan.pop(head_key)
     norm_weight = plan.pop(norm_key)
     hidden_size = int(head_weight.shape[1])
@@ -9387,7 +10424,9 @@ def _collect_imatrix_streaming(
     collector = OQImatrixCollector(
         skip=config.get("_oq_imatrix_capture_skip", frozenset())
     )
-    installed = switch_capture_modules = micro_batches = processed_samples = round_index = 0
+    installed = switch_capture_modules = micro_batches = processed_samples = (
+        round_index
+    ) = 0
     capture_module_classes: dict[str, int] = {}
     rounds: list[dict[str, Any]] = []
     require_expert_counts = False
@@ -9440,9 +10479,11 @@ def _collect_imatrix_streaming(
                         block,
                         working[slot],
                         layer_mask,
-                        slot_states[slot]
-                        if slot_states is not None
-                        else walk["position_ids"],
+                        (
+                            slot_states[slot]
+                            if slot_states is not None
+                            else walk["position_ids"]
+                        ),
                         layer_idx=layer_idx,
                     )
                     if out is None:
@@ -9465,13 +10506,19 @@ def _collect_imatrix_streaming(
             )
             logger.info(
                 "oQe imatrix streaming: round %d layer %d/%d done (active %.1f GB, peak %.1f GB, cache %.1f GB)",
-                round_index + 1, layer_idx + 1, total_layers,
-                active / 1e9, mx.get_peak_memory() / 1e9, mx.get_cache_memory() / 1e9,
+                round_index + 1,
+                layer_idx + 1,
+                total_layers,
+                active / 1e9,
+                mx.get_peak_memory() / 1e9,
+                mx.get_cache_memory() / 1e9,
             )
             layer_frac = (layer_idx + 1) / total_layers if total_layers else 1.0
             round_span = round_stop - round_start
             frac = (round_start + round_span * layer_frac) / max(max_samples, 1)
-            pct = progress_start + min(max(frac, 0.0), 1.0) * (progress_end - progress_start)
+            pct = progress_start + min(max(frac, 0.0), 1.0) * (
+                progress_end - progress_start
+            )
             _emit_progress(
                 progress_callback,
                 "imatrix",
@@ -9515,16 +10562,24 @@ def _collect_imatrix_streaming(
                     else _collect_streamed_qwen4_mtp
                 )
             )
-            head_installed = collect_head(source, config, collector, calib_data, working, ranges)
+            head_installed = collect_head(
+                source, config, collector, calib_data, working, ranges
+            )
             if round_index == 0:
                 installed += head_installed
 
         if round_index == 0:
             capture_module_classes = dict(collector.capture_module_classes)
             switch_capture_modules = int(collector.switch_capture_modules)
-            require_expert_counts = _imatrix_requires_expert_counts(config, switch_capture_modules)
+            require_expert_counts = _imatrix_requires_expert_counts(
+                config, switch_capture_modules
+            )
             if installed == 0:
-                return {}, {"dataset": calib_dataset, "installed_modules": 0, "processed_samples": 0}
+                return {}, {
+                    "dataset": calib_dataset,
+                    "installed_modules": 0,
+                    "processed_samples": 0,
+                }
 
         del working, slot_states
         mx.clear_cache()
@@ -9533,24 +10588,42 @@ def _collect_imatrix_streaming(
         micro_batches += len(ranges)
         round_index += 1
         coverage, coverage_sufficient, collection_sufficient = _record_imatrix_round(
-            collector, processed_samples, max_samples, num_samples,
-            require_expert_counts, rounds, "oQe imatrix streaming", f"round {round_index} done",
+            collector,
+            processed_samples,
+            max_samples,
+            num_samples,
+            require_expert_counts,
+            rounds,
+            "oQe imatrix streaming",
+            f"round {round_index} done",
         )
         if collection_sufficient or _imatrix_coverage_stalled(rounds):
             break
 
-    _warn_missing_expert_counts("oQe imatrix streaming", require_expert_counts, coverage)
+    _warn_missing_expert_counts(
+        "oQe imatrix streaming", require_expert_counts, coverage
+    )
 
     metadata = _build_imatrix_metadata(
-        calib_dataset=calib_dataset, num_samples=num_samples, seq_length=seq_length,
-        step_samples=step_samples, max_samples=max_samples, available_samples=available_samples,
-        micro_batch_size=micro_batch_size, micro_batches=micro_batches, batch_plan=batch_plan,
-        processed_samples=processed_samples, installed=installed,
+        calib_dataset=calib_dataset,
+        num_samples=num_samples,
+        seq_length=seq_length,
+        step_samples=step_samples,
+        max_samples=max_samples,
+        available_samples=available_samples,
+        micro_batch_size=micro_batch_size,
+        micro_batches=micro_batches,
+        batch_plan=batch_plan,
+        processed_samples=processed_samples,
+        installed=installed,
         capture_module_classes=capture_module_classes,
         switch_capture_modules=switch_capture_modules,
         require_expert_counts=require_expert_counts,
-        coverage_sufficient=coverage_sufficient, collection_sufficient=collection_sufficient,
-        coverage=coverage, rounds=rounds, extra={"load_kind": "streaming"},
+        coverage_sufficient=coverage_sufficient,
+        collection_sufficient=collection_sufficient,
+        coverage=coverage,
+        rounds=rounds,
+        extra={"load_kind": "streaming"},
     )
     return _oq_imatrix_entries(collector.entries, config), metadata
 
@@ -9614,7 +10687,9 @@ class _OQGramCollector(OQImatrixCollector):
             mx.eval(x, indices)
             rows = x.reshape(-1, in_dim).astype(mx.bfloat16)
             idx = np.asarray(indices).astype(np.int64)
-            idx_2d = idx.reshape(-1, idx.shape[-1]) if idx.ndim > 1 else idx.reshape(-1, 1)
+            idx_2d = (
+                idx.reshape(-1, idx.shape[-1]) if idx.ndim > 1 else idx.reshape(-1, 1)
+            )
             if rows.shape[0] == idx_2d.shape[0]:
                 row_ids = np.repeat(np.arange(idx_2d.shape[0]), idx_2d.shape[1])
             elif rows.shape[0] == idx_2d.size:
@@ -9622,7 +10697,9 @@ class _OQGramCollector(OQImatrixCollector):
             else:
                 return
             mx.eval(rows)
-            self.switch_rows.setdefault(name, []).append((rows, row_ids, idx_2d.reshape(-1)))
+            self.switch_rows.setdefault(name, []).append(
+                (rows, row_ids, idx_2d.reshape(-1))
+            )
         except Exception as e:
             logger.debug("oQe refine switch capture skipped for %s: %s", name, e)
 
@@ -9643,7 +10720,11 @@ class _OQGramCollector(OQImatrixCollector):
         counts = np.bincount(self._merged_rows(name)[2], minlength=n_experts)
         first, used = 0, 0
         for e in range(n_experts):
-            cost = (in_dim + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim) * in_dim * 4
+            cost = (
+                (in_dim + int(counts[e]) + _OQE_REFINE_WEIGHT_COPIES * out_dim)
+                * in_dim
+                * 4
+            )
             if e > first and used + cost > _OQE_REFINE_EXPERT_BYTES:
                 yield first, e
                 first, used = e, 0
@@ -9674,7 +10755,11 @@ class _OQRefineWriter:
     """Read affine tensors from output shards and write refined ones back."""
 
     def __init__(self, output: Path, weight_map: dict[str, str], quantization: dict):
-        self.output, self.weight_map, self.quantization = output, weight_map, quantization
+        self.output, self.weight_map, self.quantization = (
+            output,
+            weight_map,
+            quantization,
+        )
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
         self._read_name: str | None = None
@@ -9682,23 +10767,39 @@ class _OQRefineWriter:
         for key, shard in weight_map.items():
             if key.endswith(".scales") and self.spec(key[:-7]) is not None:
                 layer = _extract_layer_index(key[:-7])
-                self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer if layer >= 0 else sys.maxsize)
+                self.last_layer[shard] = max(
+                    self.last_layer.get(shard, -1), layer if layer >= 0 else sys.maxsize
+                )
 
     def spec(self, base: str) -> tuple[int, int] | None:
-        if f"{base}.weight" not in self.weight_map or f"{base}.biases" not in self.weight_map:
+        if (
+            f"{base}.weight" not in self.weight_map
+            or f"{base}.biases" not in self.weight_map
+        ):
             return None
         entry = self.quantization.get(base)
         cfg = entry if isinstance(entry, dict) else self.quantization
-        return (int(cfg["bits"]), int(cfg["group_size"])) if cfg.get("mode", "affine") == "affine" else None
+        return (
+            (int(cfg["bits"]), int(cfg["group_size"]))
+            if cfg.get("mode", "affine") == "affine"
+            else None
+        )
 
     def read(self, base: str):
         shard = self.weight_map[f"{base}.weight"]
         if self._read_name != shard:
-            self._read_tensors, self._read_name = mx.load(str(self.output / shard)), shard
-        return tuple(self._read_tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases"))
+            self._read_tensors, self._read_name = (
+                mx.load(str(self.output / shard)),
+                shard,
+            )
+        return tuple(
+            self._read_tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases")
+        )
 
     def write(self, base: str, packed) -> None:
-        self.pending.setdefault(self.weight_map[f"{base}.weight"], {})[f"{base}.weight"] = packed
+        self.pending.setdefault(self.weight_map[f"{base}.weight"], {})[
+            f"{base}.weight"
+        ] = packed
 
     def process(self, collector, modules: dict, stats: dict) -> None:
         _refine_captured(collector, modules, self, stats)
@@ -9730,7 +10831,10 @@ class _OQRefineWriter:
 
 def _load_oqe_refine_calibration(tokenizer, num_samples: int, seq_length: int):
     calib = _load_calibration_data(
-        tokenizer, dataset=_OQE_CALIB_DATASET, num_samples=num_samples, seq_length=seq_length
+        tokenizer,
+        dataset=_OQE_CALIB_DATASET,
+        num_samples=num_samples,
+        seq_length=seq_length,
     )
     path = Path(__file__).parent / "oqe_refine_calibration_data.json"
     if not path.exists():
@@ -9738,12 +10842,24 @@ def _load_oqe_refine_calibration(tokenizer, num_samples: int, seq_length: int):
     if calib is None:
         return None
     extra = json.loads(path.read_text(encoding="utf-8"))
-    base_data = json.loads((Path(__file__).parent / "oqe_calibration_data.json").read_text(encoding="utf-8"))
+    base_data = json.loads(
+        (Path(__file__).parent / "oqe_calibration_data.json").read_text(
+            encoding="utf-8"
+        )
+    )
     n = _OQE_REFINE_EXTRA_SAMPLES
-    rows = [calib, *(_token_rows(tokenizer, extra[lang], seq_length)[:n] for lang in ("de", "fr", "es"))]
+    rows = [
+        calib,
+        *(
+            _token_rows(tokenizer, extra[lang], seq_length)[:n]
+            for lang in ("de", "fr", "es")
+        ),
+    ]
     chunks = _token_rows(tokenizer, base_data["code"], seq_length)
     if chunks.shape[0] > 0:
-        rows.append(chunks[mx.random.permutation(chunks.shape[0], key=mx.random.key(1))[:n]])
+        rows.append(
+            chunks[mx.random.permutation(chunks.shape[0], key=mx.random.key(1))[:n]]
+        )
     out = mx.concatenate([r.astype(calib.dtype) for r in rows], axis=0)
     logger.info(f"oQe refine calibration: {out.shape[0]} samples x {seq_length} tokens")
     return out
@@ -9751,19 +10867,37 @@ def _load_oqe_refine_calibration(tokenizer, num_samples: int, seq_length: int):
 
 def _token_rows(tokenizer, texts, seq_length: int):
     ids = [i for text in texts for i in _encoded_ids(tokenizer, text)]
-    return mx.array(ids[: (len(ids) // seq_length) * seq_length], dtype=mx.int32).reshape(-1, seq_length)
+    return mx.array(
+        ids[: (len(ids) // seq_length) * seq_length], dtype=mx.int32
+    ).reshape(-1, seq_length)
 
 
 def _refine_expert_chunks(collector, owner, targets):
     first_src, first_packed = targets[0][0], targets[0][1]
     n_exp, out_dim = int(first_packed.shape[0]), int(first_packed.shape[1])
-    in_dim = int(first_src.shape[-1]) if isinstance(first_src, mx.array) else int(first_packed.shape[2]) * 32 // targets[0][4]
+    in_dim = (
+        int(first_src.shape[-1])
+        if isinstance(first_src, mx.array)
+        else int(first_packed.shape[2]) * 32 // targets[0][4]
+    )
     parts, sums = [[] for _ in targets], [[0.0, 0.0, False] for _ in targets]
     for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
         hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
         for i, (src, packed, scales, biases, bits, gs) in enumerate(targets):
-            w_slice = src[first:stop] if isinstance(src, mx.array) else _float_experts(src, first, stop)
-            res = _refine_affine_codes(w_slice, packed[first:stop], scales[first:stop], biases[first:stop], hessian, bits, gs)
+            w_slice = (
+                src[first:stop]
+                if isinstance(src, mx.array)
+                else _float_experts(src, first, stop)
+            )
+            res = _refine_affine_codes(
+                w_slice,
+                packed[first:stop],
+                scales[first:stop],
+                biases[first:stop],
+                hessian,
+                bits,
+                gs,
+            )
             if res is None:
                 parts[i].append(packed[first:stop])
                 continue
@@ -9773,7 +10907,10 @@ def _refine_expert_chunks(collector, owner, targets):
             sums[i][2] = True
         del hessian
         mx.clear_cache()
-    return [(mx.concatenate(p, axis=0), b, a) if c else None for p, (b, a, c) in zip(parts, sums)]
+    return [
+        (mx.concatenate(p, axis=0), b, a) if c else None
+        for p, (b, a, c) in zip(parts, sums)
+    ]
 
 
 def _refine_switch_codes(collector, owner, targets):
@@ -9790,14 +10927,21 @@ def _refine_captured(collector, modules: dict, writer, stats: dict) -> None:
             stats["quantized"] += 1
             continue
         packed, scales, biases = writer.read(name)
-        if tuple(packed.shape[:-1]) != tuple(weight.shape[:-1]) or int(packed.shape[-1]) * 32 // spec[0] != int(weight.shape[-1]):
+        if tuple(packed.shape[:-1]) != tuple(weight.shape[:-1]) or int(
+            packed.shape[-1]
+        ) * 32 // spec[0] != int(weight.shape[-1]):
             continue
-        groups.setdefault(collector.aliases.get(name, name), []).append((name, weight, packed, scales, biases, *spec))
+        groups.setdefault(collector.aliases.get(name, name), []).append(
+            (name, weight, packed, scales, biases, *spec)
+        )
     for owner in list(groups):
         targets = groups.pop(owner)
         if owner in collector.grams:
             hessian = _shrunk_gram(collector.grams.pop(owner))
-            results = [_refine_affine_codes(w, p, s, b, hessian, bits, gs) for _, w, p, s, b, bits, gs in targets]
+            results = [
+                _refine_affine_codes(w, p, s, b, hessian, bits, gs)
+                for _, w, p, s, b, bits, gs in targets
+            ]
             del hessian
         elif owner in collector.switch_rows:
             results = _refine_switch_codes(collector, owner, targets)
@@ -9821,9 +10965,12 @@ def _float_experts(module, first: int, stop: int) -> mx.array:
         return module.weight[first:stop].astype(mx.float32)
     biases = module.get("biases")
     return mx.dequantize(
-        module.weight[first:stop], module.scales[first:stop],
+        module.weight[first:stop],
+        module.scales[first:stop],
         None if biases is None else biases[first:stop],
-        group_size=module.group_size, bits=module.bits, mode=module.mode,
+        group_size=module.group_size,
+        bits=module.bits,
+        mode=module.mode,
     ).astype(mx.float32)
 
 
@@ -9838,7 +10985,11 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
                 continue
             packed, scales, biases = writer.read(name)
             bits, group_size = writer.spec(name)
-            (result,) = _refine_expert_chunks(collector, collector.owner(name), [(module, packed, scales, biases, bits, group_size)])
+            (result,) = _refine_expert_chunks(
+                collector,
+                collector.owner(name),
+                [(module, packed, scales, biases, bits, group_size)],
+            )
             if result is None:
                 stats["kept"] += 1
                 continue
@@ -9849,10 +11000,17 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
         writer.layer_done(layer)
         if progress is not None:
             progress(done, layer_count)
-        logger.info("oQe expert refine: layer %d done (%d/%d)", layer, done, layer_count)
+        logger.info(
+            "oQe expert refine: layer %d done (%d/%d)", layer, done, layer_count
+        )
     writer.finish()
     gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
-    logger.info("oQe expert refine: %d tensors refined (%d kept), Hessian error -%.1f%%", stats["tensors"], stats["kept"], 100.0 * gain)
+    logger.info(
+        "oQe expert refine: %d tensors refined (%d kept), Hessian error -%.1f%%",
+        stats["tensors"],
+        stats["kept"],
+        100.0 * gain,
+    )
     return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
 
 
@@ -10031,7 +11189,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         0, int(calib.shape[0]), max(1, int(plan["micro_batch_size"]))
     )
     working = [embedded[lo:hi] for lo, hi in ranges]
-    slot_states = walk["slot_states"](ranges) if walk["slot_states"] is not None else None
+    slot_states = (
+        walk["slot_states"](ranges) if walk["slot_states"] is not None else None
+    )
     text_config = config.get("text_config") or config
     total_layers = int(text_config.get("num_hidden_layers") or 0)
     for layer_idx, block, _is_moe in _iter_streamed_layer_blocks(
@@ -10049,7 +11209,11 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
                     block,
                     working[slot],
                     layer_mask,
-                    slot_states[slot] if slot_states is not None else walk["position_ids"],
+                    (
+                        slot_states[slot]
+                        if slot_states is not None
+                        else walk["position_ids"]
+                    ),
                     layer_idx=layer_idx,
                 )
                 if out is None:
@@ -10097,7 +11261,9 @@ def _finish_refine_walk(writer, stats: dict, started: float) -> float:
     return _time.monotonic() - started
 
 
-def _refine_progress_cb(progress_callback, stage: str, base: float, span: float, label: str):
+def _refine_progress_cb(
+    progress_callback, stage: str, base: float, span: float, label: str
+):
     def progress(done: int, total: int) -> None:
         _emit_progress(
             progress_callback,
@@ -10123,7 +11289,9 @@ def _refine_oqe_output(
 ) -> dict | None:
     """Hessian code refinement of a finished oQe build, written in place."""
     model_type = str(config.get("model_type", "")).replace("-", "_")
-    if model_type in _OQE_REFINE_UNSUPPORTED_TYPES or inkling2_layout.is_inkling2(config):
+    if model_type in _OQE_REFINE_UNSUPPORTED_TYPES or inkling2_layout.is_inkling2(
+        config
+    ):
         logger.info("oQe refine: not available for model_type=%s, skipped", model_type)
         return {"status": "skipped", "reason": f"model_type {model_type}"}
     if requires_proxy and not streamed:
@@ -10153,15 +11321,30 @@ def _refine_oqe_output(
     stats = _new_refine_stats()
     started = _time.monotonic()
     (_refine_oqe_streamed if streamed else _refine_oqe_resident)(
-        str(source), config, writer, stats, trust_remote_code=trust_remote_code, progress=progress
+        str(source),
+        config,
+        writer,
+        stats,
+        trust_remote_code=trust_remote_code,
+        progress=progress,
     )
     seconds = _finish_refine_walk(writer, stats, started)
     gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
-    logger.info("oQe refine: %d tensors refined (%d kept), Hessian error -%.1f%% in %.0fs", stats["tensors"], stats["kept"], 100.0 * gain, seconds)
+    logger.info(
+        "oQe refine: %d tensors refined (%d kept), Hessian error -%.1f%% in %.0fs",
+        stats["tensors"],
+        stats["kept"],
+        100.0 * gain,
+        seconds,
+    )
     return {
-        "status": "done", "tensors": stats["tensors"], "kept": stats["kept"],
-        "quantized_sources": stats["quantized"], "skipped_layers": stats["skipped_layers"],
-        "hessian_error_reduction": round(gain, 4), "seconds": round(seconds, 1),
+        "status": "done",
+        "tensors": stats["tensors"],
+        "kept": stats["kept"],
+        "quantized_sources": stats["quantized"],
+        "skipped_layers": stats["skipped_layers"],
+        "hessian_error_reduction": round(gain, 4),
+        "seconds": round(seconds, 1),
     }
 
 
@@ -10180,7 +11363,9 @@ def _plan_oqh_bits(
     for path, shape in shapes.items():
         if not scheme.is_target(path, shape):
             continue
-        bits, gs, mode = _get_predicate_bits(f"{path}.weight", config, oq_level, group_size)
+        bits, gs, mode = _get_predicate_bits(
+            f"{path}.weight", config, oq_level, group_size
+        )
         source = source_quant_info(f"{path}.weight")
         if source is not None and bits is not None and bits >= source["bits"]:
             continue
@@ -10213,25 +11398,46 @@ def _write_oqh_output(
     """Write the oQh tensors of a build from original weights and input Grams."""
     writer = OqhWriter(
         _OQRefineWriter(output, weight_map, quantization),
-        target_bits, dtype, shard_index, oqh_targets.scheme_for(config), group_size,
+        target_bits,
+        dtype,
+        shard_index,
+        oqh_targets.scheme_for(config),
+        group_size,
     )
     stats = _new_refine_stats()
     started = _time.monotonic()
-    progress = _refine_progress_cb(progress_callback, "oqh", 70.0, 22.0, "oQh quantization")
+    progress = _refine_progress_cb(
+        progress_callback, "oqh", 70.0, 22.0, "oQh quantization"
+    )
     if config.get("model_type") == "ernie5_5_moe":
         ernie5_5_oq.write_oqh(source, writer, stats, progress)
     else:
         (_refine_oqe_streamed if streamed else _refine_oqe_resident)(
-            str(source), config, writer, stats, trust_remote_code=trust_remote_code, progress=progress
+            str(source),
+            config,
+            writer,
+            stats,
+            trust_remote_code=trust_remote_code,
+            progress=progress,
         )
     seconds = _finish_refine_walk(writer, stats, started)
     before, after = stats.get("oqh_before", 0.0), stats.get("oqh_after", 0.0)
     gain = 1.0 - after / before if before > 0 else 0.0
-    logger.info("oQh: %d tensors, Hessian error -%.1f%% against plain rounding in %.0fs", stats.get("oqh_tensors", 0), 100.0 * gain, seconds)
+    logger.info(
+        "oQh: %d tensors, Hessian error -%.1f%% against plain rounding in %.0fs",
+        stats.get("oqh_tensors", 0),
+        100.0 * gain,
+        seconds,
+    )
     return {
-        "status": "done", "tensors": stats.get("oqh_tensors", 0), "refined_affine": stats["tensors"],
-        "skipped_layers": stats["skipped_layers"], "hessian_error_reduction": round(gain, 4),
-        "seconds": round(seconds, 1), "entries": writer.entries, "shards": writer.shard_index,
+        "status": "done",
+        "tensors": stats.get("oqh_tensors", 0),
+        "refined_affine": stats["tensors"],
+        "skipped_layers": stats["skipped_layers"],
+        "hessian_error_reduction": round(gain, 4),
+        "seconds": round(seconds, 1),
+        "entries": writer.entries,
+        "shards": writer.shard_index,
     }
 
 
@@ -10455,26 +11661,44 @@ def _load_or_collect_imatrix(
 ) -> OQImatrixData:
     path = Path(cache_path)
     expected = _source_imatrix_signature(
-        Path(model_path), config, num_samples=num_samples, seq_length=seq_length, calib_dataset=calib_dataset
+        Path(model_path),
+        config,
+        num_samples=num_samples,
+        seq_length=seq_length,
+        calib_dataset=calib_dataset,
     )
     if reuse_cache and path.exists():
         cache = _load_oqe_imatrix(path)
-        if not (_oqe_cache_matches(cache, expected) and _oqe_cache_covers_capture_skip(cache, config)):
+        if not (
+            _oqe_cache_matches(cache, expected)
+            and _oqe_cache_covers_capture_skip(cache, config)
+        ):
             logger.info("oQe imatrix: cache metadata mismatch, recollecting %s", path)
         elif stream_calibration and _oqe_cache_load_kind(cache) != "streaming":
             logger.info(
                 "oQe imatrix: streaming calibration requested but cache %s was collected as %s, recollecting",
-                path, _oqe_cache_load_kind(cache) or "an unknown load kind",
+                path,
+                _oqe_cache_load_kind(cache) or "an unknown load kind",
             )
-        elif require_mtp_entries and _oqe_cache_missing_mtp_entries(cache, config, model_path):
-            logger.info("oQe imatrix: cache predates MTP-head collection (no mtp.* entries), recollecting %s", path)
+        elif require_mtp_entries and _oqe_cache_missing_mtp_entries(
+            cache, config, model_path
+        ):
+            logger.info(
+                "oQe imatrix: cache predates MTP-head collection (no mtp.* entries), recollecting %s",
+                path,
+            )
         elif not _oqe_cache_has_required_expert_coverage(cache):
-            logger.info("oQe imatrix: cache missing required expert coverage, recollecting %s", path)
+            logger.info(
+                "oQe imatrix: cache missing required expert coverage, recollecting %s",
+                path,
+            )
         else:
             cache.reused = True
             logger.info("oQe imatrix: using cache %s", path)
             _emit_progress(
-                progress_callback, "imatrix", progress_end,
+                progress_callback,
+                "imatrix",
+                progress_end,
                 f"Using oQe imatrix cache ({len(cache.entries)} entries)",
                 {"cache_path": str(path), "entry_count": len(cache.entries)},
             )
@@ -10482,27 +11706,44 @@ def _load_or_collect_imatrix(
 
     logger.info(
         "oQe imatrix: collecting %d samples x %d tokens from %s%s",
-        num_samples, seq_length, calib_dataset, " (layer streaming)" if stream_calibration else "",
+        num_samples,
+        seq_length,
+        calib_dataset,
+        " (layer streaming)" if stream_calibration else "",
     )
     if stream_calibration:
         from mlx_lm.tokenizer_utils import load as load_tokenizer
 
         if is_qwen4_exp_model_type(_stream_source_model_type(config)):
             _qwen4_exp_apply_compat_patch()
-        tokenizer = load_tokenizer(Path(model_path), {"trust_remote_code": trust_remote_code})
+        tokenizer = load_tokenizer(
+            Path(model_path), {"trust_remote_code": trust_remote_code}
+        )
         entries, collection_metadata = _collect_imatrix_streaming(
-            model_path, tokenizer, config,
-            calib_dataset=calib_dataset, num_samples=num_samples, seq_length=seq_length,
-            trust_remote_code=trust_remote_code, progress_callback=progress_callback,
-            progress_start=progress_start, progress_end=progress_end,
+            model_path,
+            tokenizer,
+            config,
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            trust_remote_code=trust_remote_code,
+            progress_callback=progress_callback,
+            progress_start=progress_start,
+            progress_end=progress_end,
             require_mtp_entries=require_mtp_entries,
         )
     else:
         load_path = load_path_factory() if load_path_factory is not None else model_path
         entries, collection_metadata = _collect_imatrix(
-            load_path, config, calib_dataset=calib_dataset, num_samples=num_samples,
-            seq_length=seq_length, trust_remote_code=trust_remote_code,
-            progress_callback=progress_callback, progress_start=progress_start, progress_end=progress_end,
+            load_path,
+            config,
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            trust_remote_code=trust_remote_code,
+            progress_callback=progress_callback,
+            progress_start=progress_start,
+            progress_end=progress_end,
         )
     if not entries:
         raise RuntimeError(
@@ -10517,12 +11758,16 @@ def _load_or_collect_imatrix(
         "load_kind": collection_metadata.get("load_kind", "resident"),
         "collection": collection_metadata,
         "expert_coverage": collection_metadata.get("coverage", {}),
-        "requires_expert_counts": bool(collection_metadata.get("requires_expert_counts", False)),
+        "requires_expert_counts": bool(
+            collection_metadata.get("requires_expert_counts", False)
+        ),
         "processed_samples": int(collection_metadata.get("processed_samples", 0)),
     }
     _save_oqe_imatrix(path, entries, metadata)
     logger.info("oQe imatrix: wrote cache %s (%d entries)", path, len(entries))
-    return OQImatrixData(entries=entries, metadata=metadata, path=str(path), reused=False)
+    return OQImatrixData(
+        entries=entries, metadata=metadata, path=str(path), reused=False
+    )
 
 
 def _block_sensitivity_targets(
@@ -10673,8 +11918,18 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
         head_key = _STREAM_EMBED_KEY
     weight = plan.pop(head_key)
     text = config.get("text_config") or config
+    glimmer = None
+    if model_type == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+
+        glimmer = ModelConfig.from_dict(config).text_config
     width = int(weight.shape[1])
-    norm = nn.RMSNorm(width, eps=_stream_final_norm_eps(config))
+    eps = (
+        float(glimmer.rms_norm_eps)
+        if glimmer is not None
+        else _stream_final_norm_eps(config)
+    )
+    norm = nn.RMSNorm(width, eps=eps)
     norm.weight = plan.pop(f"{base}model.norm.weight")
     if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
         norm.weight = 1.0 + norm.weight.astype(mx.float32)
@@ -10689,6 +11944,10 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
             hidden = parts["collapse"](hidden)
         elif hidden.ndim == 4:
             hidden = hidden.mean(axis=2)
+        if glimmer is not None:
+            logits = head(norm(hidden)) * glimmer.output_multiplier
+            cap = glimmer.final_logit_softcapping
+            return mx.tanh(logits / cap) * cap
         if not _is_muse_spark(config):
             return head(norm(hidden))
         out = head(norm(hidden).astype(weight.dtype)).astype(mx.float32)
@@ -10921,8 +12180,12 @@ def _build_streaming_proxy_for_sensitivity(
 
     all_weights = _LazyTensorIndex(weight_files, config=config)
     all_weights, cast_predicate, _ = _discover_or_fallback_sanitize(
-        all_weights, config,
-        source=source, text_only=False, preserve_mtp=preserve_mtp, allow_eager=False,
+        all_weights,
+        config,
+        source=source,
+        text_only=False,
+        preserve_mtp=preserve_mtp,
+        allow_eager=False,
     )
 
     config["_oq_non_quantizable"] = _build_non_quantizable_set(config)
@@ -10944,10 +12207,14 @@ def _build_streaming_proxy_for_sensitivity(
         return (base_bits if pred is not False else None, gs, base_mode)
 
     per_layer_config = _stream_quantize_tensors(
-        all_weights, writer, config,
-        target_dtype=target_dtype, cast_predicate=cast_predicate,
+        all_weights,
+        writer,
+        config,
+        target_dtype=target_dtype,
+        cast_predicate=cast_predicate,
         base_spec=(base_bits, base_gs, base_mode),
-        get_spec=_proxy_spec, preserve_mtp=preserve_mtp,
+        get_spec=_proxy_spec,
+        preserve_mtp=preserve_mtp,
     )
 
     del all_weights
@@ -10959,7 +12226,12 @@ def _build_streaming_proxy_for_sensitivity(
         writer.write_index()
 
     _finalize_quant_config(
-        source, output, config, quantization_config, per_layer_config, dtype,
+        source,
+        output,
+        config,
+        quantization_config,
+        per_layer_config,
+        dtype,
         preserve_mtp=preserve_mtp,
     )
 
