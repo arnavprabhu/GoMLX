@@ -3550,6 +3550,7 @@ def _chain_next_drafts(
         else None
     )
     n = committed.shape[0]
+    narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -3557,6 +3558,7 @@ def _chain_next_drafts(
             state.mtp_cache,
             return_hidden=True,
             logits_keep=1,
+            **narrow,
         )
     else:
         logits = None
@@ -3624,6 +3626,7 @@ def _chain_next_drafts(
                 tok.reshape(1, 1),
                 chain_cache,
                 return_hidden=True,
+                **narrow,
             )
         else:
             source, head_hidden = coarse.hidden(h, tok.reshape(1, 1), chain_cache)
@@ -4584,6 +4587,12 @@ def _min_p_eligible(sampler, vocab: int) -> bool:
     )
 
 
+def _draft_candidates_kwargs(model) -> dict:
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    narrows = getattr(forward, "_omlx_draft_candidates", False)
+    return {"candidates": True} if narrows else {}
+
+
 def _min_p_support(sampler, logits):
     import mlx.core as mx
 
@@ -4740,14 +4749,14 @@ def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> b
     return bool(predraft(gen_batch, state, captured, m_arr + 1, anchor))
 
 
-def _max_verify_rows(model: Any) -> Optional[int]:
-    """The target's ``_omlx_mtp_max_verify_rows`` cap, or None without one."""
+def _max_verify_rows(model: Any, attr: str = "_omlx_mtp_max_verify_rows") -> int | None:
+    """The target's ``attr`` cap (default ``_omlx_mtp_max_verify_rows``), or None."""
     for candidate in (
         model,
         getattr(model, "_language_model", None),
         getattr(model, "language_model", None),
     ):
-        rows = getattr(candidate, "_omlx_mtp_max_verify_rows", None)
+        rows = getattr(candidate, attr, None)
         if rows is not None:
             return int(rows)
     return None
@@ -4786,8 +4795,9 @@ def _context_copy_drafts(
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
+            wide_after_one_window=bool(
+                getattr(_drafter_for(gen_batch.model), "wide_after_one_window", False)
+                or _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_after_one_window")
             ),
         )
     copier = state.context_copy

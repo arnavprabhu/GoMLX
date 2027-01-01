@@ -733,7 +733,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Peut réduire la qualité",
-  "modal.model_settings.qwen_oq_a8_hint": "Exécute le prefill avec des activations INT8 sur les modèles Qwen, DeepSeek V4.1 et MiniMax M3 pris en charge. Nécessite une puce M5 ou plus récente et les kernels natifs. La qualité de sortie peut changer, et cette option ne peut pas être combinée avec le prefill ANE. S’applique après le rechargement du modèle.",
+  "modal.model_settings.qwen_oq_a8_hint": "Exécute le prefill avec des activations INT8 sur les modèles Qwen, DeepSeek V4.1, MiniMax M3 et Mistral Large 5 pris en charge. Nécessite une puce M5 ou plus récente et les kernels natifs. La qualité de sortie peut changer, et cette option ne peut pas être combinée avec le prefill ANE. S’applique après le rechargement du modèle.",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "Peut être combiné avec Lightning MTP : la tête de brouillon reste en mémoire tandis que les experts du backbone sont diffusés depuis le SSD. Pas avec VLM MTP ou DFlash.",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",
   "modal.model_settings.lightning_mtp": "Lightning MTP",

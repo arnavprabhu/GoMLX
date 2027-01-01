@@ -1550,7 +1550,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "mistral_large5" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
