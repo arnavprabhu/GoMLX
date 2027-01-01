@@ -9764,3 +9764,165 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+def test_live_inv_eng_08_moe_offload_admission_non_negativity():
+    """Live conformance for INV-ENG-08: clamped MoE offload admission and zero-count savings."""
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.patches import moe_expert_offload as moe_offload_mod
+    from omlx.patches.deepseek_v41.moe_offload import ExpertSavingsSummary
+    from omlx.patches.moe_expert_offload import OffloadAdmissionSummary
+
+    # Synthesize a counterexample where saved > full_size and current > ceiling
+    # would bypass ceiling if admission_bytes were unclamped.
+    s = z3.Solver()
+    full_sz, expert_bytes, current, ceiling = z3.Ints(
+        "full_sz expert_bytes current ceiling"
+    )
+    # With 64 experts, minimum_experts=8, resident_fraction=0.25 -> capacity=16, saved=0.75*expert_bytes.
+    saved_num = expert_bytes * 3
+    s.add(
+        full_sz >= 1024,
+        full_sz <= 64 * 1024,
+        expert_bytes >= 4096,
+        expert_bytes <= 256 * 1024,
+        saved_num > full_sz * 4,
+        ceiling > 0,
+        ceiling <= 128 * 1024,
+        current > ceiling,
+        current * 4 + (full_sz * 4 - saved_num) <= ceiling * 4,
+    )
+    m = assert_sat_counterexample(s, "INV-ENG-08-live-synth")
+    full_val = m[full_sz].as_long()
+    expert_val = m[expert_bytes].as_long()
+    current_val = m[current].as_long()
+    ceiling_val = m[ceiling].as_long()
+
+    # 1. OffloadAdmissionSummary.admission_bytes clamps saved > full_size to 0.
+    summary = OffloadAdmissionSummary(minimum_experts=8, containers=((expert_val, 64),))
+    admitted = summary.admission_bytes(full_val, resident_fraction=0.25)
+    assert admitted == 0
+    assert current_val + admitted > ceiling_val
+
+    # Negative full_size inputs are also clamped to 0 on all return paths.
+    assert summary.admission_bytes(-full_val, resident_fraction=0.25) == 0
+    empty_summary = OffloadAdmissionSummary(minimum_experts=8, containers=())
+    assert empty_summary.admission_bytes(-full_val, resident_fraction=0.25) == 0
+
+    # 2. EnginePool._entry_runtime_resident_size clamps even a negative monkeypatched estimator.
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="moe-clamp",
+        model_path="/tmp/fake/moe-clamp",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=full_val,
+    )
+    settings = SimpleNamespace(
+        moe_expert_offload_enabled=True,
+        moe_expert_offload_resident_fraction=0.25,
+        mtp_enabled=False,
+    )
+    with patch.object(
+        moe_offload_mod,
+        "estimate_offload_admission_bytes",
+        return_value=-full_val,
+    ):
+        resident = pool._entry_runtime_resident_size(
+            entry, settings, log_decision=False
+        )
+    assert resident >= 0
+
+    # 3. DeepSeek V4.1 ExpertSavingsSummary.savings guards count <= 0.
+    zero_summary = ExpertSavingsSummary(
+        count=0,
+        floor=4,
+        full_bytes=full_val,
+        layer_bytes=(expert_val,),
+        draft_bytes=1024,
+    )
+    assert zero_summary.savings(0.25, mtp_resident=False) == 0
+    assert zero_summary.savings(0.25, mtp_resident=True) == 0
+
+
+def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
+    """Live conformance for INV-ENG-09: _EntryResidencyCache key separation and invalidation."""
+    from omlx import engine_pool as engine_pool_mod
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.patches import moe_expert_offload as moe_offload_mod
+    from omlx.patches.moe_expert_offload import OffloadAdmissionSummary
+
+    # Synthesize distinct container sizes for mtp=False, mtp=True, and post-clear generation.
+    s = z3.Solver()
+    full_sz, b_false, b_true, b_next = z3.Ints("full_sz b_false b_true b_next")
+    s.add(
+        full_sz == 100_000,
+        b_false >= 4_000,
+        b_false <= 20_000,
+        b_true >= b_false + 64,
+        b_true <= 30_000,
+        b_next >= b_true + 64,
+        b_next <= 40_000,
+    )
+    m = assert_sat_counterexample(s, "INV-ENG-09-live-synth")
+    full_val = m[full_sz].as_long()
+    bytes_false = m[b_false].as_long()
+    bytes_true = m[b_true].as_long()
+    bytes_next = m[b_next].as_long()
+
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="res-cache",
+        model_path="/tmp/fake/res-cache",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=full_val,
+    )
+
+    gen = {"version": 0}
+    calls: list[bool] = []
+
+    def fake_summarize(_path, *, mtp_resident=False):
+        calls.append(bool(mtp_resident))
+        if gen["version"] == 0:
+            total = bytes_true if mtp_resident else bytes_false
+        else:
+            total = bytes_next
+        return OffloadAdmissionSummary(minimum_experts=8, containers=((total, 64),))
+
+    with patch.object(
+        moe_offload_mod,
+        "summarize_offload_admission",
+        side_effect=fake_summarize,
+    ):
+        val_f1 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        assert isinstance(entry._residency_cache, engine_pool_mod._EntryResidencyCache)
+        val_f2 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        val_t1 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=True
+        )
+        val_t2 = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=True
+        )
+        assert val_f1 == val_f2
+        assert val_t1 == val_t2
+        assert val_f1 != val_t1
+        assert calls == [False, True]
+
+        # Simulate checkpoint update + clear_residency_cache() invalidation.
+        gen["version"] = 1
+        entry.clear_residency_cache()
+        assert entry._residency_cache is None
+
+        val_after = pool._cached_moe_offload_admission_bytes(
+            entry, full_val, 0.25, mtp_resident=False
+        )
+        assert calls == [False, True, False]
+        assert val_after == OffloadAdmissionSummary(
+            minimum_experts=8, containers=((bytes_next, 64),)
+        ).admission_bytes(full_val, 0.25)
+        assert val_after != val_f1
