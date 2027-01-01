@@ -3,6 +3,81 @@
 
     const dialogReturnFocus = new WeakMap();
 
+    const TABBABLE_SELECTOR = [
+        'a[href]',
+        'area[href]',
+        'button',
+        'input:not([type="hidden"])',
+        'select',
+        'textarea',
+        'audio[controls]',
+        'video[controls]',
+        'details > summary:first-of-type',
+        '[contenteditable]:not([contenteditable="false"])',
+        '[tabindex]',
+    ].join(', ');
+
+    const DOC_POS_PRECEDING = 2;
+    const DOC_POS_FOLLOWING = 4;
+    const DOC_POS_CONTAINS = 8;
+
+    function isDirectFirstSummary(el, details) {
+        if (!el || !details) return false;
+        const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+        if (tag !== 'SUMMARY') return false;
+        if (el.parentElement !== undefined && el.parentElement !== details) return false;
+        if (details.children && typeof details.children.length === 'number') {
+            for (let i = 0; i < details.children.length; i += 1) {
+                const child = details.children[i];
+                const childTag = child && typeof child.tagName === 'string'
+                    ? child.tagName.toUpperCase()
+                    : '';
+                if (childTag === 'SUMMARY') {
+                    return child === el;
+                }
+            }
+        }
+        return true;
+    }
+
+    function isInsideClosedDetails(el) {
+        if (!el || typeof el.closest !== 'function') return false;
+        const closedDetails = el.closest('details:not([open])');
+        if (!closedDetails) return false;
+        if (closedDetails === el || isDirectFirstSummary(el, closedDetails)) {
+            const parent = closedDetails.parentElement;
+            return Boolean(
+                parent && typeof parent.closest === 'function'
+                    && parent.closest('details:not([open])')
+            );
+        }
+        return true;
+    }
+
+    function isElementFocusable(el) {
+        if (!el || el.isConnected === false || typeof el.focus !== 'function') return false;
+        if (el.disabled) return false;
+        if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
+        if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
+        if (isInsideClosedDetails(el)) return false;
+        if (typeof el.getClientRects === 'function' && !el.getClientRects().length) return false;
+        if (typeof getComputedStyle === 'function') {
+            try {
+                const style = getComputedStyle(el);
+                if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+            } catch (_err) {
+                // Ignore non-Element mocks in unit tests.
+            }
+        }
+        return true;
+    }
+
+    function getTabbableControls(container) {
+        if (!container || typeof container.querySelectorAll !== 'function') return [];
+        return Array.from(container.querySelectorAll(TABBABLE_SELECTOR))
+            .filter((el) => (el.tabIndex === undefined || el.tabIndex >= 0) && isElementFocusable(el));
+    }
+
     function syncModalDialog(el, isOpen) {
         if (!el || typeof el.showModal !== 'function') return;
         if (isOpen) {
@@ -33,41 +108,68 @@
     function trapDialogFocus(event) {
         const container = event.currentTarget;
         if (!container) return;
-        const controls = Array.from(container.querySelectorAll(
-            'a[href], button, input, select, textarea, [tabindex]'
-        )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled')
-            && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+        const controls = getTabbableControls(container);
         if (!controls.length) {
             event.preventDefault();
-            const fallback = container.querySelector('[autofocus]') || container;
+            const fallback = typeof container.querySelector === 'function'
+                ? (container.querySelector('[autofocus]') || container)
+                : container;
             if (fallback && typeof fallback.focus === 'function') {
                 fallback.focus();
             }
             return;
         }
-        const index = controls.indexOf(document.activeElement);
-        if (index < 0 || (event.shiftKey ? index <= 0 : index === controls.length - 1)) {
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        const index = controls.indexOf(active);
+
+        if (index >= 0) {
+            if (event.shiftKey ? index === 0 : index === controls.length - 1) {
+                event.preventDefault();
+                const target = event.shiftKey ? last : first;
+                if (target && typeof target.focus === 'function') {
+                    target.focus();
+                }
+            }
+            return;
+        }
+
+        const activeInsideContainer = Boolean(
+            active && typeof container.contains === 'function' && container.contains(active)
+        );
+        if (!activeInsideContainer) {
             event.preventDefault();
-            const target = event.shiftKey ? controls[controls.length - 1] : controls[0];
+            const target = event.shiftKey ? last : first;
             if (target && typeof target.focus === 'function') {
                 target.focus();
             }
+            return;
         }
-    }
 
-    function isElementFocusable(el) {
-        if (!el || el.isConnected === false || typeof el.focus !== 'function') return false;
-        if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
-        if (typeof el.getClientRects === 'function' && !el.getClientRects().length) return false;
-        if (typeof getComputedStyle === 'function') {
-            try {
-                const style = getComputedStyle(el);
-                if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
-            } catch (_err) {
-                // Ignore non-Element mocks in unit tests.
+        if (event.shiftKey) {
+            const beforeFirst = active === container
+                || (typeof active.compareDocumentPosition === 'function'
+                    && (active.compareDocumentPosition(first) & DOC_POS_FOLLOWING) !== 0);
+            if (beforeFirst) {
+                event.preventDefault();
+                if (last && typeof last.focus === 'function') {
+                    last.focus();
+                }
+            }
+            return;
+        }
+
+        if (active !== container && typeof active.compareDocumentPosition === 'function') {
+            const pos = active.compareDocumentPosition(last);
+            const afterLast = (pos & DOC_POS_PRECEDING) !== 0 && (pos & DOC_POS_CONTAINS) === 0;
+            if (afterLast) {
+                event.preventDefault();
+                if (first && typeof first.focus === 'function') {
+                    first.focus();
+                }
             }
         }
-        return true;
     }
 
     function resolveCandidate(candidate) {
@@ -120,14 +222,10 @@
                 return document.activeElement;
             }
             if (!panelEl) return null;
-            if (typeof panelEl.querySelectorAll === 'function') {
-                const controls = Array.from(panelEl.querySelectorAll(
-                    'a[href], button, input, select, textarea, [tabindex]'
-                )).filter((el) => (el.tabIndex === undefined || el.tabIndex >= 0) && isElementFocusable(el));
-                if (controls.length) {
-                    controls[0].focus();
-                    return controls[0];
-                }
+            const controls = getTabbableControls(panelEl);
+            if (controls.length) {
+                controls[0].focus();
+                return controls[0];
             }
             return focusCandidate(panelEl, { allowProgrammaticTabIndex: true });
         }
@@ -179,16 +277,7 @@
     }
 
     function isFocusCandidateEligible(el) {
-        if (!el || typeof el.focus !== 'function') return false;
-        if (el.isConnected === false) return false;
-        if (el.disabled) return false;
-        if (typeof el.matches === 'function' && el.matches(':disabled')) return false;
-        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
-        if (typeof getComputedStyle === 'function') {
-            const style = getComputedStyle(el);
-            if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
-        }
-        return true;
+        return isElementFocusable(el);
     }
 
     function resolveFocusCandidates(candidates, root) {
@@ -259,6 +348,7 @@
     if (global) {
         global.syncModalDialog = syncModalDialog;
         global.trapDialogFocus = trapDialogFocus;
+        global.getTabbableControls = getTabbableControls;
         global.createDisclosureFocusManager = createDisclosureFocusManager;
         global.restoreFocusToTarget = restoreFocusToTarget;
         global.omlxRestoreFocus = omlxRestoreFocus;
@@ -268,6 +358,7 @@
         module.exports = {
             syncModalDialog,
             trapDialogFocus,
+            getTabbableControls,
             createDisclosureFocusManager,
             restoreFocusToTarget,
             omlxRestoreFocus,

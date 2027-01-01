@@ -3385,3 +3385,136 @@ def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
         page.close()
         browser.close()
         assert not errors
+
+
+@pytest.mark.integration
+def test_model_settings_modal_disclosure_keyboard_traversal(keyboard_page):
+    page, expect = keyboard_page
+
+    # Enable Qwen ANE backend so Experimental tab renders ANE Tuning Overrides disclosure.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [{
+            id: 'sample-model',
+            ane_prefill_backend: 'qwen',
+            settings: {},
+        }];
+    }""")
+
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model).to_be_visible()
+
+    # 1. Performance tab: GPU Power Limit guide <details><summary> traversal.
+    model.locator("#ms-tab-performance").click()
+    perf_panel = model.locator("#ms-panel-performance")
+    expect(perf_panel).to_be_visible()
+
+    gpu_details = perf_panel.locator("details").first
+    gpu_summary = gpu_details.locator("summary").first
+    expect(gpu_summary).to_be_visible()
+
+    gpu_summary.focus()
+    expect(gpu_summary).to_be_focused()
+    assert gpu_details.evaluate("el => !el.open")
+
+    # Pressing Tab on the summary advances to the next visible control in DOM order
+    # rather than snapping back to the first modal button.
+    expected_next = model.evaluate("""(dialog) => {
+        const controls = window.getTabbableControls(dialog);
+        const idx = controls.indexOf(document.activeElement);
+        return {
+            idx,
+            nextTag: idx >= 0 && idx + 1 < controls.length ? controls[idx + 1].tagName : null,
+        };
+    }""")
+    assert expected_next["idx"] > 0
+    assert expected_next["nextTag"] is not None
+
+    page.keyboard.press("Tab")
+    after_tab = model.evaluate("""(dialog) => {
+        const controls = window.getTabbableControls(dialog);
+        const summary = dialog.querySelector('#ms-panel-performance details > summary');
+        const summaryIdx = controls.indexOf(summary);
+        return {
+            activeIdx: controls.indexOf(document.activeElement),
+            expectedIdx: summaryIdx + 1,
+        };
+    }""")
+    assert after_tab["activeIdx"] == after_tab["expectedIdx"]
+
+    page.keyboard.press("Shift+Tab")
+    expect(gpu_summary).to_be_focused()
+
+    # Pressing Enter expands the disclosure without losing focus on <summary>.
+    page.keyboard.press("Enter")
+    assert gpu_details.evaluate("el => el.open")
+    expect(gpu_summary).to_be_focused()
+
+    # 2. Experimental tab: ANE Tuning Overrides <details><summary> + 6 conditional checkboxes.
+    model.locator("#ms-tab-experimental").click()
+    exp_panel = model.locator("#ms-panel-experimental")
+    expect(exp_panel).to_be_visible()
+
+    ane_details = exp_panel.locator("details").first
+    ane_summary = ane_details.locator("summary").first
+    expect(ane_summary).to_be_visible()
+    assert ane_details.evaluate("el => !el.open")
+
+    # Collapsed disclosure excludes all descendant checkboxes from getTabbableControls.
+    collapsed_cb_count = model.evaluate("""(dialog) => {
+        const details = dialog.querySelector('#ms-panel-experimental details');
+        const controls = window.getTabbableControls(dialog);
+        return controls.filter(el => el !== details.querySelector('summary') && details.contains(el)).length;
+    }""")
+    assert collapsed_cb_count == 0
+
+    # Set allowCpu=false so dependent checkboxes are disabled, then expand via Space.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.aneTuningOverrides.allowCpu = false;
+        app.aneTuningOverrides.allowAneGdn = true;
+    }""")
+    ane_summary.focus()
+    expect(ane_summary).to_be_focused()
+    page.keyboard.press("Space")
+    assert ane_details.evaluate("el => el.open")
+    expect(ane_summary).to_be_focused()
+
+    # Only the 2 enabled checkboxes (allowCpu, allowAneGdn) should be visited by Tab.
+    enabled_checkboxes = ane_details.locator('input[type="checkbox"]:enabled')
+    disabled_checkboxes = ane_details.locator('input[type="checkbox"]:disabled')
+    assert enabled_checkboxes.count() == 2
+    assert disabled_checkboxes.count() == 4
+
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(1)).to_be_focused()
+
+    # Shift+Tab reverses the exact order back to <summary>.
+    page.keyboard.press("Shift+Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(ane_summary).to_be_focused()
+
+    # Enabling allowCpu via keyboard Space unlocks all 6 checkboxes for Tab traversal.
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Space")
+    all_checkboxes = ane_details.locator('input[type="checkbox"]')
+    assert ane_details.locator('input[type="checkbox"]:enabled').count() == 6
+    for idx in range(1, 6):
+        page.keyboard.press("Tab")
+        expect(all_checkboxes.nth(idx)).to_be_focused()
+
+    # Collapsing the disclosure again excludes all descendant checkboxes.
+    ane_summary.focus()
+    page.keyboard.press("Enter")
+    assert ane_details.evaluate("el => !el.open")
+    recollapsed_cb_count = model.evaluate("""(dialog) => {
+        const details = dialog.querySelector('#ms-panel-experimental details');
+        const controls = window.getTabbableControls(dialog);
+        return controls.filter(el => el !== details.querySelector('summary') && details.contains(el)).length;
+    }""")
+    assert recollapsed_cb_count == 0
