@@ -123,7 +123,7 @@ struct QuantizationScreen: View {
 
             ErrorBanner(
                 message: vm.lastError,
-                onRetry: vm.isModelsLoadFailed
+                onRetry: vm.canRetryModelsLoad
                     ? { Task { await vm.retryLoadModels(client: services.client) } }
                     : nil,
                 onDismiss: { vm.lastError = nil }

@@ -326,6 +326,66 @@ final class QuantizationScreenVMTests: XCTestCase {
         XCTAssertNil(vm.lastError)
     }
 
+    func testCanRetryModelsLoadClearsWhenBannerErrorIsOverwrittenOrDismissed() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let vm = QuantizationScreenVM()
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Initial models load failure enables Retry.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (503, Data("server restarting".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.loadModels(client: client)
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertTrue(vm.canRetryModelsLoad)
+
+        // Another action failing overwrites lastError: Retry must disappear even
+        // though modelsLoadState is still .failed.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/upload/cancel/upload-1" {
+                return (500, Data("cancel rejected".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.performCancelUpload(taskId: "upload-1", client: client)
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertTrue(vm.lastError?.contains("Cancel failed") == true)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Re-failing loadModels restores the load error banner and Retry.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (503, Data("server restarting".utf8))
+            }
+            return (404, Data())
+        }
+        await vm.loadModels(client: client)
+        XCTAssertTrue(vm.canRetryModelsLoad)
+
+        // Dismissing the banner clears Retry eligibility while the load state
+        // remains .failed.
+        vm.lastError = nil
+        XCTAssertTrue(vm.isModelsLoadFailed)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+
+        // Successful retry leaves Retry disabled.
+        QuantizationMockURLProtocol.setHandler { req in
+            if req.url?.path == "/admin/api/oq/models" {
+                return (200, Data(#"{"models": [], "all_models": []}"#.utf8))
+            }
+            return (404, Data())
+        }
+        await vm.retryLoadModels()
+        XCTAssertEqual(vm.modelsLoadState, .loaded)
+        XCTAssertFalse(vm.isModelsLoadFailed)
+        XCTAssertFalse(vm.canRetryModelsLoad)
+    }
+
     func testUploadCancelAndRemoveRouteErrorsToLastError() async throws {
         let (client, session) = makeClient()
         defer { session.invalidateAndCancel() }

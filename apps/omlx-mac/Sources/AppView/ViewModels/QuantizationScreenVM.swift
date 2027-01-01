@@ -92,6 +92,13 @@ final class QuantizationScreenVM {
         return false
     }
 
+    /// Retry is only valid while the banner is still showing the models-load
+    /// error. Once another action overwrites `lastError` (or the user dismisses
+    /// the banner), the Retry button must not trigger a models reload.
+    var canRetryModelsLoad: Bool {
+        isModelsLoadFailed && lastModelsLoadError != nil && lastError == lastModelsLoadError
+    }
+
     var currentSymPresetInfo: OQSymPresetInfo? {
         symPresets.first(where: { $0.id == symPreset }) ?? symPresets.first
     }
