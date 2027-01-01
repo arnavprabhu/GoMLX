@@ -1,5 +1,6 @@
 import logging
 import re
+import sys
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,13 +133,20 @@ def test_ane_hybrid_drift_defects_stay_fixed():
     assert "@{}" not in init_helper
 
     # 3. ane_dual_cpu_fp16_q4_swiglu_t forwards to ane_dual_cpu_fp16_swiglu_t
-    #    with bits = 4 so K % group_size != 0 is enforced uniformly.
+    #    with bits = 4 and both route through validate_hybrid_affine so
+    #    gpu_scales.ndim() == 2 and K % group_size == 0 are enforced uniformly.
     q4_wrapper = source.split("array ane_dual_cpu_fp16_q4_swiglu_t(", 1)[1]
     q4_wrapper = q4_wrapper.split("array ane_q4_swiglu_down_t(", 1)[0]
     assert "return ane_dual_cpu_fp16_swiglu_t(" in q4_wrapper
     swiglu_entry = source.split("array ane_dual_cpu_fp16_swiglu_t(", 1)[1]
     swiglu_entry = swiglu_entry.split("array ane_dual_affine_swiglu_t(", 1)[0]
-    assert "K % group_size != 0" in swiglu_entry
+    assert "validate_hybrid_affine(" in swiglu_entry
+    affine_cfg = source.split("bool is_valid_affine_gpu_config(", 1)[1]
+    affine_cfg = affine_cfg.split("bool is_valid_affine_gpu_shape(", 1)[0]
+    assert "gpu_scales.ndim() == 2" in affine_cfg
+    affine_shape = source.split("bool is_valid_affine_gpu_shape(", 1)[1]
+    affine_shape = affine_shape.split("bool ane_model_matches(", 1)[0]
+    assert "K % group_size == 0" in affine_shape
 
 
 @pytest.fixture(autouse=True)
@@ -3234,8 +3242,9 @@ def test_compile_cache_native_gate_is_exact_opt_in(ane_mm):
 
 def test_compile_cache_covers_all_five_native_compile_sites(ane_mm):
     """Qwen and K2 compile sites share the content-hash cache."""
-    assert ane_mm.count("load_or_compile_ane_model(") == 5
-    assert ane_mm.count("model, identifier, ane_instance") == 3
+    assert ane_mm.count("load_or_compile_ane_model(") == 2
+    assert ane_mm.count("compile_ane_in_memory_model(") == 3
+    assert ane_mm.count("compile_shared_ane_program(") == 4
     assert ane_mm.count("init_standalone_model(") == 3
     assert ane_mm.count("@selector(compileWithQoS:options:error:)") == 1
 
@@ -3909,3 +3918,183 @@ def test_causal_pipeline_hot_loop_has_no_host_sync_calls():
                     and node.func.value.id == "mx"
                     and node.func.attr == "eval"
                 ), f"Forbidden mx.eval() host sync in {fn_name}:{node.lineno}"
+
+
+def test_mil_builders_share_unified_header_constants_and_op_annotations(ane_mm):
+    """All five MIL builders emit one buildInfo block and uniform op names."""
+    assert ane_mm.count("coremlc-component-MIL") == 1
+    assert ane_mm.count("coremlc-version") == 1
+    assert "3510.2.1" not in ane_mm
+    assert "3505.4.1" not in ane_mm
+    assert "coremltools-version" not in ane_mm
+    assert ane_mm.count("mil_program_header()") == 6
+    assert ane_mm.count("mil_conv_constants()") == 3
+    assert ane_mm.count("append_mil_linear_conv_epilogue(") == 4
+    assert ane_mm.count("append_fp16_swiglu_down_func(") == 3
+
+    swiglu_helper = ane_mm.split("void append_fp16_swiglu_down_func(", 1)[1]
+    swiglu_helper = swiglu_helper.split("NSString *fp16_swiglu_down_mil(", 1)[0]
+    for op_name in ("gate", "up", "silu", "swiglu", "down"):
+        assert f'[name=string(\\"{op_name}\\")]' in swiglu_helper
+
+
+def test_ane_compile_paths_check_private_classes_before_objc_msgsend(ane_mm):
+    """Every _ANEInMemoryModel compilation path guards nil classes before objc_msgSend."""
+    compile_helper = ane_mm.split(
+        "CompiledAneModel compile_ane_in_memory_model(", 1
+    )[1]
+    compile_helper = compile_helper.split("NSData *make_blob(", 1)[0]
+    assert compile_helper.index("if (!descriptor_class || !model_class)") < (
+        compile_helper.index("objc_msgSend")
+    )
+    assert "std::runtime_error" in compile_helper
+
+    init_standalone = ane_mm.split("void init_standalone_model(", 1)[1]
+    init_standalone = init_standalone.split(
+        "AneLinearModel::AneLinearModel(", 1
+    )[0]
+    assert "if (!request_class || !surface_class)" in init_standalone
+    assert "compile_ane_in_memory_model(" in init_standalone
+    assert "execution_options_" in init_standalone
+
+    for fn_header, end_marker in (
+        ("AneLinearBankBuilder::compile(", "ane_compile_linear_bank("),
+        ("ane_compile_program(", "ane_compile_swiglu_down("),
+        ("AneFusedBankBuilder::compile(", "ane_compile_swiglu_down_bank("),
+    ):
+        block = ane_mm.split(fn_header, 1)[1].split(end_marker, 1)[0]
+        assert "compile_shared_ane_program(" in block
+        assert "_ANEInMemoryModelDescriptor" not in block
+
+
+def test_all_twelve_hybrid_entrypoints_share_validation_helpers(ane_mm):
+    """All 12 validated *_t entrypoints route through shared validation helpers."""
+    affine_entries = (
+        ("array cpu_fp16_affine_qmm_t(", "array ane_affine_qmm_t("),
+        ("array ane_affine_qmm_t(", "array ane_cpu_fp16_affine_qmm_t("),
+        ("array ane_cpu_fp16_affine_qmm_t(", "array ane_q4_affine_qmm_t("),
+        ("array ane_affine_swiglu_t(", "array ane_cpu_fp16_swiglu_t("),
+        ("array ane_cpu_fp16_swiglu_t(", "array ane_cpu_fp16_q4_swiglu_t("),
+        ("array ane_dual_affine_qmm_t(", "array ane_dual_cpu_fp16_affine_qmm_t("),
+        (
+            "array ane_dual_cpu_fp16_affine_qmm_t(",
+            "array ane_dual_cpu_fp16_swiglu_t(",
+        ),
+        ("array ane_dual_cpu_fp16_swiglu_t(", "array ane_dual_affine_swiglu_t("),
+        ("array ane_dual_affine_swiglu_t(", "array ane_dual_q4_swiglu_t("),
+    )
+    for start_marker, end_marker in affine_entries:
+        block = ane_mm.split(start_marker, 1)[1].split(end_marker, 1)[0]
+        assert "validate_hybrid_affine(" in block
+
+    swiglu_down_entries = (
+        ("array ane_q4_swiglu_down_t(", "array ane_dual_q4_swiglu_down_t("),
+        (
+            "array ane_dual_q4_swiglu_down_t(",
+            "array ane_dual_cpu_fp16_q4_swiglu_down_t(",
+        ),
+        (
+            "array ane_dual_cpu_fp16_q4_swiglu_down_t(",
+            "class AneDualOnlyPrimitive",
+        ),
+    )
+    for start_marker, end_marker in swiglu_down_entries:
+        block = ane_mm.split(start_marker, 1)[1].split(end_marker, 1)[0]
+        assert "validate_hybrid_swiglu_down(" in block
+
+    q4_valid = ane_mm.split("bool is_valid_q4_weight(", 1)[1].split(
+        "BNNSNDArrayDescriptor", 1
+    )[0]
+    assert "input_dim % 128 == 0" in q4_valid
+    assert "scales.ndim() == 2" in q4_valid
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
+def test_cpu_fp16_affine_qmm_rejects_bad_scale_rank_and_non_divisible_k():
+    if not mx.metal.is_available():
+        pytest.skip("Metal is unavailable")
+    if not fast.has_symbol("cpu_fp16_affine_qmm_t"):
+        pytest.skip("Qwen3.5 native custom kernel is unavailable")
+
+    rows, k_valid, cpu_n, gpu_n = 64, 128, 64, 64
+    x = mx.ones((1, rows, k_valid), dtype=mx.float16)
+    cpu_weight = mx.ones((cpu_n, k_valid), dtype=mx.float16)
+    gpu_weight = mx.zeros((gpu_n, k_valid * 4 // 32), dtype=mx.uint32)
+
+    # Rank-1 and rank-3 gpu_scales must be rejected with ValueError.
+    for bad_shape in ((gpu_n,), (gpu_n, 1, 1)):
+        bad_scales = mx.zeros(bad_shape, dtype=mx.float16)
+        bad_biases = mx.zeros_like(bad_scales)
+        with pytest.raises(ValueError):
+            fast.cpu_fp16_affine_qmm_t(
+                x, cpu_weight, gpu_weight, bad_scales, bad_biases, 4, group_size=128
+            )
+
+    # Non-divisible K % group_size != 0 must be rejected even when K * bits % 32 == 0.
+    k_bad = 160
+    x_bad = mx.ones((1, rows, k_bad), dtype=mx.float16)
+    cpu_bad = mx.ones((cpu_n, k_bad), dtype=mx.float16)
+    gpu_bad = mx.zeros((gpu_n, k_bad * 4 // 32), dtype=mx.uint32)
+    scales_bad = mx.zeros((gpu_n, k_bad // 128), dtype=mx.float16)
+    biases_bad = mx.zeros_like(scales_bad)
+    with pytest.raises(ValueError):
+        fast.cpu_fp16_affine_qmm_t(
+            x_bad, cpu_bad, gpu_bad, scales_bad, biases_bad, 4, group_size=128
+        )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
+def test_ane_cpu_hybrid_entrypoints_reject_bad_scale_rank():
+    if not mx.metal.is_available() or not fast.ane_available():
+        pytest.skip("Metal/ANE unavailable")
+    for sym in (
+        "ane_compile_linear",
+        "ane_cpu_fp16_affine_qmm_t",
+        "ane_cpu_fp16_swiglu_t",
+        "ane_dual_cpu_fp16_affine_qmm_t",
+        "ane_dual_cpu_fp16_swiglu_t",
+    ):
+        if not fast.has_symbol(sym):
+            pytest.skip(f"Missing native symbol {sym}")
+
+    rows, k_dim, cpu_n, gpu_n = 64, 128, 128, 128
+    model = fast.ane_compile_linear(mx.ones((64, k_dim), dtype=mx.float32), rows)
+    x = mx.ones((1, rows, k_dim), dtype=mx.float16)
+    cpu_weight = mx.ones((cpu_n, k_dim), dtype=mx.float16)
+    gpu_weight = mx.zeros((gpu_n, k_dim * 4 // 32), dtype=mx.uint32)
+
+    for bad_shape in ((gpu_n,), (gpu_n, 1, 1)):
+        bad_scales = mx.zeros(bad_shape, dtype=mx.float16)
+        bad_biases = mx.zeros_like(bad_scales)
+        with pytest.raises(ValueError):
+            fast.ane_cpu_fp16_affine_qmm_t(
+                x, cpu_weight, gpu_weight, bad_scales, bad_biases, model, 4, group_size=128
+            )
+        with pytest.raises(ValueError):
+            fast.ane_cpu_fp16_swiglu_t(
+                x, cpu_weight, gpu_weight, bad_scales, bad_biases, model, 4, group_size=128
+            )
+        with pytest.raises(ValueError):
+            fast.ane_dual_cpu_fp16_affine_qmm_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                model,
+                4,
+                group_size=128,
+            )
+        with pytest.raises(ValueError):
+            fast.ane_dual_cpu_fp16_swiglu_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                model,
+                4,
+                group_size=128,
+            )
