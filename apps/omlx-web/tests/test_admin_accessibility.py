@@ -3271,3 +3271,58 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
+
+
+def test_shared_inline_markdown_link_styles_contract():
+    # Shared base rule for inline Markdown links across chat and model cards (WCAG 1.4.1 / G182)
+    base_rule = re.search(
+        r"\.markdown-content a,\s*\.model-card-content a\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert base_rule is not None
+    base_body = base_rule.group(1)
+    assert "color: var(--link-color);" in base_body
+    assert "text-decoration: underline;" in base_body
+    assert "text-underline-offset: 0.15em;" in base_body
+    assert "text-decoration-thickness: 1px;" in base_body
+
+    # Interactive hover/focus-visible feedback thickens underline while keeping global focus ring
+    interactive_rule = re.search(
+        r"\.markdown-content a:hover,\s*\.markdown-content a:focus-visible,\s*"
+        r"\.model-card-content a:hover,\s*\.model-card-content a:focus-visible\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert interactive_rule is not None
+    assert "text-decoration-thickness: 2px;" in interactive_rule.group(1)
+    assert "outline: none" not in interactive_rule.group(1)
+
+    # Linked inline code inherits link color and underline decoration
+    code_rule = re.search(
+        r"\.markdown-content a code,\s*\.model-card-content a code\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert code_rule is not None
+    assert "color: inherit;" in code_rule.group(1)
+    assert "text-decoration: inherit;" in code_rule.group(1)
+
+    dark_code_rule = re.search(
+        r'\[data-theme="dark"\] \.markdown-content a code,\s*'
+        r'\[data-theme="dark"\] \.model-card-content a code\s*\{([^}]*)\}',
+        THEME,
+        re.DOTALL,
+    )
+    assert dark_code_rule is not None
+    assert "color: inherit !important;" in dark_code_rule.group(1)
+
+    # dashboard.css must not duplicate or strip underlines from .model-card-content links
+    assert not re.search(r"\.model-card-content\s+a\b", DASHBOARD)
+
+    # forced-colors block must not disable native system link styling
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_section = THEME[forced_colors_idx:]
+    assert ".markdown-content a" not in forced_colors_section
+    assert ".model-card-content a" not in forced_colors_section
