@@ -492,3 +492,239 @@ test('logs search, clear, level filter, and detail panel manage focus and polite
     assert.equal(app.logSelectedKey, '');
     assert.equal(activeEl, logViewport);
 });
+
+test('background polls do not toggle logLoading while manual refresh toggles and clears on latest reqSeq', async () => {
+    const pending = [];
+    const { app } = setup({
+        fetchImpl: (url, options) =>
+            new Promise((resolve) => {
+                pending.push({ url, options, resolve });
+            }),
+    });
+
+    // Background poll leaves logLoading false while in flight
+    const bg = app.loadLogs({ background: true });
+    assert.equal(pending.length, 1);
+    assert.equal(app.logLoading, false);
+
+    // Manual refresh started while background poll is in flight turns logLoading on
+    const manual = app.loadLogs();
+    assert.equal(pending.length, 2);
+    assert.equal(app.logLoading, true);
+
+    // Stale background poll finishing first must NOT clear logLoading
+    pending[0].resolve({
+        ok: false,
+        status: 304,
+        headers: makeHeaders({ ETag: '"etag-bg"' }),
+    });
+    await bg;
+    assert.equal(app.logLoading, true);
+
+    // Latest manual request finishing clears logLoading
+    pending[1].resolve({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-manual"' }),
+        json: async () => ({
+            logs: '2026-10-08 10:00:01,000 - omlx.server - INFO - [-] - ok\n',
+            total_lines: 1,
+            log_file: 'server.log',
+            available_files: ['server.log'],
+        }),
+    });
+    await manual;
+    assert.equal(app.logLoading, false);
+});
+
+test('logActionError persists across background polls and stays separate from logError', async () => {
+    let pollCount = 0;
+    const { app } = setup({
+        fetchImpl: async (url) => {
+            if (url.startsWith('/admin/api/logs/download')) {
+                return {
+                    ok: false,
+                    status: 500,
+                    json: async () => ({ detail: 'download failed' }),
+                };
+            }
+            if (url.startsWith('/admin/api/diagnostics/bundle')) {
+                throw new Error('bundle offline');
+            }
+            pollCount++;
+            if (pollCount === 1) {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: makeHeaders({ ETag: '"etag-1"' }),
+                    json: async () => ({
+                        logs: '2026-10-08 10:00:01,000 - omlx.server - INFO - [-] - boot\n',
+                        total_lines: 1,
+                        log_file: 'server.log',
+                        available_files: ['server.log'],
+                    }),
+                };
+            }
+            return {
+                ok: false,
+                status: 304,
+                headers: makeHeaders({ ETag: '"etag-1"' }),
+            };
+        },
+    });
+
+    await app.downloadLog();
+    assert.equal(app.logActionError, 'download failed');
+    assert.equal(app.logError, '');
+
+    // Background 200 poll must not wipe logActionError
+    await app.loadLogs({ background: true });
+    assert.equal(app.logActionError, 'download failed');
+    assert.equal(app.logError, '');
+
+    // Background 304 poll must not wipe logActionError
+    await app.loadLogs({ background: true });
+    assert.equal(app.logActionError, 'download failed');
+
+    // Manual refresh must also keep logActionError intact until dismissed or retried
+    await app.loadLogs();
+    assert.equal(app.logActionError, 'download failed');
+
+    // Export failure overwrites logActionError without touching logError
+    await app.exportDiagnostics();
+    assert.equal(app.logActionError, 'js.error.export_diagnostics_failed');
+    assert.equal(app.logError, '');
+});
+
+test('logError does not blink during repeated failing background polls and clears on 304, 200, or manual refresh', async () => {
+    const pending = [];
+    const { app } = setup({
+        fetchImpl: () =>
+            new Promise((resolve) => {
+                pending.push(resolve);
+            }),
+    });
+
+    // First background poll fails
+    const p1 = app.loadLogs({ background: true });
+    pending.shift()({
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: 'server unavailable' }),
+    });
+    await p1;
+    assert.equal(app.logError, 'server unavailable');
+
+    // Second background poll in flight must NOT clear logError (no blink)
+    const p2 = app.loadLogs({ background: true });
+    assert.equal(app.logError, 'server unavailable');
+    pending.shift()({
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: 'server unavailable' }),
+    });
+    await p2;
+    assert.equal(app.logError, 'server unavailable');
+
+    // Subsequent 304 clears logError
+    const p3 = app.loadLogs({ background: true });
+    assert.equal(app.logError, 'server unavailable');
+    pending.shift()({
+        ok: false,
+        status: 304,
+        headers: makeHeaders({ ETag: '"etag-ok"' }),
+    });
+    await p3;
+    assert.equal(app.logError, '');
+
+    // Fail again, then verify manual refresh clears logError immediately on start
+    const p4 = app.loadLogs({ background: true });
+    pending.shift()({
+        ok: false,
+        status: 502,
+        json: async () => ({ detail: 'bad gateway' }),
+    });
+    await p4;
+    assert.equal(app.logError, 'bad gateway');
+
+    const manual = app.loadLogs();
+    assert.equal(app.logError, '');
+    assert.equal(app.logLoading, true);
+    pending.shift()({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-recovered"' }),
+        json: async () => ({
+            logs: '2026-10-08 10:00:05,000 - omlx.server - INFO - [-] - recovered\n',
+            total_lines: 1,
+            log_file: 'server.log',
+            available_files: ['server.log'],
+        }),
+    });
+    await manual;
+    assert.equal(app.logError, '');
+    assert.equal(app.logLoading, false);
+});
+
+test('onLogScroll pauses logAutoScroll on scroll-up while programmatic scrollLogToEdge and toggleLogAutoScroll stay guarded', () => {
+    const { app } = setup();
+    let scrollTopValue = 600;
+    const viewport = {
+        scrollHeight: 1000,
+        clientHeight: 400,
+        querySelector: () => null,
+        get scrollTop() {
+            return scrollTopValue;
+        },
+        set scrollTop(v) {
+            // Clamp like a real DOM element and synchronously fire onLogScroll to test sync guard
+            scrollTopValue = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight));
+            app.onLogScroll({ target: this });
+        },
+    };
+    app.$refs.logViewport = viewport;
+    app.logAutoScroll = true;
+
+    // Programmatic scrollLogToEdge must not disable logAutoScroll even if scroll event fires synchronously
+    app.scrollLogToEdge();
+    assert.equal(app.logAutoScroll, true);
+    assert.equal(viewport.scrollTop, 600);
+
+    // Async scroll event matching the programmatic scrollTop must not disable logAutoScroll
+    app.onLogScroll({ target: { scrollTop: 600, scrollHeight: 1050, clientHeight: 400 } });
+    assert.equal(app.logAutoScroll, true);
+
+    // Staying within bottom threshold keeps logAutoScroll enabled
+    scrollTopValue = 580;
+    app.onLogScroll({ target: viewport });
+    assert.equal(app.logAutoScroll, true);
+
+    // Scrolling up above the bottom threshold pauses logAutoScroll
+    scrollTopValue = 120;
+    app.onLogScroll({ target: viewport });
+    assert.equal(app.logAutoScroll, false);
+
+    // Turning Auto-scroll toggle back on scrolls to bottom immediately without tripping the scroll-up guard
+    app.toggleLogAutoScroll();
+    assert.equal(app.logAutoScroll, true);
+    assert.equal(viewport.scrollTop, 600);
+
+    // Turning Auto-scroll toggle off keeps current scroll position
+    app.toggleLogAutoScroll();
+    assert.equal(app.logAutoScroll, false);
+    assert.equal(viewport.scrollTop, 600);
+});
+
+test('_logs.html binds line-count reload, auto-scroll toggle, Retry action, and dismissible logActionError', () => {
+    const logsTemplate = fs.readFileSync(
+        path.join(__dirname, '../omlx_web/templates/dashboard/_logs.html'),
+        'utf8',
+    );
+    assert.match(logsTemplate, /id="logs-lines-input"[\s\S]*?@change="loadLogs\(\)"/);
+    assert.match(logsTemplate, /ui\.switch\('logAutoScroll',\s*'toggleLogAutoScroll\(\)'/);
+    assert.match(logsTemplate, /ui\.status_banner\('logError'[\s\S]*?@click="loadLogs\(\)"/);
+    assert.match(
+        logsTemplate,
+        /ui\.status_banner\('logActionError'[\s\S]*?dismiss_expr="logActionError = ''"/,
+    );
+});

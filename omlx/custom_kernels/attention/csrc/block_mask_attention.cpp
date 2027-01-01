@@ -1,5 +1,6 @@
 #include "block_mask_attention.h"
 #include "omlx/binary_dir.h"
+#include "sparse_attention_common.h"
 
 #include <dlfcn.h>
 #include <filesystem>
@@ -18,14 +19,6 @@ namespace {
 
 using namespace mlx::core;
 using namespace mlx::steel;
-
-inline int64_t bcast_stride(const array& a, int axis) {
-  return a.shape(axis) == 1 ? 0 : a.strides(axis);
-}
-
-bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
-}
 
 class BlockMaskAttentionPrimitive : public Primitive {
  public:

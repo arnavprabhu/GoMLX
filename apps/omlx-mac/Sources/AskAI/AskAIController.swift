@@ -22,6 +22,12 @@ final class AskAIController {
     /// Voice mode shares this store and hears about its preference changes.
     let talk: TalkAIController
 
+    private struct DeletedActiveConversation {
+        let threadID: UUID
+        let hydrated: AskAIHydratedThread
+        let sessionModelOverride: String?
+    }
+
     var draft = "" {
         didSet {
             guard draft != oldValue else { return }
@@ -34,7 +40,13 @@ final class AskAIController {
     private(set) var availableModels: [ModelDTO] = []
     private(set) var attachments: [AskAIImage] = []
     private(set) var fileAttachments: [AskAIFile] = []
-    var showsHistory = false
+    var showsHistory = false {
+        didSet {
+            if oldValue && !showsHistory {
+                commitPendingHistoryDeletion()
+            }
+        }
+    }
     private(set) var isPickingFiles = false
     private(set) var notice: Notice?
     private(set) var hotKeyError: String?
@@ -70,6 +82,7 @@ final class AskAIController {
     @ObservationIgnored private var submitAfterAttachments = false
     @ObservationIgnored private var didAttemptInitialHistoryRestore = false
     @ObservationIgnored private var historyRestoreGeneration = 0
+    @ObservationIgnored private var deletedActiveConversation: DeletedActiveConversation?
     private var suggestionsDismissed = false
 
     init(store: AskAIStore = AskAIStore(), historyStore: AskAIHistoryStore = AskAIHistoryStore()) {
@@ -291,11 +304,48 @@ final class AskAIController {
 
     func deleteHistoryThread(_ id: UUID) {
         historyRestoreGeneration += 1
+        let activeSnapshot: DeletedActiveConversation?
+        if conversation.id == id, !conversation.isStreaming,
+           let hydrated = conversation.hydratedSnapshot() {
+            activeSnapshot = DeletedActiveConversation(
+                threadID: id,
+                hydrated: hydrated,
+                sessionModelOverride: sessionModelOverride
+            )
+        } else {
+            activeSnapshot = nil
+        }
+
         historyStore.delete(id)
+        if historyStore.pendingDeletion?.thread.id == id {
+            deletedActiveConversation = activeSnapshot
+        } else {
+            deletedActiveConversation = nil
+        }
+
         if conversation.id == id, !conversation.isStreaming {
             sessionModelOverride = nil
             conversation.reset()
         }
+    }
+
+    func undoHistoryDeletion() {
+        guard let restored = historyStore.undoPendingDeletion() else { return }
+        defer { deletedActiveConversation = nil }
+        guard let active = deletedActiveConversation,
+              active.threadID == restored.id,
+              conversation.isEmpty,
+              !conversation.isStreaming,
+              !isSubmitting
+        else { return }
+        historyRestoreGeneration += 1
+        conversation.restore(from: active.hydrated)
+        sessionModelOverride = active.sessionModelOverride
+    }
+
+    func commitPendingHistoryDeletion() {
+        deletedActiveConversation = nil
+        historyStore.commitPendingDeletion()
     }
 
     // MARK: - Model Selection

@@ -12,13 +12,12 @@ import gc
 import logging
 import time
 from collections.abc import Callable
-from concurrent.futures import Executor
 from typing import Any, Dict, List, Optional, Union
 
 import mlx.core as mx
 
-from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from ._encoder_engine_mixin import EncoderEngineDispatchMixin
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 from .transformers_engine import TorchEmbeddingModel
@@ -35,7 +34,7 @@ def _input_length(item: Union[str, Dict[str, str]]) -> int:
     return 0
 
 
-class EmbeddingEngine(BaseNonStreamingEngine):
+class EmbeddingEngine(EncoderEngineDispatchMixin, BaseNonStreamingEngine):
     """
     Engine for generating text embeddings.
 
@@ -45,6 +44,8 @@ class EmbeddingEngine(BaseNonStreamingEngine):
     Unlike BaseEngine, this doesn't support streaming or chat
     since embeddings are computed in a single forward pass.
     """
+
+    _engine_label = "embedding"
 
     def __init__(
         self,
@@ -94,18 +95,10 @@ class EmbeddingEngine(BaseNonStreamingEngine):
     def set_memory_soft_limit(self, soft_limit_bytes: int) -> None:
         self._fairness.set_memory_soft_limit(soft_limit_bytes)
 
-    def _executor(self) -> Executor:
-        return get_torch_executor() if self._transformers else get_mlx_executor()
-
     @property
     def model_name(self) -> str:
         """Get the model name."""
         return self._model_name
-
-    @property
-    def processor(self) -> Any:
-        """Get the processor/tokenizer."""
-        return self._model.processor if self._model else None
 
     def max_input_tokens(self, max_length: int | None = None) -> int | None:
         """Per-input token limit ``embed(max_length=...)`` applies, if loaded."""
@@ -125,26 +118,14 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         """Get the embedding dimension."""
         return self._model.hidden_size if self._model else None
 
-    async def start(self) -> None:
-        """Start the engine (load model if not loaded).
-
-        Model loading runs on the global MLX executor to avoid Metal
-        command buffer races with concurrent BatchGenerator steps.
-        """
-        if self._model is not None:
-            return
-
-        logger.info(f"Starting embedding engine: {self._model_name}")
+    def _create_model(self) -> Any:
         model_class = TorchEmbeddingModel if self._transformers else MLXEmbeddingModel
-        self._model = model_class(
+        return model_class(
             self._model_name,
             trust_remote_code=self._trust_remote_code,
             audio_enabled=self._audio_enabled,
             audio_max_seconds=self._audio_max_seconds,
         )
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor(), self._model.load)
-        logger.info(f"Embedding engine started: {self._model_name}")
 
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
@@ -276,12 +257,6 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             "hidden_size": self.hidden_size,
             "batch_size": self._batch_size,
         }
-
-    def get_model_info(self) -> Dict[str, Any]:
-        """Get information about the loaded model."""
-        if self._model is None:
-            return {"loaded": False, "model_name": self._model_name}
-        return self._model.get_model_info()
 
     def __repr__(self) -> str:
         status = "running" if self._model is not None else "stopped"
