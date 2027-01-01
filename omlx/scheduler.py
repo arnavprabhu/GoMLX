@@ -9376,9 +9376,7 @@ class Scheduler:
             ready.append(pending_output)
         return ready
 
-    def _boundary_snapshot_block_size(
-        self, request: "Request", token_count: int
-    ) -> int:
+    def _boundary_snapshot_block_size(self, request: Request, token_count: int) -> int:
         block_size = self.config.paged_cache_block_size
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (

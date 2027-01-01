@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
+from .custom_kernels.quant_matmul import fast as quant_fast
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
@@ -60,14 +61,13 @@ from .model_discovery import (
     format_size,
     is_realtime_stt_model,
 )
-from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
     a8_prefill_on,
-    ced_prefill_on,
-    dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ced_prefill_on,
+    dflash_draft_quant_on,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
@@ -1166,7 +1166,7 @@ class EnginePool:
         *,
         ceiling: int | None = None,
         log_decision: bool = True,
-    ) -> tuple[bool, bool, object | None]:
+    ) -> tuple[bool, bool, Qwen4ExpResidencyEstimate | None]:
         """Resolve requested/forced Qwen4 PLE mmap mode for this process."""
 
         if not is_qwen4_exp_model_type(entry.config_model_type):
@@ -1247,7 +1247,7 @@ class EnginePool:
         *,
         ceiling: int | None = None,
         log_decision: bool = True,
-    ) -> tuple[bool, bool, object | None]:
+    ) -> tuple[bool, bool, EngramResidencyEstimate | None]:
         """Resolve requested/forced DeepSeek V4.1 Engram mmap mode for this process."""
 
         model_type = (entry.config_model_type or "").replace("-", "_").lower()
@@ -2025,7 +2025,7 @@ class EnginePool:
             or cls._entry_is_diffusion_model(entry)
         ):
             return False
-        return _lazy_import("lightning_mtp_supported")(entry.model_path)
+        return bool(_lazy_import("lightning_mtp_supported")(entry.model_path))
 
     @classmethod
     def recommended_sampling_settings(cls, entry: EngineEntry) -> dict:
@@ -2497,11 +2497,12 @@ class EnginePool:
             return None, f"Model '{model_id}' not found"
         if entry.engine_type not in ("batched", "vlm"):
             return None, "Splash serves language models only"
-        return _lazy_import("resolve_splash_target")(
+        target, reason = _lazy_import("resolve_splash_target")(
             entry.model_path,
             get_global_settings().integrations.splash_path,
             self._splash_draft_candidates(model_settings),
         )
+        return target, str(reason)
 
     def splash_draft_to_download(
         self, model_id: str, model_settings: object | None
@@ -2510,11 +2511,12 @@ class EnginePool:
         entry = self._entries.get(model_id)
         if entry is None:
             return None
-        return _lazy_import("splash_draft_to_download")(
+        draft: str | None = _lazy_import("splash_draft_to_download")(
             entry.model_path,
             get_global_settings().integrations.splash_path,
             self._splash_draft_candidates(model_settings),
         )
+        return draft
 
     def _splash_sizing_context(
         self, entry: EngineEntry, model_settings: object | None, target: SplashTarget
@@ -2662,7 +2664,7 @@ class EnginePool:
             return engine_id
         entry = self._entries.get(model_id)
         if entry is not None and entry.model_format == "gguf":
-            return next(iter(_lazy_import("EXTERNAL_ENGINES")))
+            return str(next(iter(_lazy_import("EXTERNAL_ENGINES"))))
         return None
 
     def _selected_splash_target(

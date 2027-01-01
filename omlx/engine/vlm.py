@@ -4247,7 +4247,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
-        if videos and model_type == "muse_glimmer":
+        if videos and model_type == "muse_glimmer" and self._processor is not None:
             prompt, pixels, grids = self._processor.video_processor.prepare(
                 prompt, [Path(path) for path in videos]
             )

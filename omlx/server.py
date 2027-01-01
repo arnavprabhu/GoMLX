@@ -80,10 +80,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from omlx._lazy import make_lazy_exports
 from omlx._version import __version__
 
-from .adapter.muse_glimmer import (
-    MUSE_GLIMMER_MODEL_TYPES,
-    compile_muse_glimmer_grammar,
-)
 from .admin.routes import LoadModelRequest, load_model_with_overrides
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
@@ -7052,6 +7048,11 @@ def _end_harmony_final_on_stop(tag_dict: dict) -> None:
             tag["end"] = ""
 
 
+_MUSE_GLIMMER_MODEL_TYPES = frozenset(
+    {"muse_glimmer", "muse_glimmer_text", "muse_spark"}
+)
+
+
 def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | None:
     """Return the structural tag parser for a grammar-constrained request."""
     # gpt-oss output always goes through the Harmony parser, which needs the
@@ -7062,7 +7063,7 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
-    if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
+    if reasoning_parser is None and engine.model_type in _MUSE_GLIMMER_MODEL_TYPES:
         return "muse_glimmer"
     return reasoning_parser
 
@@ -7104,6 +7105,8 @@ def _compile_with_structural_tag(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
     if reasoning_parser == "muse_glimmer":
+        from .adapter.muse_glimmer import compile_muse_glimmer_grammar
+
         return compile_muse_glimmer_grammar(
             compiler,
             fmt,

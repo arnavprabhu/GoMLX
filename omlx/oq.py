@@ -548,7 +548,7 @@ def _normalize_sensitivity_map_override(
     normalized = {}
     for raw_idx, raw_score in sensitivity_map_override.items():
         if isinstance(raw_idx, bool) or (
-            isinstance(raw_idx, float) and not raw_idx.is_integer()
+            isinstance(raw_idx, float) and not float(raw_idx).is_integer()
         ):
             raise ValueError(
                 "sensitivity layer indices must be integers"
@@ -731,7 +731,7 @@ _PREDICATE_5BIT_SUBSTRINGS = (
 
 
 def universal_quant_predicate(
-    path: str, module, config: dict, oq_level: int = 4
+    path: str, module, config: dict, oq_level: int | float = 4
 ) -> bool | dict:
     """Per-tensor quantization decision based on GGUF/unsloth/llama.cpp rules.
 
@@ -1351,7 +1351,7 @@ def _try_highest_supported(
 def _build_quant_plan(
     named_shapes: dict[str, tuple],
     config: dict,
-    oq_level: int,
+    oq_level: int | float,
     target_bpw: float = 4.6,
     hard_cap_bpw: float = 4.7,
     fixed_overrides: dict[str, dict] | None = None,
@@ -1603,8 +1603,8 @@ def _build_quant_plan(
             ),
             ", ".join(f"{n}×{c}" for n, c in sorted(route_dist.items())),
             ", ".join(
-                f"{l}={b}b"
-                for l, b in sorted(layer_bits.items(), key=lambda x: -x[1])[:8]
+                f"{layer}={b}b"
+                for layer, b in sorted(layer_bits.items(), key=lambda x: -x[1])[:8]
             ),
         )
 
@@ -1627,10 +1627,12 @@ def _plan_mtp_head(
 ) -> QuantPlan:
     """Add the MTP head to a backbone plan without moving the backbone."""
     base_bits = _base_bits_for_level(oq_level)
+    base_group_size = _gs_for_mode(base_bits, _OQ_DEFAULT_GROUP_SIZE)
+    base_mode = _mode_for_bits(base_bits)
     base = {
         "bits": base_bits,
-        "group_size": _gs_for_mode(base_bits, _OQ_DEFAULT_GROUP_SIZE),
-        "mode": _mode_for_bits(base_bits),
+        "group_size": base_group_size,
+        "mode": base_mode,
     }
     floor_bits = _mtp_bits_override(base_bits)
     boost_map = dict(plan.boost_map)
@@ -1661,9 +1663,9 @@ def _plan_mtp_head(
     total_params = sum(math.prod(shape) for shape in named_shapes.values())
     cur_bits = total_params * _estimate_effective_bpw(
         named_shapes,
-        base["bits"],
-        base["group_size"],
-        base["mode"],
+        base_bits,
+        base_group_size,
+        base_mode,
         overrides={**fixed_overrides, **boost_map},
     )
     budget = _QuantBudget(
@@ -4779,7 +4781,7 @@ def _is_mtp_protected_tensor(name: str) -> bool:
 
 
 def _get_predicate_bits(
-    tensor_name: str, config: dict, oq_level: int, group_size: int
+    tensor_name: str, config: dict, oq_level: int | float, group_size: int
 ) -> tuple:
     """Get quantization bits, group_size, and mode for a tensor.
 
@@ -6508,6 +6510,7 @@ def _discover_or_fallback_sanitize(
 
 
 class _ShardWriter:
+
     def __init__(
         self, output: Path, upstream_writer=None, log_prefix: str | None = None
     ):
@@ -6589,7 +6592,7 @@ def _stream_quantize_tensors(
     imatrix_data: OQImatrixData | None = None,
     imatrix_strict: bool = False,
     imatrix_report: dict | None = None,
-    folded_scales: set[str] | None = None,
+    folded_scales: set[str] | frozenset[str] | None = None,
     on_tensor=None,
 ) -> dict:
     per_layer_config: dict = {}
@@ -8934,7 +8937,7 @@ class OQImatrixCollector:
 
     def collect_switch(self, name: str, module, x, indices) -> None:
         try:
-            w_shape = getattr(module.weight, "shape", ())
+            w_shape: tuple[int, ...] = tuple(getattr(module.weight, "shape", ()))
             n_experts = int(getattr(module, "num_experts", w_shape[0]))
             in_dim = (
                 self._module_in_dim(module)
@@ -9646,10 +9649,14 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         )
     mt = _stream_source_model_type(config)
     if mt == "muse_glimmer":
-        from mlx_vlm.models.muse_glimmer.config import ModelConfig
-        from mlx_vlm.models.muse_glimmer.language import DecoderLayer
+        from mlx_vlm.models.muse_glimmer.config import (
+            ModelConfig as GlimmerModelConfig,
+        )
+        from mlx_vlm.models.muse_glimmer.language import (
+            DecoderLayer as GlimmerDecoderLayer,
+        )
 
-        return ModelConfig.from_dict(config).text_config, DecoderLayer
+        return GlimmerModelConfig.from_dict(config).text_config, GlimmerDecoderLayer
     if is_qwen4_exp_model_type(mt):
         cfg_mod, cfg_cls, lyr_mod, lyr_cls, use_tc = (
             "mlx_vlm.models.qwen4_exp.config",

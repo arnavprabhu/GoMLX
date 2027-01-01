@@ -3055,18 +3055,18 @@ def test_live_inv_cac_10_batched_ssd_flush_and_reverse_rollback(tmp_path, monkey
 
 def test_live_inv_mem_01_three_component_hard_ceiling_composition():
     """Live conformance for INV-MEM-01: _get_hard_limit_bytes <= min(static, dynamic, metal)."""
-    GiB = 1024**3
+    gib = 1024**3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     with (
-        patch.object(enforcer, "_get_static_ceiling", return_value=24 * GiB),
-        patch.object(enforcer, "_get_dynamic_ceiling", return_value=20 * GiB),
-        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=18 * GiB),
-        patch.object(enforcer, "_cpu_footprint_bytes", return_value=1 * GiB),
+        patch.object(enforcer, "_get_static_ceiling", return_value=24 * gib),
+        patch.object(enforcer, "_get_dynamic_ceiling", return_value=20 * gib),
+        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=18 * gib),
+        patch.object(enforcer, "_cpu_footprint_bytes", return_value=1 * gib),
     ):
         hard = enforcer._get_hard_limit_bytes()
-        assert hard == 19 * GiB
-        assert hard <= 24 * GiB and hard <= 20 * GiB and hard <= 19 * GiB
+        assert hard == 19 * gib
+        assert hard <= 24 * gib and hard <= 20 * gib and hard <= 19 * gib
 
     enforcer_off = ProcessMemoryEnforcer(
         pool, memory_guard_tier="balanced", prefill_memory_guard=False
@@ -3095,33 +3095,33 @@ def test_live_inv_mem_02_release_credit_conservation_and_windowed_decay():
 
 def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     """Live conformance for INV-MEM-04: get_residency_ceiling() vs get_final_ceiling() without dyn >= st."""
-    GiB = 1024**3
+    gib = 1024**3
     pool = SimpleNamespace()
 
     # Non-custom tier with dynamic < static (explicitly violates old artificial dyn >= st premise)
     enf_bal = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     with (
-        patch.object(enf_bal, "_get_static_ceiling", return_value=30 * GiB),
-        patch.object(enf_bal, "_get_dynamic_ceiling", return_value=12 * GiB),
-        patch.object(enf_bal, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
-        patch.object(enf_bal, "_cpu_footprint_bytes", return_value=2 * GiB),
+        patch.object(enf_bal, "_get_static_ceiling", return_value=30 * gib),
+        patch.object(enf_bal, "_get_dynamic_ceiling", return_value=12 * gib),
+        patch.object(enf_bal, "_get_effective_metal_cap_bytes", return_value=24 * gib),
+        patch.object(enf_bal, "_cpu_footprint_bytes", return_value=2 * gib),
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
         abt = enf_bal._get_abort_limit_bytes()
-        assert res == 26 * GiB
+        assert res == 26 * gib
         assert abt == res
-        assert fin == 12 * GiB
-        assert fin == min(res, 12 * GiB) <= res
+        assert fin == 12 * gib
+        assert fin == min(res, 12 * gib) <= res
 
     # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
     with (
-        patch.object(enf_cust, "_get_static_ceiling", return_value=30 * GiB),
-        patch.object(enf_cust, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
-        patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
+        patch.object(enf_cust, "_get_static_ceiling", return_value=30 * gib),
+        patch.object(enf_cust, "_get_effective_metal_cap_bytes", return_value=24 * gib),
+        patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * gib),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
         assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
@@ -3129,10 +3129,10 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
     """Live conformance for INV-MEM-05: _is_emergency_pressure triggers on spike or 2nd over-poll."""
-    GiB = 1024**3
+    gib = 1024**3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
-    ceiling = 20 * GiB
+    ceiling = 20 * gib
 
     # Below ceiling resets counter
     assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
@@ -3143,7 +3143,7 @@ def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
     # Drop below ceiling resets counter
     assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
     # Immediate +2 GiB spike triggers on 1st poll
-    assert enforcer._is_emergency_pressure(ceiling + 2 * GiB, ceiling) is True
+    assert enforcer._is_emergency_pressure(ceiling + 2 * gib, ceiling) is True
 
 
 def test_live_inv_mem_06_scheduler_watermark_propagation():

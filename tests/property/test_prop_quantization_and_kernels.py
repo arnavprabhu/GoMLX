@@ -1063,11 +1063,13 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
 
     # Hessian coordinate descent never worsens quadratic error
     w0 = mx.random.normal((n, k), dtype=mx.bfloat16) * 0.05
-    H = compute_block_hessian(
+    hessian = compute_block_hessian(
         mx.random.normal((16, k), dtype=mx.bfloat16), hadamard=True
     )
     p0, s0 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False)
-    p1, s1 = pack_sym_weights(w0, bits=bits, hadamard=True, mse_clip=False, hessian=H)
+    p1, s1 = pack_sym_weights(
+        w0, bits=bits, hadamard=True, mse_clip=False, hessian=hessian
+    )
     w_rot = fast.sym_fwht_128(w0).astype(mx.float32).reshape(n, k // 128, 128)
     e0 = w_rot - fast.sym_dequant(p0, s0, bits).astype(mx.float32).reshape(
         n, k // 128, 128
@@ -1075,8 +1077,12 @@ def test_sym_switch_linear_rmsnorm_and_hessian_monotonicity(
     e1 = w_rot - fast.sym_dequant(p1, s1, bits).astype(mx.float32).reshape(
         n, k // 128, 128
     )
-    obj0 = sum(float(mx.sum(e0[:, g] * (e0[:, g] @ H[g]))) for g in range(k // 128))
-    obj1 = sum(float(mx.sum(e1[:, g] * (e1[:, g] @ H[g]))) for g in range(k // 128))
+    obj0 = sum(
+        float(mx.sum(e0[:, g] * (e0[:, g] @ hessian[g]))) for g in range(k // 128)
+    )
+    obj1 = sum(
+        float(mx.sum(e1[:, g] * (e1[:, g] @ hessian[g]))) for g in range(k // 128)
+    )
     assert obj1 <= obj0 + 1e-4
 
 

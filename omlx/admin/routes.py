@@ -6606,18 +6606,18 @@ async def update_global_settings(
         )
 
     # Apply scheduler settings
-    if request.max_concurrent_requests is not None:
-        if (
+    if (
+        request.max_concurrent_requests is not None
+        and request.max_concurrent_requests
+        != global_settings.scheduler.max_concurrent_requests
+    ):
+        previous_max_concurrent_requests = (
+            global_settings.scheduler.max_concurrent_requests
+        )
+        global_settings.scheduler.max_concurrent_requests = (
             request.max_concurrent_requests
-            != global_settings.scheduler.max_concurrent_requests
-        ):
-            previous_max_concurrent_requests = (
-                global_settings.scheduler.max_concurrent_requests
-            )
-            global_settings.scheduler.max_concurrent_requests = (
-                request.max_concurrent_requests
-            )
-            pending_max_concurrent_requests = request.max_concurrent_requests
+        )
+        pending_max_concurrent_requests = request.max_concurrent_requests
 
     if request.embedding_batch_size is not None:
         if request.embedding_batch_size <= 0:

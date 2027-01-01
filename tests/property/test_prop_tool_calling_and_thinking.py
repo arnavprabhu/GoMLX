@@ -731,6 +731,7 @@ def test_final_turn_start_and_opened_think_end_invariants(
         convert_tokens_to_ids=lambda s: tok_map.get(s, 0),
     )
     prompt = list(prior_tokens)
+    expected_turn_start: int | None
     if include_turn_marker:
         expected_turn_start = len(prompt)
         prompt.append(30)

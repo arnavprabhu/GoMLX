@@ -432,11 +432,10 @@ def _roll_state(state, shifts, axis: int = 2):
             dynamic_roll(state.qjl_signs, shifts, axis=axis),
         )
     if isinstance(state, TurboQuantPolarState):
+        roll_fn = globals()["dynamic_roll"]
         return TurboQuantPolarState(
-            dynamic_roll(state.radii, shifts, axis=axis),
-            tuple(
-                dynamic_roll(level, shifts, axis=axis) for level in state.level_indices
-            ),
+            roll_fn(state.radii, shifts, axis=axis),
+            tuple(roll_fn(level, shifts, axis=axis) for level in state.level_indices),
         )
     if isinstance(state, TurboQuantPolarProdState):
         return TurboQuantPolarProdState(
@@ -552,9 +551,8 @@ def _build_batch_class(tq_base):
 
         @property
         def cache_step(self):
-            return _growth_step(
-                _state_length(self.keys) if self.keys is not None else 0
-            )
+            state_len = globals()["_state_length"]
+            return _growth_step(state_len(self.keys) if self.keys is not None else 0)
 
         @tq_base.meta_state.getter
         def meta_state(self):
@@ -664,12 +662,14 @@ def _build_batch_class(tq_base):
 
         def _reserve_columns(self, needed: int) -> None:
             """Ensure packed state banks have room for ``needed`` columns."""
-            if self.keys is None or self.values is None:
+            keys = getattr(self, "keys", None)
+            values = getattr(self, "values", None)
+            if keys is None or values is None:
                 return
             used = self._phys_end
             reserve = globals()["_reserve_state_capacity"]
-            self.keys = reserve(self.keys, used, needed, self.cache_step)
-            self.values = reserve(self.values, used, needed, self.cache_step)
+            self.keys = reserve(keys, used, needed, self.cache_step)
+            self.values = reserve(values, used, needed, self.cache_step)
 
         def _update_rows(self, keys: mx.array, values: mx.array):
             """Append ``keys``/``values`` row by row at each row's own end."""
