@@ -210,12 +210,13 @@ def test_rope_kernel_matches_reference_rotation(shape, inverse):
     cos = mx.array(rng.uniform(-1, 1, (shape[1], 32)).astype(np.float32))
     sin = mx.array(rng.uniform(-1, 1, (shape[1], 32)).astype(np.float32))
     expected = _rope_apply(x, cos, sin, inverse).astype(mx.float32)
-    actual = rope_activation(x, cos, sin, inverse).astype(mx.float32)
+    unquantized = rope_activation(x, cos, sin, inverse)
+    actual = unquantized.astype(mx.float32)
     ulp = 2.0 ** (np.floor(np.log2(np.maximum(np.abs(np.asarray(expected)), 2.0**-126))) - 7)
     assert np.all(np.abs(np.asarray(actual - expected)) <= ulp)
     np.testing.assert_array_equal(np.asarray(actual[..., :-64]), np.asarray(x[..., :-64].astype(mx.float32)))
     fused = rope_activation(x, cos, sin, inverse, quantize=True)
-    assert mx.array_equal(fused, quantize_activation(rope_activation(x, cos, sin, inverse))).item()
+    assert mx.array_equal(fused, quantize_activation(unquantized)).item()
     if len(shape) == 4:
         heads = mx.contiguous(x.transpose(0, 2, 1, 3))
         assert mx.array_equal(rope_activation(heads, cos, sin, inverse, True, heads_major=True), fused).item()
@@ -237,22 +238,39 @@ def test_rope_kernel_matches_reference_rotation(shape, inverse):
                 ),
                 expected_grouped,
             ).item()
+            expected_grouped_unquant = unquantized.reshape(
+                shape[0], shape[1], groups, -1
+            ).transpose(0, 2, 1, 3)
+            assert mx.array_equal(
+                rope_activation(
+                    x, cos, sin, inverse, False, heads_major=False, groups=groups
+                ),
+                expected_grouped_unquant,
+            ).item()
+            assert mx.array_equal(
+                rope_activation(
+                    heads, cos, sin, inverse, False, heads_major=True, groups=groups
+                ),
+                expected_grouped_unquant,
+            ).item()
 
 
-def test_rope_kernel_reuses_template_across_lengths(monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_rope_kernel_reuses_template_across_lengths(monkeypatch, grouped):
     from omlx.patches.deepseek_v41 import activation
     from omlx.patches.deepseek_v41.language import _rope_apply
 
-    kernel = activation._rope_kernel()
+    kernel = activation._rope_kernel(grouped=grouped)
     templates = []
 
     def capture(**kwargs):
         templates.append(dict(kwargs["template"]))
         return kernel(**kwargs)
 
-    monkeypatch.setattr(activation, "_rope_kernel", lambda: capture)
+    monkeypatch.setattr(activation, "_rope_kernel", lambda grouped=False: capture)
     rng = np.random.default_rng(17)
     groups = {}
+    n_groups = 2 if grouped else 0
     for heads_major in (False, True):
         for quantize in (False, True):
             for length in (1, 5, 33, 129):
@@ -269,9 +287,14 @@ def test_rope_kernel_reuses_template_across_lengths(monkeypatch):
                     inverse=False,
                     quantize=quantize,
                     heads_major=heads_major,
+                    groups=n_groups,
                 )
                 reference_input = x.transpose(0, 2, 1, 3) if heads_major else x
                 rotated = _rope_apply(reference_input, cos, sin, False)
+                if grouped:
+                    rotated = rotated.reshape(1, length, n_groups, -1).transpose(
+                        0, 2, 1, 3
+                    )
                 if quantize:
                     expected = quantize_activation(rotated)
                     assert mx.array_equal(actual, expected).item()
