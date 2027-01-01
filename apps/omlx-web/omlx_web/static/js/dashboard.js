@@ -818,6 +818,7 @@
             logAutoScroll: true,
             logLoading: false,
             logError: '',
+            logActionError: '',
             logFile: 'server.log',
             logAvailableFiles: ['server.log'],
             logTotalLines: 0,
@@ -833,6 +834,8 @@
             _logEtagKey: '',
             _logAnnounceTimer: null,
             _logDetailFocus: null,
+            _logProgrammaticScroll: false,
+            _logProgrammaticScrollTop: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -9138,6 +9141,7 @@
                 if (this.logFile) params.append('file', this.logFile);
                 await this._downloadAdminBlob(`/admin/api/logs/download?${params}`, {
                     busyField: 'logDownloading',
+                    errorField: 'logActionError',
                     fallbackFilename: this.logFile || 'server.log',
                     fallbackErrorKey: 'js.error.download_log_failed',
                 });
@@ -9146,6 +9150,7 @@
             async exportDiagnostics() {
                 await this._downloadAdminBlob('/admin/api/diagnostics/bundle', {
                     busyField: 'logExporting',
+                    errorField: 'logActionError',
                     fallbackFilename: 'omlx-diagnostics.zip',
                     fallbackErrorKey: 'js.error.export_diagnostics_failed',
                 });
@@ -9248,17 +9253,57 @@
                 if (row && row.offsetHeight) this.logRowHeight = row.offsetHeight;
             },
 
+            toggleLogAutoScroll() {
+                this.logAutoScroll = !this.logAutoScroll;
+                if (this.logAutoScroll) {
+                    this.$nextTick(() => this.scrollLogToEdge());
+                }
+            },
+
             onLogScroll(event) {
-                this.logScrollTop = event.target.scrollTop;
-                if (event.target.clientHeight) this.logViewportHeight = event.target.clientHeight;
+                const target = event.target;
+                this.logScrollTop = target.scrollTop;
+                if (target.clientHeight) this.logViewportHeight = target.clientHeight;
+                if (this._logProgrammaticScroll) return;
+                if (this._logProgrammaticScrollTop !== null) {
+                    const expectedTop = this._logProgrammaticScrollTop;
+                    this._logProgrammaticScrollTop = null;
+                    if (target.scrollTop === expectedTop) return;
+                }
+                if (
+                    this.logAutoScroll &&
+                    target.clientHeight > 0 &&
+                    typeof target.scrollHeight === 'number' &&
+                    target.scrollHeight > target.clientHeight
+                ) {
+                    const threshold = this.logRowHeight || 30;
+                    const distanceFromBottom =
+                        target.scrollHeight - (target.scrollTop + target.clientHeight);
+                    if (distanceFromBottom > threshold) {
+                        this.logAutoScroll = false;
+                    }
+                }
             },
 
             // Bottom while auto-scroll is on, otherwise the top.
             scrollLogToEdge() {
-                for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
-                    if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                this._logProgrammaticScroll = true;
+                try {
+                    for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
+                        if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                    }
+                    if (this.$refs.logViewport) {
+                        this.logScrollTop = this.$refs.logViewport.scrollTop;
+                        this._logProgrammaticScrollTop = this.$refs.logViewport.scrollTop;
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                this._logProgrammaticScrollTop = null;
+                            });
+                        }
+                    }
+                } finally {
+                    this._logProgrammaticScroll = false;
                 }
-                if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
             async loadLogs({ background = false } = {}) {
@@ -9268,8 +9313,10 @@
 
                 const reqSeq = ++this._logRequestSeq;
                 this._logInFlight = true;
-                this.logLoading = true;
-                this.logError = '';
+                if (!background) {
+                    this.logLoading = true;
+                    this.logError = '';
+                }
 
                 try {
                     const currentFile = this.logFile || 'server.log';
@@ -9303,6 +9350,7 @@
                             this._logEtag = nextEtag;
                             this._logEtagKey = etagKey;
                         }
+                        this.logError = '';
                         this.logLastUpdated = new Date().toLocaleTimeString();
                         return;
                     }
@@ -9312,6 +9360,7 @@
                         const nextEtag = res.headers?.get?.('ETag');
                         this._logEtag = nextEtag || null;
                         this._logEtagKey = etagKey;
+                        this.logError = '';
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
