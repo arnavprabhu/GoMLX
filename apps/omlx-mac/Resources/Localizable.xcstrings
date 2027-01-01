@@ -66528,6 +66528,336 @@
         }
       }
     },
+    "integrations.transformers.remove.confirm_title" : {
+      "comment" : "Confirmation dialog title before deleting the downloaded PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove PyTorch Runtime?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovere il runtime PyTorch?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 PyTorch 运行时？"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_button" : {
+      "comment" : "Destructive confirm button inside the remove PyTorch runtime dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove PyTorch Runtime"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi runtime PyTorch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 PyTorch 运行时"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_message" : {
+      "comment" : "Body text inside the remove PyTorch runtime confirmation dialog when disk size is unknown",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird die heruntergeladene PyTorch-Laufzeit von der Festplatte gelöscht. Sie muss erneut heruntergeladen werden, um die Transformers-Engine zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded PyTorch runtime from disk. You will need to download it again to use the Transformers engine."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il runtime PyTorch scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usare il motore Transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 PyTorch 运行时。如需再次使用 Transformers 引擎，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_message_size" : {
+      "comment" : "Body text inside the remove PyTorch runtime confirmation dialog when disk size is known; placeholder is formatted size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird die heruntergeladene PyTorch-Laufzeit (%@) von der Festplatte gelöscht. Sie muss erneut heruntergeladen werden, um die Transformers-Engine zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded PyTorch runtime (%@) from disk. You will need to download it again to use the Transformers engine."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il runtime PyTorch scaricato (%@) verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usare il motore Transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 PyTorch 运行时（%@）。如需再次使用 Transformers 引擎，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_title" : {
+      "comment" : "Confirmation dialog title before deleting the downloaded Latest Transformers package",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neuestes Transformers entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Latest Transformers?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovere l'ultimo Transformers?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除最新版 Transformers？"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_button" : {
+      "comment" : "Destructive confirm button inside the remove Latest Transformers dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neuestes Transformers entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Latest Transformers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi ultimo Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除最新版 Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_message" : {
+      "comment" : "Body text inside the remove Latest Transformers confirmation dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird das heruntergeladene Transformers-Paket von der Festplatte gelöscht. Es muss erneut heruntergeladen werden, um es anstelle der mitgelieferten Version zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded Transformers package from disk. You will need to download it again to use it instead of the bundled version."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il pacchetto Transformers scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usarlo al posto della versione inclusa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 Transformers 包。如需替代内置版本使用，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_message_version" : {
+      "comment" : "Body text inside the remove Latest Transformers confirmation dialog when version is known; placeholder is version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird das heruntergeladene Transformers %@ von der Festplatte gelöscht. Es muss erneut heruntergeladen werden, um es anstelle der mitgelieferten Version zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete downloaded Transformers %@ from disk. You will need to download it again to use it instead of the bundled version."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformers %@ scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usarlo al posto della versione inclusa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 Transformers %@。如需替代内置版本使用，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart_timeout" : {
+      "comment" : "Error banner shown when polling the server after a Transformers restart times out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat nach dem Neustart 60 Sekunden lang nicht geantwortet. Prüfen Sie den Serverstatus oder die Protokolle."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server did not respond within 60 seconds after restarting. Check the server status or logs."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server non ha risposto entro 60 secondi dal riavvio. Controlla lo stato del server o i log."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器重启后 60 秒内未响应。请检查服务器状态或日志。"
+          }
+        }
+      }
+    },
+    "askai.history.deleted_notice" : {
+      "comment" : "Inline banner label in the Ask AI History popover after deleting a conversation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterhaltung gelöscht"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversation deleted"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversazione eliminata"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话已删除"
+          }
+        }
+      }
+    },
+    "askai.history.undo" : {
+      "comment" : "Button in the Ask AI History popover inline banner that restores a deleted conversation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Widerrufen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Undo"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annulla"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销"
+          }
+        }
+      }
+    },
     "logs.offline.failed_notice" : {
       "comment" : "Non-error status notice shown on the Logs screen when reading local disk logs after a server startup failure; placeholder is the failure message",
       "extractionState" : "manual",
