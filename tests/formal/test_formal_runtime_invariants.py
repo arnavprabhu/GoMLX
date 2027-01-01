@@ -880,6 +880,146 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
         mutated_violation=mut_live_violation,
     )
 
+    # Token-count conservation across allocate, token-count update (store),
+    # lazy restore, free, and permanent eviction transitions.
+    num_blocks = 2
+    tok_steps = 4
+    block_size = 4
+
+    def build_token_conservation(update_total_on_store: bool):
+        tag = "fixed" if update_total_on_store else "mut"
+        t_alloc = [
+            [z3.Bool(f"tok_alloc_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_tok = [
+            [z3.Int(f"tok_cnt_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_total = [z3.Int(f"tok_total_{tag}_{t}") for t in range(tok_steps + 1)]
+        t_op = [z3.Int(f"tok_op_{tag}_{t}") for t in range(tok_steps)]
+        t_target = [z3.Int(f"tok_tgt_{tag}_{t}") for t in range(tok_steps)]
+        t_new = [z3.Int(f"tok_new_{tag}_{t}") for t in range(tok_steps)]
+
+        t_premises = [t_total[0] == 0]
+        for i in range(num_blocks):
+            t_premises.extend([z3.Not(t_alloc[0][i]), t_tok[0][i] == 0])
+
+        for t in range(tok_steps):
+            op = t_op[t]
+            tgt = t_target[t]
+            new_tok = t_new[t]
+            t_premises.extend(
+                [
+                    op >= 0,
+                    op <= 4,
+                    tgt >= 0,
+                    tgt < num_blocks,
+                    new_tok >= 0,
+                    new_tok <= block_size,
+                ]
+            )
+            step_choices = []
+            for i in range(num_blocks):
+                unchanged = [
+                    z3.And(
+                        t_alloc[t + 1][j] == t_alloc[t][j],
+                        t_tok[t + 1][j] == t_tok[t][j],
+                    )
+                    for j in range(num_blocks)
+                    if j != i
+                ]
+                # op == 0: allocate_block from free queue (starts with 0 tokens)
+                o0 = z3.And(
+                    tgt == i,
+                    op == 0,
+                    z3.Not(t_alloc[t][i]),
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == t_total[t],
+                    *unchanged,
+                )
+                # op == 1: set_block_token_count on an allocated block (store/update)
+                delta = new_tok - t_tok[t][i]
+                next_total_store = (
+                    z3.If(t_total[t] + delta >= 0, t_total[t] + delta, 0)
+                    if update_total_on_store
+                    else t_total[t]
+                )
+                o1 = z3.And(
+                    tgt == i,
+                    op == 1,
+                    t_alloc[t][i],
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == next_total_store,
+                    *unchanged,
+                )
+                # op == 2: lazy SSD restore (allocates and sets token_count)
+                o2 = z3.And(
+                    tgt == i,
+                    op == 2,
+                    z3.Not(t_alloc[t][i]),
+                    new_tok > 0,
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == t_total[t] + new_tok,
+                    *unchanged,
+                )
+                # op == 3: free_block (zeros token_count and subtracts, clamped at 0)
+                sub_clamped = z3.If(
+                    t_total[t] - t_tok[t][i] >= 0, t_total[t] - t_tok[t][i], 0
+                )
+                o3 = z3.And(
+                    tgt == i,
+                    op == 3,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                # op == 4: evict_block_permanently (zeros token_count and subtracts, clamped at 0)
+                o4 = z3.And(
+                    tgt == i,
+                    op == 4,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                step_choices.extend([o0, o1, o2, o3, o4])
+            t_premises.append(z3.Or(*step_choices))
+
+        t_bad = []
+        for t in range(tok_steps + 1):
+            t_inv = z3.And(
+                t_total[t] >= 0,
+                t_total[t] == z3.Sum([t_tok[t][i] for i in range(num_blocks)]),
+                *[
+                    z3.And(
+                        t_tok[t][i] >= 0,
+                        z3.Implies(z3.Not(t_alloc[t][i]), t_tok[t][i] == 0),
+                    )
+                    for i in range(num_blocks)
+                ],
+            )
+            t_bad.append(z3.Not(t_inv))
+        return t_premises, z3.Or(*t_bad)
+
+    tok_premises, tok_violation = build_token_conservation(update_total_on_store=True)
+    mut_tok_premises, mut_tok_violation = build_token_conservation(
+        update_total_on_store=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-03-tokens",
+        premises=tok_premises,
+        violation=tok_violation,
+        mutated_premises=mut_tok_premises,
+        mutated_violation=mut_tok_violation,
+    )
+
 
 def test_inv_cac_04_two_generation_tip_lineage_bound():
     """INV-CAC-04: Extending an unbranched chain retains at most 2 heavy tip blocks."""
