@@ -1209,7 +1209,9 @@ def _realtime_images(item: dict) -> list:
         if len(payload) > MAX_REALTIME_IMAGE_BYTES:
             raise RealtimeVoiceError("invalid_value", "the image is too large")
         try:
-            image = Image.open(io.BytesIO(base64.b64decode(payload, validate=True)))
+            image: Image.Image = Image.open(
+                io.BytesIO(base64.b64decode(payload, validate=True))
+            )
             image = flatten_transparency(image).convert("RGB")
         except Exception as exc:
             raise RealtimeVoiceError(

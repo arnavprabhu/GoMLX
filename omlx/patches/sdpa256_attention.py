@@ -27,6 +27,7 @@ everything else passes through to the original SDPA unchanged.
 import functools
 import logging
 import time
+from typing import cast
 
 import mlx.core as mx
 
@@ -480,7 +481,9 @@ def apply_sdpa256_attention_patch(min_kv_len: int = _SDPA256_MIN_KV_LEN) -> bool
             if _should_route(queries, keys, cache, mask, sinks):
                 return _flash_sdpa256(queries, keys, values, scale, mask, sinks)
             if _mlx_composes(queries, keys, values, cache, mask, sinks):
-                return _composed_sdpa(queries, keys, values, scale, mask)
+                return cast(
+                    mx.array, _composed_sdpa(queries, keys, values, scale, mask)
+                )
             return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 
         return patched_sdpa

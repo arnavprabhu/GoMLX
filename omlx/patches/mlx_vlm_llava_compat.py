@@ -21,5 +21,6 @@ def apply_mlx_vlm_llava_compat_patch() -> bool:
         return original(self, images, text, **kwargs)
 
     setattr(call, _PATCHED_ATTR, True)
-    LlavaProcessor.__call__ = call
+    call_attr = "__call__"
+    setattr(LlavaProcessor, call_attr, call)
     return True

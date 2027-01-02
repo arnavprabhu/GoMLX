@@ -2157,9 +2157,12 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """Route canvas diffusion models to the serial generation lane."""
         from mlx_vlm.generate.diffusion import is_diffusion_model
 
-        config = getattr(self._vlm_model, "config", None)
+        vlm_model = self._vlm_model
+        if vlm_model is None:
+            return None
+        config = getattr(vlm_model, "config", None)
         if getattr(config, "canvas_length", None) is not None and is_diffusion_model(
-            self._vlm_model
+            vlm_model
         ):
             return "block"
         return None
