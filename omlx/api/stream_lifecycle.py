@@ -31,6 +31,7 @@ class StreamProtocol(StrEnum):
     OPENAI_COMPLETION = "openai_completion"
     ANTHROPIC = "anthropic"
     OPENAI_RESPONSES = "openai_responses"
+    OLLAMA_NDJSON = "ollama_ndjson"
 
 
 STREAM_PROTOCOLS: dict[str, StreamProtocol] = {
@@ -48,6 +49,8 @@ def protocol_for_path(path: str | None) -> StreamProtocol:
         return StreamProtocol.OPENAI_RESPONSES
     if path.startswith("/v1/completions"):
         return StreamProtocol.OPENAI_COMPLETION
+    if path in ("/api/chat", "/api/generate"):
+        return StreamProtocol.OLLAMA_NDJSON
     return StreamProtocol.OPENAI_CHAT
 
 
@@ -238,6 +241,11 @@ def anthropic_error_body(
     }
 
 
+def ollama_error_body(message) -> dict:
+    """Build an Ollama-native JSON error envelope."""
+    return {"error": str(message)}
+
+
 def error_body_for_protocol(
     protocol: str | StreamProtocol,
     message,
@@ -250,6 +258,8 @@ def error_body_for_protocol(
     resolved = resolve_stream_protocol(protocol)
     if resolved is StreamProtocol.ANTHROPIC:
         return anthropic_error_body(message, status_code)
+    if resolved is StreamProtocol.OLLAMA_NDJSON:
+        return ollama_error_body(message)
     return openai_error_body(message, status_code, param=param, code=code)
 
 
@@ -328,6 +338,8 @@ def format_json_error_body(
     """Format an exception as a protocol-native JSON error body."""
     resolved = resolve_stream_protocol(protocol)
     if isinstance(exc, PrefillMemoryExceededError):
+        if resolved is StreamProtocol.OLLAMA_NDJSON:
+            return ollama_error_body(prefill_memory_error_detail(exc))
         return prefill_memory_error_body(exc)
     if isinstance(exc, DecodeMemoryExceededError):
         return decode_memory_error_body(
@@ -435,6 +447,15 @@ def format_sse_error_frames(
             failure_error = {"code": "server_error", "message": str(exc)}
         state = responses_state if responses_state is not None else ResponsesStreamState()
         return (state.failed_event(failure_error),)
+
+    if resolved is StreamProtocol.OLLAMA_NDJSON:
+        if isinstance(exc, PrefillMemoryExceededError):
+            message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, HTTPException):
+            message = str(exc.detail)
+        else:
+            message = str(exc)
+        return (f"{json.dumps(ollama_error_body(message))}\n",)
 
     # OpenAI chat and text completions SSE format.
     error_data = format_openai_sse_error_body(exc)

@@ -2524,6 +2524,15 @@ class EnginePool:
                 if tier_target is not None:
                     return tier_target
 
+        from .api.ollama_utils import ollama_model_id_candidates
+
+        for candidate in ollama_model_id_candidates(model_id_or_alias):
+            if candidate in self._entries:
+                return candidate
+            ci_match = self._case_insensitive_entry_match(candidate)
+            if ci_match is not None:
+                return ci_match
+
         return model_id_or_alias
 
     @staticmethod

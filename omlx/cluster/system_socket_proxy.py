@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-import os
 import select
 import socket
 import subprocess
@@ -19,7 +18,6 @@ import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 
 from ._net_helpers import SYSTEM_PYTHON, find_system_python, format_helper_error
 

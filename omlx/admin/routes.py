@@ -11878,3 +11878,149 @@ def delete_chat(chat_id: str, is_admin: AdminDep):
     if not deleted:
         raise HTTPException(status_code=404, detail="Chat not found")
     return {"success": True, "deleted_attachments": deleted_attachments}
+
+
+class PromptProfilePayloadRequest(BaseModel):
+    """Create or update payload for a persisted Web Chat prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: str | None = None
+    content: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    structured_output: dict[str, Any] | None = Field(
+        default=None, alias="structuredOutput"
+    )
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class PromptProfileRenameRequest(BaseModel):
+    """Rename request for an existing prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    old_name: str = Field(alias="oldName")
+    new_name: str = Field(alias="newName")
+
+
+class PromptProfileImportRequest(BaseModel):
+    """Batch prompt profile import or localStorage migration request."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    profiles: Any
+    only_missing: bool = False
+
+
+@router.get("/api/prompt-profiles")
+def list_prompt_profiles(is_admin: AdminDep):
+    """List all persisted prompt profiles. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"profiles": _get_chat_store().list_prompt_profiles()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/prompt-profiles/export")
+def export_prompt_profiles(is_admin: AdminDep):
+    """Export all persisted prompt profiles as a downloadable JSON file."""
+    try:
+        profiles = _get_chat_store().export_prompt_profiles()
+        return JSONResponse(
+            content=profiles,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-prompt-profiles.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/import")
+def import_prompt_profiles(
+    payload: PromptProfileImportRequest,
+    is_admin: AdminDep,
+):
+    """Import prompt profiles or migrate localStorage entries without duplicating existing ones."""
+    try:
+        store = _get_chat_store()
+        imported = store.import_prompt_profiles(
+            payload.profiles,
+            only_missing=payload.only_missing,
+        )
+        return {"imported": imported, "profiles": store.list_prompt_profiles()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/rename")
+def rename_prompt_profile(
+    payload: PromptProfileRenameRequest,
+    is_admin: AdminDep,
+):
+    """Rename a prompt profile and update matching chats.active_profile in one transaction."""
+    try:
+        store = _get_chat_store()
+        profile = store.rename_prompt_profile(payload.old_name, payload.new_name)
+        return {"profile": profile, "profiles": store.list_prompt_profiles()}
+    except KeyError as exc:
+        detail = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail=detail) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles")
+def create_prompt_profile(
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create a new persisted prompt profile."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    try:
+        return _get_chat_store().create_prompt_profile(data)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.put("/api/prompt-profiles/{profile_name:path}")
+def upsert_prompt_profile(
+    profile_name: str,
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create or update a persisted prompt profile by name."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    data["name"] = profile_name
+    try:
+        return _get_chat_store().upsert_prompt_profile(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.delete("/api/prompt-profiles/{profile_name:path}")
+def delete_prompt_profile(profile_name: str, is_admin: AdminDep):
+    """Delete a persisted prompt profile and clear matching chats.active_profile."""
+    try:
+        store = _get_chat_store()
+        deleted = store.delete_prompt_profile(profile_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Prompt profile not found")
+    return {"success": True, "profiles": store.list_prompt_profiles()}

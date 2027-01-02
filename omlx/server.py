@@ -135,6 +135,8 @@ from .api.markitdown import (
 )
 from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter, set_mcp_tools_exposed_getter
+from .api.ollama_routes import router as ollama_router
+from .api.ollama_utils import ollama_model_id_candidates
 
 # Import from new modular API
 from .api.openai_models import (
@@ -268,7 +270,6 @@ from .exceptions import (
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
-    PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
     SchedulerQueueFullError,
@@ -953,6 +954,7 @@ from .api.websearch_routes import set_global_settings_getter as _set_websearch_s
 
 _set_websearch_settings(lambda: _server_state.global_settings)
 app.include_router(websearch_router, dependencies=[Depends(verify_tool_api_key)])
+app.include_router(ollama_router, dependencies=[Depends(verify_inference_api_key)])
 
 # Include audio routes only when mlx-audio is installed.
 # audio_routes.py itself only imports fastapi/stdlib at module level, so it
@@ -1161,9 +1163,33 @@ def _is_anthropic_route(request: FastAPIRequest) -> bool:
     return request.url.path.startswith("/v1/messages")
 
 
+_OLLAMA_API_ROUTES = frozenset(
+    {
+        "/api/version",
+        "/api/tags",
+        "/api/ps",
+        "/api/show",
+        "/api/chat",
+        "/api/generate",
+        "/api/embed",
+        "/api/embeddings",
+        "/api/pull",
+        "/api/push",
+        "/api/copy",
+        "/api/create",
+    }
+)
+
+
+def _is_ollama_route(request: FastAPIRequest) -> bool:
+    return request.url.path in _OLLAMA_API_ROUTES
+
+
 def _error_body_for(
     request: FastAPIRequest, message, status_code: int, *, param=None, code=None
 ) -> dict:
+    if _is_ollama_route(request):
+        return {"error": str(message)}
     if not _is_api_route(request):
         return {"detail": message}
     if _is_anthropic_route(request):
@@ -1250,8 +1276,10 @@ async def starlette_http_exception_handler(
 async def validation_exception_handler(
     request: FastAPIRequest, exc: RequestValidationError
 ):
-    """Log request validation errors (422, or 400 on Anthropic routes)."""
-    status_code = 400 if _is_anthropic_route(request) else 422
+    """Log request validation errors (422, or 400 on Anthropic/Ollama routes)."""
+    status_code = (
+        400 if (_is_anthropic_route(request) or _is_ollama_route(request)) else 422
+    )
     _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
@@ -1260,7 +1288,7 @@ async def validation_exception_handler(
         status_code,
         exc.errors(),
     )
-    if _is_api_route(request):
+    if _is_api_route(request) or _is_ollama_route(request):
         errors = exc.errors()
         parts = []
         for err in errors:
@@ -1444,7 +1472,9 @@ async def prefill_memory_exceeded_handler(
         status_code,
         detail,
     )
-    if _is_api_route(request):
+    if _is_ollama_route(request):
+        content = {"error": detail}
+    elif _is_api_route(request):
         # code="prefill_memory_exceeded" lets OpenAI-SDK clients branch
         # on the failure mode. Without it, "context window too small"
         # and "host has no memory headroom" both surface as
@@ -2535,9 +2565,28 @@ def resolve_model_id(model_id: str | None) -> str | None:
     pool = _server_state.engine_pool
     if pool is None:
         return model_id
-    return _pool_resolve_model_id(
-        pool, model_id, _server_state.settings_manager, get_claude_tier_aliases()
+    tier_aliases = get_claude_tier_aliases()
+    resolved = _pool_resolve_model_id(
+        pool, model_id, _server_state.settings_manager, tier_aliases
     )
+    if resolved != model_id:
+        return resolved
+
+    entries = getattr(pool, "_entries", None)
+    if isinstance(entries, dict) and model_id in entries:
+        return resolved
+
+    for candidate in ollama_model_id_candidates(model_id):
+        if isinstance(entries, dict) and candidate in entries:
+            return candidate
+        candidate_resolved = _pool_resolve_model_id(
+            pool, candidate, _server_state.settings_manager, tier_aliases
+        )
+        if candidate_resolved != candidate or (
+            isinstance(entries, dict) and candidate_resolved in entries
+        ):
+            return candidate_resolved
+    return resolved
 
 
 async def _ensure_tokenizer_for_system_probe(
