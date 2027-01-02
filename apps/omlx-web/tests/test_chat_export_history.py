@@ -568,13 +568,45 @@ app.messages = app.chatHistory[0].messages;
 const cmdShiftE = makeEvent({key: 'E', metaKey: true, shiftKey: true});
 app.handleGlobalKeydown(cmdShiftE);
 
-// ? still opens shortcuts help when not typing, Escape closes it
+// Bare ? does not open shortcuts help (WCAG 2.1.4)
 const question = makeEvent({key: '?'});
 app.handleGlobalKeydown(question);
-const helpOpened = app.showShortcutsHelp;
+const bareQuestion = {
+    prevented: question.defaultPrevented,
+    showShortcutsHelp: app.showShortcutsHelp,
+};
+
+// Cmd+Shift+/ and Ctrl+Alt+/ do not open shortcuts help
+const cmdShiftSlash = makeEvent({key: '?', code: 'Slash', metaKey: true, shiftKey: true});
+app.handleGlobalKeydown(cmdShiftSlash);
+const ctrlAltSlash = makeEvent({key: '/', code: 'Slash', ctrlKey: true, altKey: true});
+app.handleGlobalKeydown(ctrlAltSlash);
+const ignoredSlashCombos = {
+    shiftPrevented: cmdShiftSlash.defaultPrevented,
+    altPrevented: ctrlAltSlash.defaultPrevented,
+    showShortcutsHelp: app.showShortcutsHelp,
+};
+
+// Cmd/Ctrl + / opens shortcuts help, Escape closes it, and code='Slash' toggles it
+const cmdSlash = makeEvent({key: '/', metaKey: true});
+app.handleGlobalKeydown(cmdSlash);
+const helpOpened = {
+    prevented: cmdSlash.defaultPrevented,
+    showShortcutsHelp: app.showShortcutsHelp,
+};
 const esc = makeEvent({key: 'Escape'});
 app.handleGlobalKeydown(esc);
 const helpClosed = !app.showShortcutsHelp;
+
+const ctrlCodeSlash = makeEvent({key: '-', code: 'Slash', ctrlKey: true});
+app.handleGlobalKeydown(ctrlCodeSlash);
+const codeSlashOpened = {
+    prevented: ctrlCodeSlash.defaultPrevented,
+    showShortcutsHelp: app.showShortcutsHelp,
+};
+const ctrlCodeSlashToggle = makeEvent({key: '-', code: 'Slash', ctrlKey: true});
+app.handleGlobalKeydown(ctrlCodeSlashToggle);
+const codeSlashToggledClosed = !app.showShortcutsHelp;
 
 console.log(JSON.stringify({
     composingPrevented: composing.defaultPrevented,
@@ -584,8 +616,12 @@ console.log(JSON.stringify({
     afterCmdB,
     cmdShiftEPrevented: cmdShiftE.defaultPrevented,
     exportedFilename: downloads[0]?.download,
+    bareQuestion,
+    ignoredSlashCombos,
     helpOpened,
     helpClosed,
+    codeSlashOpened,
+    codeSlashToggledClosed,
 }));
 """,
         MARKDOWN_AND_SHORTCUT_METHODS,
@@ -603,6 +639,14 @@ console.log(JSON.stringify({
         "afterCmdB": {"prevented": True, "sidebarOpen": False},
         "cmdShiftEPrevented": True,
         "exportedFilename": "active-chat.md",
-        "helpOpened": True,
+        "bareQuestion": {"prevented": False, "showShortcutsHelp": False},
+        "ignoredSlashCombos": {
+            "shiftPrevented": False,
+            "altPrevented": False,
+            "showShortcutsHelp": False,
+        },
+        "helpOpened": {"prevented": True, "showShortcutsHelp": True},
         "helpClosed": True,
+        "codeSlashOpened": {"prevented": True, "showShortcutsHelp": True},
+        "codeSlashToggledClosed": True,
     }

@@ -828,6 +828,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
     }
 
     private var loadSequence = 0
+    private var appliedLoadSequence = 0
 
     func load(modelID: String, client: OMLXClient, preservingEdits: Bool = false) async {
         autoSaveClient = client
@@ -848,7 +849,8 @@ final class ModelSettingsScreenVM: SettingsBindable {
             let defaults = try await client.getGlobalSettings().sampling
             // Optional: a server without the endpoint lists no adapters.
             let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
-            guard sequence == loadSequence else { return }
+            guard sequence > appliedLoadSequence else { return }
+            appliedLoadSequence = sequence
             if preservingEdits && hasPendingEdits { return }
             self.allModels = models
             if let m = models.first(where: { $0.id == modelID }) {
@@ -993,6 +995,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
             resetWorkingBaseline()
             bannerError.clearPollError()
         } catch {
+            if Task.isCancelled { return }
             bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
                 guard let self, let client else { return }
                 await self.load(

@@ -64,11 +64,14 @@ def webui_server_url() -> Generator[str, None, None]:
     thread.join(timeout=5)
 
 
+_PW_HELPERS = _load_sibling("pw_helpers", "../playwright_helpers.py")
+traced_page = _PW_HELPERS.traced_page
+
+
 @pytest.fixture(scope="module")
 def browser():
-    helpers = _load_sibling("pw_helpers", "../playwright_helpers.py")
     with sync_playwright() as p:
-        b = helpers.launch_chromium(p)
+        b = _PW_HELPERS.launch_chromium(p)
         yield b
         b.close()
 
@@ -77,9 +80,7 @@ def browser():
 def test_global_settings_search_focus_recovery_and_live_status(
     webui_server_url: str, browser
 ):
-    context = browser.new_context(viewport={"width": 1280, "height": 900})
-    page = context.new_page()
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 900}) as page:
         page.goto(
             f"{webui_server_url}/admin/dashboard?tab=settings&settingsTab=global",
             wait_until="domcontentloaded",
@@ -119,17 +120,13 @@ def test_global_settings_search_focus_recovery_and_live_status(
         page.wait_for_timeout(150)
         assert page.evaluate("document.activeElement?.id") == "global-settings-search"
         assert (live_region.text_content() or "").strip() == "Search cleared."
-    finally:
-        context.close()
 
 
 @pytest.mark.integration
 def test_model_settings_modal_search_focus_recovery_tab_switch_and_isolation(
     webui_server_url: str, browser
 ):
-    context = browser.new_context(viewport={"width": 1280, "height": 900})
-    page = context.new_page()
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 900}) as page:
         page.goto(
             f"{webui_server_url}/admin/dashboard?tab=models",
             wait_until="domcontentloaded",
@@ -193,5 +190,3 @@ def test_model_settings_modal_search_focus_recovery_tab_switch_and_isolation(
         assert page.locator("dialog[open]").count() == 0
         assert page.evaluate("document.activeElement?.id") != "ms-settings-search"
         assert (page.locator("#omlx-sr-polite").text_content() or "").strip() == ""
-    finally:
-        context.close()
