@@ -9,9 +9,11 @@ joiner/coordinator APIs.
 
 import base64
 import hashlib
+import http.client
 import json
 import stat
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +100,10 @@ def _test_public_key(node_id: str) -> str:
     return f"ssh-ed25519 {payload}"
 
 
+def _offline_http_get(url, timeout, headers=None):
+    raise OSError("offline test")
+
+
 def _manager(
     tmp_path,
     *,
@@ -110,6 +116,7 @@ def _manager(
     revocation_calls=None,
     enrollment_driver=None,
     revocation_driver=None,
+    http_get=None,
 ):
     """A PairingManager with every side effect faked or sandboxed."""
 
@@ -140,6 +147,7 @@ def _manager(
         revocation_driver=revocation_driver or revocation,
         clock=clock or _Clock(),
         audit=audit if audit is not None else _Audit(),
+        http_get=http_get or _offline_http_get,
     )
 
 
@@ -168,7 +176,7 @@ def _loopback_pair(tmp_path):
         if url.endswith("/api/cluster/pair/request/cancel"):
             return coordinator.cancel_join_request(payload["node_id"], payload["token"])
         assert url.endswith("/api/cluster/pair/request")
-        return coordinator.handle_join_request(payload)
+        return coordinator.handle_join_request(payload, source="127.0.0.1")
 
     def http_get(url, timeout, headers=None):
         node_id = url.rsplit("/", 1)[1]
@@ -563,7 +571,7 @@ def test_persistence_failure_revokes_enrollment_and_releases_reservation(tmp_pat
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
     coordinator._key_store.set = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         OSError("read-only pairing store")
     )
@@ -684,7 +692,7 @@ def test_missing_ssh_host_key_asks_for_remote_login(tmp_path):
     joiner._ssh_host_key_provider = lambda: None
     joiner.start_join()
 
-    with pytest.raises(PairingRequestError, match="Remote Login"):
+    with pytest.raises(PairingRequestError, match=f"{joiner.friendly_name} has no"):
         joiner.request_join("coordinator.local:8080")
 
     joiner._ssh_host_key_provider = lambda: _test_public_key("host-join-node")
@@ -692,7 +700,9 @@ def test_missing_ssh_host_key_asks_for_remote_login(tmp_path):
     joiner.request_join("coordinator.local:8080")
     coordinator._ssh_host_key_provider = lambda: None
 
-    with pytest.raises(EnrollmentDriveError, match="Remote Login"):
+    with pytest.raises(
+        EnrollmentDriveError, match=f"{coordinator.friendly_name} has no"
+    ):
         coordinator.approve("join-node", code)
     assert coordinator.paired_devices() == []
 
@@ -1208,13 +1218,13 @@ def test_public_pairing_endpoints_are_rate_limited(tmp_path, monkeypatch):
     assert client.get("/api/cluster/pair/status/join-node").status_code == 429
 
 
-def test_pair_request_binds_enrollment_to_http_source(tmp_path):
-    captured: list[dict] = []
+def test_pair_request_passes_the_http_source_and_advertised_addrs(tmp_path):
+    captured: list[tuple[dict, str | None]] = []
 
     class _CaptureManager:
         @staticmethod
-        def handle_join_request(payload):
-            captured.append(payload)
+        def handle_join_request(payload, *, source=None):
+            captured.append((payload, source))
             return {"state": "awaiting_approval"}
 
     pairing_routes.set_pairing_manager_getter(lambda: _CaptureManager())
@@ -1237,7 +1247,132 @@ def test_pair_request_binds_enrollment_to_http_source(tmp_path):
     response = client.post("/api/cluster/pair/request", json=payload)
 
     assert response.status_code == 202
-    assert captured[0]["addrs"] == ["198.51.100.23"]
+    assert captured[0][1] == "198.51.100.23"
+    assert captured[0][0]["addrs"] == ["203.0.113.99"]
+
+
+def test_approve_enrolls_only_advertised_addresses_that_answer_as_the_joiner(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app, client=("192.168.1.42", 50000))
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    code = joiner.start_join()["code"]
+    payload = joiner.build_join_request(code)
+    payload["http_port"] = 8850
+    payload["addrs"] = ["192.168.0.111", "192.168.0.112"]
+
+    def http_get(url, timeout):
+        if url == "http://192.168.0.111:8850/api/cluster/node_id":
+            return {"node_id": "join-node"}
+        if url == "http://192.168.0.112:8850/api/cluster/node_id":
+            return {"node_id": "someone-else"}
+        raise http.client.HTTPException("not an HTTP reply")
+
+    manager._http_get = http_get
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    assert manager.pending_requests()[0]["addrs"] == [
+        "192.168.1.42",
+        "192.168.0.111",
+        "192.168.0.112",
+    ]
+    assert (
+        client.post(
+            "/api/cluster/pair/approve",
+            json={"node_id": "join-node", "code": code},
+        ).status_code
+        == 200
+    )
+    assert manager.paired_devices()[0]["last_addrs"] == [
+        "192.168.0.111",
+        "192.168.1.42",
+    ]
+
+
+def test_no_valid_source_never_falls_back_to_unverified_addresses(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app)
+    payload = _agent_request(addrs=["192.168.0.111", "192.168.0.112"], http_port=8850)
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    approved = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "helper-node", "code": "048213"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["enrollment"] == {}
+    assert manager.paired_devices()[0]["last_addrs"] == []
+    assert manager._key_store.get("helper-node")["addrs"] == []
+
+
+def test_wrong_code_does_not_probe_advertised_addresses(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    probes: list[str] = []
+
+    def http_get(url, timeout):
+        probes.append(url)
+        return {"node_id": "helper-node"}
+
+    manager._http_get = http_get
+    manager.handle_join_request(
+        _agent_request(addrs=["192.168.0.111"], http_port=8850),
+        source="192.168.1.42",
+    )
+    assert probes == []
+    with pytest.raises(PairingCodeError):
+        manager.approve("helper-node", "000000")
+    assert probes == []
+
+    manager.approve("helper-node", "048213")
+    assert set(probes) == {
+        "http://192.168.1.42:8850/api/cluster/node_id",
+        "http://192.168.0.111:8850/api/cluster/node_id",
+    }
+
+
+def test_default_http_get_does_not_follow_redirects():
+    from omlx.cluster.pairing import _default_http_get
+
+    hits: list[str] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/api/cluster/node_id":
+                self.send_response(302)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"node_id": "helper-node"}')
+
+        def log_message(self, *args):
+            pass
+
+    class LoopbackServer(HTTPServer):
+        def server_bind(self):
+            super(HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = LoopbackServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(OSError):
+            _default_http_get(
+                f"http://127.0.0.1:{server.server_port}/api/cluster/node_id", 5.0
+            )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert hits == ["/api/cluster/node_id"]
 
 
 def test_endpoint_error_mapping(tmp_path):
@@ -1415,7 +1550,7 @@ def test_pairing_preserves_ports_for_both_nodes_after_restart(
     code = joiner.start_join()["code"]
     request = joiner.build_join_request(code)
     assert request["http_port"] == join_port
-    coordinator.handle_join_request(request)
+    coordinator.handle_join_request(request, source="127.0.0.1")
     coordinator.approve("join", code)
     # Reload the coordinator's key store before the joiner polls approval.
     coordinator._key_store = PairingKeyStore(tmp_path / "coord")
@@ -1565,22 +1700,22 @@ def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
     # A different source IP requesting the same node_id must not be blocked.
     resp_b = legit_client.post("/api/cluster/pair/request", json=legit_payload)
     assert resp_b.status_code == 202
-    assert resp_b.json()["addrs"] == ["198.51.100.20"]
+    assert resp_b.json()["addrs"] == ["198.51.100.20", "127.0.0.1"]
 
     # Idempotent retry from the same source IP succeeds while at the per-IP cap.
     retry_b = legit_client.post("/api/cluster/pair/request", json=legit_payload)
     assert retry_b.status_code == 202
-    assert retry_b.json()["addrs"] == ["198.51.100.20"]
+    assert retry_b.json()["addrs"] == ["198.51.100.20", "127.0.0.1"]
 
     # Status poll resolves each caller's own pending request.
     attacker_headers = {pairing.PAIR_STATUS_TOKEN_HEADER: attacker._local_status_token}
     legit_headers = {pairing.PAIR_STATUS_TOKEN_HEADER: legit._local_status_token}
     assert legit_client.get(
         "/api/cluster/pair/status/marker-123", headers=legit_headers
-    ).json()["addrs"] == ["198.51.100.20"]
+    ).json()["addrs"] == ["198.51.100.20", "127.0.0.1"]
     assert attacker_client.get(
         "/api/cluster/pair/status/marker-123", headers=attacker_headers
-    ).json()["addrs"] == ["198.51.100.10"]
+    ).json()["addrs"] == ["198.51.100.10", "127.0.0.1"]
 
     # Attacker cancelling its own request does not remove the legitimate entry.
     cancel_a = attacker_client.post(
@@ -1589,7 +1724,7 @@ def test_pair_request_node_id_collision_does_not_block_other_ip(tmp_path):
     )
     assert cancel_a.status_code == 200
     assert len(manager.pending_requests()) == 1
-    assert manager.pending_requests()[0]["addrs"] == ["198.51.100.20"]
+    assert manager.pending_requests()[0]["addrs"] == ["198.51.100.20", "127.0.0.1"]
 
     # Re-submit spoofed entry from IP A, then approve with IP B's code.
     assert (
