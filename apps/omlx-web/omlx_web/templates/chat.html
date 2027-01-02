@@ -5288,6 +5288,13 @@
                     thinkBlockIndex: 0,
                     activeThinkId: null,
                     activeThinkStart: -1,
+                    scanner: this._createMarkdownScannerState(0),
+                    openBlockType: null,
+                    openBlockStart: -1,
+                    openBlockStableIndex: -1,
+                    openBlockAppendedOffset: -1,
+                    openBlockEl: null,
+                    openBlockTextEl: null,
                 };
             },
 
@@ -10361,8 +10368,11 @@
 
             if (thinkStart === -1) {
                 const prevStableIndex = renderState.stableIndex;
-                const cutoff = this.findStableRenderCutoff(text, prevStableIndex);
-                const safeCutoff = Math.max(cutoff, prevStableIndex);
+                if (!renderState.scanner) {
+                    renderState.scanner = this._createMarkdownScannerState(prevStableIndex);
+                }
+                const scanState = this._scanMarkdownIncremental(text, prevStableIndex, renderState.scanner);
+                const safeCutoff = Math.max(scanState.lastSafeBoundary, prevStableIndex);
 
                 if (safeCutoff > prevStableIndex) {
                     const delta = text.slice(prevStableIndex, safeCutoff);
@@ -10370,15 +10380,30 @@
                         this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(delta)));
                     }
                     renderState.stableIndex = safeCutoff;
+                    renderState.scanner.baseIndex = safeCutoff;
+                    if (renderState.scanner.lastSafeBoundary < safeCutoff) {
+                        renderState.scanner.lastSafeBoundary = safeCutoff;
+                    }
                 }
 
                 renderState.activeThinkId = null;
                 renderState.activeThinkStart = -1;
-                const tailText = text.slice(renderState.stableIndex);
-                tailRoot.innerHTML = tailText ? DOMPurify.sanitize(marked.parse(tailText)) : '';
+                if (scanState.openBlockType && scanState.openBlockStart >= renderState.stableIndex) {
+                    this._renderOpenBlockTail(tailRoot, text, renderState, scanState);
+                } else {
+                    this._clearOpenBlockTailState(renderState);
+                    const tailText = text.slice(renderState.stableIndex);
+                    if (tailText) {
+                        tailRoot.innerHTML = DOMPurify.sanitize(marked.parse(tailText));
+                    } else if (tailRoot.innerHTML || tailRoot.children.length > 0) {
+                        tailRoot.innerHTML = '';
+                    }
+                }
                 tailHandled = true;
                 break;
             }
+
+            this._clearOpenBlockTailState(renderState);
 
             if (thinkStart > renderState.stableIndex) {
                 const beforeThink = text.slice(renderState.stableIndex, thinkStart);
@@ -10386,6 +10411,13 @@
                     this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(beforeThink)));
                 }
                 renderState.stableIndex = thinkStart;
+                if (renderState.scanner) {
+                    this._resetMarkdownScannerState(
+                        renderState.scanner,
+                        thinkStart,
+                        thinkStart > 0 && text[thinkStart - 1] === '\n'
+                    );
+                }
             }
 
             const closeRegex = /<\/think(?:\s+data-elapsed="(\d+)")?>/g;
@@ -10405,6 +10437,13 @@
                     this._appendStableMarkdownChunk(stableRoot, thinkingHtml);
                 }
                 renderState.stableIndex = closeMatch.index + closeMatch[0].length;
+                if (renderState.scanner) {
+                    this._resetMarkdownScannerState(
+                        renderState.scanner,
+                        renderState.stableIndex,
+                        renderState.stableIndex > 0 && text[renderState.stableIndex - 1] === '\n'
+                    );
+                }
                 renderState.activeThinkId = null;
                 renderState.activeThinkStart = -1;
                 continue;
@@ -10419,7 +10458,10 @@
         if (!tailHandled) {
             renderState.activeThinkId = null;
             renderState.activeThinkStart = -1;
-            tailRoot.innerHTML = '';
+            this._clearOpenBlockTailState(renderState);
+            if (tailRoot.innerHTML || tailRoot.children.length > 0) {
+                tailRoot.innerHTML = '';
+            }
         }
 
         renderState.lastRenderedLength = text.length;
@@ -10500,6 +10542,82 @@
         this._resetRenderStateCursors(renderState);
     },
 
+    _clearOpenBlockTailState(renderState) {
+        if (!renderState) return;
+        renderState.openBlockType = null;
+        renderState.openBlockStart = -1;
+        renderState.openBlockStableIndex = -1;
+        renderState.openBlockAppendedOffset = -1;
+        renderState.openBlockEl = null;
+        renderState.openBlockTextEl = null;
+    },
+
+    _renderOpenBlockTail(tailRoot, text, renderState, scanState) {
+        const blockType = scanState.openBlockType;
+        const blockStart = scanState.openBlockStart;
+        const delimiterEnd = scanState.openBlockDelimiterEnd;
+        const stableIndex = renderState.stableIndex;
+
+        const isSameActiveBlock = renderState.openBlockType === blockType
+            && renderState.openBlockStart === blockStart
+            && renderState.openBlockStableIndex === stableIndex
+            && renderState.openBlockEl
+            && renderState.openBlockEl.parentElement === tailRoot
+            && renderState.openBlockTextEl
+            && renderState.openBlockAppendedOffset <= text.length;
+
+        if (!isSameActiveBlock) {
+            tailRoot.innerHTML = '';
+            const leadingProse = text.slice(stableIndex, blockStart);
+            if (leadingProse.trim()) {
+                const prefixEl = document.createElement('div');
+                prefixEl.setAttribute('data-streaming-open-prefix', 'true');
+                prefixEl.innerHTML = DOMPurify.sanitize(marked.parse(leadingProse));
+                tailRoot.appendChild(prefixEl);
+            }
+
+            const preEl = document.createElement('pre');
+            preEl.setAttribute('data-streaming-open-block', blockType === 'fence' ? 'code' : 'math');
+            const codeEl = document.createElement('code');
+            preEl.appendChild(codeEl);
+            tailRoot.appendChild(preEl);
+
+            renderState.openBlockType = blockType;
+            renderState.openBlockStart = blockStart;
+            renderState.openBlockStableIndex = stableIndex;
+            renderState.openBlockAppendedOffset = -1;
+            renderState.openBlockEl = preEl;
+            renderState.openBlockTextEl = codeEl;
+        }
+
+        let bodyStart = blockStart;
+        if (blockType === 'fence') {
+            const newlineIdx = text.indexOf('\n', delimiterEnd);
+            if (newlineIdx === -1) {
+                return;
+            }
+            bodyStart = newlineIdx + 1;
+        }
+
+        const appendFrom = renderState.openBlockAppendedOffset >= bodyStart
+            ? renderState.openBlockAppendedOffset
+            : bodyStart;
+        if (appendFrom >= text.length) {
+            renderState.openBlockAppendedOffset = Math.max(renderState.openBlockAppendedOffset, bodyStart);
+            return;
+        }
+
+        const delta = text.slice(appendFrom);
+        if (delta) {
+            if (typeof document.createTextNode === 'function') {
+                renderState.openBlockTextEl.appendChild(document.createTextNode(delta));
+            } else {
+                renderState.openBlockTextEl.textContent += delta;
+            }
+        }
+        renderState.openBlockAppendedOffset = text.length;
+    },
+
     _resetRenderStateCursors(renderState, { bumpEpoch = false } = {}) {
         if (!renderState) return;
         renderState.stableIndex = 0;
@@ -10507,6 +10625,12 @@
         renderState.thinkBlockIndex = 0;
         renderState.activeThinkId = null;
         renderState.activeThinkStart = -1;
+        if (!renderState.scanner) {
+            renderState.scanner = this._createMarkdownScannerState(0);
+        } else {
+            this._resetMarkdownScannerState(renderState.scanner, 0, false);
+        }
+        this._clearOpenBlockTailState(renderState);
         if (bumpEpoch) {
             renderState.renderEpoch = (renderState.renderEpoch || 0) + 1;
         }
@@ -10980,10 +11104,58 @@
         return slashes % 2 === 1;
     },
 
-    findStableRenderCutoff(text, startIndex = 0) {
-        if (!text) return 0;
-        const start = Math.max(0, Math.min(startIndex || 0, text.length));
+    _createMarkdownScannerState(baseIndex = 0) {
+        return {
+            baseIndex,
+            scanIndex: baseIndex,
+            inFence: false,
+            inInlineCode: false,
+            inInlineMath: false,
+            inDisplayMath: false,
+            inParenMath: false,
+            inBracketMath: false,
+            lastSafeBoundary: baseIndex,
+            lastWasNewline: false,
+            openBlockType: null,
+            openBlockStart: -1,
+            openBlockDelimiterEnd: -1,
+        };
+    },
 
+    _resetMarkdownScannerState(scanner, baseIndex = 0, lastWasNewline = false) {
+        if (!scanner) return;
+        scanner.baseIndex = baseIndex;
+        scanner.scanIndex = baseIndex;
+        scanner.inFence = false;
+        scanner.inInlineCode = false;
+        scanner.inInlineMath = false;
+        scanner.inDisplayMath = false;
+        scanner.inParenMath = false;
+        scanner.inBracketMath = false;
+        scanner.lastSafeBoundary = baseIndex;
+        scanner.lastWasNewline = lastWasNewline;
+        scanner.openBlockType = null;
+        scanner.openBlockStart = -1;
+        scanner.openBlockDelimiterEnd = -1;
+    },
+
+    _scanMarkdownIncremental(text, startIndex = 0, scannerState = null) {
+        if (!text) {
+            if (scannerState) {
+                this._resetMarkdownScannerState(scannerState, 0, false);
+            }
+            return this._createMarkdownScannerState(0);
+        }
+
+        const start = Math.max(0, Math.min(startIndex || 0, text.length));
+        const canResume = Boolean(
+            scannerState
+            && scannerState.baseIndex === start
+            && scannerState.scanIndex >= start
+            && scannerState.scanIndex <= text.length
+        );
+
+        let scanStart = start;
         let inFence = false;
         let inInlineCode = false;
         let inInlineMath = false;
@@ -10992,68 +11164,151 @@
         let inBracketMath = false;
         let lastSafeBoundary = start;
         let lastWasNewline = start > 0 && text[start - 1] === '\n';
+        let openBlockType = null;
+        let openBlockStart = -1;
+        let openBlockDelimiterEnd = -1;
 
-        for (let i = start; i < text.length; i++) {
+        if (canResume) {
+            scanStart = scannerState.scanIndex;
+            inFence = scannerState.inFence;
+            inInlineCode = scannerState.inInlineCode;
+            inInlineMath = scannerState.inInlineMath;
+            inDisplayMath = scannerState.inDisplayMath;
+            inParenMath = scannerState.inParenMath;
+            inBracketMath = scannerState.inBracketMath;
+            lastSafeBoundary = Math.max(start, scannerState.lastSafeBoundary);
+            lastWasNewline = scannerState.lastWasNewline;
+            openBlockType = scannerState.openBlockType;
+            openBlockStart = scannerState.openBlockStart;
+            openBlockDelimiterEnd = scannerState.openBlockDelimiterEnd;
+        }
+
+        let committed = null;
+        const snapshotCommitted = (index) => {
+            if (committed !== null) return;
+            committed = {
+                baseIndex: start,
+                scanIndex: index,
+                inFence,
+                inInlineCode,
+                inInlineMath,
+                inDisplayMath,
+                inParenMath,
+                inBracketMath,
+                lastSafeBoundary,
+                lastWasNewline,
+                openBlockType,
+                openBlockStart,
+                openBlockDelimiterEnd,
+            };
+        };
+
+        for (let i = scanStart; i < text.length; i++) {
             const ch = text[i];
-            const nextTwo = text.slice(i, i + 2);
-            const escaped = this._isMarkdownCharEscaped(text, i);
 
-            if (!inInlineMath && !inDisplayMath && !inParenMath && !inBracketMath && ch === '`' && !escaped) {
-                let tickCount = 0;
+            if (ch === '`') {
+                let tickCount = 1;
                 while (i + tickCount < text.length && text[i + tickCount] === '`') tickCount++;
-                if (tickCount >= 3) {
-                    inFence = !inFence;
-                    i += tickCount - 1;
-                    lastWasNewline = false;
-                    continue;
+                if (i + tickCount === text.length) {
+                    snapshotCommitted(i);
                 }
-                if (!inFence && tickCount === 1) {
-                    inInlineCode = !inInlineCode;
-                    lastWasNewline = false;
-                    continue;
+                if (!inInlineMath && !inDisplayMath && !inParenMath && !inBracketMath && !this._isMarkdownCharEscaped(text, i)) {
+                    if (tickCount >= 3) {
+                        if (!inFence) {
+                            inFence = true;
+                            openBlockType = 'fence';
+                            openBlockStart = i;
+                            openBlockDelimiterEnd = i + tickCount;
+                        } else {
+                            inFence = false;
+                            if (openBlockType === 'fence') {
+                                openBlockType = null;
+                                openBlockStart = -1;
+                                openBlockDelimiterEnd = -1;
+                            }
+                        }
+                        i += tickCount - 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
+                    if (!inFence && tickCount === 1) {
+                        inInlineCode = !inInlineCode;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
-            }
+            } else if (ch === '$') {
+                if (i + 1 === text.length) {
+                    snapshotCommitted(i);
+                }
+                if (!inFence && !inInlineCode && !this._isMarkdownCharEscaped(text, i)) {
+                    const isDoubleDollar = i + 1 < text.length && text[i + 1] === '$';
+                    if (!inInlineMath && !inParenMath && !inBracketMath && isDoubleDollar) {
+                        if (!inDisplayMath) {
+                            inDisplayMath = true;
+                            openBlockType = 'displayMath';
+                            openBlockStart = i;
+                            openBlockDelimiterEnd = i + 2;
+                        } else {
+                            inDisplayMath = false;
+                            if (openBlockType === 'displayMath') {
+                                openBlockType = null;
+                                openBlockStart = -1;
+                                openBlockDelimiterEnd = -1;
+                            }
+                        }
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-            if (!inFence && !inInlineCode) {
-                if (!inInlineMath && !inParenMath && !inBracketMath && nextTwo === '$$' && !escaped) {
-                    inDisplayMath = !inDisplayMath;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
+                    if (!inDisplayMath && !inParenMath && !inBracketMath) {
+                        inInlineMath = !inInlineMath;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
-
-                if (!inDisplayMath && !inInlineMath && !inBracketMath && nextTwo === '\\(' && !escaped) {
-                    inParenMath = true;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
+            } else if (ch === '\\') {
+                if (i + 1 === text.length) {
+                    snapshotCommitted(i);
                 }
+                if (!inFence && !inInlineCode && i + 1 < text.length && !this._isMarkdownCharEscaped(text, i)) {
+                    const nextCh = text[i + 1];
+                    if (!inDisplayMath && !inInlineMath && !inBracketMath && nextCh === '(') {
+                        inParenMath = true;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (inParenMath && nextTwo === '\\)' && !escaped) {
-                    inParenMath = false;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
+                    if (inParenMath && nextCh === ')') {
+                        inParenMath = false;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (!inDisplayMath && !inInlineMath && !inParenMath && nextTwo === '\\[' && !escaped) {
-                    inBracketMath = true;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
+                    if (!inDisplayMath && !inInlineMath && !inParenMath && nextCh === '[') {
+                        inBracketMath = true;
+                        openBlockType = 'bracketMath';
+                        openBlockStart = i;
+                        openBlockDelimiterEnd = i + 2;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (inBracketMath && nextTwo === '\\]' && !escaped) {
-                    inBracketMath = false;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
-
-                if (!inDisplayMath && !inParenMath && !inBracketMath && ch === '$' && !escaped) {
-                    inInlineMath = !inInlineMath;
-                    lastWasNewline = false;
-                    continue;
+                    if (inBracketMath && nextCh === ']') {
+                        inBracketMath = false;
+                        if (openBlockType === 'bracketMath') {
+                            openBlockType = null;
+                            openBlockStart = -1;
+                            openBlockDelimiterEnd = -1;
+                        }
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
             }
 
@@ -11066,7 +11321,44 @@
             lastWasNewline = ch === '\n';
         }
 
-        return lastSafeBoundary;
+        const currentState = {
+            baseIndex: start,
+            scanIndex: text.length,
+            inFence,
+            inInlineCode,
+            inInlineMath,
+            inDisplayMath,
+            inParenMath,
+            inBracketMath,
+            lastSafeBoundary,
+            lastWasNewline,
+            openBlockType,
+            openBlockStart,
+            openBlockDelimiterEnd,
+        };
+
+        if (scannerState) {
+            const toPersist = committed || currentState;
+            scannerState.baseIndex = toPersist.baseIndex;
+            scannerState.scanIndex = toPersist.scanIndex;
+            scannerState.inFence = toPersist.inFence;
+            scannerState.inInlineCode = toPersist.inInlineCode;
+            scannerState.inInlineMath = toPersist.inInlineMath;
+            scannerState.inDisplayMath = toPersist.inDisplayMath;
+            scannerState.inParenMath = toPersist.inParenMath;
+            scannerState.inBracketMath = toPersist.inBracketMath;
+            scannerState.lastSafeBoundary = toPersist.lastSafeBoundary;
+            scannerState.lastWasNewline = toPersist.lastWasNewline;
+            scannerState.openBlockType = toPersist.openBlockType;
+            scannerState.openBlockStart = toPersist.openBlockStart;
+            scannerState.openBlockDelimiterEnd = toPersist.openBlockDelimiterEnd;
+        }
+
+        return currentState;
+    },
+
+    findStableRenderCutoff(text, startIndex = 0) {
+        return this._scanMarkdownIncremental(text, startIndex, null).lastSafeBoundary;
     },
 
     // Scroll to bottom (respects autoScrollEnabled unless forced)
