@@ -235,7 +235,7 @@
                                 <span x-show="pp.scored_tokens || pp.selected_tokens" class="text-caption text-neutral-400" x-text="'(' + (pp.scored_tokens ? window.t('status.active_models.draft_scored').replace('{count}', formatTokenCount(pp.scored_tokens)) : '') + (pp.scored_tokens && pp.selected_tokens ? ' · ' : '') + (pp.selected_tokens ? window.t('status.active_models.selected_tokens').replace('{count}', formatTokenCount(pp.selected_tokens)) + (pp.keep_percent != null ? ' (' + pp.keep_percent + '%)' : '') : '') + ')'"></span>
                                 <span x-show="pp.elapsed != null" class="text-caption text-neutral-400" x-text="formatDurationShort(pp.elapsed)"></span>
                                 <span x-show="pp.speed > 0" class="text-caption text-neutral-400"
-                                      x-text="'(' + pp.speed.toFixed(0) + ' ' + window.t('status.active_models.tok_per_sec') + (pp.eta != null ? ', ' + window.t('status.active_models.remaining').replace('{time}', pp.eta >= 60 ? Math.floor(pp.eta / 60) + 'm ' + Math.round(pp.eta % 60) + 's' : Math.round(pp.eta) + 's') : '') + ')'"></span>
+                                      x-text="'(' + pp.speed.toFixed(0) + ' ' + window.t('status.active_models.tok_per_sec') + (pp.eta != null ? ', ' + window.t('status.active_models.remaining').replace('{time}', Math.round(pp.eta) >= 60 ? Math.floor(Math.round(pp.eta) / 60) + 'm ' + (Math.round(pp.eta) % 60) + 's' : Math.round(pp.eta) + 's') : '') + ')'"></span>
                                 {{ stop_request_btn('pp') }}
                             </div>
                         </template>

@@ -128,6 +128,12 @@
             box-shadow: 0 20px 40px -10px rgb(var(--palette-black) / 0.1);
         }
 
+        /* WebKit applies page zoom twice to the placeholder width, so a zoomed
+           textarea overflows and shows scrollbars over its text. */
+        textarea::placeholder {
+            max-width: 100%;
+        }
+
         dialog.dashboard-dialog {
             margin: 0;
             padding: 0;
@@ -297,7 +303,7 @@
             class="dashboard-dialog fixed inset-0 z-[80] overflow-y-auto"
             tabindex="-1"
             aria-modal="true" aria-labelledby="omlx-confirm-title" aria-describedby="omlx-confirm-message">
-        <div class="fixed inset-0 bg-black/50" data-confirm-backdrop></div>
+        <div class="fixed inset-0 modal-scrim" data-confirm-backdrop></div>
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface text-fg border border-line rounded-2xl shadow-2xl w-full max-w-md p-6">
                 <h4 id="omlx-confirm-title" class="text-lg font-bold text-fg mb-3"></h4>

@@ -169,7 +169,7 @@
         {% if x_text %}x-text="{{ x_text }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</button>
 {%- endmacro %}
 
-{% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='bg-black/50', backdrop_style='', attrs='') -%}
+{% macro modal_dialog(show_expr, close_expr, aria_labelledby='', aria_label='', aria_describedby='', role='', z_cls='z-50', extra_cls='overflow-y-auto', backdrop_cls='modal-scrim', backdrop_style='', attrs='') -%}
 <dialog x-effect="syncModalDialog($el, Boolean({{ show_expr }}))" x-cloak
         tabindex="-1"
         class="dashboard-dialog fixed inset-0 {{ z_cls }}{% if extra_cls %} {{ extra_cls }}{% endif %}"
@@ -197,7 +197,7 @@
                 <button type="button" autofocus @click="{{ cancel_fn }}"
                         class="px-5 py-2.5 text-sm font-medium text-neutral-600 rounded-full hover:bg-neutral-100">{{ t('settings.global.reset_cancel') }}</button>
                 <button type="button" @click="{{ confirm_fn }}"
-                        class="px-5 py-2.5 text-sm font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-700">{{ t(confirm_key) }}</button>
+                        class="px-5 py-2.5 text-sm font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-800">{{ t(confirm_key) }}</button>
             </div>
         </div>
     </div>

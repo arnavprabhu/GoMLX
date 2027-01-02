@@ -216,6 +216,10 @@
                                                                 <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                                       x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
                                                             </template>
+                                                            <template x-if="managerModelInfo(model.name)?.settings?.additional_aliases?.length">
+                                                                <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0"
+                                                                      :title="managerModelInfo(model.name).settings.additional_aliases.join(', ')">{{ t('settings.models.table.aliased') }}</span>
+                                                            </template>
                                                             {{ ui.sym_block_badge('managerModelInfo(model.name)?.sym_block') }}
                                                             <template x-for="engine in (model.external_engines || []).filter(e => e.compatible)" :key="engine.id">
                                                                 <span tabindex="0"
@@ -501,7 +505,7 @@
                                             </div>
 
                                             <!-- Profile / preset / per-field chips -->
-                                            <div x-show="model.model_format !== 'lora' && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || (model.settings.temperature !== null && model.settings.temperature !== undefined) || (model.settings.top_p !== null && model.settings.top_p !== undefined) || (model.settings.top_k !== null && model.settings.top_k !== undefined) || (model.settings.min_p !== null && model.settings.min_p !== undefined) || (model.settings.repetition_penalty !== null && model.settings.repetition_penalty !== undefined) || (model.settings.presence_penalty !== null && model.settings.presence_penalty !== undefined) || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true)))"
+                                            <div x-show="model.settings?.additional_aliases?.length || (model.model_format !== 'lora' && (!model.model_type || model.model_type === 'llm' || model.model_type === 'vlm') && ((model.exposed_profiles && model.exposed_profiles.length) || (model.settings && (model.settings.max_context_window || model.settings.max_tokens || (model.settings.temperature !== null && model.settings.temperature !== undefined) || (model.settings.top_p !== null && model.settings.top_p !== undefined) || (model.settings.top_k !== null && model.settings.top_k !== undefined) || (model.settings.min_p !== null && model.settings.min_p !== undefined) || (model.settings.repetition_penalty !== null && model.settings.repetition_penalty !== undefined) || (model.settings.presence_penalty !== null && model.settings.presence_penalty !== undefined) || model.settings.force_sampling || model.settings.max_tool_result_tokens || model.settings.reasoning_parser || model.settings.chat_template_kwargs || model.settings.enable_thinking === true))))"
                                                  x-cloak
                                                  class="px-4 sm:px-6 pb-3.5 sm:pb-3 -mt-1">
                                                 <div class="sm:ml-9 flex flex-wrap gap-1.5 sm:gap-2">
@@ -527,6 +531,10 @@
                                                         </span>
                                                     </template>
                                                     <!-- 3. Per-field chips -->
+                                                    <template x-if="model.settings?.additional_aliases?.length">
+                                                        <span class="badge bg-neutral-100 text-neutral-600 border-neutral-200"
+                                                              :title="model.settings.additional_aliases.join(', ')">{{ t('settings.models.table.aliased') }}</span>
+                                                    </template>
                                                     {% for cond, cls, lbl, val in [
                                                         ('model.settings?.max_context_window', 'bg-amber-50 text-amber-700 border-amber-200', 'ctx_window', 'model.settings.max_context_window'),
                                                         ('model.settings?.max_tokens', 'bg-neutral-100 text-neutral-600 border-neutral-200', 'max_tokens', 'model.settings.max_tokens'),
@@ -1068,7 +1076,7 @@
                                                               }"
                                                               x-text="task.status"></span>
                                                     </div>
-                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 truncate', attrs='x-text="task.error"') %}{% endcall %}
+                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-600 mt-1.5 truncate', attrs='x-text="task.error"') %}{% endcall %}
                                                     <p x-show="(task.status === 'failed' || task.status === 'cancelled' || task.status === 'paused') && task.partial_bytes_on_disk > 0"
                                                        x-cloak
                                                        class="text-xs text-neutral-500 tabular-nums mt-1"
@@ -1171,12 +1179,12 @@
                         <div x-show="downloaderSource === 'ms'" x-cloak>
 
                             <!-- MS Unavailable Banner -->
-                            <div x-show="!msAvailable" class="bg-amber-50 border border-amber-200 rounded-2xl p-6 mb-6 text-center">
+                            <div x-show="msAvailable === false" class="bg-amber-50 border border-amber-200 rounded-2xl p-6 mb-6 text-center">
                                 <i data-lucide="alert-triangle" class="w-8 h-8 text-amber-400 mx-auto mb-3"></i>
                                 <p class="text-sm text-amber-700" x-text="window.t('models.downloader.ms_unavailable')"></p>
                             </div>
 
-                            <template x-if="msAvailable">
+                            <template x-if="msAvailable !== false">
                                 <div>
                                     <!-- MS Download Form -->
                                     {{ hub_download_card(
@@ -1707,7 +1715,7 @@
                                                        class="text-xs text-neutral-500 mt-1" x-text="task.phase"></p>
                                                     <p x-show="task.progress_detail && !['completed','failed','cancelled'].includes(task.status)"
                                                        class="text-xs text-neutral-400 mt-1 break-words" x-text="task.progress_detail"></p>
-                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-500 mt-1.5 break-all', attrs='x-text="task.error"') %}{% endcall %}
+                                                    {% call ui.status_banner('task.error', kind='alert', cls='text-xs text-red-600 mt-1.5 break-all', attrs='x-text="task.error"') %}{% endcall %}
                                                     <!-- Progress bar -->
                                                     <template x-if="['loading','quantizing','saving'].includes(task.status)">
                                                         <div class="mt-2.5">
@@ -2092,7 +2100,7 @@
                         </div>
 
                         <!-- Upload Confirmation Modal -->
-                        {% call ui.modal_dialog('uploadModalOpen', 'uploadModalOpen = false', aria_labelledby='upload-modal-title', z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm') %}
+                        {% call ui.modal_dialog('uploadModalOpen', 'uploadModalOpen = false', aria_labelledby='upload-modal-title', z_cls='z-[100]', backdrop_cls='modal-scrim backdrop-blur-sm') %}
                             <div class="flex min-h-full items-center justify-center p-4">
                                 <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden" @click.stop>
                                     <!-- Modal header -->
@@ -2170,7 +2178,7 @@
                 </div>
 
                 <!-- Model Detail Modal -->
-                {% call ui.modal_dialog('hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading', 'closeModelDetail()', aria_label=t('models.detail.loading'), z_cls='z-[100]', backdrop_cls='bg-black/40 backdrop-blur-sm', attrs=':aria-label="(hfModelDetail && hfModelDetail.repo_id) || (msModelDetail && msModelDetail.repo_id) || window.t(\'models.detail.loading\')"') %}
+                {% call ui.modal_dialog('hfModelDetail || hfModelDetailLoading || msModelDetail || msModelDetailLoading', 'closeModelDetail()', aria_label=t('models.detail.loading'), z_cls='z-[100]', backdrop_cls='modal-scrim backdrop-blur-sm', attrs=':aria-label="(hfModelDetail && hfModelDetail.repo_id) || (msModelDetail && msModelDetail.repo_id) || window.t(\'models.detail.loading\')"') %}
                     <div class="flex min-h-full items-center justify-center p-4">
                         <!-- Modal: responsive up to 800px wide, 70vh tall -->
                         <div class="relative w-full max-w-[800px] bg-white rounded-2xl shadow-2xl border border-neutral-200 overflow-hidden flex flex-col"
@@ -2364,6 +2372,7 @@
                                         {{ hub_detail_tags_tab('hfModelDetail', 'hfDetailTab') }}
                                     </div>
                                 </div>
+                                {% call ui.status_banner('hfSkipsRequired()', kind='alert', cls='px-6 py-2 text-xs text-amber-700 bg-amber-50 border-t border-amber-200 shrink-0') %}{{ t('models.detail.weights_unchecked') }}{% endcall %}
                                 <!-- Footer -->
                                 {% call hub_detail_footer('hfModelDetail', 'https://huggingface.co/', 'models.detail.view_on_hf', '!hfFitsDisk(hfShowsUpdate() ? hfUpdateSize() : hfSelectionSize())', 'models.detail.cancel') %}
                                     <template x-if="hfModelDetail.is_adapter">
@@ -2378,8 +2387,8 @@
                                         {{ t('models.browse.downloaded') }}
                                     </span>
                                     <template x-if="hfShowsUpdate()">
-                                        <button @click="submitHFDownload(hfModelDetail.update_files)"
-                                                :disabled="hfDownloading || !hfFitsDisk(hfUpdateSize())"
+                                        <button @click="submitHFDownload(hfUpdateNames())"
+                                                :disabled="hfDownloading || !hfUpdateNames().length || !hfFitsDisk(hfUpdateSize())"
                                                 class="px-5 py-2 text-xs font-semibold text-white bg-neutral-900 hover:bg-neutral-800 rounded-full transition-all
                                                    disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5">
                                             <i data-lucide="cloud-download" class="w-3.5 h-3.5"></i>
@@ -2391,7 +2400,7 @@
                                         <span class="px-4 py-2 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg max-w-md"
                                               x-text="hfModelDetail.unsupported_reason"></span>
                                     </template>
-                                    <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id))">
+                                    <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id) || (!hfShowsUpdate() && hfLacksWeights()))">
                                         <div class="flex items-center gap-2">
                                             <button @click="submitHFDownload(null)"
                                                     :disabled="hfDownloading || !hfFitsDisk(hfDownloadAllSize()) || !!hfModelDetail.unavailable || !hfModelDetail.files || !hfModelDetail.files.length"

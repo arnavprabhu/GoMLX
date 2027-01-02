@@ -945,7 +945,7 @@ extension ModelDTO {
     }
 
     var displayAlias: String? {
-        guard let alias = settings?.modelAlias, !alias.isEmpty else { return nil }
+        guard let alias = settings?.modelAlias ?? modelAlias, !alias.isEmpty else { return nil }
         return alias
     }
 

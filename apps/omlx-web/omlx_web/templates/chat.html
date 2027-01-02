@@ -8,10 +8,10 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_html.js"></script>
 
 <!-- Code highlighting -->
-<link rel="stylesheet" id="hljs-light-theme" href="/admin/static/css/hljs-github.min.css">
-<link rel="stylesheet" id="hljs-dark-theme" href="/admin/static/css/hljs-github-dark.min.css" disabled>
+<link rel="stylesheet" href="/admin/static/css/hljs-theme.css">
 <script src="/admin/static/js/highlight.min.js"></script>
 <script src="/admin/static/js/hljs-python.min.js"></script>
 <script src="/admin/static/js/hljs-javascript.min.js"></script>
@@ -3600,7 +3600,7 @@
     {% endcall %}
 
     <!-- Keyboard Shortcuts Help -->
-    {% call ui.modal_dialog('showShortcutsHelp', 'showShortcutsHelp = false', aria_labelledby='chat-shortcuts-modal-title', z_cls='z-[200]', backdrop_cls='', backdrop_style='background-color: rgb(var(--palette-black) / 0.6);') %}
+    {% call ui.modal_dialog('showShortcutsHelp', 'showShortcutsHelp = false', aria_labelledby='chat-shortcuts-modal-title', z_cls='z-[200]', backdrop_cls='modal-scrim') %}
         <div class="flex min-h-full items-center justify-center px-4">
             <div class="relative w-full max-w-sm rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden" @click.stop>
                 <div class="flex items-center justify-between px-5 py-3.5 border-b border-line">
@@ -3653,8 +3653,14 @@
     // Configure marked.js
     marked.use({
         breaks: true,
-        gfm: true
+        gfm: true,
+        tokenizer: {
+            del: src => src.startsWith('~~') ? false : undefined
+        }
     });
+    if (typeof OmlxMarkdownHtml !== 'undefined') {
+        marked.use(OmlxMarkdownHtml);
+    }
 
     if (typeof markedHighlight !== 'undefined') {
         marked.use(markedHighlight.markedHighlight({
@@ -9207,7 +9213,7 @@
         window.addEventListener('beforeunload', session._beforeUnload);
 
         const renderLive = () => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             stream.streamingContent = session.committed + session.partial;
             if (!stream.finalContent && stream.streamingContent.trim()) {
                 stream.finalContent = true;
@@ -9224,7 +9230,7 @@
             }));
         };
         ws.onmessage = async (event) => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             let data;
             try { data = JSON.parse(event.data); } catch (e) { return; }
             if (data.type === 'ready') {
@@ -9262,7 +9268,7 @@
             }
         };
         ws.onclose = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             // Connection dropped without a done event: keep committed text
             if (session.committed) {
                 this._finalizeMicTranscription(session, stream, chatSession);
@@ -9272,7 +9278,7 @@
             }
         };
         ws.onerror = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             this._failMicTranscription(session, stream, chatSession,
                 window.t('chat.error.asr_not_available'));
         };
@@ -9397,7 +9403,7 @@
                 session.ws.close();
             }
         } catch (e) { }
-        if (this.micSession === session) {
+        if (this.micSession?.ws === session.ws) {
             this.micSession = null;
             this.micSeconds = 0;
         }
@@ -10501,19 +10507,23 @@
 
         const newContent = this.editContent.trim();
         const editImages = [...this.editImages];
+        const original = session.messages[index].content;
+        const editFiles = Array.isArray(original)
+            ? original.filter(p => p.type === 'file' && p.file?.file_data)
+            : [];
 
         // Remove all messages from this index onwards
         session.messages = session.messages.slice(0, index);
         this.messages = session.messages;
         this.scheduleEnhanceMessages();
 
-        // Build message content, preserving images
         let content;
-        if (editImages.length > 0) {
+        if (editImages.length > 0 || editFiles.length > 0) {
             content = [];
             for (const img of editImages) {
                 content.push({ type: 'image_url', image_url: { url: img } });
             }
+            content.push(...editFiles);
             content.push({ type: 'text', text: newContent });
         } else {
             content = newContent;
@@ -12145,12 +12155,6 @@
 
     _applyActiveThemeDom() {
         document.documentElement.setAttribute('data-theme', this.activeTheme);
-        const lightTheme = document.getElementById('hljs-light-theme');
-        const darkTheme = document.getElementById('hljs-dark-theme');
-        if (lightTheme && darkTheme) {
-            lightTheme.disabled = this.activeTheme === 'dark';
-            darkTheme.disabled = this.activeTheme === 'light';
-        }
     },
 
     applyTheme() {

@@ -459,6 +459,8 @@ console.log(JSON.stringify(vm.runInContext('MODEL_SETTINGS_DEFAULTS', ctx)));
     expected_ui_overrides = {
         # String/select inputs bind '' for None; serialized back to null on save.
         "model_alias": "",
+        # List inputs bind [] for None.
+        "additional_aliases": [],
         "model_type_override": "",
         "prefill_helper_node_id": "",
         "prefill_helper_layers": "",

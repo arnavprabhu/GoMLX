@@ -5002,6 +5002,101 @@ def test_inv_cac_20_ssd_leaf_eviction_preserves_ancestors_and_keep_set() -> None
     )
 
 
+def test_inv_adm_01_consolidated_weight_dedup_conservation():
+    """INV-ADM-01: _safetensors_without_consolidated_copy drops consolidated.safetensors iff model* shards exist and never double-counts bytes."""
+
+    def build_model(*, exclude_when_sharded: bool):
+        tag = "fixed" if exclude_when_sharded else "buggy"
+        sharded_count = z3.Int(f"sharded_count_{tag}")
+        sharded_bytes = z3.Int(f"sharded_bytes_{tag}")
+        has_consolidated = z3.Bool(f"has_consolidated_{tag}")
+        consolidated_bytes = z3.Int(f"consolidated_bytes_{tag}")
+
+        premises = [
+            sharded_count >= 0,
+            sharded_count <= 256,
+            sharded_bytes >= 0,
+            z3.Implies(sharded_count == 0, sharded_bytes == 0),
+            z3.Implies(sharded_count > 0, sharded_bytes > 0),
+            consolidated_bytes >= 0,
+            z3.Implies(z3.Not(has_consolidated), consolidated_bytes == 0),
+            z3.Implies(has_consolidated, consolidated_bytes > 0),
+        ]
+
+        keep_consolidated = (
+            z3.And(has_consolidated, sharded_count == 0)
+            if exclude_when_sharded
+            else has_consolidated
+        )
+        selected_bytes = sharded_bytes + z3.If(keep_consolidated, consolidated_bytes, 0)
+
+        violation = z3.Or(
+            # When sharded weights exist, consolidated bytes must never be added
+            z3.And(sharded_count > 0, selected_bytes != sharded_bytes),
+            # When no sharded weights exist, consolidated bytes must be preserved
+            z3.And(sharded_count == 0, selected_bytes != consolidated_bytes),
+            # Selected bytes can never exceed combined total
+            selected_bytes > sharded_bytes + consolidated_bytes,
+        )
+        return premises, violation
+
+    premises, violation = build_model(exclude_when_sharded=True)
+    mut_premises, mut_violation = build_model(exclude_when_sharded=False)
+    assert_proven_invariant(
+        name="INV-ADM-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_adm_02_model_alias_normalization_and_lookup_determinism():
+    """INV-ADM-02: ModelSettings primary and additional_aliases are disjoint and total registered aliases are bounded without duplicates."""
+
+    def build_model(*, strip_primary_from_extras: bool):
+        tag = "fixed" if strip_primary_from_extras else "buggy"
+        has_primary = z3.Bool(f"has_primary_{tag}")
+        raw_extra_unique = z3.Int(f"raw_extra_unique_{tag}")
+        primary_in_raw_extras = z3.Bool(f"primary_in_raw_extras_{tag}")
+
+        premises = [
+            raw_extra_unique >= 0,
+            raw_extra_unique <= 64,
+            z3.Implies(
+                primary_in_raw_extras, z3.And(has_primary, raw_extra_unique >= 1)
+            ),
+        ]
+
+        kept_extras = (
+            raw_extra_unique - z3.If(primary_in_raw_extras, 1, 0)
+            if strip_primary_from_extras
+            else raw_extra_unique
+        )
+        primary_count = z3.If(has_primary, 1, 0)
+        total_aliases = primary_count + kept_extras
+        expected_unique = (
+            primary_count + raw_extra_unique - z3.If(primary_in_raw_extras, 1, 0)
+        )
+
+        violation = z3.Or(
+            kept_extras < 0,
+            total_aliases != expected_unique,
+            total_aliases > primary_count + raw_extra_unique,
+        )
+        return premises, violation
+
+    premises, violation = build_model(strip_primary_from_extras=True)
+    mut_premises, mut_violation = build_model(strip_primary_from_extras=False)
+    assert_proven_invariant(
+        name="INV-ADM-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 def test_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping():
     """INV-ML5-01: 16-bit DSA indexer sentinels and clamped scores never overflow float16/bfloat16 to -inf/+inf."""
 

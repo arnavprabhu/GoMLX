@@ -10271,6 +10271,57 @@ def test_live_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation
     assert _fused_swiglu_symbol(4, dual=False) != _fused_swiglu_symbol(4, dual=True)
 
 
+def test_live_inv_adm_01_consolidated_weight_dedup_conservation(tmp_path) -> None:
+    """Live conformance for INV-ADM-01: _safetensors_without_consolidated_copy drops consolidated copy iff model shards exist."""
+    from omlx.model_discovery import (
+        _safetensors_without_consolidated_copy,
+        estimate_model_size,
+    )
+
+    sharded_dir = tmp_path / "sharded"
+    sharded_dir.mkdir()
+    (sharded_dir / "model-00001-of-00002.safetensors").write_bytes(b"x" * 100)
+    (sharded_dir / "model-00002-of-00002.safetensors").write_bytes(b"x" * 150)
+    (sharded_dir / "consolidated.safetensors").write_bytes(b"y" * 250)
+
+    kept_sharded = _safetensors_without_consolidated_copy(sharded_dir)
+    assert {p.name for p in kept_sharded} == {
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    }
+    assert estimate_model_size(sharded_dir) == int(250 * 1.05)
+
+    solo_dir = tmp_path / "solo"
+    solo_dir.mkdir()
+    (solo_dir / "consolidated.safetensors").write_bytes(b"z" * 300)
+    kept_solo = _safetensors_without_consolidated_copy(solo_dir)
+    assert {p.name for p in kept_solo} == {"consolidated.safetensors"}
+    assert estimate_model_size(solo_dir) == int(300 * 1.05)
+
+
+def test_live_inv_adm_02_model_alias_normalization_and_lookup_determinism(
+    tmp_path,
+) -> None:
+    """Live conformance for INV-ADM-02: ModelSettings primary and additional_aliases are disjoint and lookup is deterministic."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    ms = ModelSettings.from_dict(
+        {
+            "model_alias": "primary-alias",
+            "additional_aliases": ["primary-alias", "alt-a", "alt-a", "", "alt-b"],
+        }
+    )
+    assert isinstance(ms, ModelSettings)
+    assert ms.model_alias == "primary-alias"
+    assert ms.all_aliases() == ["primary-alias", "alt-a", "alt-b"]
+
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("org/model-a", ms)
+    assert mgr.get_custom_aliases() == {"primary-alias", "alt-a", "alt-b"}
+    for alias in ("primary-alias", "alt-a", "alt-b"):
+        assert mgr.get_model_id_for_alias(alias) == "org/model-a"
+
+
 def test_live_inv_ml5_04_open_think_respects_turn_boundary() -> None:
     """Live conformance for INV-ML5-04: prompt_opens_thinking respects Mistral 5 turn boundaries."""
     from omlx.api.thinking import final_turn_start, prompt_opens_thinking

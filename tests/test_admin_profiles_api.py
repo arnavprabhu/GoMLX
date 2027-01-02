@@ -139,10 +139,13 @@ class TestKVCompressionSettings:
         url = "/admin/api/models/model-a/settings"
         assert c.put(url, json={"turboquant_kv_scheme": "affine4"}).status_code == 400
         assert c.put(url, json={"turboquant_kv_bits": 4}).status_code == 200
-        r = c.put(url, json={
-            "turboquant_kv_enabled": True,
-            "turboquant_kv_scheme": "affine4",
-        })
+        r = c.put(
+            url,
+            json={
+                "turboquant_kv_enabled": True,
+                "turboquant_kv_scheme": "affine4",
+            },
+        )
         assert r.status_code == 200, r.text
         assert r.json()["settings"]["turboquant_kv_scheme"] == "affine4"
         assert c.put(url, json={"turboquant_kv_bits": 3}).status_code == 400
@@ -151,7 +154,9 @@ class TestKVCompressionSettings:
         assert r.json()["settings"]["turboquant_kv_scheme"] == "affine4"
         assert r.json()["settings"]["turboquant_kv_bits"] == 4
         assert mgr.get_settings("model-a").turboquant_kv_enabled is True
-        r = c.put(url, json={"turboquant_kv_scheme": "turboquant", "turboquant_kv_bits": 2.5})
+        r = c.put(
+            url, json={"turboquant_kv_scheme": "turboquant", "turboquant_kv_bits": 2.5}
+        )
         assert r.status_code == 200, r.text
         assert mgr.get_settings("model-a").turboquant_kv_bits == 2.5
 
@@ -173,10 +178,13 @@ class TestKVCompressionSettings:
         assert r.status_code == 400, r.text
         assert "KV cache compression" in r.json()["detail"]
         assert mgr.get_settings("model-a") == original
-        r = c.put("/admin/api/models/model-a/settings", json={
-            "turboquant_kv_enabled": enable_compression,
-            "vlm_mtp_enabled": not enable_compression,
-        })
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={
+                "turboquant_kv_enabled": enable_compression,
+                "vlm_mtp_enabled": not enable_compression,
+            },
+        )
         assert r.status_code == 200, r.text
 
 
@@ -189,12 +197,20 @@ class TestProfileRoutes:
             "turboquant_kv_scheme": scheme,
             "turboquant_kv_bits": bits,
         }
-        r = c.post("/admin/api/models/model-a/profiles", json={
-            "name": "affine", "display_name": scheme.title(), "settings": settings,
-        })
+        r = c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "affine",
+                "display_name": scheme.title(),
+                "settings": settings,
+            },
+        )
         assert r.status_code == 200, r.text
         assert r.json()["profile"]["settings"] == settings
-        assert "turboquant_kv_scheme" in c.get("/admin/api/profile-fields").json()["model_specific"]
+        assert (
+            "turboquant_kv_scheme"
+            in c.get("/admin/api/profile-fields").json()["model_specific"]
+        )
         r = c.post("/admin/api/models/model-a/profiles/affine/apply")
         assert r.status_code == 200, r.text
         assert r.json()["settings"]["turboquant_kv_scheme"] == scheme
@@ -203,9 +219,14 @@ class TestProfileRoutes:
     def test_invalid_kv_profile_does_not_persist(self, client):
         c, mgr = client
         settings = {"turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 4}
-        r = c.post("/admin/api/models/model-a/profiles", json={
-            "name": "bad", "display_name": "Bad", "settings": settings,
-        })
+        r = c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "bad",
+                "display_name": "Bad",
+                "settings": settings,
+            },
+        )
         assert r.status_code in (400, 422), r.text
         assert mgr.list_profiles("model-a") == []
 
@@ -1050,6 +1071,90 @@ class TestExposeAsModelAPI:
 
         assert r.status_code == 400
 
+    def test_additional_aliases_saved_trimmed_and_deduplicated(self, client):
+        c, mgr = client
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={
+                "model_alias": "main",
+                "additional_aliases": [" coder ", "", "review", "coder"],
+            },
+        )
+
+        assert r.status_code == 200
+        assert mgr.get_settings("model-a").additional_aliases == ["coder", "review"]
+
+    def test_additional_alias_rejects_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings(
+            "model-b", ModelSettings(model_alias="taken", additional_aliases=["also"])
+        )
+
+        for alias in ("taken", "also"):
+            r = c.put(
+                "/admin/api/models/model-a/settings",
+                json={"additional_aliases": [alias]},
+            )
+            assert r.status_code == 400
+            assert "model-b" in r.json()["detail"]
+
+    def test_model_alias_rejects_additional_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings("model-b", ModelSettings(additional_aliases=["coder"]))
+
+        r = c.put("/admin/api/models/model-a/settings", json={"model_alias": "coder"})
+
+        assert r.status_code == 400
+
+    def test_additional_alias_rejects_exposed_profile_id(self, client):
+        c, _ = client
+        c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "thinking",
+                "display_name": "Thinking",
+                "api_name": "thinking",
+                "settings": {},
+                "expose_as_model": True,
+            },
+        )
+
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"additional_aliases": ["model-a:thinking"]},
+        )
+
+        assert r.status_code == 400
+
+    def test_promoting_additional_alias_with_full_payload(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "coder", "additional_aliases": ["coder", "review"]},
+        )
+
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
+
+    def test_promoting_additional_alias_moves_it(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
+        r = c.put("/admin/api/models/model-a/settings", json={"model_alias": "coder"})
+
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
+
     def test_settings_only_put_preserves_exposure(self, client):
         """An update that omits expose_as_model must not clear it — the Mac
         app and web both rely on this 'absent = don't touch' contract."""
@@ -1743,9 +1848,9 @@ class TestSettingsSnapshotRoutes:
         from omlx.model_settings import validate_ane_prefill
 
         c, mgr = client
-        admin_routes._get_engine_pool().get_entry("model-a").config_model_type = (
-            target_type
-        )
+        admin_routes._get_engine_pool().get_entry(
+            "model-a"
+        ).config_model_type = target_type
         source = ModelSettings(
             temperature=0.2,
             qwen35_ane_prefill_enabled=False,
@@ -1803,9 +1908,7 @@ class TestSettingsSnapshotRoutes:
         assert body["applied"]["turboquant_kv_enabled"] is False
         assert body["applied"]["index_cache_freq"] is None
         saved = mgr.get_settings("model-a")
-        assert body["applied"] == {
-            key: getattr(saved, key) for key in body["applied"]
-        }
+        assert body["applied"] == {key: getattr(saved, key) for key in body["applied"]}
 
     def test_reset_reports_metadata_only_change(self, client):
         c, mgr = client

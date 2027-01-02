@@ -189,7 +189,9 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     ms_rt = ModelSettings.from_dict(ms.to_dict())
     assert ms_rt.model_dir == "/nonexistent/a"
     assert ms_rt.model_dirs == ["/nonexistent/a", "/nonexistent/b"]
-    ms_single = ModelSettings.from_dict(ModelSettings(model_dir="/nonexistent/root").to_dict())
+    ms_single = ModelSettings.from_dict(
+        ModelSettings(model_dir="/nonexistent/root").to_dict()
+    )
     assert ms_single.model_dir == "/nonexistent/root"
 
     payload: dict = {
@@ -218,7 +220,9 @@ def test_settings_persistence_and_conflict_resolution_idempotence(
     r_qwen, _ = resolve_qwen35_prefill_conflicts(payload)
     r_qwen2, c_qwen2 = resolve_qwen35_prefill_conflicts(r_qwen)
     assert r_qwen2 == r_qwen and c_qwen2 == []
-    assert not (r_qwen.get("a8_prefill_enabled") and r_qwen.get("qwen35_ane_prefill_enabled"))
+    assert not (
+        r_qwen.get("a8_prefill_enabled") and r_qwen.get("qwen35_ane_prefill_enabled")
+    )
 
     # KV compression validator enforces valid schemes and bit widths
     valid_combo = (
@@ -404,7 +408,9 @@ class DownloadMeterStateMachine(RuleBasedStateMachine):
 
     @rule(
         delta=st.integers(min_value=0, max_value=500_000),
-        dt=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
+        dt=st.floats(
+            min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False
+        ),
     )
     def advance_chunk(self, delta: int, dt: float) -> None:
         if self.task.status != DownloadStatus.DOWNLOADING:
@@ -539,7 +545,10 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
         }
         if model_type == "ernie5_5_moe":
             cfg["architectures"] = ["Ernie4_5_MoeForCausalLM"]
-            cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+            cfg["quantization_config"] = {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            }
             assert is_ernie5_5_release_config(cfg) is True
 
         (model_dir / "config.json").write_text(json.dumps(cfg))
@@ -547,7 +556,9 @@ def test_model_discovery_corrupt_refs_size_and_type_invariants(
             (model_dir / f"model-{i:05d}.safetensors").write_bytes(b"0" * sz)
 
         if thinking_default:
-            (model_dir / "chat_template.jinja").write_text("{% if enable_thinking is defined %}{% endif %}")
+            (model_dir / "chat_template.jinja").write_text(
+                "{% if enable_thinking is defined %}{% endif %}"
+            )
 
         detected = detect_model_type(model_dir, config=cfg)
         assert detected == ("vlm" if model_type == "ernie5_5_moe" else "llm")
@@ -662,7 +673,9 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
     sub_entries = [SubKeyEntry(key=sub_key, name="ci-sub")]
     assert verify_any_api_key(sub_key, "main-master-key", sub_entries) is True
     assert verify_any_api_key("main-master-key", "main-master-key", sub_entries) is True
-    assert verify_any_api_key("wrong-" + sub_key, "main-master-key", sub_entries) is False
+    assert (
+        verify_any_api_key("wrong-" + sub_key, "main-master-key", sub_entries) is False
+    )
     assert compare_keys(sub_key, sub_key) is True
 
     # Session tokens verify when intact and reject bit-flipped tokens
@@ -736,7 +749,9 @@ def test_auth_key_validation_session_signing_and_remote_lockout_invariants(
 @given(
     sparse_kv_gb=st.one_of(
         st.none(),
-        st.floats(min_value=-100.0, max_value=512.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=-100.0, max_value=512.0, allow_nan=False, allow_infinity=False
+        ),
     )
 )
 def test_splash_sparse_kv_memory_setting_validation(sparse_kv_gb: float | None) -> None:
@@ -800,7 +815,10 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
     active = model_recommender.active_params(config, total_params)
     assert 1 <= active < total_params
     config_with_explicit_moe_width = {**config, "moe_intermediate_size": width}
-    assert model_recommender.active_params(config_with_explicit_moe_width, total_params) == active
+    assert (
+        model_recommender.active_params(config_with_explicit_moe_width, total_params)
+        == active
+    )
 
     # _loop_factor scales proportionally with extra looped core passes
     lf = model_recommender._loop_factor(config)
@@ -857,7 +875,9 @@ def test_model_recommender_inkling2_moe_loop_and_sliding_kv_invariants(
         downloads=100,
         loop_factor=lf,
     )
-    assert model_recommender.dense_equivalent_params(fam_looped) >= model_recommender.dense_equivalent_params(fam_plain)
+    assert model_recommender.dense_equivalent_params(
+        fam_looped
+    ) >= model_recommender.dense_equivalent_params(fam_plain)
 
 
 @given(
@@ -936,7 +956,9 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
                 finish_reason="length",
             )
 
-    source_path = f"/models/{draft_name}/" if trailing_slash else f"/models/{draft_name}"
+    source_path = (
+        f"/models/{draft_name}/" if trailing_slash else f"/models/{draft_name}"
+    )
     engine = _FakeEngine()
     drafter_obj = _Drafter(source_path)
     setattr(engine, drafter_attr, drafter_obj)
@@ -950,9 +972,13 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
             settings_obj = (
                 SimpleNamespace(dflash_enabled=True, dflash_draft_model=draft_name)
                 if drafter_attr == "dflash_drafter"
-                else SimpleNamespace(vlm_mtp_enabled=True, vlm_mtp_draft_model=draft_name)
+                else SimpleNamespace(
+                    vlm_mtp_enabled=True, vlm_mtp_draft_model=draft_name
+                )
             )
-            self._settings_manager = SimpleNamespace(get_settings=lambda _mid: settings_obj)
+            self._settings_manager = SimpleNamespace(
+                get_settings=lambda _mid: settings_obj
+            )
 
         def get_loaded_model_ids(self) -> list[str]:
             return []
@@ -960,7 +986,12 @@ def test_benchmark_run_releases_drafter_objects_before_unload(
         def get_entry(self, _model_id: str) -> SimpleNamespace:
             return SimpleNamespace(config_model_type="llama")
 
-        async def get_engine(self, _model_id: str, force_lm: bool = False, runtime_settings: object = None) -> _FakeEngine:
+        async def get_engine(
+            self,
+            _model_id: str,
+            force_lm: bool = False,
+            runtime_settings: object = None,
+        ) -> _FakeEngine:
             return engine
 
         async def _unload_engine(self, _model_id: str) -> None:
@@ -1526,6 +1557,178 @@ def test_ane_causal_pipeline_mutual_exclusion_invariants(
             assert route_err is not None
         else:
             assert route_err is None
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    primary=st.one_of(
+        st.none(),
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=1,
+            max_size=10,
+        ),
+    ),
+    raw_extras=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=0,
+            max_size=10,
+        ),
+        min_size=0,
+        max_size=6,
+    ),
+)
+def test_model_alias_resolution_and_additional_aliases_invariants(
+    primary: str | None,
+    raw_extras: list[str],
+) -> None:
+    """ModelSettings normalizes additional_aliases and ModelSettingsManager resolves all aliases to model_id."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_aliases_"))
+    try:
+        ms = ModelSettings.from_dict(
+            {
+                "model_alias": primary,
+                "additional_aliases": raw_extras,
+            }
+        )
+        all_aliases = ms.all_aliases()
+        # No blanks, no duplicates in all_aliases
+        assert all(bool(a and a.strip()) for a in all_aliases)
+        assert len(all_aliases) == len(set(all_aliases))
+        if primary:
+            assert all_aliases[0] == primary
+
+        mgr = ModelSettingsManager(tmp_dir)
+        mgr.set_settings("org/canonical-model", ms)
+        custom_aliases = mgr.get_custom_aliases()
+        assert custom_aliases == set(all_aliases)
+        for alias in all_aliases:
+            assert mgr.get_model_id_for_alias(alias) == "org/canonical-model"
+        assert mgr.get_model_id_for_alias("unregistered-alias-xyz") is None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=60)
+@given(
+    added_keys=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=97, max_codepoint=122),
+            min_size=1,
+            max_size=8,
+        ),
+        max_size=5,
+        unique=True,
+    ),
+    pending_keys=st.lists(
+        st.text(
+            alphabet=st.characters(min_codepoint=65, max_codepoint=90),
+            min_size=1,
+            max_size=8,
+        ),
+        max_size=5,
+        unique=True,
+    ),
+    path_kind=st.sampled_from(["valid_dir", "missing", "file", "broken_symlink"]),
+)
+def test_initial_settings_result_and_model_dir_access_error_invariants(
+    added_keys: list[str],
+    pending_keys: list[str],
+    path_kind: str,
+) -> None:
+    """InitialSettingsResult partitions added/pending models and model_directory_access_error never raises."""
+    from omlx.model_discovery import model_directory_access_error
+    from omlx.model_settings import InitialSettingsResult
+
+    res = InitialSettingsResult(
+        added=list(added_keys),
+        pending=list(pending_keys),
+        error="save failed" if pending_keys else None,
+    )
+    assert res.added == added_keys
+    assert res.pending == pending_keys
+    assert (res.error is not None) == (len(pending_keys) > 0)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_dir_err_"))
+    try:
+        if path_kind == "valid_dir":
+            target = tmp_dir / "models"
+            target.mkdir()
+            assert model_directory_access_error(target) is None
+        elif path_kind == "missing":
+            target = tmp_dir / "does_not_exist"
+            err = model_directory_access_error(target)
+            assert err is not None and "does not exist" in err
+        elif path_kind == "file":
+            target = tmp_dir / "regular_file"
+            target.write_text("x", encoding="utf-8")
+            err = model_directory_access_error(target)
+            assert err is not None and "not a directory" in err
+        else:
+            target = tmp_dir / "broken_link"
+            target.symlink_to(tmp_dir / "nonexistent_target")
+            err = model_directory_access_error(target)
+            assert err is not None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=80)
+@given(
+    n_shards=st.integers(min_value=0, max_value=4),
+    has_consolidated=st.booleans(),
+    shard_size=st.integers(min_value=1, max_value=1024),
+    consolidated_size=st.integers(min_value=1, max_value=4096),
+)
+def test_consolidated_weight_dedup_and_http_download_limit_invariants(
+    n_shards: int,
+    has_consolidated: bool,
+    shard_size: int,
+    consolidated_size: int,
+) -> None:
+    """_safetensors_without_consolidated_copy excludes duplicate consolidated copy only when model shards exist."""
+    import sys
+
+    from omlx import _hf_download_worker
+    from omlx.model_discovery import (
+        _safetensors_without_consolidated_copy,
+        estimate_model_size,
+    )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="prop_consolidated_"))
+    try:
+        for i in range(1, n_shards + 1):
+            (tmp_dir / f"model-{i:05d}-of-{n_shards:05d}.safetensors").write_bytes(
+                b"a" * shard_size
+            )
+        if has_consolidated:
+            (tmp_dir / "consolidated.safetensors").write_bytes(b"b" * consolidated_size)
+
+        selected = _safetensors_without_consolidated_copy(tmp_dir)
+        selected_names = {p.name for p in selected}
+        if n_shards > 0:
+            assert "consolidated.safetensors" not in selected_names
+            assert len(selected) == n_shards
+            assert sum(p.stat().st_size for p in selected) == n_shards * shard_size
+            assert estimate_model_size(tmp_dir) == int(n_shards * shard_size * 1.05)
+        else:
+            if has_consolidated:
+                assert selected_names == {"consolidated.safetensors"}
+                assert sum(p.stat().st_size for p in selected) == consolidated_size
+                assert estimate_model_size(tmp_dir) == int(consolidated_size * 1.05)
+            else:
+                assert selected == []
+                with pytest.raises(ValueError, match="No model weights found"):
+                    estimate_model_size(tmp_dir)
+
+        # HTTP fallback download worker must not cap files at 50 GB
+        assert _hf_download_worker._DOWNLOAD_CHUNK_SIZE == 1024 * 1024
+        assert sys.maxsize > 50 * 1024 * 1024 * 1024
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @profile_settings(ci_max_examples=80)

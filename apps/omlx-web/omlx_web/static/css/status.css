@@ -94,3 +94,7 @@
 [data-theme="dark"] .text-blue-700 { color: var(--info-fg-700, rgb(var(--palette-blue-300))); }
 [data-theme="dark"] .text-blue-800 { color: var(--info-fg-800, rgb(var(--palette-blue-300))); }
 [data-theme="dark"] .text-blue-900 { color: var(--info-fg-900, rgb(var(--palette-blue-200))); }
+
+.modal-scrim {
+    background-color: var(--overlay);
+}
