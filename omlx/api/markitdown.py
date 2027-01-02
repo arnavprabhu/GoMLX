@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import io
@@ -163,7 +164,9 @@ _EXTENSION_LANGUAGE_MAP = {
     ".dockerfile": "dockerfile",
 }
 
-_converter_lock = threading.Lock()
+MARKITDOWN_MAX_CONCURRENT_CONVERSIONS = 4
+
+_converter_local = threading.local()
 _converter: Any | None = None
 
 
@@ -382,7 +385,9 @@ async def stream_messages_to_markdown_async(
                     status_code=400,
                 )
 
-            parsed = parse_file_part(part_dict, max_file_size_mb=max_file_size_mb)
+            parsed = await asyncio.to_thread(
+                parse_file_part, part_dict, max_file_size_mb=max_file_size_mb
+            )
             async for chunk in emit_chunk_stream(
                 stream_attachment_to_markdown_async(
                     parsed,
@@ -505,7 +510,11 @@ async def preprocess_markitdown_file_parts_async(
     allow_missing_historical_files: bool = False,
 ) -> list[Message]:
     """Replace file content parts with Markdown text parts asynchronously."""
-    staged, pending, should_run = _plan_markitdown_file_parts(
+    if not request_has_file_parts(messages):
+        return messages
+
+    staged, pending, should_run = await asyncio.to_thread(
+        _plan_markitdown_file_parts,
         messages,
         global_settings=global_settings,
         fail_when_disabled=fail_when_disabled,
@@ -513,16 +522,30 @@ async def preprocess_markitdown_file_parts_async(
     )
     if not should_run:
         return staged
-    conversions = []
-    for msg_index, part_index, parsed in pending:
-        markdown = await convert_attachment_to_markdown_async(
-            parsed,
-            global_settings=global_settings,
-            engine_pool=engine_pool,
-            settings_manager=settings_manager,
-            get_sampling_params=get_sampling_params,
+
+    semaphore = asyncio.Semaphore(MARKITDOWN_MAX_CONCURRENT_CONVERSIONS)
+
+    async def _convert_pending(
+        msg_index: int, part_index: int, parsed: MarkItDownFile
+    ) -> tuple[int, int, str, str]:
+        async with semaphore:
+            markdown = await convert_attachment_to_markdown_async(
+                parsed,
+                global_settings=global_settings,
+                engine_pool=engine_pool,
+                settings_manager=settings_manager,
+                get_sampling_params=get_sampling_params,
+            )
+        return msg_index, part_index, parsed.filename, markdown
+
+    conversions = list(
+        await asyncio.gather(
+            *(
+                _convert_pending(msg_index, part_index, parsed)
+                for msg_index, part_index, parsed in pending
+            )
         )
-        conversions.append((msg_index, part_index, parsed.filename, markdown))
+    )
     return _apply_markitdown_conversions(staged, conversions)
 
 
@@ -645,8 +668,6 @@ async def convert_attachment_to_markdown_async(
                 get_sampling_params=get_sampling_params,
             )
 
-    import asyncio
-
     return await asyncio.to_thread(
         convert_file_to_markdown,
         file,
@@ -761,8 +782,7 @@ def _convert_file_with_markitdown(file: MarkItDownFile) -> str:
     )
 
     try:
-        with _converter_lock:
-            result = converter.convert_stream(stream, stream_info=stream_info)
+        result = converter.convert_stream(stream, stream_info=stream_info)
     except Exception as exc:
         logger.warning(
             "MarkItDown conversion failed: filename=%s mime_type=%s error=%s",
@@ -794,8 +814,7 @@ def convert_html_to_markdown(data: bytes, url: str | None = None) -> str:
         ) from exc
 
     stream_info = StreamInfo(extension=".html", mimetype="text/html", url=url)
-    with _converter_lock:
-        result = converter.convert_stream(io.BytesIO(data), stream_info=stream_info)
+    result = converter.convert_stream(io.BytesIO(data), stream_info=stream_info)
     return _normalize_markdown_text(getattr(result, "markdown", "") or "")
 
 
@@ -819,20 +838,20 @@ def _normalize_markdown_text(markdown: str) -> str:
 
 
 def _get_converter() -> Any:
-    global _converter
     if _converter is not None:
         return _converter
-    with _converter_lock:
-        if _converter is not None:
-            return _converter
-        try:
-            from markitdown import MarkItDown
-        except ImportError as exc:
-            raise RuntimeError(
-                "MarkItDown is not installed. Install markitdown[pdf,docx,pptx]."
-            ) from exc
-        _converter = MarkItDown(enable_plugins=False)
-        return _converter
+    converter = getattr(_converter_local, "converter", None)
+    if converter is not None:
+        return converter
+    try:
+        from markitdown import MarkItDown
+    except ImportError as exc:
+        raise RuntimeError(
+            "MarkItDown is not installed. Install markitdown[pdf,docx,pptx]."
+        ) from exc
+    converter = MarkItDown(enable_plugins=False)
+    _converter_local.converter = converter
+    return converter
 
 
 def _iter_file_part_dicts(content: Any) -> list[dict[str, Any]]:

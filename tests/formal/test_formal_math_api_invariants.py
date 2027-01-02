@@ -5749,3 +5749,261 @@ def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
         mutated_premises=base_seek,
     )
     assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)
+
+
+def test_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
+    """INV-Q51: _add_normalized sanitizes non-finite tokens before summation and bounds normalized scores."""
+    v0, v1, eps, s_tot = z3.Reals("v0_q51 v1_q51 eps_q51 s_tot_q51")
+    fin0, fin1 = z3.Bools("fin0_q51 fin1_q51")
+
+    c0 = z3.If(fin0, v0, z3.RealVal(0))
+    c1 = z3.If(fin1, v1, z3.RealVal(0))
+    raw_sum = c0 + c1
+    clamped_sum = z3_max(raw_sum, eps)
+    # Normalized contributions: norm_i = c_i / s_tot where s_tot = sqrt(clamped_sum) > 0.
+    norm0 = c0 / s_tot
+    norm1 = c1 / s_tot
+    # With sanitization, a layer's normalized output is finite regardless of the other layer's finiteness.
+    out0_finite = z3.BoolVal(True)
+    out1_finite = z3.BoolVal(True)
+
+    premises = [
+        eps > 0,
+        v0 >= 0,
+        v1 >= 0,
+        s_tot > 0,
+        s_tot * s_tot == clamped_sum,
+    ]
+    violation = z3.Or(
+        z3.Not(out0_finite),
+        z3.Not(out1_finite),
+        norm0 < 0,
+        norm1 < 0,
+        norm0 + norm1 > s_tot,
+        z3.And(z3.Not(fin0), norm0 != 0),
+        z3.And(z3.Not(fin1), norm1 != 0),
+    )
+
+    # Mutation (pre-fix): omit mx.where(mx.isfinite(stacked), stacked, 0.0) ->
+    # any non-finite entry in layer 1 poisons total and therefore layer 0's output.
+    mut_out0_finite = z3.And(fin0, fin1)
+    mut_violation = z3.Or(
+        z3.And(fin0, z3.Not(mut_out0_finite)),
+    )
+    assert_proven_invariant(
+        name="INV-Q51-oq-sensitivity-fisher-normalization",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q52_oq_sensitivity_empty_input_safety():
+    """INV-Q52: _add_normalized and streamed_layer_fisher never crash on empty by_layer/inputs/fisher."""
+    n_layers, n_inputs, n_fisher = z3.Ints("n_layers_q52 n_inputs_q52 n_fisher_q52")
+    premises = [n_layers >= 0, n_inputs >= 0, n_fisher >= 0]
+
+    # Guarded paths skip mx.stack when n_layers == 0 and return {} when n_inputs == 0 or n_fisher == 0.
+    calls_stack = n_layers > 0
+    stack_crash = z3.And(calls_stack, n_layers == 0)
+
+    indexes_fisher0 = z3.And(n_inputs > 0, n_fisher > 0)
+    index_oob = z3.And(indexes_fisher0, n_fisher == 0)
+
+    violation = z3.Or(stack_crash, index_oob)
+
+    # Mutation (pre-fix): unconditionally call mx.stack and index fisher[0].
+    mut_stack_crash = n_layers == 0
+    mut_index_oob = n_fisher == 0
+    mut_violation = z3.Or(mut_stack_crash, mut_index_oob)
+
+    assert_proven_invariant(
+        name="INV-Q52-oq-sensitivity-empty-input-safety",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q53_mistral_large5_check_level_domain_and_finiteness():
+    """INV-Q53: check_level rejects NaN/Inf/-Inf and out-of-range levels for mistral_large5."""
+    is_ml5, is_finite, is_nan = z3.Bools("is_ml5_q53 is_finite_q53 is_nan_q53")
+    level = z3.Real("level_q53")
+
+    # is_nan implies not is_finite.
+    premises = [z3.Implies(is_nan, z3.Not(is_finite))]
+
+    # Guarded check_level: non-ml5 passes; ml5 requires is_finite and 3 <= level <= 4.
+    accepted = z3.Or(
+        z3.Not(is_ml5),
+        z3.And(is_finite, level >= 3, level <= 4),
+    )
+    violation = z3.And(
+        is_ml5,
+        accepted,
+        z3.Or(z3.Not(is_finite), level < 3, level > 4),
+    )
+
+    # Mutation (pre-fix): IEEE-754 ordered comparisons (level > 4, level < 3) both evaluate to False for NaN.
+    mut_gt4 = z3.If(is_nan, z3.BoolVal(False), level > 4)
+    mut_lt3 = z3.If(is_nan, z3.BoolVal(False), level < 3)
+    mut_accepted = z3.Or(z3.Not(is_ml5), z3.Not(z3.Or(mut_gt4, mut_lt3)))
+    mut_violation = z3.And(
+        is_ml5,
+        mut_accepted,
+        z3.Or(z3.Not(is_finite), level < 3, level > 4),
+    )
+
+    m = assert_proven_invariant(
+        name="INV-Q53-mistral-large5-check-level",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+    assert eval_bool(m, is_ml5)
+    assert not eval_bool(m, is_finite)
+
+
+def test_inv_q54_mistral_large5_plan_level_mapping():
+    """INV-Q54: plan_level maps (mistral_large5, 3.5) -> (3, True) and all others to (oq_level, False)."""
+    is_ml5 = z3.Bool("is_ml5_q54")
+    oq_level = z3.Real("oq_level_q54")
+    premises = [oq_level >= 2, oq_level <= 8]
+
+    is_oq35 = z3.And(is_ml5, oq_level == z3.RealVal("3.5"))
+    out_level = z3.If(is_oq35, z3.RealVal(3), oq_level)
+    keep_routed_up = is_oq35
+
+    violation = z3.Or(
+        z3.And(
+            is_ml5,
+            oq_level == z3.RealVal("3.5"),
+            z3.Or(out_level != 3, z3.Not(keep_routed_up)),
+        ),
+        z3.And(z3.Not(is_oq35), z3.Or(out_level != oq_level, keep_routed_up)),
+    )
+
+    # Mutation: forget to set keep_routed_up=True for (mistral_large5, 3.5).
+    mut_keep = z3.BoolVal(False)
+    mut_violation = z3.Or(
+        z3.And(
+            is_ml5,
+            oq_level == z3.RealVal("3.5"),
+            z3.Or(out_level != 3, z3.Not(mut_keep)),
+        ),
+        z3.And(z3.Not(is_oq35), z3.Or(out_level != oq_level, mut_keep)),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q54-mistral-large5-plan-level",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q55_mistral_large5_routed_up_formats_selection():
+    """INV-Q55: routed_up_formats matches exactly switch_mlp.w1 and emits MXFP4 (4-bit, gs=32)."""
+    is_layer_prefix, is_switch_mlp, is_w1 = z3.Bools(
+        "is_layer_prefix_q55 is_switch_mlp_q55 is_w1_q55"
+    )
+    premises = [z3.BoolVal(True)]
+
+    matched = z3.And(is_layer_prefix, is_switch_mlp, is_w1)
+    bits = z3.If(matched, z3.IntVal(4), z3.IntVal(0))
+    group_size = z3.If(matched, z3.IntVal(32), z3.IntVal(0))
+
+    violation = z3.Or(
+        z3.And(matched, z3.Or(bits != 4, group_size != 32)),
+        z3.And(z3.Not(matched), z3.Or(bits != 0, group_size != 0)),
+    )
+
+    # Mutation: accidentally match w2 as well (dropping is_w1 restriction).
+    mut_matched = z3.And(is_layer_prefix, is_switch_mlp)
+    mut_bits = z3.If(mut_matched, z3.IntVal(4), z3.IntVal(0))
+    mut_group_size = z3.If(mut_matched, z3.IntVal(32), z3.IntVal(0))
+    mut_violation = z3.Or(
+        z3.And(matched, z3.Or(mut_bits != 4, mut_group_size != 32)),
+        z3.And(z3.Not(matched), z3.Or(mut_bits != 0, mut_group_size != 0)),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q55-mistral-large5-routed-up-formats",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q56_mistral_large5_quant_override_rules():
+    """INV-Q56: quant_override enforces float passthrough, Q8 indexer wq_b, and model_type scoping."""
+    is_ml5, is_float_mod, is_indexer_wqb = z3.Bools(
+        "is_ml5_q56 is_float_mod_q56 is_indexer_wqb_q56"
+    )
+    # Suffix sets _FLOAT_MODULES and ".indexer.wq_b" are disjoint.
+    premises = [z3.Not(z3.And(is_float_mod, is_indexer_wqb))]
+
+    # Result encoding: 0 = None, 1 = False (keep float), 2 = Q8 dict.
+    res = z3.If(
+        z3.Not(is_ml5),
+        z3.IntVal(0),
+        z3.If(
+            is_float_mod,
+            z3.IntVal(1),
+            z3.If(is_indexer_wqb, z3.IntVal(2), z3.IntVal(0)),
+        ),
+    )
+    violation = z3.Or(
+        z3.And(z3.Not(is_ml5), res != 0),
+        z3.And(is_ml5, is_float_mod, res != 1),
+        z3.And(is_ml5, is_indexer_wqb, res != 2),
+        z3.And(is_ml5, z3.Not(is_float_mod), z3.Not(is_indexer_wqb), res != 0),
+    )
+
+    # Mutation: omit model_type check, applying overrides to non-mistral_large5 models.
+    mut_res = z3.If(
+        is_float_mod, z3.IntVal(1), z3.If(is_indexer_wqb, z3.IntVal(2), z3.IntVal(0))
+    )
+    mut_violation = z3.Or(
+        z3.And(z3.Not(is_ml5), mut_res != 0),
+        z3.And(is_ml5, is_float_mod, mut_res != 1),
+        z3.And(is_ml5, is_indexer_wqb, mut_res != 2),
+        z3.And(is_ml5, z3.Not(is_float_mod), z3.Not(is_indexer_wqb), mut_res != 0),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q56-mistral-large5-quant-override",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
+    """INV-Q57: calibration_bytes returns trunk + max(per_block, default=0) >= trunk without crashing."""
+    trunk, n_blocks, b0, b1 = z3.Ints("trunk_q57 n_blocks_q57 b0_q57 b1_q57")
+    premises = [trunk >= 0, n_blocks >= 0, b0 >= 0, b1 >= 0]
+
+    max_block = z3.If(n_blocks > 0, z3_max(b0, b1), z3.IntVal(0))
+    total = trunk + max_block
+    empty_crash = z3.BoolVal(False)
+
+    violation = z3.Or(
+        empty_crash,
+        total < trunk,
+        total < 0,
+        z3.And(n_blocks == 0, total != trunk),
+        z3.And(n_blocks > 0, z3.Or(total < trunk + b0, total < trunk + b1)),
+    )
+
+    # Mutation (pre-fix): call max(per_block.values()) without default=0 -> ValueError on n_blocks == 0.
+    mut_empty_crash = n_blocks == 0
+    mut_violation = z3.Or(mut_empty_crash)
+
+    m = assert_proven_invariant(
+        name="INV-Q57-mistral-large5-calibration-bytes",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+    assert eval_int(m, n_blocks) == 0

@@ -69,7 +69,7 @@ final class AppUpdaterTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [RangeStubProtocol.self]
         let dest = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-test-\(UUID().uuidString).dmg")
+            .appending(path: "omlx-update-test-\(UUID().uuidString).dmg", directoryHint: .notDirectory)
         defer { try? FileManager.default.removeItem(at: dest) }
         let updater = AppUpdater(
             dmgURL: URL(string: "https://stub.test/oMLX.dmg")!,
@@ -90,7 +90,7 @@ final class AppUpdaterTests: XCTestCase {
 
     /// Builds a minimal .app bundle (plist + tiny executable) at path.
     private func makeAppBundle(at appURL: URL) throws {
-        let macOS = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let macOS = appURL.appending(path: "Contents/MacOS", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
         let infoPlist = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -102,12 +102,12 @@ final class AppUpdaterTests: XCTestCase {
         </dict></plist>
         """
         try infoPlist.write(
-            to: appURL.appendingPathComponent("Contents/Info.plist"),
+            to: appURL.appending(path: "Contents/Info.plist", directoryHint: .notDirectory),
             atomically: true,
             encoding: .utf8
         )
         let shell = "#!/bin/sh\nexit 0\n"
-        let executable = macOS.appendingPathComponent("oMLX")
+        let executable = macOS.appending(path: "oMLX", directoryHint: .notDirectory)
         try shell.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755], ofItemAtPath: executable.path
@@ -116,7 +116,7 @@ final class AppUpdaterTests: XCTestCase {
 
     private func codesign(_ arguments: [String]) -> Int32 {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.executableURL = URL(filePath: "/usr/bin/codesign", directoryHint: .notDirectory)
         process.arguments = arguments
         process.standardOutput = Pipe()
         process.standardError = Pipe()
@@ -131,7 +131,7 @@ final class AppUpdaterTests: XCTestCase {
 
     func testVerifyAppSignatureRejectsAdHocSignedBundle() throws {
         let appURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-test-signed-\(UUID().uuidString).app")
+            .appending(path: "omlx-update-test-signed-\(UUID().uuidString).app", directoryHint: .isDirectory)
         try makeAppBundle(at: appURL)
         defer { try? FileManager.default.removeItem(at: appURL) }
 
@@ -148,12 +148,12 @@ final class AppUpdaterTests: XCTestCase {
 
     func testMountDMGMountsIntoTheDMGFolderAndUnmounts() throws {
         let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-test-mount-\(UUID().uuidString)")
-        let source = tmpDir.appendingPathComponent("source")
+            .appending(path: "omlx-update-test-mount-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let source = tmpDir.appending(path: "source", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
-        try Data("payload".utf8).write(to: source.appendingPathComponent("marker.txt"))
-        let dmg = tmpDir.appendingPathComponent("test.dmg")
+        try Data("payload".utf8).write(to: source.appending(path: "marker.txt", directoryHint: .notDirectory))
+        let dmg = tmpDir.appending(path: "test.dmg", directoryHint: .notDirectory)
         let create = try UpdateInstaller.runProcess(
             "/usr/bin/hdiutil",
             arguments: ["create", "-quiet", "-srcfolder", source.path, "-format", "UDZO", dmg.path]
@@ -162,18 +162,18 @@ final class AppUpdaterTests: XCTestCase {
 
         let mountPoint = try AppUpdater.mountDMG(at: dmg)
 
-        XCTAssertEqual(mountPoint, tmpDir.appendingPathComponent("mount", isDirectory: true))
+        XCTAssertEqual(mountPoint, tmpDir.appending(path: "mount", directoryHint: .isDirectory))
         XCTAssertEqual(
-            try String(contentsOf: mountPoint.appendingPathComponent("marker.txt"), encoding: .utf8),
+            try String(contentsOf: mountPoint.appending(path: "marker.txt", directoryHint: .notDirectory), encoding: .utf8),
             "payload"
         )
         try AppUpdater.unmountDMG(at: mountPoint)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: mountPoint.appendingPathComponent("marker.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mountPoint.appending(path: "marker.txt", directoryHint: .notDirectory).path))
     }
 
     func testVerifyAppSignatureRejectsUnsignedBundle() throws {
         let appURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-test-unsigned-\(UUID().uuidString).app")
+            .appending(path: "omlx-update-test-unsigned-\(UUID().uuidString).app", directoryHint: .isDirectory)
         try makeAppBundle(at: appURL)
         defer { try? FileManager.default.removeItem(at: appURL) }
 

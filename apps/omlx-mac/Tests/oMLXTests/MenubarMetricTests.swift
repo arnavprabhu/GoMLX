@@ -284,8 +284,8 @@ final class MenubarLogTests: XCTestCase {
         super.setUp()
         originalURL = MenubarLog.url
         tempDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MenubarLogTests-\(UUID().uuidString)", isDirectory: true)
-        MenubarLog.url = tempDirectory.appendingPathComponent("menubar.log")
+            .appending(path: "MenubarLogTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        MenubarLog.url = tempDirectory.appending(path: "menubar.log", directoryHint: .notDirectory)
     }
 
     override func tearDown() {
