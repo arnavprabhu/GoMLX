@@ -4600,3 +4600,100 @@ def test_prop_hessian_refine_codes_monotonic_and_nonfinite_rejection(
     )
     mx.eval(q_ovf_out)
     assert mx.array_equal(q_ovf_out, q_ovf).item()
+
+
+@given(
+    explicit_eps=st.one_of(
+        st.none(),
+        st.floats(
+            min_value=1e-7, max_value=1e-3, allow_nan=False, allow_infinity=False
+        ),
+    ),
+    is_muse=st.booleans(),
+)
+def test_muse_glimmer_oqe_output_head_eps_and_weighted_chunk_invariants(
+    explicit_eps: float | None,
+    is_muse: bool,
+) -> None:
+    """Property (778f3d32): Muse Glimmer oQe output-head eps rule, signature, and weighted chunk bound."""
+    model_type = "muse_glimmer" if is_muse else "qwen3_5"
+    text_cfg: dict[str, object] = {}
+    if explicit_eps is not None:
+        text_cfg["rms_norm_eps"] = explicit_eps
+    config: dict[str, object] = {"model_type": model_type, "text_config": text_cfg}
+
+    eps = oq._stream_final_norm_eps(config)
+    if explicit_eps is not None:
+        assert eps == float(explicit_eps)
+    else:
+        assert eps == (1e-5 if is_muse else 1e-6)
+
+    assert oq._WEIGHTED_QUANTIZE_CHUNK_ELEMS == (1 << 23)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_muse_sig_"))
+    try:
+        (tmp_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        sig = oq._source_imatrix_signature(
+            tmp_dir, config, num_samples=1, seq_length=16, calib_dataset="wikitext"
+        )
+        if is_muse:
+            assert sig["layer_walk"] == "muse_glimmer_lm_head_v1"
+        else:
+            assert sig["layer_walk"] != "muse_glimmer_lm_head_v1"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@given(
+    r0_len=st.integers(min_value=1, max_value=4),
+    r1_len=st.integers(min_value=1, max_value=4),
+    end0=st.integers(min_value=2, max_value=12),
+    end1=st.integers(min_value=2, max_value=12),
+    window=st.one_of(st.none(), st.integers(min_value=1, max_value=8)),
+    hide_bit=st.integers(min_value=1, max_value=4),
+)
+def test_muse_glimmer_packed_rows_spans_and_hidden_bitmask_invariants(
+    r0_len: int,
+    r1_len: int,
+    end0: int,
+    end1: int,
+    window: int | None,
+    hide_bit: int,
+) -> None:
+    """Property (07aede4c / 858e033f / f16d82bd / 5b51fe5e): RowLayout spans, hidden bitmask, and query_spans bounds."""
+    from omlx.patches.mlx_lm_mtp import packed_rows
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+
+    req = mx.array([0] * r0_len + [1] * r1_len, dtype=mx.int32)
+    depth = mx.array(list(range(r0_len)) + list(range(r1_len)), dtype=mx.int32)
+    cap = max(r0_len, r1_len)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=cap)
+    layout.hidden = mx.full((layout.total,), 1 << hide_bit, dtype=mx.int32)
+
+    spans = layout.spans((0, 1), (end0, end1), window)
+    total = max(end0, end1) + cap + 2
+    seen = packed_rows.RowLayout.seen(spans, total)
+    mx.eval(spans, seen)
+
+    spans_np = np.asarray(spans)
+    seen_np = np.asarray(seen)
+    for row_idx in range(layout.total):
+        lo, hi, bank, hid = [int(v) for v in spans_np[row_idx]]
+        assert bank in (0, 1)
+        assert lo <= hi
+        if window is not None:
+            assert hi - lo <= window
+        seen_row = seen_np[row_idx]
+        for col in range(total):
+            expected = (lo <= col < hi) and (
+                ((hid >> min(max(hi - 1 - col, 0), 31)) & 1) == 0
+            )
+            assert bool(seen_row[col]) is expected
+
+    # span_attention.query_spans matches [max(start, e - window), e, bank, 0]
+    q_spans = span_attention.query_spans(((0, end0), (1, end1)), 1, window)
+    mx.eval(q_spans)
+    assert q_spans.shape == (2, 1, 4)
+    q_spans_np = np.asarray(q_spans)
+    assert int(q_spans_np[0, 0, 3]) == 0
+    assert int(q_spans_np[1, 0, 3]) == 0
+    assert norm_kernels.fits(mx.zeros((1, 16), dtype=mx.float32)) is False

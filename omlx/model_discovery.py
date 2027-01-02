@@ -1345,6 +1345,19 @@ def estimate_model_size(
 # VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
 # ``model.visual.*``; the projector/vision-model spellings cover the other
 # families that ship text-only loadable checkpoints.
+TEXT_ONLY_VLM_ENGINE_MODEL_TYPES = QWEN4_EXP_MODEL_TYPES | {"muse_glimmer"}
+SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
+GLIMMER_VISION_PREFIXES = tuple(
+    (prefix + component + ".")
+    for prefix in ("", "model.")
+    for component in (
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+        "perception_emb_norm",
+    )
+)
+
 _VISION_WEIGHT_PREFIXES = (
     "vision_tower.",
     "model.vision_tower.",
@@ -1365,7 +1378,10 @@ _SAFETENSORS_DTYPE_BYTES = {
 
 
 def _vision_weight_bytes(
-    model_path: Path, *, safetensors_paths: Any = _MISSING
+    model_path: Path,
+    prefixes: tuple[str, ...] = _VISION_WEIGHT_PREFIXES,
+    *,
+    safetensors_paths: Any = _MISSING,
 ) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
@@ -1390,9 +1406,7 @@ def _vision_weight_bytes(
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(prefixes):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)
@@ -1407,6 +1421,7 @@ def _vision_weight_bytes(
 
 def estimate_text_only_model_size(
     model_path: Path,
+    config_model_type: str = "",
     *,
     full_size: int | None = None,
     safetensors_paths: Any = _MISSING,
@@ -1422,8 +1437,13 @@ def estimate_text_only_model_size(
     :func:`estimate_model_size`.
     """
     try:
+        prefixes = (
+            GLIMMER_VISION_PREFIXES
+            if config_model_type == "muse_glimmer"
+            else _VISION_WEIGHT_PREFIXES
+        )
         vision_bytes = _vision_weight_bytes(
-            model_path, safetensors_paths=safetensors_paths
+            model_path, prefixes, safetensors_paths=safetensors_paths
         )
         if vision_bytes <= 0:
             return 0
@@ -2256,9 +2276,15 @@ def _register_model(
             safetensors_entries=safetensors_entries,
             bin_entries=bin_entries,
         )
+        # Read raw config model_type for sub-type detection (e.g., OCR models)
+        # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
+        _config: dict = raw_config if isinstance(raw_config, dict) else {}
+        config_model_type = _config.get("model_type", "")
+        is_helper = is_helper_model_config(_config) if _config else False
         text_only_size = (
             estimate_text_only_model_size(
                 model_dir,
+                config_model_type,
                 full_size=estimated_size,
                 safetensors_paths=[Path(e.path) for e in safetensors_entries],
             )
@@ -2266,13 +2292,10 @@ def _register_model(
             else 0
         )
 
-        # Read raw config model_type for sub-type detection (e.g., OCR models)
-        # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
-        _config: dict = raw_config if isinstance(raw_config, dict) else {}
-        config_model_type = _config.get("model_type", "")
-        is_helper = is_helper_model_config(_config) if _config else False
-
-        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+        if (
+            model_type == "llm"
+            and config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+        ):
             engine_type = "vlm"
         elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"

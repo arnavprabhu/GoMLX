@@ -274,6 +274,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         lambda m: _while_measuring(lambda x: False, m._fused_rows),
     ),
     (
+        "omlx.patches.mlx_vlm_muse_glimmer_compat.norm_kernels",
+        "fits",
+        lambda m: _while_measuring(lambda x: False, m.fits),
+    ),
+    (
         "mlx_lm.models.deepseek_v4",
         "_DEEPSEEK_V4_SPARSE_ATTENTION_NATIVE_DISABLED",
         lambda m: _Flag(True, m._DEEPSEEK_V4_SPARSE_ATTENTION_NATIVE_DISABLED),

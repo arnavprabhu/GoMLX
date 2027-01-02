@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
+from .custom_kernels.quant_matmul import fast as quant_fast
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
@@ -56,19 +57,19 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
     format_size,
     is_realtime_stt_model,
 )
-from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
     a8_prefill_on,
-    ced_prefill_on,
-    dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ced_prefill_on,
+    dflash_draft_quant_on,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
@@ -788,7 +789,7 @@ class EnginePool:
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
         if (
-            entry.config_model_type == "mistral_large5"
+            entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
             and entry.text_only_size
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
