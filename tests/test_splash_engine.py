@@ -3670,9 +3670,7 @@ class TestLaterSystem:
         messages = [{"role": "user", "content": "hi"}]
 
         assert await engine.tokenize_chat(messages) == [0, 1]
-        assert (
-            await engine.tokenize_chat(messages, add_generation_prompt=False) == [0]
-        )
+        assert await engine.tokenize_chat(messages, add_generation_prompt=False) == [0]
 
     async def test_tokenize_chat_keeps_later_system_in_place(self, tmp_path):
         engine = _engine(tmp_path)
@@ -3699,18 +3697,15 @@ class TestLaterSystem:
         engine._tokenizer = SimpleNamespace(apply_chat_template=apply_chat_template)
         messages = [{"role": "user", "content": "hi"}]
 
-        assert (
-            await engine.tokenize_chat(
-                messages,
-                chat_template_kwargs={
-                    "enable_thinking": True,
-                    "add_generation_prompt": False,
-                    "tokenize": False,
-                    "tools": ["injected"],
-                },
-            )
-            == [1, 2, 3]
-        )
+        assert await engine.tokenize_chat(
+            messages,
+            chat_template_kwargs={
+                "enable_thinking": True,
+                "add_generation_prompt": False,
+                "tokenize": False,
+                "tools": ["injected"],
+            },
+        ) == [1, 2, 3]
         assert seen["enable_thinking"] is True
         assert seen["add_generation_prompt"] is True
         assert seen["tokenize"] is True

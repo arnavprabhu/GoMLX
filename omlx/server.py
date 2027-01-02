@@ -6731,7 +6731,7 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
-def _keeps_uncallable_tools(engine: BaseEngine, tools: list | None) -> bool:
+def _keeps_uncallable_tools(engine: BaseEngine, tools: object) -> bool:
     return bool(tools) and getattr(engine, "handles_tool_choice", False)
 
 
@@ -9127,7 +9127,9 @@ async def stream_anthropic_messages(
                                 "tokenize": False,
                                 "add_generation_prompt": True,
                             }
-                            if tools := kwargs.get("tools") or kwargs.get("uncallable_tools"):
+                            if tools := kwargs.get("tools") or kwargs.get(
+                                "uncallable_tools"
+                            ):
                                 template_kwargs["tools"] = tools
                             if kwargs.get("chat_template_kwargs"):
                                 from .model_settings import (

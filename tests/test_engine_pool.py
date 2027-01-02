@@ -6135,9 +6135,7 @@ class TestIsMetalOutOfMemory:
         assert is_metal_out_of_memory(outer) is True
 
     def test_splash_memory_refusal(self):
-        exc = RuntimeError(
-            "Splash exited with code 1: not enough free memory to start"
-        )
+        exc = RuntimeError("Splash exited with code 1: not enough free memory to start")
 
         assert is_metal_out_of_memory(exc) is True
 

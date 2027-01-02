@@ -39,7 +39,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -2059,11 +2059,11 @@ class SplashEngine(BaseEngine):
                         **attempt,
                     )
                     # transformers: newer versions return a BatchEncoding, not ids.
-                    return ids["input_ids"] if hasattr(ids, "keys") else ids
-                except Exception:
-                    logger.debug(
-                        "Splash: chat template tokenize failed", exc_info=True
+                    return cast(
+                        list[int], ids["input_ids"] if hasattr(ids, "keys") else ids
                     )
+                except Exception:
+                    logger.debug("Splash: chat template tokenize failed", exc_info=True)
         return None
 
     async def tokenize_chat(

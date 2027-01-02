@@ -582,7 +582,11 @@ def derive_config(
         ]
     if arch == "nemochonk":
         kv_heads = metadata.get(f"{arch}.attention.head_count_kv")
-        if isinstance(kv_heads, list) and len(kv_heads) >= layers:
+        if (
+            isinstance(kv_heads, list)
+            and layers is not None
+            and len(kv_heads) >= layers
+        ):
             kv_heads = kv_heads[:layers]
             text["num_key_value_heads"] = max(kv_heads)
             text["index_head_dim"] = field("attention.indexer.key_length")

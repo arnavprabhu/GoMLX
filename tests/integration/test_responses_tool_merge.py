@@ -447,7 +447,9 @@ class TestAnthropicToolChoiceNone:
             "chat/completions",
             {
                 "messages": [{"role": "user", "content": "Summarize."}],
-                "tools": [{"type": "function", "function": {"name": "get_stock_price"}}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_stock_price"}}
+                ],
                 "tool_choice": "none",
             },
         ),
