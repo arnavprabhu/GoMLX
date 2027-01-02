@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from .model_settings import ModelSettingsManager
 
 import anyio
+import pydantic_core
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi import Request as FastAPIRequest
 from fastapi.encoders import jsonable_encoder
@@ -109,12 +110,7 @@ from .api.anthropic_utils import (
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
 from .api.decisions_models import DecisionRequest
-from .api.embedding_models import (
-    EmbeddingData,
-    EmbeddingRequest,
-    EmbeddingResponse,
-    EmbeddingUsage,
-)
+from .api.embedding_models import EmbeddingRequest
 from .api.embedding_utils import (
     encode_embedding_base64,
     find_non_finite_embeddings,
@@ -299,8 +295,12 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, str]] = {
     "BatchedEngine": (".engine", "BatchedEngine"),
     "GenerationOutput": (".engine", "GenerationOutput"),
     "VLMBatchedEngine": (".engine", "VLMBatchedEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
     "MINIMAX_M3_MODEL_TYPES": (".engine.vlm", "MINIMAX_M3_MODEL_TYPES"),
-    "_apply_qwen4_moe_reasoning_mode": (".engine.vlm", "_apply_qwen4_moe_reasoning_mode"),
+    "_apply_qwen4_moe_reasoning_mode": (
+        ".engine.vlm",
+        "_apply_qwen4_moe_reasoning_mode",
+    ),
     "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
     "RerankerEngine": (".engine.reranker", "RerankerEngine"),
     "DecisionEngine": (".engine.decision", "DecisionEngine"),
@@ -2761,8 +2761,17 @@ def _prepare_chat_prompt_for_request(
     chat_template_kwargs: dict | None = None,
     is_partial: bool | None = None,
 ) -> tuple[int, tuple[str, list[int]] | None]:
-    # Subclasses (e.g. distributed) have their own prompt handling.
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    # Subclasses (e.g. distributed) have their own prompt handling;
+    # TransformersLLMEngine reuses BatchedEngine's _prepared_prompt for text
+    # requests and replaces it with _ImagePrompt when images are present.
+    engine_type = type(engine)
+    if engine_type in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    ) or (
+        engine_type.__name__ == "TransformersLLMEngine"
+        and engine_type is _lazy_import("TransformersLLMEngine")
+    ):
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
@@ -2783,11 +2792,11 @@ def _encode_completion_prompt(engine: BaseEngine, prompt: str) -> list[int]:
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
+    """Call ``prepare(engine, ...)`` in a worker thread for BaseEngine instances.
 
     Encoding a long prompt on the event loop stalls every other stream.
     """
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    if isinstance(engine, _lazy_import("BaseEngine")):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
@@ -4661,6 +4670,91 @@ async def load_model_public(
 # =============================================================================
 
 
+_EMBEDDING_JSON_FLOAT_CHUNK_BUDGET = 65_536
+
+
+def _prepare_embeddings_payload(
+    embeddings: Sequence[Sequence[float]],
+    dimensions: int | None,
+    encoding_format: str,
+) -> tuple[list[int], list[list[float] | str]]:
+    """Validate finiteness and format embeddings off the event loop."""
+    non_finite = find_non_finite_embeddings(embeddings)
+    if non_finite:
+        return non_finite, []
+
+    formatted: list[list[float] | str] = []
+    for raw_embedding in embeddings:
+        embedding = (
+            raw_embedding if isinstance(raw_embedding, list) else list(raw_embedding)
+        )
+        if dimensions and dimensions < len(embedding):
+            embedding = truncate_embedding(embedding, dimensions)
+
+        if encoding_format == "base64":
+            formatted.append(encode_embedding_base64(embedding))
+        else:
+            formatted.append(embedding)
+
+    return [], formatted
+
+
+async def _serialize_embeddings_response_json(
+    formatted_embeddings: Sequence[list[float] | str],
+    *,
+    model: str,
+    total_tokens: int,
+    float_chunk_budget: int = _EMBEDDING_JSON_FLOAT_CHUNK_BUDGET,
+) -> bytes:
+    """Serialize an OpenAI-compatible embeddings payload in bounded chunks."""
+    parts: list[bytes] = [b'{"object":"list","data":[']
+    chunk_items: list[dict[str, Any]] = []
+    chunk_cost = 0
+    wrote_chunk = False
+
+    for index, formatted_embedding in enumerate(formatted_embeddings):
+        item_cost = (
+            max(1, len(formatted_embedding) // 4)
+            if isinstance(formatted_embedding, str)
+            else max(1, len(formatted_embedding))
+        )
+        if chunk_items and chunk_cost + item_cost > float_chunk_budget:
+            if wrote_chunk:
+                parts.append(b",")
+            parts.append(pydantic_core.to_json(chunk_items)[1:-1])
+            wrote_chunk = True
+            chunk_items = []
+            chunk_cost = 0
+            await asyncio.sleep(0)
+
+        chunk_items.append(
+            {
+                "object": "embedding",
+                "index": index,
+                "embedding": formatted_embedding,
+            }
+        )
+        chunk_cost += item_cost
+
+    if chunk_items:
+        if wrote_chunk:
+            parts.append(b",")
+        parts.append(pydantic_core.to_json(chunk_items)[1:-1])
+
+    tail = pydantic_core.to_json(
+        {
+            "model": model,
+            "usage": {
+                "prompt_tokens": total_tokens,
+                "total_tokens": total_tokens,
+            },
+        }
+    )
+    parts.append(b"],")
+    parts.append(tail[1:])
+    return b"".join(parts)
+
+
 @app.post("/v1/embeddings")
 async def create_embeddings(
     request: EmbeddingRequest,
@@ -4735,7 +4829,12 @@ async def create_embeddings(
         # A NaN/Inf vector has no JSON representation: FastAPI would ship it
         # as null-filled arrays inside a 200, and a RAG pipeline stores the
         # corrupt vectors without noticing. Fail the request instead.
-        non_finite = find_non_finite_embeddings(output.embeddings)
+        non_finite, formatted_embeddings = await asyncio.to_thread(
+            _prepare_embeddings_payload,
+            output.embeddings,
+            request.dimensions,
+            request.encoding_format,
+        )
         if non_finite:
             logger.error(
                 f"Embedding: model={resolved_model} returned non-finite values "
@@ -4763,31 +4862,11 @@ async def create_embeddings(
             resolved_model,
         )
 
-        data = []
-        for i, embedding in enumerate(output.embeddings):
-            if request.dimensions and request.dimensions < len(embedding):
-                embedding = truncate_embedding(embedding, request.dimensions)
-
-            if request.encoding_format == "base64":
-                formatted_embedding = encode_embedding_base64(embedding)
-            else:
-                formatted_embedding = embedding
-
-            data.append(
-                EmbeddingData(
-                    index=i,
-                    embedding=formatted_embedding,
-                )
-            )
-
-        return EmbeddingResponse(
-            data=data,
+        return await _serialize_embeddings_response_json(
+            formatted_embeddings,
             model=request.model,
-            usage=EmbeddingUsage(
-                prompt_tokens=output.total_tokens,
-                total_tokens=output.total_tokens,
-            ),
-        ).model_dump_json()
+            total_tokens=output.total_tokens,
+        )
 
     return await _json_response_or_keepalive(http_request, _build_embeddings())
 
@@ -4934,6 +5013,93 @@ async def _encode_decision_plan(engine, payload, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+async def _run_decision_endpoint(
+    request: SystemOneRequest | DecisionRequest,
+    http_request: FastAPIRequest,
+    *,
+    log_label: str,
+    encode_payload: Callable[[], dict[str, Any]],
+    encode_kwargs: dict[str, Any] | None = None,
+    format_decision_answers: Callable[[Any], Any] | None = None,
+    to_chat_request: Callable[[], DecisionRequest] | None = None,
+    format_chat_answers: Callable[[Any], Any] | None = None,
+    require_answer: bool = True,
+    require_d1: bool = False,
+    object_name: str | None = None,
+):
+    _require_not_quantizing()
+    _reject_lone_surrogates(request)
+
+    # Tokenize and preprocess images before the keepalive response starts, so
+    # request errors keep their real status codes.
+    # The lease keeps the model loaded from encode() to the response.
+    lease = _LLMEngineLease()
+    try:
+        if _is_decision_model(request.model):
+            engine = await get_decision_engine(request.model, lease)
+            if require_d1 and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
+            plan = await _encode_decision_plan(
+                engine, encode_payload(), **(encode_kwargs or {})
+            )
+
+            async def _decide():
+                start_time = time.perf_counter()
+                result = await engine.systemone(plan)
+                answers = result["answers"]
+                if format_decision_answers is not None:
+                    answers = format_decision_answers(answers)
+                return (
+                    answers,
+                    result["input_tokens"],
+                    result.get("cached_tokens", 0),
+                    time.perf_counter() - start_time,
+                )
+
+        else:
+            if require_d1:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
+            if to_chat_request is not None:
+                try:
+                    chat_request = to_chat_request()
+                except _lazy_import("DecisionsRequestError") as e:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
+            elif isinstance(request, DecisionRequest):
+                chat_request = request
+            else:
+                raise TypeError(f"Unsupported decision request type: {type(request)!r}")
+            readouts = await _chat_model_decisions(
+                chat_request, lease, require_answer=require_answer
+            )
+            if format_chat_answers is not None:
+
+                async def _decide():
+                    answers, *usage = await readouts()
+                    try:
+                        return format_chat_answers(answers), *usage
+                    except _lazy_import("DecisionsRequestError") as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
+
+            else:
+                _decide = readouts
+
+        return await _json_response_or_keepalive(
+            http_request,
+            _decision_json_body(
+                log_label,
+                request.model,
+                len(request.questions),
+                _decide(),
+                lease,
+                object_name=object_name,
+            ),
+            lease=lease,
+        )
+    except BaseException:
+        await lease.release()
+        raise
+
+
 @app.post("/v1/systemone")
 async def create_systemone(
     request: SystemOneRequest,
@@ -4959,58 +5125,21 @@ async def create_systemone(
     }
     ```
     """
-    _require_not_quantizing()
-    _reject_lone_surrogates(request)
-
-    # Tokenize and preprocess images before the keepalive response starts, so
-    # request errors keep their real status codes.
-    # The lease keeps the model loaded from encode() to the response.
     reads_text = any(question.type == "text" for question in request.questions.values())
-    lease = _LLMEngineLease()
-    try:
-        if _is_decision_model(request.model):
-            engine = await get_decision_engine(request.model, lease)
-            if reads_text and engine.kind != "d1":
-                raise HTTPException(400, detail="Text questions require a d1 model.")
-            plan = await _encode_decision_plan(
-                engine, request.model_dump(), truncate=request.truncate
-            )
-
-            async def _decide():
-                start_time = time.perf_counter()
-                result = await engine.systemone(plan)
-                return (
-                    result["answers"],
-                    result["input_tokens"],
-                    result.get("cached_tokens", 0),
-                    time.perf_counter() - start_time,
-                )
-
-        else:
-            if reads_text:
-                raise HTTPException(400, detail="Text questions require a d1 model.")
-            try:
-                decision_request = _lazy_import("decisions_request")(request)
-            except _lazy_import("DecisionsRequestError") as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            # System One has no refusal answer.
-            readouts = await _chat_model_decisions(
-                decision_request, lease, require_answer=False
-            )
-
-            async def _decide():
-                answers, *usage = await readouts()
-                try:
-                    return _lazy_import("systemone_answers")(request, answers), *usage
-                except _lazy_import("DecisionsRequestError") as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
-
-        return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
-        )
-    except BaseException:
-        await lease.release()
-        raise
+    return await _run_decision_endpoint(
+        request,
+        http_request,
+        log_label="SystemOne",
+        encode_payload=request.model_dump,
+        encode_kwargs={"truncate": request.truncate},
+        to_chat_request=lambda: _lazy_import("decisions_request")(request),
+        format_chat_answers=lambda answers: _lazy_import("systemone_answers")(
+            request, answers
+        ),
+        # System One has no refusal answer.
+        require_answer=False,
+        require_d1=reads_text,
+    )
 
 
 async def _decision_json_body(
@@ -5019,7 +5148,6 @@ async def _decision_json_body(
     question_count: int,
     run,
     lease: _LLMEngineLease,
-    payload: dict,
     *,
     object_name: str | None = None,
 ) -> str:
@@ -5035,18 +5163,14 @@ async def _decision_json_body(
         resolved_model or model,
         cached_tokens=cached_tokens,
     )
-    body = {"model": model, "answers": answers, "usage": {"input_tokens": input_tokens, "output_tokens": 0}}
+    body = {
+        "model": model,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
     if object_name is not None:
         body = {"object": object_name, **body}
     return json.dumps(body, ensure_ascii=False)
-
-
-async def _systemone_body(
-    request: SystemOneRequest, run, lease: _LLMEngineLease
-) -> str:
-    return await _decision_json_body(
-        "SystemOne", request.model, len(request.questions), run, lease, {}
-    )
 
 
 def _is_decision_model(model: str) -> bool:
@@ -5079,37 +5203,16 @@ async def create_decisions(
     }
     ```
     """
-    _require_not_quantizing()
-    _reject_lone_surrogates(request)
-
-    # The lease keeps the model loaded until the response is sent.
-    lease = _LLMEngineLease()
-    try:
-        if _is_decision_model(request.model):
-            engine = await get_decision_engine(request.model, lease)
-            plan = await _encode_decision_plan(
-                engine, _lazy_import("to_systemone")(request)
-            )
-
-            async def _decide():
-                start_time = time.perf_counter()
-                result = await engine.systemone(plan)
-                return (
-                    _lazy_import("from_systemone")(request, result["answers"]),
-                    result["input_tokens"],
-                    result.get("cached_tokens", 0),
-                    time.perf_counter() - start_time,
-                )
-
-        else:
-            _decide = await _chat_model_decisions(request, lease)
-
-        return await _json_response_or_keepalive(
-            http_request, _decisions_body(request, _decide(), lease), lease=lease
-        )
-    except BaseException:
-        await lease.release()
-        raise
+    return await _run_decision_endpoint(
+        request,
+        http_request,
+        log_label="Decisions",
+        encode_payload=lambda: _lazy_import("to_systemone")(request),
+        format_decision_answers=lambda answers: _lazy_import("from_systemone")(
+            request, answers
+        ),
+        object_name="decision",
+    )
 
 
 async def _chat_model_decisions(
@@ -5125,10 +5228,11 @@ async def _chat_model_decisions(
         engine, request.model, _serving_model_id(lease, request.model)
     )
 
-    def _prepare_readout(messages):
+    async def _prepare_readout(messages):
         try:
-            num_prompt_tokens, prepared = _prepare_chat_prompt_for_request(
+            num_prompt_tokens, prepared = await _prepare_prompt_off_loop(
                 engine,
+                _prepare_chat_prompt_for_request,
                 messages,
                 chat_template_kwargs=_lazy_import("READOUT_TEMPLATE_KWARGS"),
                 is_partial=True,
@@ -5167,20 +5271,6 @@ async def _chat_model_decisions(
         )
 
     return _decide
-
-
-async def _decisions_body(
-    request: DecisionRequest, run, lease: _LLMEngineLease
-) -> str:
-    return await _decision_json_body(
-        "Decisions",
-        request.model,
-        len(request.questions),
-        run,
-        lease,
-        {},
-        object_name="decision",
-    )
 
 
 def _require_not_quantizing() -> None:
@@ -6272,13 +6362,25 @@ async def create_completion(
         )
 
         # Validate context window for each prompt
-        prompt_token_ids_by_prompt = []
-        for prompt in prompts:
+        if len(prompts) == 1:
             prompt_token_ids = await _prepare_prompt_off_loop(
-                engine, _encode_completion_prompt, prompt
+                engine, _encode_completion_prompt, prompts[0]
             )
-            prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
+            prompt_token_ids_by_prompt = [prompt_token_ids]
+        else:
+            prompt_token_ids_by_prompt = list(
+                await asyncio.gather(
+                    *(
+                        _prepare_prompt_off_loop(
+                            engine, _encode_completion_prompt, prompt
+                        )
+                        for prompt in prompts
+                    )
+                )
+            )
+            for prompt_token_ids in prompt_token_ids_by_prompt:
+                validate_context_window(len(prompt_token_ids), request.model)
 
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
@@ -6287,12 +6389,32 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt):
+        if len(prompts) == 1:
             await engine.preflight_completion(
-                prompt,
+                prompts[0],
                 request_id=upstream_request_id,
-                prompt_token_ids=prompt_token_ids,
+                prompt_token_ids=prompt_token_ids_by_prompt[0],
             )
+        else:
+            preflight_tasks = [
+                asyncio.create_task(
+                    engine.preflight_completion(
+                        prompt,
+                        request_id=upstream_request_id,
+                        prompt_token_ids=prompt_token_ids,
+                    )
+                )
+                for prompt, prompt_token_ids in zip(prompts, prompt_token_ids_by_prompt)
+            ]
+            try:
+                await asyncio.gather(*preflight_tasks)
+            except BaseException:
+                for task in preflight_tasks:
+                    if not task.done():
+                        task.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(*preflight_tasks, return_exceptions=True)
+                raise
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
@@ -6356,33 +6478,63 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            if len(prompts) == 1:
-                gen_kwargs["_request_id"] = inference_request_id
-
-            # First prompt's first-token timestamp only: later prompts start
-            # after earlier generations, so their first_token_at would count
-            # prior generation time as prefill.
-            first_token_at = None
+            first_token_at: float | None = None
             use_prompt_token_ids = type(engine) in (
                 _lazy_import("BatchedEngine"),
                 _lazy_import("VLMBatchedEngine"),
             )
-            for i, (prompt, prompt_token_ids) in enumerate(
-                zip(prompts, prompt_token_ids_by_prompt)
-            ):
+            if len(prompts) == 1:
+                gen_kwargs["_request_id"] = inference_request_id
+                prompt_token_ids = prompt_token_ids_by_prompt[0]
                 engine_prompt: str | list[int] = (
                     prompt_token_ids
                     if use_prompt_token_ids and prompt_token_ids is not None
-                    else prompt
+                    else prompts[0]
                 )
-                output = await engine.generate(
-                    prompt=engine_prompt,
-                    stop=request.stop,
-                    seed=request.seed,
-                    **gen_kwargs,
-                )
-                if i == 0:
-                    first_token_at = getattr(output, "first_token_at", None)
+                outputs = [
+                    await engine.generate(
+                        prompt=engine_prompt,
+                        stop=request.stop,
+                        seed=request.seed,
+                        **gen_kwargs,
+                    )
+                ]
+            else:
+                base_gen_kwargs = dict(gen_kwargs)
+                base_gen_kwargs.pop("_request_id", None)
+                gen_tasks = [
+                    asyncio.create_task(
+                        engine.generate(
+                            prompt=(
+                                prompt_token_ids
+                                if use_prompt_token_ids and prompt_token_ids is not None
+                                else prompt
+                            ),
+                            stop=request.stop,
+                            seed=request.seed,
+                            **dict(base_gen_kwargs),
+                        )
+                    )
+                    for prompt, prompt_token_ids in zip(
+                        prompts, prompt_token_ids_by_prompt
+                    )
+                ]
+                try:
+                    outputs = list(await asyncio.gather(*gen_tasks))
+                except BaseException:
+                    for task in gen_tasks:
+                        if not task.done():
+                            task.cancel()
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.gather(*gen_tasks, return_exceptions=True)
+                    raise
+
+            for i, output in enumerate(outputs):
+                output_first_token_at = getattr(output, "first_token_at", None)
+                if output_first_token_at is not None and (
+                    first_token_at is None or output_first_token_at < first_token_at
+                ):
+                    first_token_at = output_first_token_at
 
                 choices.append(
                     CompletionChoice(
@@ -7685,11 +7837,16 @@ async def stream_completion(
     total_cached_tokens = 0
     finished_prompts = 0
 
-    for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
-        zip(prompts, token_ids_by_prompt)
-    ):
+    use_prompt_token_ids = type(engine) in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    )
+
+    if single_prompt:
+        item_prompt = prompts[0]
+        item_prompt_token_ids = token_ids_by_prompt[0]
         sse_encoder = _CompletionSSEChunkEncoder(
-            response_id, request.model, choice_index=choice_index
+            response_id, request.model, choice_index=0
         )
         # Parity with the non-streaming path: when the prompt opens a thinking
         # block, the first chunk carries the scheduler's synthetic think opener;
@@ -7700,7 +7857,7 @@ async def stream_completion(
             prompt_token_ids=item_prompt_token_ids,
         )
         gen_kwargs = dict(base_gen_kwargs)
-        if single_prompt and inference_request_id is not None:
+        if inference_request_id is not None:
             gen_kwargs["_request_id"] = inference_request_id
         else:
             gen_kwargs.pop("_request_id", None)
@@ -7713,10 +7870,6 @@ async def stream_completion(
 
         outputs = None
         prompt_last_output = None
-        use_prompt_token_ids = type(engine) in (
-            _lazy_import("BatchedEngine"),
-            _lazy_import("VLMBatchedEngine"),
-        )
         engine_prompt: str | list[int] = (
             item_prompt_token_ids
             if use_prompt_token_ids and item_prompt_token_ids is not None
@@ -7738,14 +7891,12 @@ async def stream_completion(
                         "object": "text_completion",
                         "created": int(time.time()),
                         "model": request.model,
-                        "choices": [
-                            {"index": choice_index, "text": "", "finish_reason": None}
-                        ],
+                        "choices": [{"index": 0, "text": "", "finish_reason": None}],
                         "prompt_progress": asdict(output),
                     }
                     yield f"data: {json.dumps(data)}\n\n"
                     continue
-                if choice_index == 0 and first_token_time is None and output.new_text:
+                if first_token_time is None and output.new_text:
                     first_token_time = time.perf_counter()
                 prompt_last_output = output
                 last_output = output
@@ -7773,6 +7924,138 @@ async def stream_completion(
             total_prompt_tokens += prompt_last_output.prompt_tokens
             total_completion_tokens += prompt_last_output.completion_tokens
             total_cached_tokens += prompt_last_output.cached_tokens
+    else:
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(
+            maxsize=max(64, len(prompts) * 4)
+        )
+
+        async def _produce_prompt(
+            choice_index: int,
+            item_prompt: str,
+            item_prompt_token_ids: list[int] | None,
+        ) -> None:
+            nonlocal first_token_time
+            sse_encoder = _CompletionSSEChunkEncoder(
+                response_id, request.model, choice_index=choice_index
+            )
+            pending_think_prefix_strip, think_tag = prompt_opens_thinking(
+                getattr(engine, "tokenizer", None),
+                item_prompt,
+                prompt_token_ids=item_prompt_token_ids,
+            )
+            prompt_gen_kwargs = dict(base_gen_kwargs)
+            prompt_gen_kwargs.pop("_request_id", None)
+            progress_request_id = None
+            if request.return_progress:
+                progress_request_id = prompt_gen_kwargs.setdefault(
+                    "_request_id", str(uuid.uuid4())
+                )
+
+            outputs = None
+            prompt_last_output = None
+            engine_prompt: str | list[int] = (
+                item_prompt_token_ids
+                if use_prompt_token_ids and item_prompt_token_ids is not None
+                else item_prompt
+            )
+            try:
+                outputs = engine.stream_generate(
+                    prompt=engine_prompt,
+                    stop=request.stop,
+                    seed=request.seed,
+                    **prompt_gen_kwargs,
+                )
+                if progress_request_id is not None:
+                    outputs = _with_prompt_progress(outputs, progress_request_id)
+                async for output in outputs:
+                    if isinstance(output, _PromptProgress):
+                        data = {
+                            "id": response_id,
+                            "object": "text_completion",
+                            "created": int(time.time()),
+                            "model": request.model,
+                            "choices": [
+                                {
+                                    "index": choice_index,
+                                    "text": "",
+                                    "finish_reason": None,
+                                }
+                            ],
+                            "prompt_progress": asdict(output),
+                        }
+                        await queue.put(("frame", f"data: {json.dumps(data)}\n\n"))
+                        continue
+                    if first_token_time is None and output.new_text:
+                        first_token_time = time.perf_counter()
+                    prompt_last_output = output
+
+                    chunk_text = output.new_text
+                    if pending_think_prefix_strip and chunk_text:
+                        chunk_text = _strip_synthetic_think_prefix(
+                            chunk_text, think_tag
+                        )
+                        pending_think_prefix_strip = False
+
+                    await queue.put(
+                        (
+                            "frame",
+                            sse_encoder.chunk(
+                                chunk_text,
+                                output.finish_reason if output.finished else None,
+                            ),
+                        )
+                    )
+                await queue.put(("done", prompt_last_output))
+            except Exception as exc:
+                await queue.put(("error", exc))
+            finally:
+                if outputs is not None:
+                    await _aclose_async_iterator(outputs)
+
+        producer_tasks = [
+            asyncio.create_task(
+                _produce_prompt(choice_index, item_prompt, item_prompt_token_ids)
+            )
+            for choice_index, (item_prompt, item_prompt_token_ids) in enumerate(
+                zip(prompts, token_ids_by_prompt)
+            )
+        ]
+        remaining = len(producer_tasks)
+        stream_error: Exception | None = None
+        try:
+            while remaining > 0:
+                kind, payload = await queue.get()
+                if kind == "frame" and isinstance(payload, str):
+                    yield payload
+                elif kind == "done":
+                    remaining -= 1
+                    if payload and getattr(payload, "finished", False):
+                        finished_prompts += 1
+                        total_prompt_tokens += payload.prompt_tokens
+                        total_completion_tokens += payload.completion_tokens
+                        total_cached_tokens += payload.cached_tokens
+                elif kind == "error":
+                    stream_error = (
+                        payload
+                        if isinstance(payload, Exception)
+                        else RuntimeError(str(payload))
+                    )
+                    break
+        finally:
+            for task in producer_tasks:
+                if not task.done():
+                    task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*producer_tasks, return_exceptions=True)
+
+        if stream_error is not None:
+            _record_stream_exception(stream_error, route_group=route_group)
+            _log_stream_exception(stream_error, "completion streaming")
+            for frame in format_sse_error_frames(
+                StreamProtocol.OPENAI_COMPLETION, stream_error
+            ):
+                yield frame
+            return
 
     # Record metrics
     if finished_prompts > 0:
@@ -8750,6 +9033,7 @@ async def stream_anthropic_messages(
     *,
     route_group: str = "messages",
     anthropic_state: _AnthropicStreamState | None = None,
+    estimated_input_tokens: int | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -8807,36 +9091,53 @@ async def stream_anthropic_messages(
 
         # Calculate input tokens before streaming starts
         # This is needed for message_start event
-        estimated_input_tokens = 0
-        try:
-            prepared = kwargs.get("_prepared_prompt")
-            if prepared is not None:
-                estimated_input_tokens = len(prepared[1])
-            elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
-                # Build the prompt using chat template
-                template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-                if kwargs.get("tools"):
-                    template_kwargs["tools"] = kwargs["tools"]
-                if kwargs.get("chat_template_kwargs"):
-                    from .model_settings import sanitize_chat_template_kwargs
+        message_start_input_tokens = 0
+        if not uses_cache_control:
+            if estimated_input_tokens is not None:
+                message_start_input_tokens = estimated_input_tokens
+            else:
+                try:
+                    prepared = kwargs.get("_prepared_prompt")
+                    if prepared is not None:
+                        message_start_input_tokens = len(prepared[1])
+                    elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
 
-                    template_kwargs.update(
-                        sanitize_chat_template_kwargs(kwargs["chat_template_kwargs"])
-                    )
-                prompt = engine.tokenizer.apply_chat_template(
-                    messages, **template_kwargs
-                )
-                # Tokenize to count
-                tokens = engine.tokenizer.encode(prompt)
-                estimated_input_tokens = len(tokens)
-        except Exception as e:
-            logger.debug(f"Could not estimate input tokens: {e}")
+                        def _estimate_tokens() -> int:
+                            # Build the prompt using chat template
+                            template_kwargs = {
+                                "tokenize": False,
+                                "add_generation_prompt": True,
+                            }
+                            if kwargs.get("tools"):
+                                template_kwargs["tools"] = kwargs["tools"]
+                            if kwargs.get("chat_template_kwargs"):
+                                from .model_settings import (
+                                    sanitize_chat_template_kwargs,
+                                )
+
+                                template_kwargs.update(
+                                    sanitize_chat_template_kwargs(
+                                        kwargs["chat_template_kwargs"]
+                                    )
+                                )
+                            prompt = engine.tokenizer.apply_chat_template(
+                                messages, **template_kwargs
+                            )
+                            # Tokenize to count
+                            tokens = engine.tokenizer.encode(prompt)
+                            return len(tokens)
+
+                        message_start_input_tokens = await asyncio.to_thread(
+                            _estimate_tokens
+                        )
+                except Exception as e:
+                    logger.debug(f"Could not estimate input tokens: {e}")
 
         # 1. Send message_start with estimated input tokens
         yield create_message_start_event(
             message_id=message_id,
             model=request.model,
-            input_tokens=(0 if uses_cache_control else estimated_input_tokens),
+            input_tokens=message_start_input_tokens,
         )
 
         def _emit_thinking_events(text: str):
@@ -9352,6 +9653,7 @@ async def create_anthropic_message(
                         http_request, default="messages"
                     ),
                     anthropic_state=anthropic_state,
+                    estimated_input_tokens=num_prompt_tokens,
                     **chat_kwargs,
                 ),
                 http_request,

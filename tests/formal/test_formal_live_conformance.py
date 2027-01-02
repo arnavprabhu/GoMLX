@@ -10363,3 +10363,160 @@ def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
             minimum_experts=8, containers=((bytes_next, 64),)
         ).admission_bytes(full_val, 0.25)
         assert val_after != val_f1
+
+
+def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
+    """INV-Q51 live: _add_normalized preserves finite math and isolates NaN/+Inf/-Inf tokens."""
+    from omlx.oq_sensitivity import _add_normalized
+
+    # Valid finite inputs: exact match with reference formula.
+    l0 = mx.array([[1.0, 3.0]], dtype=mx.float32)
+    l1 = mx.array([[3.0, 1.0]], dtype=mx.float32)
+    scores_finite: dict[str, dict[int, float]] = {"dense": {0: 0.0, 1: 0.0}}
+    _add_normalized(scores_finite, {"dense": {0: l0, 1: l1}})
+    # total = sqrt([4.0, 4.0]) = [2.0, 2.0]; each layer sums to (1+3)/2 = 2.0.
+    assert math.isclose(scores_finite["dense"][0], 2.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(scores_finite["dense"][1], 2.0, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Non-finite token (NaN, +Inf, -Inf) in layer 0 must not poison layer 1.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        poisoned = mx.array([[bad, 3.0]], dtype=mx.float32)
+        healthy = mx.array([[4.0, 1.0]], dtype=mx.float32)
+        scores_bad: dict[str, dict[int, float]] = {"dense": {0: 0.0, 1: 0.0}}
+        _add_normalized(scores_bad, {"dense": {0: poisoned, 1: healthy}})
+        assert math.isfinite(scores_bad["dense"][0])
+        assert math.isfinite(scores_bad["dense"][1])
+        # Token 0: poisoned->0, healthy=4, total=2 -> 0/2=0, 4/2=2.
+        # Token 1: poisoned=3, healthy=1, total=2 -> 3/2=1.5, 1/2=0.5.
+        assert math.isclose(scores_bad["dense"][0], 1.5, rel_tol=1e-6, abs_tol=1e-6)
+        assert math.isclose(scores_bad["dense"][1], 2.5, rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_live_inv_q52_oq_sensitivity_empty_input_safety():
+    """INV-Q52 live: _add_normalized and streamed_layer_fisher handle empty inputs without raising."""
+    from omlx.oq_sensitivity import _add_normalized, streamed_layer_fisher
+
+    scores: dict[str, dict[int, float]] = {"dense": {0: 1.25}}
+    _add_normalized(scores, {"dense": {}, "routed": {}})
+    assert scores == {"dense": {0: 1.25}}
+
+    head_called = False
+
+    def _make_head():
+        nonlocal head_called
+        head_called = True
+        return nn.Linear(4, 4)
+
+    empty_scores = streamed_layer_fisher([], iter(()), _make_head, iter(()))
+    assert empty_scores == {}
+    assert not head_called
+
+
+def test_live_inv_q53_mistral_large5_check_level_domain_and_finiteness():
+    """INV-Q53 live: check_level rejects NaN/Inf/-Inf and out-of-range levels for mistral_large5."""
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, check_level
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    for valid in (3, 3.0, 3.5, 4, 4.0):
+        check_level(ml5_cfg, valid)
+
+    for invalid in (float("nan"), float("inf"), float("-inf"), 2.9, 4.1, 0, -1, 8):
+        with pytest.raises(ValueError):
+            check_level(ml5_cfg, invalid)
+
+    # Non-mistral_large5 configs pass through unchanged.
+    for level in (2, 3.5, 6, float("nan"), float("inf")):
+        check_level(other_cfg, level)
+
+
+def test_live_inv_q54_mistral_large5_plan_level_mapping():
+    """INV-Q54 live: plan_level maps (mistral_large5, 3.5) -> (3, True) and preserves other levels."""
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, plan_level
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    assert plan_level(ml5_cfg, 3.5) == (3, True)
+    assert plan_level(ml5_cfg, 3) == (3, False)
+    assert plan_level(ml5_cfg, 4) == (4, False)
+    assert plan_level(other_cfg, 3.5) == (3.5, False)
+    assert plan_level(other_cfg, 4) == (4, False)
+
+
+def test_live_inv_q55_mistral_large5_routed_up_formats_selection():
+    """INV-Q55 live: routed_up_formats selects only switch_mlp.w1 with MXFP4 format."""
+    from omlx.patches.mistral_large5.oq import routed_up_formats
+
+    paths = [
+        "language_model.model.layers.0.mlp.switch_mlp.w1",
+        "language_model.model.layers.12.mlp.switch_mlp.w1",
+        "language_model.model.layers.0.mlp.switch_mlp.w2",
+        "language_model.model.layers.0.mlp.switch_mlp.w1.weight",
+        "model.layers.0.mlp.switch_mlp.w1",
+        "language_model.model.layers.0.self_attn.qkv_proj",
+    ]
+    got = routed_up_formats(paths)
+    expected_fmt = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert got == {
+        "language_model.model.layers.0.mlp.switch_mlp.w1": expected_fmt,
+        "language_model.model.layers.12.mlp.switch_mlp.w1": expected_fmt,
+    }
+
+
+def test_live_inv_q56_mistral_large5_quant_override_rules():
+    """INV-Q56 live: quant_override enforces float modules, Q8 indexer wq_b, and model_type scoping."""
+    from omlx import oq
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, quant_override
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    for suffix in (
+        ".self_attn.w_decay_beta",
+        ".self_attn.conv1d",
+        ".indexer.wk",
+        ".indexer.weights_proj",
+    ):
+        path = f"language_model.model.layers.0{suffix}"
+        assert quant_override(path, ml5_cfg) is False
+        assert quant_override(path, other_cfg) is None
+
+    wqb_path = "language_model.model.layers.1.self_attn.indexer.wq_b"
+    assert quant_override(wqb_path, ml5_cfg) == dict(oq._GLM_INDEXER_Q8)
+    assert quant_override(wqb_path, other_cfg) is None
+
+    regular_path = "language_model.model.layers.0.self_attn.o_proj"
+    assert quant_override(regular_path, ml5_cfg) is None
+
+
+def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
+    """INV-Q57 live: calibration_bytes handles empty per_block and computes trunk + max block."""
+    from omlx.patches.mistral_large5.oq import calibration_bytes
+
+    cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
+
+    empty_idx = SimpleNamespace(_index={})
+    assert calibration_bytes(empty_idx, cfg) == 0
+
+    trunk_only_idx = SimpleNamespace(
+        _index={
+            "tok_embeddings.weight": ("f", "BF16", 0, 1024, (16, 32), None),
+            "norm.weight": ("f", "BF16", 1024, 1088, (32,), None),
+            "mtp_norm.weight": ("f", "BF16", 1088, 2000, (32,), None),
+        }
+    )
+    assert calibration_bytes(trunk_only_idx, cfg) == 1088
+
+    mixed_idx = SimpleNamespace(
+        _index={
+            "tok_embeddings.weight": ("f", "BF16", 0, 500, (10, 25), None),
+            "layers.0.attention.wq.weight": ("f", "BF16", 500, 900, (10, 20), None),
+            "layers.1.ffn.ffn.w1.weight": ("f", "BF16", 900, 1700, (20, 20), None),
+            "layers.2.attention.wq.weight": ("f", "BF16", 1700, 2000, (15, 10), None),
+            "mtp_linear.weight": ("f", "BF16", 2000, 9000, (50, 70), None),
+        }
+    )
+    # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
+    assert calibration_bytes(mixed_idx, cfg) == 500 + 1200

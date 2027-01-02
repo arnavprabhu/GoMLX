@@ -343,3 +343,61 @@ class TestDisconnectGuard:
 
         assert closed.is_set()
         lease.release.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_completion_multi_prompt_stream_disconnect_closes_all_engine_iterators(
+        self,
+    ):
+        """Cancelling a multi-prompt /v1/completions stream must aclose() every iterator."""
+        from types import SimpleNamespace
+
+        from omlx.api.openai_models import CompletionRequest
+        from omlx.engine.base import GenerationOutput
+
+        prompts = ["Hello 0", "Hello 1", "Hello 2"]
+        closed_prompts: set[str] = set()
+        yielded_prompts: set[str] = set()
+        all_yielded = asyncio.Event()
+
+        async def fake_stream_generate(**kwargs):
+            prompt = kwargs["prompt"]
+            try:
+                yield GenerationOutput(
+                    text=f"hi-{prompt}",
+                    new_text=f"hi-{prompt}",
+                    prompt_tokens=3,
+                    completion_tokens=1,
+                )
+                yielded_prompts.add(prompt)
+                if len(yielded_prompts) == len(prompts):
+                    all_yielded.set()
+                await anyio.sleep_forever()
+            finally:
+                closed_prompts.add(prompt)
+
+        engine = SimpleNamespace(
+            tokenizer=None,
+            model_type="llama",
+            stream_generate=fake_stream_generate,
+        )
+        request = CompletionRequest(model="test-model", prompt=prompts, stream=True)
+        lease = MagicMock()
+        lease.release = AsyncMock()
+        lease.abort_reason = MagicMock(return_value=None)
+
+        stream = server._release_after_stream(
+            server.stream_completion(engine, prompts, request),
+            lease,
+        )
+
+        async def consume():
+            async for _ in stream:
+                pass
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(consume)
+            await asyncio.wait_for(all_yielded.wait(), timeout=2.0)
+            task_group.cancel_scope.cancel()
+
+        assert closed_prompts == set(prompts)
+        lease.release.assert_awaited_once()
