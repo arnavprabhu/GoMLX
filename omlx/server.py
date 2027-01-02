@@ -1260,8 +1260,10 @@ async def starlette_http_exception_handler(
 async def validation_exception_handler(
     request: FastAPIRequest, exc: RequestValidationError
 ):
-    """Log request validation errors (422, or 400 on Anthropic routes)."""
-    status_code = 400 if _is_anthropic_route(request) else 422
+    """Log request validation errors (422, or 400 on Anthropic/Ollama routes)."""
+    status_code = (
+        400 if (_is_anthropic_route(request) or _is_ollama_route(request)) else 422
+    )
     _record_http_error(request, status_code)
     logger.warning(
         "%s %s → %d: %s",
@@ -1270,7 +1272,7 @@ async def validation_exception_handler(
         status_code,
         exc.errors(),
     )
-    if _is_api_route(request):
+    if _is_api_route(request) or _is_ollama_route(request):
         errors = exc.errors()
         parts = []
         for err in errors:
@@ -1439,7 +1441,9 @@ async def prefill_memory_exceeded_handler(
         status_code,
         detail,
     )
-    if _is_api_route(request):
+    if _is_ollama_route(request):
+        content = {"error": detail}
+    elif _is_api_route(request):
         # code="prefill_memory_exceeded" lets OpenAI-SDK clients branch
         # on the failure mode. Without it, "context window too small"
         # and "host has no memory headroom" both surface as

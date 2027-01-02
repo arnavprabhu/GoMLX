@@ -370,8 +370,18 @@ def options_to_sampling_proxy(
         stop = [options.stop] if isinstance(options.stop, str) else list(options.stop)
 
     reasoning_effort: str | None = None
-    if isinstance(think, str) and think.strip().lower() in ("low", "medium", "high"):
-        reasoning_effort = think.strip().lower()
+    enable_thinking: bool | None = None
+    if isinstance(think, bool):
+        enable_thinking = think
+    elif isinstance(think, str):
+        normalized_think = think.strip().lower()
+        if normalized_think in ("low", "medium", "high"):
+            reasoning_effort = normalized_think
+            enable_thinking = True
+        elif normalized_think == "true":
+            enable_thinking = True
+        elif normalized_think in ("false", "off", "none"):
+            enable_thinking = False
 
     return SimpleNamespace(
         model=model,
@@ -387,11 +397,7 @@ def options_to_sampling_proxy(
         seed=options.seed if options is not None else None,
         stop=stop,
         reasoning_effort=reasoning_effort,
-        enable_thinking=(
-            think
-            if isinstance(think, bool)
-            else (True if isinstance(think, str) and think.strip() else None)
-        ),
+        enable_thinking=enable_thinking,
         chat_template_kwargs=None,
         thinking_budget=None,
         logprobs=False,

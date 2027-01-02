@@ -23,6 +23,7 @@ from omlx.api.ollama_utils import (
     convert_tool_calls_to_ollama,
     format_ollama_model_name,
     ollama_model_id_candidates,
+    options_to_sampling_proxy,
 )
 from omlx.api.stream_lifecycle import (
     StreamProtocol,
@@ -248,6 +249,43 @@ class TestOllamaNormalizationAndUtils:
             last_access=now,
         )
         assert compute_expires_at(entry_pinned) == "0001-01-01T00:00:00Z"
+
+
+class TestOllamaOptionsToSamplingProxy:
+    @pytest.mark.parametrize("think", ["false", "off", "none", "OFF", " None "])
+    def test_falsy_think_strings_disable_thinking(self, think):
+        proxy = options_to_sampling_proxy(None, model="m", think=think)
+        assert proxy.enable_thinking is False
+        assert proxy.reasoning_effort is None
+
+    @pytest.mark.parametrize("think", ["low", "medium", "high", "LOW", " High "])
+    def test_thinking_level_strings_enable_thinking_and_effort(self, think):
+        proxy = options_to_sampling_proxy(None, model="m", think=think)
+        assert proxy.enable_thinking is True
+        assert proxy.reasoning_effort == think.strip().lower()
+
+    @pytest.mark.parametrize("think", ["true", "TRUE", " True "])
+    def test_true_think_string_enables_thinking_without_effort(self, think):
+        proxy = options_to_sampling_proxy(None, model="m", think=think)
+        assert proxy.enable_thinking is True
+        assert proxy.reasoning_effort is None
+
+    def test_bool_and_unknown_think_values(self):
+        assert (
+            options_to_sampling_proxy(None, model="m", think=True).enable_thinking
+            is True
+        )
+        assert (
+            options_to_sampling_proxy(None, model="m", think=False).enable_thinking
+            is False
+        )
+        assert (
+            options_to_sampling_proxy(None, model="m", think=None).enable_thinking
+            is None
+        )
+        unknown = options_to_sampling_proxy(None, model="m", think="maybe")
+        assert unknown.enable_thinking is None
+        assert unknown.reasoning_effort is None
 
 
 class TestOllamaStreamLifecycle:
@@ -747,3 +785,59 @@ class TestOllamaEmbeddingsAndGuardrails:
                 or "status" in resp.json()
                 or "uptime_seconds" in resp.json()
             )
+
+    def test_validation_error_on_ollama_route_returns_400_error_json(self):
+        state = ServerState()
+        state.engine_pool = _make_pool()
+        with patch("omlx.server._server_state", state):
+            client = TestClient(app)
+            resp = client.post("/api/chat", json={"messages": []})
+        assert resp.status_code == 400
+        body = resp.json()
+        assert set(body) == {"error"}
+        assert "model" in body["error"].lower()
+
+    def test_prefill_memory_error_on_ollama_route_returns_error_json(self):
+        engine = _make_fake_llm_engine()
+        engine.chat = AsyncMock(
+            side_effect=PrefillMemoryExceededError(
+                "prompt requires more memory than the guard allows",
+                estimated_bytes=8 * 1024**3,
+                limit_bytes=4 * 1024**3,
+            )
+        )
+
+        async def _fake_prepare_structured_output(_engine, messages, **kwargs):
+            return messages, None, None, None, kwargs.get("reasoning_parser")
+
+        pool = _make_pool(entries={"qwen3-8b": SimpleNamespace(model_id="qwen3-8b")})
+        state = ServerState()
+        state.engine_pool = pool
+        with (
+            patch("omlx.server._server_state", state),
+            patch(
+                "omlx.server.get_engine_for_model", new=AsyncMock(return_value=engine)
+            ),
+            patch(
+                "omlx.server._prepare_structured_output",
+                new=_fake_prepare_structured_output,
+            ),
+            patch(
+                "omlx.server._prepare_and_validate_prompt",
+                new=AsyncMock(side_effect=lambda _e, msgs, *_a, **_kw: (msgs, None)),
+            ),
+        ):
+            client = TestClient(app)
+            resp = client.post(
+                "/api/chat",
+                json={
+                    "model": "qwen3-8b",
+                    "messages": [{"role": "user", "content": "too long"}],
+                    "stream": False,
+                },
+            )
+        assert resp.status_code == 400
+        body = resp.json()
+        assert set(body) == {"error"}
+        assert isinstance(body["error"], str)
+        assert "memory" in body["error"].lower()

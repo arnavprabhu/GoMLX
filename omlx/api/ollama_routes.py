@@ -50,6 +50,7 @@ from .ollama_models import (
     OllamaShowResponse,
     OllamaTagModel,
     OllamaTagsResponse,
+    OllamaToolCall,
     OllamaVersionResponse,
 )
 from .ollama_utils import (
@@ -964,11 +965,16 @@ async def ollama_chat(
             total_start=ctx.total_start,
             model_load_duration=ctx.model_load_duration,
         )
+        converted_tool_calls = convert_tool_calls_to_ollama(result.tool_calls)
         msg = OllamaMessage(
             role="assistant",
             content=result.cleaned_text or "",
             thinking=result.cleaned_thinking if result.cleaned_thinking else None,
-            tool_calls=convert_tool_calls_to_ollama(result.tool_calls),
+            tool_calls=(
+                [OllamaToolCall.model_validate(tc) for tc in converted_tool_calls]
+                if converted_tool_calls
+                else None
+            ),
         )
         payload = OllamaChatResponse(
             model=request.model,
