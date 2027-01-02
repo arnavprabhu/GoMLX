@@ -135,6 +135,7 @@ def _run_mac_app_gate(
 
 
 class TestMacAppChangeDetector:
+
     @pytest.mark.parametrize(
         "changed_path",
         [
@@ -143,6 +144,7 @@ class TestMacAppChangeDetector:
             "apps/omlx-mac/Tests/oMLXTests/ServerProcessIntegrationTests.swift",
             "apps/omlx-mac/oMLX.xcodeproj/project.pbxproj",
             ".github/workflows/ci.yml",
+            ".github/scripts/summarize_xcresult.py",
         ],
     )
     def test_matches_mac_app_and_workflow_paths(

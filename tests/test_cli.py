@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import uvicorn
 
+from omlx import cli
 from omlx._version import __version__
 from omlx.cli import (
     _bind_socket,
@@ -33,6 +35,7 @@ from omlx.cli import (
     serve_command,
 )
 from omlx.settings import GlobalSettings
+from omlx.utils import install
 from tests.test_settings import _write_tls_pair
 
 
@@ -148,6 +151,53 @@ class TestLifecycleCommand:
         values = {"command": command, "timeout": 1.0, "no_wait": False}
         values.update(overrides)
         return SimpleNamespace(**values)
+
+    @pytest.fixture(autouse=True)
+    def lifecycle_settings(self, tmp_path, monkeypatch):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"server": {"port": port}}))
+        monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path))
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        return tmp_path
+
+    @pytest.fixture
+    def omlx_health_port(self, lifecycle_settings):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": "healthy", "pid": 4242}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_port
+        (lifecycle_settings / "settings.json").write_text(
+            json.dumps({"server": {"port": port}})
+        )
+        yield port
+        server.shutdown()
+        server.server_close()
+
+    @pytest.mark.parametrize(
+        "control",
+        [{"ok": True, "state": "stopped"}, OSError(), json.JSONDecodeError("", "", 0)],
+    )
+    def test_app_bundle_stop_fails_while_omlx_still_answers(
+        self, monkeypatch, capsys, omlx_health_port, control
+    ):
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(cli, "_send_app_control", MagicMock(side_effect=[control]))
+
+        assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 1
+        out = capsys.readouterr().out
+        assert f"still running on port {omlx_health_port} (PID 4242)" in out
 
     @pytest.fixture
     def sock_path(self):
@@ -4075,6 +4125,7 @@ class TestCLIModelCommandsEndToEnd:
                 "tags": ["mlx", "modelscope"],
             },
             "hf_tokens_seen": [],
+            "ms_tokens_seen": [],
             "health_loading": False,
         }
 
@@ -4194,6 +4245,7 @@ class TestCLIModelCommandsEndToEnd:
                     self._send_json(200, state["hf_model_info"])
                     return
                 if self.path.startswith("/admin/api/ms/model-info"):
+                    state["ms_tokens_seen"].append(self.headers.get("x-ms-token"))
                     self._send_json(200, state["ms_model_info"])
                     return
                 self._send_json(404, {"detail": "Not found"})
@@ -5306,20 +5358,50 @@ class TestCLIModelCommandsEndToEnd:
         assert fits_by_id["mlx-community/Qwen3-72B-4bit"] == "too large"
         assert fits_by_id["someone/Qwen3-GGUF"] == "unknown"
 
-        # ModelScope search hits /admin/api/ms/search
-        ms_args = SimpleNamespace(**{**vars(args), "source": "ms", "format": "all"})
+        # ModelScope search hits /admin/api/ms/search with model_format
+        ms_args = SimpleNamespace(
+            **{**vars(args), "source": "ms", "format": "gguf", "sort": "smallest"}
+        )
+        state["ms_search_models"] = [
+            {
+                "repo_id": "unsloth/Qwen3-8B-GGUF",
+                "name": "Qwen3-8B-GGUF",
+                "model_format": "gguf",
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+            },
+            {
+                "repo_id": "Qwen/Qwen3-8B",
+                "name": "Qwen3-8B",
+                "model_format": None,
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+            },
+        ]
         assert search_command(ms_args) == 0
         ms_out = capsys.readouterr().out
-        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "unsloth/Qwen3-8B-GGUF" in ms_out
         assert any(
-            method == "GET" and path.startswith("/admin/api/ms/search?")
+            method == "GET"
+            and path.startswith("/admin/api/ms/search?")
+            and "model_format=gguf" in path
+            and "sort=smallest" in path
             for method, path, _ in state["requests"]
         )
+        # Unknown repo must display "-" rather than being mislabeled as "gguf"
+        unknown_line = next(
+            line for line in ms_out.splitlines() if "Qwen/Qwen3-8B" in line
+        )
+        assert unknown_line.split()[1] == "-"
 
     def test_recommended_hf_and_ms_and_json(self, mock_server, capsys):
         from omlx.cli_models import recommended_command
 
-        port, _ = mock_server
+        port, state = mock_server
         hf_args = SimpleNamespace(
             host="127.0.0.1",
             port=port,
@@ -5342,13 +5424,75 @@ class TestCLIModelCommandsEndToEnd:
         assert parsed["disk"]["free_bytes"] == 120 * 1024**3
         assert len(parsed["sections"]["best"]) == 1
 
+        state["ms_recommended"]["disk"] = {
+            "model_dir": "/tmp/ms-models",
+            "free_bytes": 80 * 1024**3,
+        }
         ms_args = SimpleNamespace(**{**vars(hf_args), "source": "ms"})
         assert recommended_command(ms_args) == 0
         ms_out = capsys.readouterr().out
+        assert "Free disk: 80.00GB (/tmp/ms-models)" in ms_out
         assert "Trending:" in ms_out
         assert "Popular:" in ms_out
+        assert "FIT" in ms_out
+        assert "fits" in ms_out
         assert "Qwen/Qwen3-8B-MLX" in ms_out
         assert "Qwen/Qwen2.5-7B-MLX" in ms_out
+
+        ms_json = SimpleNamespace(**{**vars(ms_args), "json": True})
+        assert recommended_command(ms_json) == 0
+        ms_parsed = json.loads(capsys.readouterr().out)
+        assert ms_parsed["disk"]["free_bytes"] == 80 * 1024**3
+        assert "trending" in ms_parsed and "popular" in ms_parsed
+
+    def test_show_ms_token_params_and_gguf_table(self, mock_server, capsys):
+        from omlx.cli_models import show_command
+
+        port, state = mock_server
+        state["ms_model_info"] = {
+            "repo_id": "unsloth/Qwen3-8B-GGUF",
+            "name": "Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "params": 8_000_000_000,
+            "params_formatted": "8B",
+            "size": 5_100_000_000,
+            "size_formatted": "4.75GB",
+            "disk_free": 100 * 1024**3,
+            "pipeline_tag": "text-generation",
+            "tags": ["gguf", "qwen3"],
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="unsloth/Qwen3-8B-GGUF",
+            source="ms",
+            token="ms_secret_456",
+            json=False,
+        )
+        assert show_command(ms_args) == 0
+        out = capsys.readouterr().out
+        assert "ms_secret_456" in state["ms_tokens_seen"]
+        assert "ModelScope" in out
+        assert "8B" in out
+        assert "GGUF quantizations:" in out
+        assert "Qwen3-8B-Q4_K_M.gguf" in out
 
     def test_show_local_and_remote_and_json(self, mock_server, capsys):
         from omlx.cli_models import show_command
