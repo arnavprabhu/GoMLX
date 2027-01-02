@@ -10,6 +10,8 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from omlx._sqlite_store import connect_sqlite_store, initialize_sqlite_store
+
 logger = logging.getLogger(__name__)
 RETENTION_DAYS = 400
 FLUSH_SECONDS = 5
@@ -79,6 +81,24 @@ def _bounds(period: str, now: float) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _create_usage_schema(connection: sqlite3.Connection) -> None:
+    connection.execute("""
+        CREATE TABLE model_usage_hourly (
+            timestamp_hour INTEGER NOT NULL,
+            model_id TEXT NOT NULL,
+            requests INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            cached_tokens INTEGER NOT NULL,
+            prefill_seconds REAL NOT NULL,
+            generation_seconds REAL NOT NULL,
+            request_seconds REAL NOT NULL,
+            timed_requests INTEGER NOT NULL,
+            PRIMARY KEY (timestamp_hour, model_id)
+        ) WITHOUT ROWID
+    """)
+
+
 class UsageHistory:
     """One writer, bounded pending aggregates, short locks, no inference-path I/O.
 
@@ -113,70 +133,25 @@ class UsageHistory:
         self._thread.start()
 
     def _initialize(self) -> None:
-        connection = None
-        try:
-            connection = self._connect()
-            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise sqlite3.DatabaseError("Usage integrity check failed")
-        except sqlite3.DatabaseError as exc:
-            code = getattr(exc, "sqlite_errorcode", None)
-            if (
-                code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-                and str(exc) != "Usage integrity check failed"
-            ):
-                raise
-            if connection is not None:
-                connection.close()
-                connection = None
-            # Keep one bounded backup for manual recovery. Never replace a newer
-            # schema or mistake permissions/locking failures for corruption.
-            self.path.replace(self.path.with_suffix(".sqlite3.corrupt"))
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(self.path) + suffix)
-                if sidecar.exists():
-                    sidecar.replace(Path(str(self.path) + ".corrupt" + suffix))
-            logger.warning(
-                "Corrupt usage history preserved as usage.sqlite3.corrupt; starting fresh"
-            )
-            connection = self._connect()
-        finally:
-            if connection is not None:
-                connection.close()
+        initialize_sqlite_store(
+            self.path,
+            connect=self._connect,
+            integrity_error_message="Usage integrity check failed",
+            corrupt_warning_message=(
+                "Corrupt usage history preserved as usage.sqlite3.corrupt; "
+                "starting fresh"
+            ),
+            store_logger=logger,
+        )
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=1)
-        try:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
-                raise ValueError("Unsupported usage schema version")
-            if version == 0:
-                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            if version == 0:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("""
-                        CREATE TABLE model_usage_hourly (
-                            timestamp_hour INTEGER NOT NULL,
-                            model_id TEXT NOT NULL,
-                            requests INTEGER NOT NULL,
-                            prompt_tokens INTEGER NOT NULL,
-                            completion_tokens INTEGER NOT NULL,
-                            cached_tokens INTEGER NOT NULL,
-                            prefill_seconds REAL NOT NULL,
-                            generation_seconds REAL NOT NULL,
-                            request_seconds REAL NOT NULL,
-                            timed_requests INTEGER NOT NULL,
-                            PRIMARY KEY (timestamp_hour, model_id)
-                        ) WITHOUT ROWID
-                    """)
-                    connection.execute("PRAGMA user_version=1")
-            return connection
-        except Exception:
-            connection.close()
-            raise
+        return connect_sqlite_store(
+            self.path,
+            connect_fn=sqlite3.connect,
+            timeout=1,
+            create_schema=_create_usage_schema,
+            unsupported_version_error="Unsupported usage schema version",
+        )
 
     def record(
         self,

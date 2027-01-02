@@ -43,6 +43,22 @@ class FakeClassList {
     toString() { return [...this._set].join(' '); }
 }
 
+class FakeTextNode {
+    constructor(data = '') {
+        this.nodeType = 3;
+        this.data = String(data ?? '');
+        this.parentElement = null;
+        this.isConnected = false;
+        this.children = [];
+    }
+    get textContent() {
+        return this.data;
+    }
+    set textContent(val) {
+        this.data = String(val ?? '');
+    }
+}
+
 class FakeElement {
     constructor(tagName = 'div') {
         this.tagName = tagName.toUpperCase();
@@ -71,11 +87,17 @@ class FakeElement {
         this._parseMinimalChildren(this._innerHTML);
     }
 
-    get textContent() { return this._textContent; }
+    get textContent() {
+        if (this.children.length > 0) {
+            return this.children.map((c) => c.textContent).join('');
+        }
+        return this._textContent;
+    }
     set textContent(val) {
         this.writeCount += 1;
         this._textContent = String(val ?? '');
         this._innerHTML = this._textContent;
+        this.children = [];
     }
 
     _parseMinimalChildren(html) {
@@ -185,6 +207,7 @@ class FakeElement {
 
     querySelector(selector) {
         for (const child of this.children) {
+            if (typeof child._matches !== 'function') continue;
             if (child._matches(selector)) return child;
             const nested = child.querySelector(selector);
             if (nested) return nested;
@@ -195,6 +218,7 @@ class FakeElement {
     querySelectorAll(selector) {
         const results = [];
         for (const child of this.children) {
+            if (typeof child._matches !== 'function') continue;
             if (child._matches(selector)) results.push(child);
             results.push(...child.querySelectorAll(selector));
         }
@@ -227,9 +251,18 @@ function createStreamingHarness({ manualRaf = false, withKatex = true } = {}) {
 
     const documentObj = {
         documentElement: { setAttribute() {}, removeAttribute() {} },
-        createElement(tag) { return new FakeElement(tag); },
-        querySelector() { return null; },
-        querySelectorAll() { return []; },
+        createElement(tag) {
+            return new FakeElement(tag);
+        },
+        createTextNode(text) {
+            return new FakeTextNode(text);
+        },
+        querySelector() {
+            return null;
+        },
+        querySelectorAll() {
+            return [];
+        },
         getElementById(id) {
             return streamingOutput.querySelector(`#${id}`)
                 || streamingThinkingOutput.querySelector(`#${id}`)
@@ -775,7 +808,314 @@ test('scrollable regions: thinking builders, addCodeCopyButtons, and idempotent 
         return origWrap(root);
     };
     const stableRoot = new FakeElement('div');
-    const promoted = h.app._appendStableMarkdownChunk(stableRoot, '<table><tr><td>1</td></tr></table>');
+    const promoted = h.app._appendStableMarkdownChunk(
+        stableRoot,
+        '<table><tr><td>1</td></tr></table>',
+    );
     assert.equal(wrappedRoots.length, 1);
     assert.equal(wrappedRoots[0], promoted);
+});
+
+test('open fenced code block streams append-only plain text without re-parsing or replacing tailRoot', () => {
+    const h = createStreamingHarness();
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+
+    // 1. Intro paragraph promotes to stableRoot, then leading prose + opening fence enter open-block tail
+    stream.streamingContent = 'Intro paragraph.\n\nHere is Python:\n```python\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    const stableRoot = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    const tailRoot = h.streamingOutput.querySelector('[data-streaming-tail-root]');
+    assert.equal(stableRoot.children.length, 1, 'intro paragraph promoted to stableRoot');
+
+    const openPre = tailRoot.querySelector('[data-streaming-open-block="code"]');
+    assert.ok(openPre, 'persistent open code block element must be mounted in tailRoot');
+    const openCode = openPre.querySelector('code');
+    assert.ok(openCode, 'open code block must contain a <code> element');
+    const prefixEl = tailRoot.querySelector('[data-streaming-open-prefix]');
+    assert.ok(prefixEl?.innerHTML.includes('Here is Python:'), 'leading prose rendered once');
+
+    const parsesAfterOpen = h.parseCalls.length;
+    const sanitizesAfterOpen = h.sanitizeCalls.length;
+    const tailWritesAfterOpen = tailRoot.writeCount;
+    const expectedCodeLines = [];
+
+    // 2. Stream 50 lines including an HTML/script payload; must append text nodes only
+    for (let i = 0; i < 50; i++) {
+        const line =
+            i === 10
+                ? 'payload = "<script>alert(1)</script>"\n'
+                : `def fn_${i}(x):\n    return x + ${i}\n`;
+        expectedCodeLines.push(line);
+        stream.streamingContent += line;
+        h.app.updateStreamingDOM(stream.streamingContent);
+    }
+
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterOpen,
+        'open fence must not call marked.parse on subsequent frames',
+    );
+    assert.equal(
+        h.sanitizeCalls.length,
+        sanitizesAfterOpen,
+        'open fence must not call DOMPurify.sanitize on subsequent frames',
+    );
+    assert.equal(
+        tailRoot.writeCount,
+        tailWritesAfterOpen,
+        'open fence must not replace tailRoot.innerHTML',
+    );
+    assert.equal(
+        tailRoot.querySelector('[data-streaming-open-block="code"]'),
+        openPre,
+        'open <pre> node identity must be preserved',
+    );
+    assert.equal(
+        openCode.textContent,
+        expectedCodeLines.join(''),
+        'appended text nodes must match streamed code body',
+    );
+    assert.ok(
+        openCode.children.every((ch) => ch.nodeType === 3),
+        'open code block must only append safe text nodes',
+    );
+    assert.equal(stream.streamRenderState.scanner.scanIndex, stream.streamingContent.length);
+
+    // 3. Closing fence + blank line promotes once to stableRoot with full post-render helpers
+    const copyBeforeClose = h.copyButtonRoots.length;
+    const mathBeforeClose = h.mathRoots.length;
+    stream.streamingContent += '```\n\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterOpen + 1,
+        'closing fence parses promoted block exactly once',
+    );
+    assert.equal(
+        h.sanitizeCalls.length,
+        sanitizesAfterOpen + 1,
+        'closing fence sanitizes promoted block once',
+    );
+    assert.equal(stableRoot.children.length, 2, 'completed fenced block promoted to stableRoot');
+    assert.ok(
+        !stableRoot.children[1].innerHTML.includes('<script>'),
+        'promoted chunk must be sanitized',
+    );
+    assert.equal(
+        h.copyButtonRoots.length,
+        copyBeforeClose + 1,
+        'addCodeCopyButtons runs on promoted code chunk',
+    );
+    assert.equal(
+        h.mathRoots.length,
+        mathBeforeClose + 1,
+        'renderMathInRoot runs on promoted chunk',
+    );
+    assert.equal(tailRoot.innerHTML, '', 'tailRoot cleared after promotion');
+    assert.equal(stream.streamRenderState.openBlockType, null);
+});
+
+test('open display math ($$ and \\[) streams append-only in main output and expanded thinking panel', () => {
+    const h = createStreamingHarness();
+    const stream = h.app.getStreamSession('chat-1', true);
+    stream.isStreaming = true;
+    stream.streamingThinkingOpen = true;
+
+    // Display math $$ in main output
+    stream.streamingContent = 'Derivation:\n\n$$\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+
+    const tailRoot = h.streamingOutput.querySelector('[data-streaming-tail-root]');
+    const mathPre = tailRoot.querySelector('[data-streaming-open-block="math"]');
+    assert.ok(mathPre, 'open $$ display math must mount persistent math block');
+    const parsesAfterMathOpen = h.parseCalls.length;
+    const tailWritesAfterMathOpen = tailRoot.writeCount;
+
+    for (let i = 0; i < 15; i++) {
+        stream.streamingContent += `x_${i} + y_${i} = z_${i} \\\\\n`;
+        h.app.updateStreamingDOM(stream.streamingContent);
+    }
+
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterMathOpen,
+        'open $$ math must not call marked.parse',
+    );
+    assert.equal(
+        tailRoot.writeCount,
+        tailWritesAfterMathOpen,
+        'open $$ math must not rewrite tailRoot.innerHTML',
+    );
+    assert.ok(mathPre.querySelector('code').textContent.includes('x_14 + y_14 = z_14'));
+
+    // Close $$ display math -> promotes to stableRoot with KaTeX hook
+    const mathCallsBefore = h.mathRoots.length;
+    stream.streamingContent += '$$\n\n';
+    h.app.updateStreamingDOM(stream.streamingContent);
+    assert.equal(h.parseCalls.length, parsesAfterMathOpen + 1);
+    assert.equal(h.mathRoots.length, mathCallsBefore + 1);
+    assert.equal(tailRoot.innerHTML, '');
+
+    // Bracket display math \[ in expanded thinking panel
+    stream.streamingThinking = 'Step 1.\n\n\\[\n';
+    h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
+
+    const thinkTail = h.streamingThinkingOutput.querySelector('[data-streaming-tail-root]');
+    const thinkMathPre = thinkTail.querySelector('[data-streaming-open-block="math"]');
+    assert.ok(
+        thinkMathPre,
+        'open \\[ display math in thinking panel must use open-block fast path',
+    );
+    const parsesAfterThinkOpen = h.parseCalls.length;
+    const thinkWritesAfterOpen = thinkTail.writeCount;
+
+    for (let i = 0; i < 10; i++) {
+        stream.streamingThinking += `a_${i}^2 + b_${i}^2 = c_${i}^2\n`;
+        h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
+    }
+
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterThinkOpen,
+        'open \\[ math in thinking must not re-parse',
+    );
+    assert.equal(
+        thinkTail.writeCount,
+        thinkWritesAfterOpen,
+        'open \\[ math in thinking must not rewrite tailRoot',
+    );
+
+    stream.streamingThinking += '\\]\n\n';
+    h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
+    const thinkStable = h.streamingThinkingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(thinkStable.children.length, 2, 'completed \\[ math promoted in thinking panel');
+    assert.equal(thinkTail.innerHTML, '');
+});
+
+test('incremental scanner matches findStableRenderCutoff across split delimiters and escapes', () => {
+    const h = createStreamingHarness();
+    const chunks = [
+        'Start.\n\n',
+        '`',
+        '``py\n',
+        'x = `inline_tick',
+        '`\n',
+        'y = 2\n',
+        '`',
+        '``\n',
+        '\n',
+        'Escaped \\',
+        '`not inline code and \\',
+        '$not math\n\n',
+        'Math ',
+        '$',
+        '$a + b\n\nstill math\n',
+        '$',
+        '$\n\n',
+        'Bracket \\',
+        '[m + n\n\nstill bracket\\',
+        ']\n\n',
+        'Paren \\',
+        '(u + v\n\nstill paren\\',
+        ')\n\n',
+        'Four ticks ',
+        '```',
+        '`txt\ninside\n',
+        '``',
+        '``\n\n',
+    ];
+
+    const scanner = h.app._createMarkdownScannerState(0);
+    let text = '';
+    let stableIndex = 0;
+    for (const chunk of chunks) {
+        text += chunk;
+        const scan = h.app._scanMarkdownIncremental(text, stableIndex, scanner);
+        const fullCutoff = h.app.findStableRenderCutoff(text, 0);
+        assert.equal(
+            scan.lastSafeBoundary,
+            fullCutoff,
+            `incremental scanner cutoff must match full scan after chunk=${JSON.stringify(chunk)}`,
+        );
+        if (scan.lastSafeBoundary > stableIndex) {
+            stableIndex = scan.lastSafeBoundary;
+            scanner.baseIndex = stableIndex;
+            if (scanner.lastSafeBoundary < stableIndex) {
+                scanner.lastSafeBoundary = stableIndex;
+            }
+        }
+    }
+    assert.equal(stableIndex, text.length, 'all balanced blocks must promote by end of stream');
+});
+
+test('chat switching, render epoch reset, and thinking reopen mid-fence reset scanner and open-block state cleanly', () => {
+    const h = createStreamingHarness();
+
+    // Chat 1 streaming an unclosed fence in both main output and expanded thinking
+    const stream1 = h.app.getStreamSession('chat-1', true);
+    stream1.isStreaming = true;
+    stream1.streamingThinkingOpen = true;
+    stream1.streamingContent = '```python\nsecret_chat_1 = 1\n';
+    stream1.streamingThinking = '```python\nthink_chat_1 = 1\n';
+    h.app.updateStreamingDOM(stream1.streamingContent);
+    h.app.updateStreamingThinkingDOM(stream1.streamingThinking, true);
+
+    assert.equal(stream1.streamRenderState.openBlockType, 'fence');
+    assert.equal(stream1.thinkingRenderState.openBlockType, 'fence');
+
+    // Switch to chat-2 mid-fence
+    h.app.currentChatId = 'chat-2';
+    const stream2 = h.app.getStreamSession('chat-2', true);
+    stream2.isStreaming = true;
+    stream2.streamingContent = 'Clean chat 2 paragraph.\n\n';
+    h.app.updateStreamingDOM(stream2.streamingContent);
+
+    const chat2Stable = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    const chat2Tail = h.streamingOutput.querySelector('[data-streaming-tail-root]');
+    assert.equal(chat2Stable.children.length, 1);
+    assert.ok(chat2Stable.children[0].innerHTML.includes('Clean chat 2 paragraph.'));
+    assert.ok(!chat2Stable.children[0].innerHTML.includes('secret_chat_1'));
+    assert.equal(chat2Tail.innerHTML, '');
+    assert.equal(stream2.streamRenderState.openBlockType, null);
+
+    // Epoch reset mid-fence on chat-2
+    stream2.streamingContent += '```js\nconst round1 = true;\n';
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    assert.equal(stream2.streamRenderState.openBlockType, 'fence');
+
+    h.app.resetStreamRenderState(stream2);
+    assert.equal(stream2.streamRenderState.openBlockType, null);
+    assert.equal(stream2.streamRenderState.openBlockEl, null);
+    assert.equal(stream2.streamRenderState.scanner.inFence, false);
+    assert.equal(stream2.streamRenderState.scanner.scanIndex, 0);
+
+    stream2.streamingContent = 'Round 2 clean.\n\n';
+    h.app.updateStreamingDOM(stream2.streamingContent);
+    const round2Stable = h.streamingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(round2Stable.children.length, 1);
+    assert.ok(round2Stable.children[0].innerHTML.includes('Round 2 clean.'));
+    assert.ok(!round2Stable.children[0].innerHTML.includes('round1'));
+
+    // Switch back to chat-1, collapse and reopen thinking mid-fence
+    h.app.currentChatId = 'chat-1';
+    stream1.streamingThinkingOpen = false;
+    stream1.streamingThinking += 'think_chat_1 = 2\n';
+    h.app.updateStreamingThinkingDOM(stream1.streamingThinking, false);
+
+    // Reopen thinking panel and close the fence
+    h.app.toggleCurrentStreamThinking();
+    assert.equal(stream1.streamingThinkingOpen, true);
+    const reopenedTail = h.streamingThinkingOutput.querySelector('[data-streaming-tail-root]');
+    const reopenedPre = reopenedTail.querySelector('[data-streaming-open-block="code"]');
+    const reopenedCode = reopenedPre?.querySelector('code');
+    assert.ok(reopenedCode?.textContent.includes('think_chat_1 = 2'));
+
+    stream1.streamingThinking += '```\n\n';
+    h.app.updateStreamingThinkingDOM(stream1.streamingThinking, true);
+    const reopenedStable = h.streamingThinkingOutput.querySelector('[data-streaming-stable-root]');
+    assert.equal(reopenedStable.children.length, 1);
+    assert.equal(reopenedTail.innerHTML, '');
 });

@@ -40,10 +40,12 @@ import mlx.core as mx
 
 from .custom_kernels.quant_matmul.fast import share_command_queue
 from .exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
     describe_ceiling_binding,
+    is_metal_out_of_memory,
 )
 from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
@@ -200,6 +202,8 @@ def _raise_request_output_error(output: RequestOutput) -> None:
             ),
             limit_bytes=int(limit_bytes) if limit_bytes is not None else None,
         )
+    if output.error_code == "decode_memory_exceeded":
+        raise DecodeMemoryExceededError(output.error or "Decode memory exceeded")
     if output.error_code in ("model_unloading", "admin_abort"):
         raise RequestAbortedError(output.error, request_id=output.request_id)
     raise RuntimeError(output.error)
@@ -211,6 +215,7 @@ class _StepBurstError(Exception):
 
 
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_global_ssd_io_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
 _warned_own_queues = False
@@ -300,6 +305,22 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
     return _global_mlx_executor
 
 
+def get_ssd_io_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Get or create the dedicated executor for SSD cache startup I/O.
+
+    Running SQLite catalog loads, ``os.scandir()`` walks, and safetensors
+    header parsing here keeps ``get_mlx_executor()`` free for concurrent MLX
+    inference, vision encoding, and admin operations.
+    """
+    global _global_ssd_io_executor
+    if _global_ssd_io_executor is None:
+        _global_ssd_io_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="ssd-cache-io",
+        )
+    return _global_ssd_io_executor
+
+
 def get_torch_executor() -> concurrent.futures.ThreadPoolExecutor:
     """Get or create the process-wide PyTorch executor (lazy singleton).
 
@@ -341,6 +362,12 @@ def shutdown_mlx_executor() -> None:
     executor.shutdown(wait=False)
     _global_mlx_executor = None
 
+    global _global_ssd_io_executor
+    ssd_executor = _global_ssd_io_executor
+    if ssd_executor is not None:
+        ssd_executor.shutdown(wait=False)
+        _global_ssd_io_executor = None
+
 
 @dataclass
 class EngineConfig:
@@ -351,6 +378,7 @@ class EngineConfig:
     step_interval: float = 0.05  # Idle wait timeout; requests wake the loop
     stream_interval: int = 1  # Tokens to batch before streaming (1=every token)
     prefill_eviction_callback: Optional[Callable[[Any], Awaitable[bool]]] = None
+    defer_ssd_cache_init: bool = False
     # Decode burst: run several scheduler.step() calls per run_in_executor
     # hand-off instead of one. Each decode token otherwise bounces back to the
     # event loop, ping-ponging the GIL with the asyncio loop + uvicorn on the
@@ -448,6 +476,7 @@ class EngineCore:
             tokenizer=tokenizer,
             config=scheduler_config,
             stream=self._mlx_stream,
+            defer_ssd_cache_init=bool(self.config.defer_ssd_cache_init),
         )
 
         # Output collectors for low-latency streaming (vLLM pattern)
@@ -789,6 +818,9 @@ class EngineCore:
                 failed_ids = await loop.run_in_executor(
                     self._mlx_executor, self.scheduler.fail_all_requests
                 )
+                error_code = (
+                    "decode_memory_exceeded" if is_metal_out_of_memory(e) else None
+                )
                 for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:
@@ -798,6 +830,7 @@ class EngineCore:
                                 finished=True,
                                 finish_reason="error",
                                 error=str(e),
+                                error_code=error_code,
                             )
                         )
                     self._mark_request_finished(rid)

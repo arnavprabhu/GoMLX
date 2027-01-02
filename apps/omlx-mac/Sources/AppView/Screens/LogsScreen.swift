@@ -10,11 +10,11 @@ struct LogsScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let error = vm.lastError {
+            if let error = vm.bannerError.displayedError {
                 ErrorBanner(
                     message: error,
-                    onRetry: { Task { await vm.reload() } },
-                    onDismiss: { vm.lastError = nil }
+                    onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                    onDismiss: { vm.bannerError.dismiss() }
                 )
             } else if let offlineNotice = vm.offlineNoticeMessage {
                 ErrorBanner(
