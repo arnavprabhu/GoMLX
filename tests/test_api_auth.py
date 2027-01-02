@@ -3,15 +3,16 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.datastructures import Headers, URL
-from unittest.mock import MagicMock
+from starlette.datastructures import URL, Headers
 
 from omlx import server
 from omlx.admin import auth
 from omlx.admin import routes as admin_routes
+from omlx.api import mcp_routes, websearch_routes
 from omlx.api.audio_routes import _verify_ws_api_key
 from omlx.settings import GlobalSettings, SubKeyEntry
 
@@ -816,6 +817,70 @@ class TestUnauthenticatedInference:
         assert client.post("/v1/web/search", json={"query": "example"}).json()["ok"]
         search.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        "auth_off,origin,key,status",
+        [
+            (False, "https://other.example", None, 401),
+            (False, "https://other.example", "management-key", 200),
+            (False, "http://studio.local:8000", None, 401),
+            (False, None, None, 200),
+            (True, "https://studio.local", None, 401),
+            (True, "https://studio.local", "management-key", 200),
+        ],
+    )
+    def test_tool_routes_require_key_from_other_sites(
+        self, configured_server, monkeypatch, auth_off, origin, key, status
+    ):
+        server, settings = configured_server
+        if auth_off:
+            settings.auth.allow_unauthenticated_inference = False
+            settings.auth.skip_api_key_verification = True
+            monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        result = SimpleNamespace(
+            tool_name="example", content=[], is_error=False, error_message=None
+        )
+        manager = SimpleNamespace(execute_tool=AsyncMock(return_value=result))
+        monkeypatch.setattr(mcp_routes, "_get_mcp_manager", lambda: manager)
+        found = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr(websearch_routes, "run_web_search", found)
+        monkeypatch.setattr(websearch_routes, "run_fetch_url", found)
+        headers = {"Host": "studio.local:8000"}
+        if origin:
+            headers["Origin"] = origin
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        client = TestClient(server.app, headers=headers)
+        for path, payload in (
+            ("/v1/mcp/execute", {"tool_name": "example", "arguments": {}}),
+            ("/v1/web/search", {"query": "example"}),
+            ("/v1/web/fetch", {"url": "https://example.com/"}),
+        ):
+            assert client.post(path, json=payload).status_code == status
+
+    def test_realtime_audio_requires_key_from_other_sites(
+        self, configured_server, monkeypatch
+    ):
+        server, settings = configured_server
+        page = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            url=URL("ws://127.0.0.1:8000/v1/realtime"),
+            headers={"origin": "https://other.example"},
+        )
+        native = SimpleNamespace(url=URL("ws://127.0.0.1:8000/v1/realtime"), headers={})
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(page, "management-key") is True
+        assert _verify_ws_api_key(native, None) is True
+
+        settings.auth.allow_unauthenticated_inference = False
+        settings.auth.skip_api_key_verification = True
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(page, "management-key") is True
+
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        assert _verify_ws_api_key(page, None) is False
+        assert _verify_ws_api_key(native, None) is True
+
     def test_stored_responses_can_be_read_and_deleted(
         self, configured_server, monkeypatch
     ):
@@ -854,7 +919,9 @@ class TestApiKeyLockout:
         monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
         monkeypatch.setattr(auth, "_web_ui_enabled", True)
         client = TestClient(server.app)
-        ws_client = SimpleNamespace(client=SimpleNamespace(host="testclient"))
+        ws_client = SimpleNamespace(
+            client=SimpleNamespace(host="testclient"), headers={}
+        )
         wrong = {"Authorization": "Bearer wrong-key"}
         good = {"Authorization": "Bearer management-key"}
 
@@ -1225,7 +1292,8 @@ class TestRealtimeWebSocketAuth:
         assert _verify_ws_api_key(cross_origin, None) is False
 
         settings.auth.allow_unauthenticated_inference = True
-        assert _verify_ws_api_key(cross_origin, None) is True
+        assert _verify_ws_api_key(cross_origin, None) is False
+        assert _verify_ws_api_key(cross_origin, "management-key") is True
 
     def test_non_loopback_fails_closed(self, monkeypatch, tmp_path):
         settings = GlobalSettings(base_path=tmp_path)
@@ -1369,4 +1437,3 @@ class TestWebSearchLocalOrigin:
         assert body["usage"]["server_tool_use"]["web_search_requests"] == 1
         assert search_mock.await_count == 2
         assert fetch_mock.await_count == 1
-

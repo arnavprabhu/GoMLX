@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null || /usr/bin/open "$0"
             """
         let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.executableURL = URL(filePath: "/bin/sh", directoryHint: .notDirectory)
         helper.arguments = ["-c", script, Bundle.main.bundlePath]
         do {
             try helper.run()
@@ -358,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 bindAddress: config.bindAddress,
                 tlsEnabled: config.tlsEnabled,
                 port: config.port,
-                basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
+                basePath: URL(filePath: config.basePath, directoryHint: .isDirectory)
             )
             self.server = server
             self.menubar = makeMenubar(server: server, config: config)
@@ -372,14 +372,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             if config.autoStartOnLaunch {
-                switch try server.start() {
-                case .started, .alreadyRunning:
-                    break
-                case .portConflict:
-                    // ServerProcess already posted .portConflictNotification +
-                    // updated state to .failed; MenubarController will surface
-                    // it on next click.
-                    break
+                do {
+                    switch try server.start() {
+                    case .started, .alreadyRunning:
+                        break
+                    case .portConflict:
+                        // ServerProcess already posted .portConflictNotification +
+                        // updated state to .failed; MenubarController will surface
+                        // it on next click.
+                        break
+                    }
+                } catch {
+                    NSLog("oMLX: server auto-start failed — \(error)")
+                    if case .failed = server.state {
+                        // ServerProcess already transitioned to .failed and notified
+                        // MenubarController; avoid recreating the menubar or showing
+                        // a duplicate failure alert.
+                        return
+                    }
+                    self.menubar = makeMenubar(server: server, config: config, lastError: error)
                 }
             }
         } catch {
