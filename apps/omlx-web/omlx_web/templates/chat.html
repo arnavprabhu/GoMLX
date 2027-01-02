@@ -751,36 +751,51 @@
         display: inline-flex;
         align-items: center;
         width: 2rem;
-        height: 1.125rem;
+        height: 1.5rem;
+        min-width: 1.5rem;
+        min-height: 1.5rem;
         flex-shrink: 0;
         border: none;
         border-radius: 9999px;
         padding: 0;
         cursor: pointer;
+        background: transparent;
+    }
+
+    .svg-allow-switch::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 50%;
+        height: 1.125rem;
+        transform: translateY(-50%);
+        border-radius: 9999px;
         background: var(--switch-off-track);
         box-shadow: inset 0 0 0 1px var(--switch-off-border);
         transition: background-color 0.2s ease, box-shadow 0.2s ease;
     }
 
-    .svg-allow-switch.is-on {
+    .svg-allow-switch.is-on::before {
         background: var(--timeline-accent);
         box-shadow: none;
     }
 
     .svg-allow-switch-knob {
         position: absolute;
-        top: 2px;
+        top: 50%;
         left: 2px;
         width: 0.875rem;
         height: 0.875rem;
         border-radius: 50%;
         background: var(--switch-knob-off);
         box-shadow: 0 1px 2px rgb(var(--palette-black) / 0.15);
+        transform: translateY(-50%);
         transition: transform 0.2s ease, background-color 0.2s ease;
     }
 
     .svg-allow-switch.is-on .svg-allow-switch-knob {
-        transform: translateX(0.875rem);
+        transform: translate(0.875rem, -50%);
         background: var(--switch-knob-on);
     }
 
@@ -3192,12 +3207,68 @@
                     <span class="flex-1 text-xs font-medium truncate" style="color: var(--text-primary);">{{ t('chat.profile_custom') }}</span>
                 </button>
                 <!-- Add Profile button -->
-                <button @click="addNewPromptProfile()"
+                <button type="button" @click="addNewPromptProfile()"
                     class="w-full flex items-center gap-2 px-3 py-2 mt-2 rounded-lg text-xs transition-colors hover:bg-surface-muted"
                     style="color: var(--text-tertiary);">
                     <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                     <span>{{ t('chat.add_profile') }}</span>
                 </button>
+
+                <!-- Export / Import profiles -->
+                <div class="grid grid-cols-2 gap-1.5 pt-1" data-prompt-profile-io>
+                    <input type="file" accept=".json,application/json" x-ref="importProfilesInput"
+                        aria-label="{{ t('chat.profile_import') }}"
+                        @change="importPromptProfiles($event)" class="hidden">
+                    <button type="button" data-export-profiles-btn @click="exportPromptProfiles()"
+                        class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-line bg-surface-muted hover:bg-surface-alt transition-colors"
+                        style="color: var(--text-primary);">
+                        <i data-lucide="download" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        <span>{{ t('chat.profile_export') }}</span>
+                    </button>
+                    <button type="button" data-import-profiles-btn @click="$refs.importProfilesInput.click()"
+                        class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-line bg-surface-muted hover:bg-surface-alt transition-colors"
+                        style="color: var(--text-primary);">
+                        <i data-lucide="upload" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        <span>{{ t('chat.profile_import') }}</span>
+                    </button>
+                </div>
+
+                <!-- Profile import validation error -->
+                <div role="alert" aria-live="assertive">
+                    <div x-show="profileImportError" x-cloak data-profile-import-error
+                        class="flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs"
+                        style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                        <span class="break-words min-w-0" x-text="profileImportError"></span>
+                        <button type="button" @click="profileImportError = ''"
+                            class="inline-flex items-center justify-center p-0.5 rounded hover:bg-surface-muted transition-colors flex-shrink-0"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3 h-3" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Legacy profile migration recovery notice -->
+                <div role="alert" aria-live="assertive">
+                    <div x-show="profileMigrationError" x-cloak data-profile-migration-error
+                        class="space-y-1.5 px-2.5 py-2 rounded-lg border text-xs"
+                        style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="font-semibold">{{ t('chat.profile_migration_failed_title') }}</div>
+                                <div class="opacity-90 break-words" x-text="profileMigrationError"></div>
+                            </div>
+                            <button type="button" @click="profileMigrationError = ''"
+                                class="inline-flex items-center justify-center p-0.5 rounded hover:bg-surface-muted transition-colors flex-shrink-0"
+                                title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                                <i data-lucide="x" class="w-3 h-3" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        <button type="button" @click="retryPromptProfileMigration()" :disabled="profileMigrationRetrying"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-md px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                    </div>
+                </div>
 
                 <!-- Prompt textarea -->
                 <div class="space-y-1">
@@ -3546,7 +3617,7 @@
                 </div>
                 <div class="flex items-center justify-between gap-4">
                     <span>{{ t('chat.shortcut_help') }}</span>
-                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">?</kbd>
+                    <kbd class="text-xs px-2 py-1 rounded-md border border-line bg-surface-muted flex-shrink-0">{{ t('chat.shortcut_cmd_slash') }}</kbd>
                 </div>
                 <div class="flex items-center justify-between gap-4">
                     <span>{{ t('chat.shortcut_search') }}</span>
@@ -3775,6 +3846,10 @@
             editingPromptProfileName: false,
             newProfileNameDraft: '',
             profileDeleteConfirm: null,
+            profileMigrationError: '',
+            profileMigrationRetrying: false,
+            profileImportError: '',
+            _pendingProfileCreate: null,
 
             // MODEL SETTINGS Section State (shared prompt profiles from PROFILE tab)
             TOOL_TIMEOUT_MS: 30000,      // Per-tool execution timeout (ms)
@@ -5645,7 +5720,7 @@
         const urlModel = new URLSearchParams(window.location?.search || '').get('model');
         this.requestedModelFromUrl = urlModel ? urlModel.trim() || null : null;
 
-        this.loadPromptProfiles();
+        this._ensureSystemDefaultProfile();
         this.resetProfileParamsDraft();
         this.$watch('activePromptProfile', () => this.resetProfileParamsDraft());
         this.$watch('apiKeySet', (v) => { if (!v) this.apiKeyDismissed = false; });
@@ -5668,6 +5743,7 @@
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
+            await this.loadPromptProfiles();
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -6841,6 +6917,7 @@
                     this.$refs.messageInput.focus?.();
                 }
             });
+            await this.loadPromptProfiles();
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -7333,43 +7410,260 @@
                 (this.profileParamsDraft[key] ?? null) !== (params[key] ?? null));
     },
 
-    loadPromptProfiles() {
-        try {
-            const raw = localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY);
-            if (raw) {
-                this.promptProfiles = JSON.parse(raw);
-            } else {
-                // Migrate from old single-default format
-                const oldDefault = localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY);
-                if (oldDefault) {
-                    this.promptProfiles = [{ name: 'System Default', content: oldDefault }];
-                    this._persistPromptProfiles();
-                    localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
-                }
-            }
-            // Ensure System Default profile always exists
-            if (!this.promptProfiles.some(p => p.name === 'System Default')) {
-                this.promptProfiles.unshift({ name: 'System Default', content: '' });
-                this._persistPromptProfiles();
-            }
-            // Apply System Default profile's prompt if none set
-            if (!this.systemPrompt) {
-                const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
-                if (sysDefault) {
-                    this.systemPrompt = sysDefault.content;
-                    this.activePromptProfile = 'System Default';
-                    if (sysDefault.structuredOutput) {
-                        this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+    _ensureSystemDefaultProfile() {
+        if (!Array.isArray(this.promptProfiles)) {
+            this.promptProfiles = [];
+        }
+        if (!this.promptProfiles.some(p => p && p.name === 'System Default')) {
+            this.promptProfiles.unshift({ name: 'System Default', content: '', params: {} });
+        }
+    },
+
+    async _readProfileErrorDetail(resp, fallback) {
+        if (resp && [400, 404, 409, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+            try {
+                const payload = await resp.json();
+                if (typeof payload?.detail === 'string') {
+                    const cleaned = payload.detail.trim();
+                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                        return cleaned;
                     }
                 }
+            } catch {}
+        }
+        return fallback;
+    },
+
+    _applyDefaultPromptProfileIfEmpty() {
+        if (!this.systemPrompt && !this.activePromptProfile) {
+            const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
+            if (sysDefault) {
+                this.systemPrompt = sysDefault.content || '';
+                this.activePromptProfile = 'System Default';
+                if (sysDefault.structuredOutput) {
+                    this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+                }
             }
-        } catch (e) {
-            this.promptProfiles = [];
+        }
+    },
+
+    async loadPromptProfiles() {
+        this._ensureSystemDefaultProfile();
+
+        // Fallback for unit-test harnesses without fetch
+        if (typeof fetch !== 'function') {
+            try {
+                const raw = localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY);
+                if (raw) {
+                    this.promptProfiles = JSON.parse(raw);
+                } else {
+                    const oldDefault = localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY);
+                    if (oldDefault) {
+                        this.promptProfiles = [{ name: 'System Default', content: oldDefault }];
+                        this._persistPromptProfiles();
+                        localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                    }
+                }
+                this._ensureSystemDefaultProfile();
+                this._applyDefaultPromptProfileIfEmpty();
+            } catch (e) {
+                this.promptProfiles = [{ name: 'System Default', content: '', params: {} }];
+            }
+            return;
+        }
+
+        this.profileMigrationError = '';
+        let serverProfiles = null;
+
+        // One-time migration of legacy localStorage prompt profiles to server SQLite.
+        const legacyRaw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY)
+            : null;
+        const legacySingleDefault = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY)
+            : null;
+        if (legacyRaw || legacySingleDefault) {
+            try {
+                let legacyEntries = [];
+                if (legacyRaw) {
+                    const parsed = JSON.parse(legacyRaw);
+                    if (Array.isArray(parsed)) {
+                        legacyEntries = parsed.filter(p => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim());
+                    }
+                } else if (legacySingleDefault) {
+                    legacyEntries = [{ name: 'System Default', content: legacySingleDefault, params: {} }];
+                }
+
+                if (legacyEntries.length) {
+                    const migrateResp = await fetch('/admin/api/prompt-profiles/import', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ profiles: legacyEntries, only_missing: true }),
+                    });
+                    if (migrateResp.ok) {
+                        const migrateData = await migrateResp.json();
+                        if (Array.isArray(migrateData?.profiles)) {
+                            serverProfiles = migrateData.profiles;
+                        }
+                        localStorage.removeItem(PROMPT_PROFILES_STORAGE_KEY);
+                        localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                        this.profileMigrationError = '';
+                    } else {
+                        const fallbackMsg = typeof window !== 'undefined'
+                            ? window.t('chat.profile_migration_failed_description')
+                            : 'Browser-saved prompt profiles were kept locally so you can retry migrating them.';
+                        this.profileMigrationError = await this._readProfileErrorDetail(migrateResp, fallbackMsg);
+                    }
+                } else {
+                    localStorage.removeItem(PROMPT_PROFILES_STORAGE_KEY);
+                    localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                }
+            } catch (e) {
+                console.error('Failed to migrate localStorage prompt profiles:', e);
+                this.profileMigrationError = typeof window !== 'undefined'
+                    ? window.t('chat.profile_migration_failed_description')
+                    : 'Browser-saved prompt profiles were kept locally so you can retry migrating them.';
+            }
+        }
+
+        if (!serverProfiles) {
+            try {
+                const resp = await fetch('/admin/api/prompt-profiles', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (resp.ok) {
+                    const payload = await resp.json();
+                    if (Array.isArray(payload?.profiles)) {
+                        serverProfiles = payload.profiles;
+                    }
+                }
+            } catch (e) {
+                console.error('Failed to load prompt profiles from server:', e);
+            }
+        }
+
+        if (Array.isArray(serverProfiles)) {
+            this.promptProfiles = serverProfiles;
+        }
+        this._ensureSystemDefaultProfile();
+
+        // Reconcile activePromptProfile with loaded server profiles
+        const activeSession = this.currentChatId ? this.getChatSession(this.currentChatId, false) : null;
+        if (activeSession?.activeProfile && this.promptProfiles.some(p => p.name === activeSession.activeProfile)) {
+            this.activePromptProfile = activeSession.activeProfile;
+        } else if (this.activePromptProfile && !this.promptProfiles.some(p => p.name === this.activePromptProfile)) {
+            this.activePromptProfile = null;
+        }
+        this._applyDefaultPromptProfileIfEmpty();
+        this.resetProfileParamsDraft();
+    },
+
+    async retryPromptProfileMigration() {
+        if (this.profileMigrationRetrying) return;
+        this.profileMigrationRetrying = true;
+        try {
+            await this.loadPromptProfiles();
+        } finally {
+            this.profileMigrationRetrying = false;
         }
     },
 
     _persistPromptProfiles() {
         localStorage.setItem(PROMPT_PROFILES_STORAGE_KEY, JSON.stringify(this.promptProfiles));
+    },
+
+    async exportPromptProfiles() {
+        try {
+            let profiles = null;
+            if (typeof fetch === 'function') {
+                const resp = await fetch('/admin/api/prompt-profiles/export', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Export failed (${resp.status})`);
+                }
+                profiles = await resp.json();
+            } else {
+                profiles = this.promptProfiles || [];
+            }
+            const json = JSON.stringify(profiles, null, 2);
+            const blob = new Blob([json], { type: 'application/json' });
+            this.downloadBlob(blob, 'omlx-prompt-profiles.json');
+        } catch (e) {
+            console.error('Failed to export prompt profiles:', e);
+            if (typeof window !== 'undefined') {
+                window.omlxToast?.('error', window.t('chat.profile_export_failed'));
+            }
+        }
+    },
+
+    importPromptProfiles(event) {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        this.profileImportError = '';
+        const invalidMsg = typeof window !== 'undefined'
+            ? window.t('chat.profile_import_invalid')
+            : 'Invalid prompt profiles JSON file.';
+        const reader = new FileReader();
+        reader.onload = async (e) => {
+            let parsed;
+            try {
+                parsed = JSON.parse(e.target.result);
+            } catch {
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+                return;
+            }
+            const profilesPayload = Array.isArray(parsed)
+                ? parsed
+                : (parsed && typeof parsed === 'object' && Array.isArray(parsed.profiles) ? parsed.profiles : null);
+            if (!profilesPayload || !profilesPayload.length) {
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+                return;
+            }
+            try {
+                const resp = await fetch('/admin/api/prompt-profiles/import', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        profiles: profilesPayload,
+                        only_missing: false,
+                    }),
+                });
+                if (!resp.ok) {
+                    const detail = await this._readProfileErrorDetail(resp, invalidMsg);
+                    this.profileImportError = detail;
+                    window.omlxToast?.('error', detail);
+                    return;
+                }
+                const data = await resp.json();
+                if (Array.isArray(data?.profiles)) {
+                    this.promptProfiles = data.profiles;
+                    this._ensureSystemDefaultProfile();
+                    this.resetProfileParamsDraft();
+                }
+                this.profileImportError = '';
+                window.omlxToast?.(
+                    'success',
+                    window.t('chat.profile_import_success').replace('{count}', data?.imported ?? 0)
+                );
+            } catch (err) {
+                console.error('Failed to import prompt profiles:', err);
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+            }
+        };
+        reader.onerror = () => {
+            this.profileImportError = invalidMsg;
+            window.omlxToast?.('error', invalidMsg);
+        };
+        reader.readAsText(file);
     },
 
     selectPromptProfile(name) {
@@ -7396,49 +7690,133 @@
         }
     },
 
-    savePromptProfile() {
+    async savePromptProfile() {
         if (!this.activePromptProfile) return;
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const profile = this.promptProfiles.find(p => p.name === this.activePromptProfile);
-        if (profile) {
-            profile.content = this.systemPrompt;
-            if (profile.name !== 'System Default') {
-                profile.params = Object.fromEntries(
-                    Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
-                );
+        if (!profile) return;
+
+        const prevContent = profile.content;
+        const prevParams = profile.params;
+        const prevStructured = profile.structuredOutput;
+
+        profile.content = this.systemPrompt;
+        if (profile.name !== 'System Default') {
+            profile.params = Object.fromEntries(
+                Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
+            );
+        }
+        const structured = this.captureStructuredOutputSettings();
+        if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
+            delete profile.structuredOutput;
+        } else {
+            profile.structuredOutput = structured;
+        }
+
+        if (typeof fetch === 'function') {
+            try {
+                const payload = {
+                    name: profile.name,
+                    content: profile.content,
+                    params: profile.params || {},
+                    structuredOutput: profile.structuredOutput ?? null,
+                };
+                const resp = await fetch(`/admin/api/prompt-profiles/${encodeURIComponent(profile.name)}`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(payload),
+                });
+                if (!resp.ok) {
+                    throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                }
+                const saved = await resp.json();
+                if (saved && typeof saved === 'object') {
+                    Object.assign(profile, saved);
+                    if (!saved.structuredOutput) delete profile.structuredOutput;
+                }
+            } catch (e) {
+                console.error('Failed to save prompt profile:', e);
+                profile.content = prevContent;
+                profile.params = prevParams;
+                if (prevStructured !== undefined) {
+                    profile.structuredOutput = prevStructured;
+                } else {
+                    delete profile.structuredOutput;
+                }
+                window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                return;
             }
-            const structured = this.captureStructuredOutputSettings();
-            if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
-                delete profile.structuredOutput;
-            } else {
-                profile.structuredOutput = structured;
-            }
+        } else {
             this._persistPromptProfiles();
-            this.promptDirty = false;
-            // Sync to session
-            const session = this.getChatSession(this.currentChatId, true);
-            if (session) {
-                session.systemPrompt = this.systemPrompt;
-                session.activeProfile = this.activePromptProfile;
-            }
-            if (window.omlxAnnounce) {
-                window.omlxAnnounce(
-                    window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
-                    'polite'
-                );
-            }
+        }
+
+        this.promptDirty = false;
+        // Sync to session
+        const session = this.getChatSession(this.currentChatId, true);
+        if (session) {
+            session.systemPrompt = this.systemPrompt;
+            session.activeProfile = this.activePromptProfile;
+        }
+        if (window.omlxAnnounce) {
+            window.omlxAnnounce(
+                window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
+                'polite'
+            );
         }
     },
 
-    deletePromptProfile(name) {
+    async deletePromptProfile(name) {
         if (name === 'System Default') return;
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const deletedIndex = this.promptProfiles.findIndex(p => p.name === name);
         const listEl = document.activeElement?.closest?.('[data-prompt-profile-list]')
             || document.querySelector('[data-prompt-profile-list]');
-        this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch(`/admin/api/prompt-profiles/${encodeURIComponent(name)}`, {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok && resp.status !== 404) {
+                    throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                }
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (Array.isArray(data?.profiles)) {
+                        this.promptProfiles = data.profiles;
+                    } else {
+                        this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+                    }
+                } else {
+                    this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+                }
+            } catch (e) {
+                console.error('Failed to delete prompt profile:', e);
+                this.profileDeleteConfirm = null;
+                window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                return;
+            }
+        } else {
+            this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+            this._persistPromptProfiles();
+        }
+
         if (this.activePromptProfile === name) {
             this.activePromptProfile = null;
         }
-        this._persistPromptProfiles();
+        for (const chat of (this.chatHistory || [])) {
+            if (chat && chat.activeProfile === name) chat.activeProfile = null;
+        }
+        for (const session of Object.values(this.chatSessions || {})) {
+            if (session && session.activeProfile === name) session.activeProfile = null;
+        }
         this.profileDeleteConfirm = null;
         if (window.omlxAnnounce) {
             window.omlxAnnounce(
@@ -7460,7 +7838,7 @@
     },
 
     startRenamingPromptProfile() {
-        if (!this.activePromptProfile) return;
+        if (!this.activePromptProfile || this.activePromptProfile === 'System Default') return;
         this.newProfileNameDraft = this.activePromptProfile;
         this.editingPromptProfileName = true;
     },
@@ -7481,22 +7859,60 @@
         ]);
     },
 
-    commitRenamingPromptProfile() {
+    async commitRenamingPromptProfile() {
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const trimmed = this.newProfileNameDraft.trim();
-        if (!trimmed || !this.activePromptProfile) {
+        const oldName = this.activePromptProfile;
+        if (!trimmed || !oldName || oldName === 'System Default' || trimmed === 'System Default') {
+            this.cancelRenamingPromptProfile();
+            return;
+        }
+        if (trimmed === oldName) {
             this.cancelRenamingPromptProfile();
             return;
         }
         // Check for duplicate name (excluding current)
-        if (this.promptProfiles.some(p => p.name === trimmed && p.name !== this.activePromptProfile)) {
+        if (this.promptProfiles.some(p => p.name === trimmed && p.name !== oldName)) {
             this.cancelRenamingPromptProfile();
             return;
         }
-        const profile = this.promptProfiles.find(p => p.name === this.activePromptProfile);
+        const profile = this.promptProfiles.find(p => p.name === oldName);
         if (profile) {
-            profile.name = trimmed;
-            this._persistPromptProfiles();
+            if (typeof fetch === 'function') {
+                try {
+                    const resp = await fetch('/admin/api/prompt-profiles/rename', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ oldName, newName: trimmed }),
+                    });
+                    if (!resp.ok) {
+                        throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                    }
+                    const data = await resp.json();
+                    profile.name = trimmed;
+                    if (data?.profile?.updatedAt) {
+                        profile.updatedAt = data.profile.updatedAt;
+                    }
+                } catch (e) {
+                    console.error('Failed to rename prompt profile:', e);
+                    window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                    this.cancelRenamingPromptProfile();
+                    return;
+                }
+            } else {
+                profile.name = trimmed;
+                this._persistPromptProfiles();
+            }
             this.activePromptProfile = trimmed;
+            for (const chat of (this.chatHistory || [])) {
+                if (chat && chat.activeProfile === oldName) chat.activeProfile = trimmed;
+            }
+            for (const session of Object.values(this.chatSessions || {})) {
+                if (session && session.activeProfile === oldName) session.activeProfile = trimmed;
+            }
         }
         this.editingPromptProfileName = false;
         this.newProfileNameDraft = '';
@@ -7513,15 +7929,47 @@
     // ===== PROFILE Tab: Add New Profile =====
 
     addNewPromptProfile() {
-        let baseName = window.t('chat.profile_new_default');
+        const baseName = window.t('chat.profile_new_default');
         let counter = 1;
         let name = baseName;
         while (this.promptProfiles.some(p => p.name === name)) {
             name = `${baseName} (${counter})`;
             counter++;
         }
-        this.promptProfiles.push({ name, content: '', params: {} });
-        this._persistPromptProfiles();
+        const newProfile = { name, content: '', params: {} };
+        this.promptProfiles.push(newProfile);
+        if (typeof fetch === 'function') {
+            this._pendingProfileCreate = (async () => {
+                try {
+                    const resp = await fetch('/admin/api/prompt-profiles', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify(newProfile),
+                    });
+                    if (!resp.ok) {
+                        throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                    }
+                    const created = await resp.json();
+                    if (created && typeof created === 'object') {
+                        Object.assign(newProfile, created);
+                    }
+                } catch (e) {
+                    console.error('Failed to create prompt profile:', e);
+                    this.promptProfiles = this.promptProfiles.filter(p => p !== newProfile);
+                    if (this.activePromptProfile === newProfile.name) {
+                        this.activePromptProfile = 'System Default';
+                        this.editingPromptProfileName = false;
+                        this.newProfileNameDraft = '';
+                    }
+                    window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                } finally {
+                    this._pendingProfileCreate = null;
+                }
+            })();
+        } else {
+            this._persistPromptProfiles();
+        }
         this.activePromptProfile = name;
         this.systemPrompt = '';
         this.applyStructuredOutputSettings(null);
@@ -10870,6 +11318,11 @@
                 this.exportChatAsMarkdown(chatToExport);
                 return;
             }
+            if (!e.shiftKey && (key === '/' || e.code === 'Slash')) {
+                e.preventDefault();
+                this.showShortcutsHelp = !this.showShortcutsHelp;
+                return;
+            }
         }
         if (e.key === 'Escape') {
             if (this.showShortcutsHelp) { this.showShortcutsHelp = false; return; }
@@ -10886,11 +11339,6 @@
                 this.stopStreaming();
             }
             return;
-        }
-        // "?" opens shortcuts help (only when not typing)
-        if (e.key === '?' && !this._isTypingTarget(e) && !mod) {
-            e.preventDefault();
-            this.showShortcutsHelp = true;
         }
     },
 

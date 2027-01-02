@@ -84,6 +84,7 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
@@ -3034,7 +3035,8 @@ def _model_options(model_info: dict, settings, *, is_oqh: bool | None = None) ->
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
@@ -10230,16 +10232,22 @@ async def get_ms_recommended_models(
     is_admin: AdminDep,
 ):
     """Get recommended models from ModelScope filtered by system memory."""
-    _require_downloader(_ms_downloader, _MS_NOT_INIT)
+    dl = _require_downloader(_ms_downloader, _MS_NOT_INIT)
     max_memory = _recommended_max_memory_bytes()
     from .ms_downloader import MSDownloader
 
-    return await _hub_call(
+    result = await _hub_call(
         "ModelScope",
         MSDownloader.get_recommended_models(
             max_memory_bytes=max_memory, result_limit=50, mlx_only=mlx_only
         ),
     )
+    model_dir = dl.model_dir
+    result["disk"] = {
+        "model_dir": str(model_dir),
+        "free_bytes": await asyncio.to_thread(_free_disk_bytes, model_dir),
+    }
+    return result
 
 
 @router.get("/api/ms/search")
@@ -10248,6 +10256,7 @@ async def search_ms_models(
     sort: str = "trending",
     limit: int = 100,
     mlx_only: bool = True,
+    model_format: str | None = None,
     capabilities: str | None = None,
     *,
     is_admin: AdminDep,
@@ -10255,6 +10264,7 @@ async def search_ms_models(
     """Search ModelScope models by query."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
+    resolved_format = _hf_model_format(model_format, mlx_only)
     from .hf_downloader import parse_capabilities_param
     from .ms_downloader import MSDownloader
 
@@ -10269,7 +10279,8 @@ async def search_ms_models(
             query=q.strip(),
             sort=sort,
             limit=min(limit, 100),
-            mlx_only=mlx_only,
+            mlx_only=(resolved_format == "mlx"),
+            model_format=resolved_format,
             capabilities=parsed_capabilities or None,
         ),
     )
@@ -10277,6 +10288,7 @@ async def search_ms_models(
 
 @router.get("/api/ms/model-info")
 async def get_ms_model_info(
+    request: Request,
     model_id: str = "",
     *,
     is_admin: AdminDep,
@@ -10288,8 +10300,18 @@ async def get_ms_model_info(
         )
     from .ms_downloader import MSDownloader
 
+    cleaned_id = model_id.strip()
+    local_dir = (
+        _ms_downloader.model_dir / cleaned_id
+        if _ms_downloader is not None and _is_repo_id(cleaned_id)
+        else None
+    )
     try:
-        result = await MSDownloader.get_model_info(model_id=model_id.strip())
+        result = await MSDownloader.get_model_info(
+            model_id=cleaned_id,
+            local_dir=local_dir,
+            token=request.headers.get("x-ms-token") or None,
+        )
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -10300,8 +10322,8 @@ async def get_ms_model_info(
     except Exception as e:
         if "NotExistError" in type(e).__name__ or "404" in str(e):
             raise HTTPException(
-                status_code=404, detail=f"Model '{model_id.strip()}' not found"
-            )
+                status_code=404, detail=f"Model '{cleaned_id}' not found"
+            ) from e
         raise HTTPException(status_code=502, detail=str(e))
     if _ms_downloader is not None:
         result["disk_free"] = await asyncio.to_thread(
@@ -12001,3 +12023,149 @@ def delete_chat(chat_id: str, is_admin: AdminDep):
     if not deleted:
         raise HTTPException(status_code=404, detail="Chat not found")
     return {"success": True, "deleted_attachments": deleted_attachments}
+
+
+class PromptProfilePayloadRequest(BaseModel):
+    """Create or update payload for a persisted Web Chat prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: str | None = None
+    content: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    structured_output: dict[str, Any] | None = Field(
+        default=None, alias="structuredOutput"
+    )
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class PromptProfileRenameRequest(BaseModel):
+    """Rename request for an existing prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    old_name: str = Field(alias="oldName")
+    new_name: str = Field(alias="newName")
+
+
+class PromptProfileImportRequest(BaseModel):
+    """Batch prompt profile import or localStorage migration request."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    profiles: Any
+    only_missing: bool = False
+
+
+@router.get("/api/prompt-profiles")
+def list_prompt_profiles(is_admin: AdminDep):
+    """List all persisted prompt profiles. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"profiles": _get_chat_store().list_prompt_profiles()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/prompt-profiles/export")
+def export_prompt_profiles(is_admin: AdminDep):
+    """Export all persisted prompt profiles as a downloadable JSON file."""
+    try:
+        profiles = _get_chat_store().export_prompt_profiles()
+        return JSONResponse(
+            content=profiles,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-prompt-profiles.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/import")
+def import_prompt_profiles(
+    payload: PromptProfileImportRequest,
+    is_admin: AdminDep,
+):
+    """Import prompt profiles or migrate localStorage entries without duplicating existing ones."""
+    try:
+        store = _get_chat_store()
+        imported = store.import_prompt_profiles(
+            payload.profiles,
+            only_missing=payload.only_missing,
+        )
+        return {"imported": imported, "profiles": store.list_prompt_profiles()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/rename")
+def rename_prompt_profile(
+    payload: PromptProfileRenameRequest,
+    is_admin: AdminDep,
+):
+    """Rename a prompt profile and update matching chats.active_profile in one transaction."""
+    try:
+        store = _get_chat_store()
+        profile = store.rename_prompt_profile(payload.old_name, payload.new_name)
+        return {"profile": profile, "profiles": store.list_prompt_profiles()}
+    except KeyError as exc:
+        detail = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail=detail) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles")
+def create_prompt_profile(
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create a new persisted prompt profile."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    try:
+        return _get_chat_store().create_prompt_profile(data)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.put("/api/prompt-profiles/{profile_name:path}")
+def upsert_prompt_profile(
+    profile_name: str,
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create or update a persisted prompt profile by name."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    data["name"] = profile_name
+    try:
+        return _get_chat_store().upsert_prompt_profile(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.delete("/api/prompt-profiles/{profile_name:path}")
+def delete_prompt_profile(profile_name: str, is_admin: AdminDep):
+    """Delete a persisted prompt profile and clear matching chats.active_profile."""
+    try:
+        store = _get_chat_store()
+        deleted = store.delete_prompt_profile(profile_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Prompt profile not found")
+    return {"success": True, "profiles": store.list_prompt_profiles()}

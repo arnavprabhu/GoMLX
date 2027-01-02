@@ -159,6 +159,72 @@ final class MenubarControllerModelsTests: XCTestCase {
         XCTAssertTrue(truncated.hasSuffix("…"))
     }
 
+    // MARK: - ModelsListState & formattedModelsFetchErrorMenuTitle
+
+    func testModelsListStateFetchFailureAndRetryResetOnEmptyList() {
+        var state = MenubarController.ModelsListState()
+        XCTAssertTrue(state.models.isEmpty)
+        XCTAssertFalse(state.fetched)
+        XCTAssertNil(state.fetchError)
+
+        state.recordFailure("HTTP 401: Unauthorized")
+        XCTAssertTrue(state.models.isEmpty)
+        XCTAssertFalse(state.fetched)
+        XCTAssertEqual(state.fetchError, "HTTP 401: Unauthorized")
+
+        // Clicking Retry clears the error so the empty submenu shows Loading… again.
+        state.beginRetry()
+        XCTAssertTrue(state.models.isEmpty)
+        XCTAssertFalse(state.fetched)
+        XCTAssertNil(state.fetchError)
+
+        // A successful fetch populates visible models, marks fetched, and keeps error clear.
+        state.recordSuccess([
+            makeModel("qwen", loaded: true),
+            makeModel("markitdown", loaded: true, virtual: true),
+        ])
+        XCTAssertEqual(state.models.map(\.id), ["qwen"])
+        XCTAssertTrue(state.fetched)
+        XCTAssertNil(state.fetchError)
+    }
+
+    func testModelsListStatePreservesCachedModelsOnLaterRefreshFailure() {
+        var state = MenubarController.ModelsListState()
+        state.recordSuccess([makeModel("qwen", loaded: true)])
+        XCTAssertEqual(state.models.map(\.id), ["qwen"])
+        XCTAssertTrue(state.fetched)
+
+        state.recordFailure("The request timed out.")
+        XCTAssertEqual(state.models.map(\.id), ["qwen"])
+        XCTAssertTrue(state.fetched)
+        XCTAssertEqual(state.fetchError, "The request timed out.")
+
+        // Server stop clears cached models, fetched flag, and fetch error.
+        state.resetForServerStop()
+        XCTAssertTrue(state.models.isEmpty)
+        XCTAssertFalse(state.fetched)
+        XCTAssertNil(state.fetchError)
+    }
+
+    func testFormattedModelsFetchErrorMenuTitleNormalizesAndTruncates() {
+        XCTAssertEqual(
+            MenubarController.formattedModelsFetchErrorMenuTitle(for: "  HTTP 401\nUnauthorized  "),
+            "Failed to load models: HTTP 401 Unauthorized"
+        )
+        XCTAssertEqual(
+            MenubarController.formattedModelsFetchErrorMenuTitle(for: "   \n "),
+            "Failed to load models"
+        )
+        let longMessage = String(repeating: "a", count: 80)
+        let truncated = MenubarController.formattedModelsFetchErrorMenuTitle(
+            for: longMessage,
+            maxLength: 32
+        )
+        XCTAssertEqual(truncated.count, 32)
+        XCTAssertTrue(truncated.hasPrefix("Failed to load models: "))
+        XCTAssertTrue(truncated.hasSuffix("…"))
+    }
+
     // MARK: - visibleMenuModels
 
     func testVisibleMenuModelsDropsVirtualEntries() {
