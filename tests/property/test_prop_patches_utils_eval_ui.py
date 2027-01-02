@@ -2293,6 +2293,55 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     assert out_ids == inj_ids
 
 
+@profile_settings(ci_max_examples=30, deadline=None)
+@given(
+    n_base=st.integers(min_value=1, max_value=6),
+    n_mtp=st.integers(min_value=0, max_value=6),
+    has_mtp=st.booleans(),
+)
+def test_prop_drop_unbound_mtp_weights_preserves_bound_and_base_tensors(
+    n_base: int, n_mtp: int, has_mtp: bool
+) -> None:
+    """_drop_unbound_mtp_weights drops mtp.* keys iff the model has no mtp attribute."""
+    import mlx.core as mx
+
+    from omlx.patches.mlx_vlm_mtp import _drop_unbound_mtp_weights
+
+    model = SimpleNamespace(
+        named_modules=lambda: (
+            [("mtp", object())] if has_mtp else [("layers", object())]
+        )
+    )
+    weights: dict[str, Any] = {
+        f"layers.{i}.weight": mx.zeros((2,)) for i in range(n_base)
+    }
+    for j in range(n_mtp):
+        weights[f"mtp.layers.{j}.weight"] = mx.zeros((2,))
+
+    kept = _drop_unbound_mtp_weights(model, weights)
+    if has_mtp:
+        assert set(kept.keys()) == set(weights.keys())
+    else:
+        assert all(not k.startswith("mtp.") for k in kept)
+        assert len(kept) == n_base
+
+
+@profile_settings(ci_max_examples=10, deadline=None)
+@given(
+    dual=st.booleans(),
+    bits=st.sampled_from([4, 8]),
+)
+def test_prop_dual_ane_symbol_and_config_invariants(dual: bool, bits: int) -> None:
+    """_fused_swiglu_symbol distinguishes dual vs single ANE for every supported bit width."""
+    from omlx.patches.qwen35_ane_prefill import _AnePrefillConfig, _fused_swiglu_symbol
+
+    cfg = _AnePrefillConfig(sequence_length=64, fraction=0.5, variant=1, dual_ane=dual)
+    assert cfg.dual_ane is dual
+    sym = _fused_swiglu_symbol(bits, dual=dual)
+    other = _fused_swiglu_symbol(bits, dual=not dual)
+    assert sym != other
+
+
 @profile_settings(ci_max_examples=120)
 @given(
     seconds=st.floats(

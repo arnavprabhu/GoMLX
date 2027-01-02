@@ -5671,6 +5671,18 @@ class VLMBatchedEngine(_BatchedEngineBase):
             videos=videos,
         )
 
+    async def _chat_inputs(self, messages, tools, kwargs):
+        if kwargs.get("_prepared_prompt") is not None:
+            return self._process_chat_messages(messages, tools, kwargs)
+        # uvicorn: a blocked event loop breaks keep-alive connections (issue #80).
+        return await asyncio.get_running_loop().run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
+        )
+
     def _process_chat_messages(
         self,
         messages: list[dict[str, Any]],

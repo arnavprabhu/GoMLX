@@ -314,6 +314,9 @@ def apply() -> bool:
             return result
 
         def scoped_next(self, *args, **kwargs):
+            # mlx-lm: _next decodes before it joins, and asks again without tokens.
+            if self.__dict__.pop("_omlx_mtp_join_first", False):
+                return []
             realign_rows = getattr(self, "_omlx_realign_rows", None)
             if callable(realign_rows):
                 realign_rows()
@@ -1056,9 +1059,10 @@ def _has_xtc_sampler(gen_batch: Any) -> bool:
 
 def _resolve_sampler(gen_batch: Any):
     """Match ``GenerationBatch._step``'s per-sequence sampler resolution (batch=1)."""
-    if gen_batch.samplers and gen_batch.samplers[0] is not None:
-        return gen_batch.samplers[0]
-    return gen_batch.fallback_sampler
+    samplers = getattr(gen_batch, "samplers", None)
+    if samplers and samplers[0] is not None:
+        return samplers[0]
+    return getattr(gen_batch, "fallback_sampler", None)
 
 
 def _is_greedy(gen_batch):
@@ -1069,8 +1073,13 @@ def _is_greedy(gen_batch):
 
 
 def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
-    if gen_batch.logits_processors and gen_batch.logits_processors[0]:
-        return gen_batch.logits_processors[0]
+    processors = getattr(gen_batch, "logits_processors", None)
+    if processors and processors[0]:
+        first = processors[0]
+        if isinstance(first, list):
+            return first
+        if isinstance(first, tuple):
+            return list(first)
     return None
 
 
@@ -1286,6 +1295,11 @@ def _make_row_batch(
     return row
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     if not row_caches:
         return []
@@ -1308,10 +1322,19 @@ def _replace_cache_rows(
     if not replacements:
         return
     row_caches = [
-        replacements.get(idx) or gen_batch.extract_cache(idx)
+        list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    gen_batch.prompt_cache = _merge_row_caches(row_caches)
+    keeps_old_rows = len(replacements) < len(row_caches)
+    if keeps_old_rows:
+        import mlx.core as mx
+    for layer_idx in range(len(row_caches[0])):
+        (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
+        if keeps_old_rows:
+            mx.eval(_live_cache_arrays(merged))
+        gen_batch.prompt_cache[layer_idx] = merged
+        for row in row_caches:
+            row[layer_idx] = None
 
 
 def _initial_batch_forward(gen_batch):
@@ -4802,10 +4825,11 @@ def _wide_copy_rows(model):
 
 def _widest_copy(gen_batch, state, committed_ids):
     rows = _wide_copy_rows(gen_batch.model)
-    if rows is None or (state.batch_rows == 1 and _is_greedy(gen_batch)):
+    batch_rows = getattr(state, "batch_rows", 1)
+    if rows is None or (batch_rows == 1 and _is_greedy(gen_batch)):
         return _context_copy.MAX_COPY
-    if state.batch_rows > 1:
-        rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)
+    if batch_rows > 1:
+        rows = min(_SHARED_COPY_ROWS, rows // batch_rows)
     align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
     if align > 0:
         committed = len(gen_batch.tokens[0]) + len(committed_ids)
@@ -5108,7 +5132,7 @@ def _run_verify_cycle_chain(
     can_predraft = (
         drafter is not None
         and not copy_cycle
-        and procs is None
+        and verify_procs is None
         and draft_jobs is None
         and commit_cache is None
         and not defer_commit
@@ -5305,8 +5329,7 @@ def _run_verify_cycle_chain(
         _restore_snapshotable(verify_procs, row_snaps[m])
     if deferred_procs:
         # Rows 0..m consumed next_main and the m accepted drafts.
-        emitted_ids = [int(state.next_main.reshape(-1)[0].item())]
-        emitted_ids += [int(d) for d in draft_ids[:m]]
+        emitted_ids = state.next_main.tolist() + draft_ids[:m]
         _advance_processors(deferred_procs, rows_from, emitted_ids)
 
     # A clamp can put the final verify token on the boundary, while a full

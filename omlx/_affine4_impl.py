@@ -204,6 +204,19 @@ class Affine8Codec(Affine4Codec):
     bits = 8
 
 
+def _takes_simd(cache) -> bool:
+    codec = cache.key_codec
+    return (
+        isinstance(codec, Affine8Codec)
+        and codec.dim == 128
+        and _affine4._simd_lanes_as_assumed()
+    )
+
+
+def _unpacks_lazily(keys: int, dim: int) -> bool:
+    return bool(2 * keys * dim * int(mx.float32.size) <= _MAX_LAZY_UNPACKED_BYTES)
+
+
 def _native_attention(
     cache,
     queries: mx.array,
@@ -214,10 +227,12 @@ def _native_attention(
     sinks: mx.array | None = None,
     rows_kernel: bool | None = None,
     spans: mx.array | None = None,
+    *,
+    simd: bool = False,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
-        or not _affine4._tensor_ops_available()
+        or (not simd and not _affine4._tensor_ops_available())
         or queries.ndim != 4
         or queries.dtype not in (mx.float16, mx.bfloat16)
     ):
@@ -259,6 +274,15 @@ def _native_attention(
         or (sinks is not None and sinks.size != query_heads)
     ):
         return None
+    if simd and (
+        not _takes_simd(cache)
+        or (
+            spans is None
+            and query_length <= 4
+            and _unpacks_lazily(keys_state.norms.size, dim)
+        )
+    ):
+        return None
     repeats = query_heads // kv_heads
     total_rows = repeats * query_length
     tokens = _state_length(keys_state)
@@ -269,12 +293,16 @@ def _native_attention(
     ):
         return None
     use_rows = (
-        _affine4._use_rows_kernel(dim, total_rows, query_length, tokens)
-        if rows_kernel is None
-        else bool(rows_kernel)
+        False
+        if simd
+        else (
+            _affine4._use_rows_kernel(dim, total_rows, query_length, tokens)
+            if rows_kernel is None
+            else bool(rows_kernel)
+        )
     )
-    warps = 1 if use_rows else _attention_warps(dim)
-    group = 16 if use_rows else min(total_rows, _MAX_PADDED_ROWS)
+    warps = 1 if use_rows or simd else _attention_warps(dim)
+    group = 16 if use_rows or simd else min(total_rows, _MAX_PADDED_ROWS)
     max_query_length = (
         _MAX_NATIVE_QUERY_LENGTH if dim > 128 else _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
     )
@@ -304,19 +332,20 @@ def _native_attention(
         valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
-    banks = mx.array(list(range(batch)), dtype=mx.int32)
-    hidden = mx.array([0] * batch, dtype=mx.int32)
+    banks = mx.arange(batch, dtype=mx.int32)
+    hidden = mx.zeros((batch,), dtype=mx.int32)
     if spans is not None:
         valid_starts, valid_ends, banks, hidden = mx.contiguous(spans.T)
 
-    blocks = (
-        min(
+    if simd:
+        blocks = 2 * max(1, min(tokens // 128, 512 // (batch * kv_heads * chunks)))
+    elif use_rows:
+        blocks = min(
             (tokens + 63) // 64,
             max(1, _ROWS_SIMDGROUPS // (batch * kv_heads * chunks)),
         )
-        if use_rows
-        else _attention_blocks(tokens, kv_heads, dim)
-    )
+    else:
+        blocks = _attention_blocks(tokens, kv_heads, dim)
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
     # signed-code bound leaves headroom below 65,504.
@@ -350,6 +379,7 @@ def _native_attention(
         has_mask,
         has_sinks,
         bool(use_rows),
+        simd,
     )
     if _affine4._NATIVE_LAUNCHABLE.get(signature) is False:
         if use_rows and rows_kernel is None:
@@ -367,13 +397,28 @@ def _native_attention(
         return None
 
     try:
-        pass1 = _affine4._mpp_attention_kernel(
-            *geometry, cache.key_codec.bits, bool(use_rows)
+        pass1 = (
+            _affine4._mpp_attention_kernel(*geometry, cache.key_codec.bits, simd=True)
+            if simd
+            else _affine4._mpp_attention_kernel(
+                *geometry, cache.key_codec.bits, bool(use_rows)
+            )
         )
         # One launch: threadgroup x = kv_head * chunks + chunk, chunk fastest,
         # so the chunks of a KV head stream the same K/V tiles together.
-        partials, sums, maxs = pass1(
-            inputs=[
+        pass1_inputs = [
+            rotated.reshape(batch, query_heads, query_length, dim),
+            keys_state.indices,
+            keys_state.norms,
+            values_state.indices,
+            values_state.norms,
+            valid_starts,
+            valid_ends,
+            mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
+            params,
+        ]
+        if simd:
+            pass1_inputs = [
                 rotated.reshape(batch, query_heads, query_length, dim),
                 keys_state.indices,
                 keys_state.norms,
@@ -385,7 +430,9 @@ def _native_attention(
                 hidden,
                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
                 params,
-            ],
+            ]
+        partials, sums, maxs = pass1(
+            inputs=pass1_inputs,
             template=[
                 ("Dim", dim),
                 ("Repeats", repeats),
@@ -394,7 +441,7 @@ def _native_attention(
                 ("Chunks", chunks),
                 ("PaddedRows", padded_rows),
                 ("Warps", warps),
-                ("NumKvHeads", kv_heads * chunks),
+                ("NumKvHeads", kv_heads if simd else kv_heads * chunks),
                 ("Bits", cache.key_codec.bits),
                 ("ValuesPerWord", cache.key_codec.values_per_word),
                 ("Accumulator", accumulator),
@@ -407,8 +454,12 @@ def _native_attention(
                 (rows, blocks),
             ],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
-            grid=(kv_heads * chunks * 32, batch * warps, blocks),
-            threadgroup=(32, warps, 1),
+            grid=(
+                (kv_heads * chunks * 64, batch, blocks // 2)
+                if simd
+                else (kv_heads * chunks * 32, batch * warps, blocks)
+            ),
+            threadgroup=(64, 1, 1) if simd else (32, warps, 1),
         )
         if has_sinks:
             if head_rows > total_rows:
@@ -443,8 +494,9 @@ def _native_attention(
             mx.eval(output)
             _affine4._NATIVE_LAUNCHABLE[signature] = True
             logger.info(
-                "Affine%d TensorOps attention active (d=%d, repeats=%d, rows=%d)",
+                "Affine%d %s attention active (d=%d, repeats=%d, rows=%d)",
                 cache.key_codec.bits,
+                "simdgroup" if simd else "TensorOps",
                 dim,
                 repeats,
                 query_length,
@@ -475,14 +527,14 @@ def _native_attention(
                 spans=spans,
             )
         logger.warning(
-            "Affine%d TensorOps attention unavailable for d=%d r=%d l=%d; "
-            "using portable attention",
+            "Affine%d %s attention unavailable for d=%d r=%d l=%d",
             cache.key_codec.bits,
+            "simdgroup" if simd else "TensorOps",
             dim,
             repeats,
             query_length,
         )
-        logger.debug("TensorOps launch failure", exc_info=True)
+        logger.debug("Packed attention launch failure", exc_info=True)
         return None
 
 
@@ -538,6 +590,8 @@ class Affine4KVCache(TurboQuantKVCache):
         rows, step = int(tokens), self.cache_step
         self.keys = _reserve_state_capacity(self.keys, self.offset, rows, step)
         self.values = _reserve_state_capacity(self.values, self.offset, rows, step)
+        self._cached_state = None
+        self._cached_state_offset = -1
         return [*self.keys, *self.values]
 
     @classmethod
@@ -902,6 +956,10 @@ class Affine4KVCache(TurboQuantKVCache):
         output = _native_attention(
             self, queries, keys_state, values_state, scale, mask, sinks
         )
+        if output is None:
+            output = _native_attention(
+                self, queries, keys_state, values_state, scale, mask, sinks, simd=True
+            )
         if output is not None:
             return output
         effective_mask = self._attention_mask(

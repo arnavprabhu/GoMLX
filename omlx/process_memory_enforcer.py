@@ -1423,11 +1423,23 @@ class ProcessMemoryEnforcer:
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
         # cannot justify a clear; _pool_bytes treats it as an empty pool.
         pool_bytes = self._pool_bytes()
-        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR and not relieves:
+        schedulers = [
+            self._resolve_scheduler(entry)
+            for entry in self._engine_pool._entries.values()
+        ]
+        holds_kept_turn = any(
+            getattr(scheduler, "holds_kept_turn_cache", False) is True
+            for scheduler in schedulers
+        )
+        if (
+            freed_hot <= 0
+            and pool_bytes <= self._POOL_RECLAIM_FLOOR
+            and not relieves
+            and not holds_kept_turn
+        ):
             return 0
         requested = 0
-        for entry in self._engine_pool._entries.values():
-            scheduler = self._resolve_scheduler(entry)
+        for scheduler in schedulers:
             request = getattr(scheduler, "request_pressure_reclaim", None)
             if callable(request):
                 try:
@@ -1437,11 +1449,11 @@ class ProcessMemoryEnforcer:
                     continue
                 requested += 1
         if requested:
+            freed = f"freed_hot={_format_gb(freed_hot)}, " if freed_hot > 0 else ""
             logger.info(
-                "Requested pressure cache reclaim on %d scheduler(s) "
-                "(freed_hot=%s, pool=%s)",
+                "Requested pressure cache reclaim on %d scheduler(s) (%spool=%s)",
                 requested,
-                _format_gb(freed_hot),
+                freed,
                 _format_gb(pool_bytes),
             )
         return requested

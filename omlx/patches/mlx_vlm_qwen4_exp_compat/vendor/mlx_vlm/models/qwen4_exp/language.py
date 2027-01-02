@@ -43,9 +43,18 @@ from omlx.sym_block_int import SymBlockLinear, sym_block_shared_call
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
+from omlx.patches.m5_gather_qmm_a8 import _TAG as INT8_ROUTE_TAG
+from omlx.patches.qwen35_moe_weighted_sum import _MIN_TOKENS as WEIGHTED_SUM_MIN_TOKENS
+from omlx.patches.qwen35_moe_weighted_sum import routed_nax_moe
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
-from .cache import BatchKVCache, BatchQuantizedKVCache, KVCache, QuantizedKVCache
+from .cache import (
+    BatchKVCache,
+    BatchQuantizedKVCache,
+    KVCache,
+    QuantizedKVCache,
+    own_row,
+)
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops.linear import _target_verify_linear, _target_verify_linears
@@ -529,14 +538,15 @@ class _QSAIndexerCache:
 
     def _extract_indexer_into(self, cache, idx: int):
         if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            rows = self.index_keys.shape[0]
+            index_keys = own_row(self.index_keys[idx : idx + 1], rows)
             if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[:, idx : idx + 1], rows
                 )
             else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[idx : idx + 1], rows
                 )
             cache._restore_indexer_state(index_keys, index_position_ids)
 
@@ -612,11 +622,10 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def extract(self, idx):
         cache = QSAKVCache()
         if self.keys is not None:
-            cache.keys = mx.contiguous(
-                self.keys[idx : idx + 1, :, : self.offset, :]
-            )
-            cache.values = mx.contiguous(
-                self.values[idx : idx + 1, :, : self.offset, :]
+            rows = self.keys.shape[0]
+            cache.keys = own_row(self.keys[idx : idx + 1, :, : self.offset, :], rows)
+            cache.values = own_row(
+                self.values[idx : idx + 1, :, : self.offset, :], rows
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
@@ -1385,18 +1394,21 @@ class BatchQSAKVCache:
             padding = int(self.left_padding[idx].item())
             if padding >= self.index_offset and cache.keys is None:
                 return cache
-            cache.index_keys = mx.contiguous(
-                self.index_keys[idx : idx + 1, padding : self.index_offset]
+            rows = self._index_keys.shape[0]
+            cache.index_keys = own_row(
+                self.index_keys[idx : idx + 1, padding : self.index_offset], rows
             )
             if self.index_position_ids.ndim == 3:
-                cache.index_position_ids = mx.contiguous(
+                cache.index_position_ids = own_row(
                     self.index_position_ids[
                         :, idx : idx + 1, padding : self.index_offset
-                    ]
+                    ],
+                    rows,
                 )
             else:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1, padding : self.index_offset]
+                cache.index_position_ids = own_row(
+                    self.index_position_ids[idx : idx + 1, padding : self.index_offset],
+                    rows,
                 )
         return cache
 
@@ -1699,12 +1711,13 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
         if self.keys is not None:
+            rows = self.keys[0].shape[0]
             cache.keys = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
+                own_row(x[idx : idx + 1, :, : self.offset, :], rows)
                 for x in self.keys
             )
             cache.values = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
+                own_row(x[idx : idx + 1, :, : self.offset, :], rows)
                 for x in self.values
             )
             cache.offset = self.offset
@@ -1816,7 +1829,7 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 # the host's build of the next group.
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
-_EAGER_DISPATCH_MAX_ROWS = 64
+_EAGER_DISPATCH_MAX_ROWS = 1024
 _EAGER_DISPATCH_EVERY = 3
 _EAGER_DISPATCH_WARMUP = 6
 # The batched indexer keeps each row's completed-block bank across steps and
@@ -6270,6 +6283,19 @@ def _hc_write(hyper_input, branch, weights):
     return hyper_input + injection.reshape(*hyper_input.shape)
 
 
+def _prefill_moe(mlp, x):
+    routed, rows = None, x.shape[1]
+    if rows > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
+        routed = routed_grouped_rows(mlp, x, prompt=True)
+        if routed is None:
+            limit = (
+                getattr(mlp.switch_mlp, INT8_ROUTE_TAG, None)
+                or WEIGHTED_SUM_MIN_TOKENS
+            )
+            routed = routed_nax_moe(mlp, x) if rows < limit else None
+    return mlp(x) if routed is None else routed
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
@@ -6350,14 +6376,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
             write=(branch, injection_weights),
         )
-        mlp = self["mlp"]
-        if target_verify:
-            branch = _VERIFIER._feed_forward(mlp, mixed)
-        elif mixed.shape[1] > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
-            routed = routed_grouped_rows(mlp, mixed, prompt=True)
-            branch = mlp(mixed) if routed is None else routed
-        else:
-            branch = mlp(mixed)
+        feed_forward = _VERIFIER._feed_forward if target_verify else _prefill_moe
+        branch = feed_forward(self["mlp"], mixed)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
@@ -7012,6 +7032,8 @@ class LanguageModel(Qwen3_5LanguageModel):
         if mtp.kv_bits is None:
             return [QSAKVCache() for _ in mtp.layers]
         return [QSAQuantizedKVCache(bits=mtp.kv_bits) for _ in mtp.layers]
+
+    prefills_last_token = True
 
     def make_cache(self):
         caches = []

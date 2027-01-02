@@ -17,7 +17,6 @@ import concurrent.futures
 import threading
 import time
 import weakref
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1396,9 +1395,7 @@ class TestEngineCoreAbortAllRequests:
                 await engine.start()
                 engine.scheduler.has_requests = lambda: False
                 engine.scheduler._memory_hard_limit_bytes = 30 * 1024**3
-                engine.scheduler._memory_hard_watermark_bytes = int(
-                    30 * 1024**3 * 0.95
-                )
+                engine.scheduler._memory_hard_watermark_bytes = int(30 * 1024**3 * 0.95)
 
                 rid = await engine.add_request(prompt="Hello")
                 await engine.abort_all_requests()
@@ -1479,8 +1476,7 @@ class TestEngineCoreAbortAllRequests:
                     "Request aborted mid-prefill: process memory limit exceeded"
                 )
                 assert decode.error.startswith(
-                    "Request aborted during generation: process memory limit "
-                    "exceeded"
+                    "Request aborted during generation: process memory limit exceeded"
                 )
                 assert decode.error_code == "prefill_memory_aborted"
             finally:
@@ -1654,8 +1650,7 @@ class TestGlobalMLXExecutor:
         with patch("omlx.engine_core.get_registry") as mock_registry:
             mock_registry.return_value.acquire.return_value = True
             engines = [
-                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-                for _ in range(2)
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer) for _ in range(2)
             ]
             try:
                 results = [
@@ -1681,8 +1676,7 @@ class TestGlobalMLXExecutor:
         ):
             mock_registry.return_value.acquire.return_value = True
             engines = [
-                EngineCore(model=mock_model, tokenizer=mock_tokenizer)
-                for _ in range(3)
+                EngineCore(model=mock_model, tokenizer=mock_tokenizer) for _ in range(3)
             ]
             for e in engines:
                 e.close()
@@ -2216,9 +2210,7 @@ class TestStepBurst:
         finally:
             engine.close()
 
-    def _run_timed_burst(
-        self, engine, durations, outputs=None, chunk_steps=(), prefilling=False
-    ):
+    def _run_timed_burst(self, engine, durations, outputs=None, chunk_steps=()):
         """Run one burst where step i takes durations[i] seconds."""
         clock = [100.0]
         calls = iter(range(len(durations)))
@@ -2234,7 +2226,6 @@ class TestStepBurst:
 
         engine.scheduler.step = MagicMock(side_effect=step)
         engine.scheduler.has_requests = MagicMock(return_value=True)
-        engine.scheduler.prefilling = deque([object()] if prefilling else [])
         with patch("omlx.engine_core.time.monotonic", side_effect=lambda: clock[0]):
             return engine._step_burst()
 
@@ -2253,21 +2244,12 @@ class TestStepBurst:
         """Only a chunk that alone spends the budget ends the burst (#5148)."""
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
         try:
-            outs = self._run_timed_burst(
-                engine, durations, chunk_steps=chunk_steps, prefilling=True
-            )
+            outs = self._run_timed_burst(engine, durations, chunk_steps=chunk_steps)
             assert len(outs) == expected_steps
         finally:
             engine.close()
 
-    @pytest.mark.parametrize(
-        ("prefilling", "expected_steps"),
-        [(True, 1), (False, 4)],
-        ids=["prefill_in_flight", "no_prefill"],
-    )
-    def test_finished_request_ends_burst_while_prefilling(
-        self, mock_model, mock_tokenizer, prefilling, expected_steps
-    ):
+    def test_finished_request_ends_burst(self, mock_model, mock_tokenizer):
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
         finished = SchedulerOutput(
             has_work=True,
@@ -2276,11 +2258,23 @@ class TestStepBurst:
         )
         try:
             outs = self._run_timed_burst(
-                engine, [0.01] * 4, [finished, None, None, None], prefilling=prefilling
+                engine, [0.01] * 4, [finished, None, None, None]
             )
-            assert outs[0] is finished
-            assert len(outs) == expected_steps
+            assert outs == [finished]
         finally:
+            engine.close()
+
+    def test_call_waiting_for_the_engine_thread_ends_burst(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)
+        busy = threading.Event()
+        try:
+            engine._mlx_executor.submit(busy.wait)
+            engine._mlx_executor.submit(int)
+            assert len(self._run_timed_burst(engine, [0.01] * 4)) == 1
+        finally:
+            busy.set()
             engine.close()
 
     def test_budget_zero_disables_bursting(self, mock_model, mock_tokenizer):

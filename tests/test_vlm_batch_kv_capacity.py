@@ -473,3 +473,16 @@ def test_qwen4_qsa_batch_decode_appends_in_place():
         keys, _ = batch.update_and_fetch(x, x / 4)
         assert keys.shape[2] == 600 + 4 * (step + 1)
         assert batch.keys.shape[2] == capacity
+
+
+def test_unread_offset_does_not_pile_up(backend):
+    import io
+
+    cache = make(backend[1], [3, 5])
+    for _ in range(8):
+        x = mx.ones((2, 2, 1, 8), mx.bfloat16)
+        mx.eval(cache.update_and_fetch(x, x))
+        cache.trim(1)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache.offset)
+    assert graph.getvalue().count("Add") <= 1

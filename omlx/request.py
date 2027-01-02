@@ -203,15 +203,19 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
 
     # Prefix cache fields
     prompt_cache: Optional[List[Any]] = None  # Cached KV state from prefix cache
+    _live_cache: Any = None
+    _extracted_cache_start: int | None = None
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache

@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import mmap
 import os
 import queue
 import shutil
@@ -36,6 +37,7 @@ from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapsho
 from .paged_ssd_cache import (
     HAS_MLX,
     _encode_shape,
+    _extract_tensor_bytes,
     _extract_tensors_bytes_batch,
     _fsync_parent_dir,
     _has_zero_dim,
@@ -602,6 +604,16 @@ class BoundarySnapshotSSDStore:
         with self._pending_lock:
             return self._pending_bytes
 
+    def wait_for_release(self, needed: int, *, timeout: float) -> bool:
+        """Wait only if outstanding writes can cover the prefill shortfall."""
+        with self._pending_cond:
+            remaining = self._pending_bytes - needed
+            if remaining < 0:
+                return False
+            return self._pending_cond.wait_for(
+                lambda: self._pending_bytes <= remaining, timeout=timeout
+            )
+
     @property
     def pending_peak_bytes(self) -> int:
         with self._pending_lock:
@@ -883,6 +895,7 @@ class BoundarySnapshotSSDStore:
         if pending.get("reservation_released", False):
             return
         pending["reservation_released"] = True
+        pending.pop("tensors_raw", None)
         self._pending_bytes = max(
             0, self._pending_bytes - int(pending.get("raw_size", 0))
         )
@@ -1126,7 +1139,6 @@ class BoundarySnapshotSSDStore:
         cleanly. Called only on the writer thread.
         """
         pw_key, pending, file_path = item
-        tensors_raw = pending["tensors_raw"]
         metadata = pending["metadata"]
 
         # If cleanup cleared this key, or a newer save superseded this queue
@@ -1184,7 +1196,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            _write_safetensors_no_mx(str(temp_path), pending["tensors_raw"], metadata)
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):
@@ -1268,7 +1280,7 @@ class BoundarySnapshotSSDStore:
         extracted: list[dict[str, Any]],
         request_id: str,
         token_count: int,
-    ) -> tuple[dict[str, tuple[bytes, str, list[int]]], dict[str, str]]:
+    ) -> tuple[dict[str, tuple[bytes | memoryview, str, list[int]]], dict[str, str]]:
         """Convert extracted cache states to tensors_raw + metadata.
 
         Must be called on the inference thread (for mx.eval / _extract_tensor_bytes).
@@ -1385,8 +1397,20 @@ class BoundarySnapshotSSDStore:
         # would have been written into.
         self._verify_gdn_encode_checks(gdn_checks)
 
-        # Extract raw bytes in one batched mx.eval pass (Metal-safe memoryview copy).
-        tensors_raw = _extract_tensors_bytes_batch(arrays)
+        if arrays:
+            mx.eval(*arrays.values())
+
+        # macOS: freed malloc pages stay in phys_footprint, unmapped pages do not.
+        size = max(1, sum(arr.nbytes for arr in arrays.values()))
+        buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
+        offset = 0
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]] = {}
+        for name, arr in arrays.items():
+            end = offset + arr.nbytes
+            tensors_raw[name] = _extract_tensor_bytes(
+                arr, destination=buffer[offset:end]
+            )
+            offset = end
 
         metadata = {
             "request_id": request_id,
@@ -1765,7 +1789,7 @@ class BoundarySnapshotSSDStore:
 
     def _deserialize(
         self,
-        tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        tensors_raw: dict[str, tuple[bytes | memoryview, str, list[int]]],
         metadata: dict[str, str],
     ) -> list[dict[str, Any]] | None:
         """Reconstruct extracted cache states from raw bytes + metadata."""

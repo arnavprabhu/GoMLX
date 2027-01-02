@@ -3075,18 +3075,18 @@ def test_live_inv_cac_10_batched_ssd_flush_and_reverse_rollback(tmp_path, monkey
 
 def test_live_inv_mem_01_three_component_hard_ceiling_composition():
     """Live conformance for INV-MEM-01: _get_hard_limit_bytes <= min(static, dynamic, metal)."""
-    GiB = 1024 ** 3
+    gib = 1024**3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     with (
-        patch.object(enforcer, "_get_static_ceiling", return_value=24 * GiB),
-        patch.object(enforcer, "_get_dynamic_ceiling", return_value=20 * GiB),
-        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=18 * GiB),
-        patch.object(enforcer, "_cpu_footprint_bytes", return_value=1 * GiB),
+        patch.object(enforcer, "_get_static_ceiling", return_value=24 * gib),
+        patch.object(enforcer, "_get_dynamic_ceiling", return_value=20 * gib),
+        patch.object(enforcer, "_get_effective_metal_cap_bytes", return_value=18 * gib),
+        patch.object(enforcer, "_cpu_footprint_bytes", return_value=1 * gib),
     ):
         hard = enforcer._get_hard_limit_bytes()
-        assert hard == 19 * GiB
-        assert hard <= 24 * GiB and hard <= 20 * GiB and hard <= 19 * GiB
+        assert hard == 19 * gib
+        assert hard <= 24 * gib and hard <= 20 * gib and hard <= 19 * gib
 
     enforcer_off = ProcessMemoryEnforcer(
         pool, memory_guard_tier="balanced", prefill_memory_guard=False
@@ -3115,33 +3115,33 @@ def test_live_inv_mem_02_release_credit_conservation_and_windowed_decay():
 
 def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     """Live conformance for INV-MEM-04: get_residency_ceiling() vs get_final_ceiling() without dyn >= st."""
-    GiB = 1024 ** 3
+    gib = 1024**3
     pool = SimpleNamespace()
 
     # Non-custom tier with dynamic < static (explicitly violates old artificial dyn >= st premise)
     enf_bal = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     with (
-        patch.object(enf_bal, "_get_static_ceiling", return_value=30 * GiB),
-        patch.object(enf_bal, "_get_dynamic_ceiling", return_value=12 * GiB),
-        patch.object(enf_bal, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
-        patch.object(enf_bal, "_cpu_footprint_bytes", return_value=2 * GiB),
+        patch.object(enf_bal, "_get_static_ceiling", return_value=30 * gib),
+        patch.object(enf_bal, "_get_dynamic_ceiling", return_value=12 * gib),
+        patch.object(enf_bal, "_get_effective_metal_cap_bytes", return_value=24 * gib),
+        patch.object(enf_bal, "_cpu_footprint_bytes", return_value=2 * gib),
     ):
         res = enf_bal.get_residency_ceiling()
         fin = enf_bal.get_final_ceiling()
         abt = enf_bal._get_abort_limit_bytes()
-        assert res == 26 * GiB
+        assert res == 26 * gib
         assert abt == res
-        assert fin == 12 * GiB
-        assert fin == min(res, 12 * GiB) <= res
+        assert fin == 12 * gib
+        assert fin == min(res, 12 * gib) <= res
 
     # Custom tier: residency == final == abort (all include custom_ceiling and cpu_footprint)
     enf_cust = ProcessMemoryEnforcer(
         pool, memory_guard_tier="custom", memory_guard_custom_ceiling_gb=15.0
     )
     with (
-        patch.object(enf_cust, "_get_static_ceiling", return_value=30 * GiB),
-        patch.object(enf_cust, "_get_effective_metal_cap_bytes", return_value=24 * GiB),
-        patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * GiB),
+        patch.object(enf_cust, "_get_static_ceiling", return_value=30 * gib),
+        patch.object(enf_cust, "_get_effective_metal_cap_bytes", return_value=24 * gib),
+        patch.object(enf_cust, "_cpu_footprint_bytes", return_value=2 * gib),
     ):
         assert enf_cust.get_residency_ceiling() == enf_cust.get_final_ceiling()
         assert enf_cust._get_abort_limit_bytes() == enf_cust.get_final_ceiling()
@@ -3149,10 +3149,10 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
     """Live conformance for INV-MEM-05: _is_emergency_pressure triggers on spike or 2nd over-poll."""
-    GiB = 1024 ** 3
+    gib = 1024**3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
-    ceiling = 20 * GiB
+    ceiling = 20 * gib
 
     # Below ceiling resets counter
     assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
@@ -3162,8 +3162,8 @@ def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
     assert enforcer._is_emergency_pressure(ceiling + 1024, ceiling) is True
     # Drop below ceiling resets counter
     assert enforcer._is_emergency_pressure(ceiling - 1, ceiling) is False
-    # Immediate +2 GiB spike triggers on 1st poll
-    assert enforcer._is_emergency_pressure(ceiling + 2 * GiB, ceiling) is True
+    # Immediate +2 gib spike triggers on 1st poll
+    assert enforcer._is_emergency_pressure(ceiling + 2 * gib, ceiling) is True
 
 
 def test_live_inv_mem_06_scheduler_watermark_propagation():
@@ -3747,7 +3747,7 @@ def test_live_inv_q3_fwht_128_involution_and_orthogonality():
             a, b = y[..., 0, :], y[..., 1, :]
             y = mx.stack([a + b, a - b], axis=-2).reshape(*v.shape[:-1], 128)
             h *= 2
-        return y * (128.0 ** -0.5)
+        return mx.multiply(y, 128.0**-0.5)
 
     rng = np.random.default_rng(13)
     x = mx.array(rng.standard_normal((2, 128)).astype(np.float32))
@@ -9081,7 +9081,7 @@ def test_live_inv_q50_singleton_merge_donor_isolation_and_offset_conservation():
 def test_live_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read(
     tmp_path,
 ):
-    """INV-CAC-13 live: _rotating_snapshots bounds skips and warm_files reads terminal files in full."""
+    """INV-CAC-19 live: _superseded_snapshots bounds skips and warm_files reads terminal files in full."""
     import json
     import threading
 
@@ -9102,7 +9102,9 @@ def test_live_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read(
             },
         )
         with open(path, "rb") as f:
-            skips = paged_ssd_cache.PagedSSDCacheManager._rotating_snapshots(f, size)
+            skips = paged_ssd_cache.PagedSSDCacheManager._superseded_snapshots(
+                f, size, False
+            )
         assert len(skips) == 1
         assert skips[0][1] - skips[0][0] == 4096
         assert 8 < skips[0][0] <= skips[0][1] <= size
@@ -9110,7 +9112,7 @@ def test_live_inv_cac_19_rotating_snapshot_skip_bounds_and_terminal_full_read(
         sizes.append(size)
 
     n_files, n_bytes = paged_ssd_cache.PagedSSDCacheManager.warm_files(
-        files, threading.Event(), skip_superseded_rotating=True, chunk_bytes=512
+        files, threading.Event(), skip_superseded_recurrent=False, chunk_bytes=512
     )
     assert n_files == 3
     assert n_bytes == sum(sizes) - 2 * 4096
@@ -10132,6 +10134,141 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
         elif isinstance(sc, CacheList):
             for s_sub, r_sub in zip(sc.caches, rc.caches):
                 assert s_sub.offset == expected_offset == r_sub.offset
+
+
+def test_live_inv_cac_20_ssd_leaf_eviction_preserves_ancestors_and_keep_set():
+    """INV-CAC-20 live: PagedSSDCacheIndex.lru_leaf evicts non-kept leaves before older ancestors."""
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
+
+    index = PagedSSDCacheIndex(max_size_bytes=1024 * 1024)
+    parent_hash = b"p" * 20
+    leaf_a = b"a" * 20
+    leaf_b = b"b" * 20
+
+    index.add(
+        PagedSSDBlockMetadata(
+            block_hash=parent_hash,
+            file_path="p.safetensors",
+            file_size=1024,
+            num_layers=1,
+            token_count=64,
+            created_at=1.0,
+            last_access=1.0,
+            parent_hash=None,
+        )
+    )
+    index.add(
+        PagedSSDBlockMetadata(
+            block_hash=leaf_a,
+            file_path="a.safetensors",
+            file_size=1024,
+            num_layers=1,
+            token_count=64,
+            created_at=2.0,
+            last_access=2.0,
+            parent_hash=parent_hash,
+        )
+    )
+    index.add(
+        PagedSSDBlockMetadata(
+            block_hash=leaf_b,
+            file_path="b.safetensors",
+            file_size=1024,
+            num_layers=1,
+            token_count=64,
+            created_at=3.0,
+            last_access=3.0,
+            parent_hash=parent_hash,
+        )
+    )
+
+    # Parent is oldest (1.0) but has live children, so leaf_a (2.0) must be chosen.
+    victim = index.lru_leaf()
+    assert victim is not None and victim.block_hash == leaf_a
+    # When leaf_a is protected in keep, leaf_b must be chosen (never parent_hash).
+    victim_keep = index.lru_leaf(keep=(leaf_a,))
+    assert victim_keep is not None and victim_keep.block_hash == leaf_b
+
+
+def test_live_inv_cac_21_tail_index_parent_lru_eviction_bound_and_preservation():
+    """INV-CAC-21 live: PagedCacheManager.register_tail_block evicts oldest parent on overflow."""
+    from omlx.cache.paged_cache import _TAIL_INDEX_MAX_PARENTS, PagedCacheManager
+
+    mgr = PagedCacheManager(
+        block_size=16, max_blocks=64, model_name="test-model", initial_blocks=16
+    )
+    cap = _TAIL_INDEX_MAX_PARENTS
+    for i in range(cap + 3):
+        parent = f"parent-{i:06d}".encode()
+        tail = f"tail-{i:06d}".encode()
+        mgr.register_tail_block(parent, tail, 4)
+
+    assert len(mgr._tail_index) == cap
+    assert b"parent-000000" not in mgr._tail_index
+    assert b"parent-000002" not in mgr._tail_index
+    assert f"parent-{cap + 2:06d}".encode() in mgr._tail_index
+
+
+def test_live_inv_cac_22_cache_token_start_block_slice_conservation():
+    """INV-CAC-22 live: BlockAwarePrefixCache.store_cache slices only suffix blocks starting at cache_token_start."""
+    import mlx.core as mx
+
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    mgr = PagedCacheManager(
+        block_size=4, max_blocks=16, model_name="test-model", initial_blocks=16
+    )
+    prefix_cache = BlockAwarePrefixCache(model=None, paged_cache_manager=mgr)
+    tokens = list(range(8))
+    # Store first 8 tokens -> 2 blocks [0:4], [4:8].
+    full_k = mx.arange(8, dtype=mx.float32).reshape(1, 1, 8, 1)
+    full_v = full_k + 100.0
+    table1 = prefix_cache.store_cache("req-1", tokens, [(full_k, full_v)])
+    assert table1 is not None and len(table1.block_ids) == 2
+    first_two = list(table1.block_ids)
+
+    # Now extend req-1 to 16 tokens supplying only the unsaved suffix [8:16].
+    ext_tokens = list(range(16))
+    suffix_k = mx.arange(8, 16, dtype=mx.float32).reshape(1, 1, 8, 1)
+    suffix_v = suffix_k + 100.0
+    table2 = prefix_cache.store_cache(
+        "req-1", ext_tokens, [(suffix_k, suffix_v)], cache_token_start=8
+    )
+    assert table2 is not None and len(table2.block_ids) == 4
+    assert table2.block_ids[:2] == first_two
+
+
+def test_live_inv_sch_21_finished_row_store_start_block_alignment_and_bounds():
+    """INV-SCH-21 live: Scheduler._finished_row_store_start returns a block-aligned floor of table.num_tokens."""
+    from types import SimpleNamespace
+
+    from omlx import scheduler
+
+    sched = object.__new__(scheduler.Scheduler)
+    sched.block_aware_cache = SimpleNamespace(block_size=64)
+    sched.paged_cache_manager = SimpleNamespace(
+        get_block_table=lambda req_id: (
+            SimpleNamespace(num_tokens=195) if req_id == "r1" else None
+        )
+    )
+    sched.uid_to_request_id = {7: "r1"}
+    sched._detect_boundary_snapshot_need = lambda: False
+
+    start = scheduler.Scheduler._finished_row_store_start(sched, 7, [])
+    assert start == 192
+    assert start % 64 == 0
+    assert 0 <= start <= 195
+    assert 195 - start < 64
+
+
+def test_live_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation():
+    """INV-ANE-02 live: _AnePrefillConfig and _fused_swiglu_symbol preserve dual-ANE gating."""
+    from omlx.patches.qwen35_ane_prefill import _AnePrefillConfig, _fused_swiglu_symbol
+
+    cfg = _AnePrefillConfig(sequence_length=64, fraction=0.5, variant=1, dual_ane=False)
+    assert cfg.dual_ane is False
+    assert _fused_swiglu_symbol(4, dual=False) != _fused_swiglu_symbol(4, dual=True)
 
 
 def test_live_inv_adm_01_consolidated_weight_dedup_conservation(tmp_path) -> None:

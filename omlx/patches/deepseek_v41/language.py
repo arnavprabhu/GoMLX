@@ -1964,6 +1964,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             orig_starts.append(start)
             orig_lens.append(length)
             skip_decoder_rows.append(skip_dec)
+            row_ced_tails.append(ced_tail)
             last_rows = length if ced_tail is None else c.ced_tail(c.n_layers - 1)
             out_lens.append(min(last_rows, length))
             active.append((r, begin, end, start, ced_tail))

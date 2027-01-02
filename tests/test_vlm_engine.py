@@ -301,6 +301,26 @@ class TestVLMToolForwarding:
     @pytest.mark.skipif(
         not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
     )
+    async def test_prepared_text_prompt_does_not_wait_for_the_engine_thread(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        busy = threading.Event()
+        executor.submit(busy.wait)
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = SimpleNamespace(_mlx_executor=executor)
+        prepared = vlm_module._VLMPreparedPrompt("hi", [1, 2])
+        try:
+            inputs = await asyncio.wait_for(
+                engine._chat_inputs([], None, {"_prepared_prompt": prepared}), 5
+            )
+        finally:
+            busy.set()
+            executor.shutdown(wait=False)
+        assert inputs[0] == [1, 2]
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
     async def test_chat_forwards_tools_to_core_generate(self):
         executor = ThreadPoolExecutor(max_workers=1)
         core = SimpleNamespace(

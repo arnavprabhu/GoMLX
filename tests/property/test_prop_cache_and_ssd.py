@@ -126,7 +126,9 @@ TestPagedSSDCacheIndexStateMachine = PagedSSDCacheIndexStateMachine.TestCase
 
 @given(
     values=st.lists(
-        st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=16,
         max_size=16,
     ),
@@ -151,7 +153,9 @@ def test_paged_ssd_cache_roundtrip_and_corruption_recovery(
         )
         try:
             k = mx.array(values, dtype=mx.float32).reshape(1, 1, 4, 4)
-            v = mx.array([x * 0.5 for x in values], dtype=mx.float32).reshape(1, 1, 4, 4)
+            v = mx.array([x * 0.5 for x in values], dtype=mx.float32).reshape(
+                1, 1, 4, 4
+            )
             mx.eval(k, v)
             bhash = b"prop_block_hash_" + b"0" * 16
             ok = mgr.save_block(
@@ -475,7 +479,9 @@ def test_compute_block_hash_determinism_and_uniqueness(
 @given(
     vals=st.lists(
         st.one_of(
-            st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+            st.floats(
+                min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False
+            ),
             st.sampled_from([float("nan"), float("inf"), float("-inf")]),
         ),
         min_size=8,
@@ -489,7 +495,9 @@ def test_vision_feature_cache_rejects_non_finite_and_roundtrips_finite(
 ) -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_vis_"))
     try:
-        cache = VisionFeatureSSDCache(cache_dir=tmp_dir, max_size_bytes=10 * 1024 * 1024)
+        cache = VisionFeatureSSDCache(
+            cache_dir=tmp_dir, max_size_bytes=10 * 1024 * 1024
+        )
         try:
             arr = mx.array(vals, dtype=mx.float32).reshape(1, 2, 4)
             mx.eval(arr)
@@ -1055,7 +1063,11 @@ def test_affine4_and_affine8_codec_roundtrip_bounds(
     codec_seed: int,
     data_seed: int,
 ) -> None:
-    codec = Affine8Codec(dim=dim, seed=codec_seed) if use_8bit else Affine4Codec(dim=dim, seed=codec_seed)
+    codec = (
+        Affine8Codec(dim=dim, seed=codec_seed)
+        if use_8bit
+        else Affine4Codec(dim=dim, seed=codec_seed)
+    )
     mx.random.seed(data_seed)
     x = mx.random.normal((batch, heads, seq_len, dim), dtype=mx.float32)
     mx.eval(x)
@@ -1074,13 +1086,13 @@ def test_affine4_and_affine8_codec_roundtrip_bounds(
     rot_rmse = float(
         (
             mx.sqrt(mx.mean((recon - rot) ** 2))
-            / mx.maximum(mx.sqrt(mx.mean(rot ** 2)), mx.array(1e-6))
+            / mx.maximum(mx.sqrt(mx.mean(rot**2)), mx.array(1e-6))
         ).item()
     )
     deq_rmse = float(
         (
             mx.sqrt(mx.mean((deq - x) ** 2))
-            / mx.maximum(mx.sqrt(mx.mean(x ** 2)), mx.array(1e-6))
+            / mx.maximum(mx.sqrt(mx.mean(x**2)), mx.array(1e-6))
         ).item()
     )
     tol = 0.02 if use_8bit else 0.30
@@ -2092,7 +2104,8 @@ def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
         ced_prefill=True,
     )
     tail = cfg.ced_tail()
-    assert tail == half_layers * (window_size - 1) + 1
+    expected_depth = (n_layers - 1 - half_layers) | 1
+    assert tail == expected_depth * (window_size - 1) + 1
     assert tail >= window_size
 
     held = mx.ones((1, 2, held_width), mx.int32)
@@ -2258,7 +2271,6 @@ def test_warm_files_skip_superseded_rotating_conservation(
         got_files, got_bytes = PagedSSDCacheManager.warm_files(
             files,
             threading.Event(),
-            skip_superseded_rotating=True,
             chunk_bytes=chunk_bytes,
         )
         assert got_files == n_files
@@ -2306,6 +2318,8 @@ def test_rows_kernel_gate_and_lane_ownership_bijection(
         and total_rows >= affine4._ROWS_MIN_TOTAL_ROWS
     )
     assert affine4._use_rows_kernel(dim, total_rows, query_length, tokens) is expected
+
+
 @profile_settings(ci_max_examples=20, deadline=None)
 @given(
     bits=st.sampled_from([4, 8]),
@@ -2518,6 +2532,8 @@ def test_boundary_snapshot_live_peer_ownership_and_v41_backfill_compaction(
     assert is_delta(compacted)
     assert int(compacted[7][1].item()) == start
     assert int(compacted[7][2].item()) == boundary_tc
+
+
 # ---------------------------------------------------------------------------
 # Family 2.5: VisionFeatureSSDCache Unlocked Lifecycle, Paged Index Sync &
 #             Guarded Unlink Races, and Safetensors Header Scan Fuzzing
@@ -2861,3 +2877,141 @@ def test_prop_read_safetensors_metadata_no_mx_fuzz(
         assert parsed_stat.st_size == valid_path.stat().st_size
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@profile_settings(ci_max_examples=30, deadline=None)
+@given(
+    n_leaves=st.integers(min_value=2, max_value=8),
+    keep_idx=st.integers(min_value=0, max_value=7),
+)
+def test_prop_ssd_index_lru_leaf_never_evicts_parent_or_kept(
+    n_leaves: int, keep_idx: int
+) -> None:
+    """PagedSSDCacheIndex.lru_leaf never evicts a parent with live children or a kept leaf."""
+    from omlx.cache.paged_ssd_cache import PagedSSDBlockMetadata, PagedSSDCacheIndex
+
+    keep_idx = keep_idx % n_leaves
+    index = PagedSSDCacheIndex(max_size_bytes=1024 * 1024)
+    parent = b"P" * 20
+    index.add(
+        PagedSSDBlockMetadata(
+            block_hash=parent,
+            file_path=Path("p.safetensors"),
+            file_size=64,
+            num_layers=1,
+            token_count=16,
+            created_at=1.0,
+            last_access=1.0,
+            parent_hash=None,
+        )
+    )
+    leaves = [f"L{i:019d}".encode() for i in range(n_leaves)]
+    for i, leaf in enumerate(leaves):
+        index.add(
+            PagedSSDBlockMetadata(
+                block_hash=leaf,
+                file_path=Path(f"l{i}.safetensors"),
+                file_size=64,
+                num_layers=1,
+                token_count=16,
+                created_at=float(i + 2),
+                last_access=float(i + 2),
+                parent_hash=parent,
+            )
+        )
+
+    kept = (leaves[keep_idx],)
+    victim = index.lru_leaf(keep=kept)
+    assert victim is not None
+    assert victim.block_hash != parent
+    assert victim.block_hash not in kept
+    expected_idx = 1 if keep_idx == 0 else 0
+    assert victim.block_hash == leaves[expected_idx]
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    extra=st.integers(min_value=1, max_value=10),
+)
+def test_prop_tail_index_parent_lru_eviction_keeps_newest_parents(
+    extra: int,
+) -> None:
+    """register_tail_block evicts only the oldest parent on overflow, preserving newer parents."""
+    from omlx.cache.paged_cache import (
+        _TAIL_INDEX_MAX_PARENTS,
+        BlockHash,
+        PagedCacheManager,
+    )
+
+    mgr = PagedCacheManager(
+        block_size=16, max_blocks=64, model_name="prop-model", initial_blocks=16
+    )
+    cap = _TAIL_INDEX_MAX_PARENTS
+    total = cap + extra
+    for i in range(total):
+        mgr.register_tail_block(
+            BlockHash(f"p{i:06d}".encode()), BlockHash(f"t{i:06d}".encode()), 4
+        )
+
+    assert len(mgr._tail_index) == cap
+    for i in range(extra):
+        assert BlockHash(f"p{i:06d}".encode()) not in mgr._tail_index
+    for i in range(extra, total):
+        assert BlockHash(f"p{i:06d}".encode()) in mgr._tail_index
+
+
+@profile_settings(ci_max_examples=40, deadline=None)
+@given(
+    tokens=st.lists(st.integers(min_value=0, max_value=5000), min_size=1, max_size=16),
+    rev_a=st.text(min_size=1, max_size=12),
+    rev_b=st.text(min_size=1, max_size=12),
+)
+def test_prop_block_hash_cache_revision_isolation(
+    tokens: list[int], rev_a: str, rev_b: str
+) -> None:
+    """Distinct cache_revision strings produce distinct block hashes for identical tokens."""
+    from omlx.cache.paged_cache import compute_block_hash
+
+    ha = compute_block_hash(None, tokens, model_name="m", cache_revision=rev_a)
+    hb = compute_block_hash(None, tokens, model_name="m", cache_revision=rev_b)
+    if rev_a == rev_b:
+        assert ha == hb
+    else:
+        assert ha != hb
+
+
+@profile_settings(ci_max_examples=15, deadline=None)
+@given(
+    prefix_blocks=st.integers(min_value=1, max_value=3),
+    suffix_blocks=st.integers(min_value=1, max_value=3),
+)
+def test_prop_cache_token_start_slice_offset_conservation(
+    prefix_blocks: int, suffix_blocks: int
+) -> None:
+    """store_cache with cache_token_start reuses prefix blocks and slices suffix cleanly."""
+    import mlx.core as mx
+
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    bs = 4
+    mgr = PagedCacheManager(
+        block_size=bs, max_blocks=32, model_name="prop-model", initial_blocks=32
+    )
+    pc = BlockAwarePrefixCache(model=None, paged_cache_manager=mgr)
+    n_pre = prefix_blocks * bs
+    n_suf = suffix_blocks * bs
+    pre_k = mx.arange(n_pre, dtype=mx.float32).reshape(1, 1, n_pre, 1)
+    t1 = pc.store_cache("req", list(range(n_pre)), [(pre_k, pre_k)])
+    assert t1 is not None and len(t1.block_ids) == prefix_blocks
+    first_ids = list(t1.block_ids)
+
+    suf_k = mx.arange(n_pre, n_pre + n_suf, dtype=mx.float32).reshape(1, 1, n_suf, 1)
+    t2 = pc.store_cache(
+        "req",
+        list(range(n_pre + n_suf)),
+        [(suf_k, suf_k)],
+        cache_token_start=n_pre,
+    )
+    assert t2 is not None and len(t2.block_ids) == prefix_blocks + suffix_blocks
+    assert t2.block_ids[:prefix_blocks] == first_ids

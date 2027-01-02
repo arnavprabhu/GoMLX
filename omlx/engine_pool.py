@@ -3536,6 +3536,7 @@ class EnginePool:
             await self._sync_shared_adapters(entry, model_id, runtime_settings)
             return ready
         unloaded_for_admission = False
+        kept_turns_released = False
         ceiling_rechecks = 0
         while True:
             unload_target: str | None = None
@@ -3745,6 +3746,12 @@ class EnginePool:
                                     )
                                     projected = current + admission_size
                                     if projected > evict_target:
+                                        if not kept_turns_released:
+                                            kept_turns_released = True
+                                            if await self._release_kept_turn_caches(
+                                                model_id
+                                            ):
+                                                continue
                                         victim = self._find_lru_victim()
                                         if victim is not None:
                                             logger.info(
@@ -4275,6 +4282,12 @@ class EnginePool:
                     or hot_cache_released
                 )
 
+            if not reclaim_attempted and await self._release_kept_turn_caches(
+                request_id
+            ):
+                reclaim_attempted = True
+                continue
+
             if not recurring and not reclaim_attempted and mx.get_cache_memory():
                 # Pooled buffers cost nothing to return, so they go first.
                 reclaim_attempted = True
@@ -4522,6 +4535,25 @@ class EnginePool:
                 request_id,
             )
         return freed
+
+    async def _release_kept_turn_caches(self, requester: str) -> bool:
+        holders = [
+            model_id
+            for model_id, entry in self._entries.items()
+            if not self._entry_has_active_requests(entry)
+            and getattr(
+                self._resolve_scheduler_from_engine(entry.engine),
+                "holds_kept_turn_cache",
+                False,
+            )
+            is True
+        ]
+        for model_id in holders:
+            logger.info(
+                "Releasing the kept turn cache of '%s' for '%s'", model_id, requester
+            )
+            await self._reclaim_pooled_buffers_for_prefill(model_id, requester)
+        return bool(holders)
 
     async def _release_offload_slots_for_headroom(
         self, model_id: str, request_id: str, shortfall: int

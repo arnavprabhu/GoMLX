@@ -23,6 +23,9 @@ using namespace nb::literals;
 namespace omlx::moe_staging {
 void register_bindings(nb::module_& m);
 }
+namespace omlx::tensor_bytes {
+void register_bindings(nb::module_& m);
+}
 namespace omlx::row_reads {
 void register_bindings(nb::module_& m);
 }
@@ -137,6 +140,7 @@ NB_MODULE(_ext, m) {
       &omlx::quant_matmul::is_nax_available);
 
   omlx::moe_staging::register_bindings(m);
+  omlx::tensor_bytes::register_bindings(m);
   omlx::row_reads::register_bindings(m);
 
   m.def(

@@ -82,7 +82,6 @@ from ..scheduler import (
     system_prefix_end,
 )
 from ..utils.image import extract_images_from_messages, image_hash_prefixes
-from ..utils.metal_sync import _mx_buffer_access_lock
 from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
@@ -251,8 +250,9 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
+        numerics = numerics_revision(model)
         self.ssd.set_expected_layer_signature(
-            layout.layer_cache_types, numerics=numerics_revision(model)
+            layout.layer_cache_types, numerics=numerics
         )
         self.ssd.invalidate_stale_layer_signature()
         self.paged = PagedCacheManager(
@@ -261,6 +261,7 @@ class _PrefixCache:
             model_name=model_name,
             initial_blocks=config.initial_cache_blocks,
         )
+        self.paged.cache_revision = numerics
         self.paged.set_paged_ssd_cache_manager(self.ssd)
         self.blocks = BlockAwarePrefixCache(
             layout,
@@ -375,20 +376,17 @@ class _PrefixCache:
                     shared = self._boundary_data(
                         request_id, captured, len(shared_tokens), True, [], full
                     )
-            with _mx_buffer_access_lock:
-                self.blocks.store_cache(
-                    request_id,
-                    tokens,
-                    data,
-                    boundary_snapshots=provider,
-                    extra_key_ranges=key_ranges,
-                    _store_tail_terminal=provider is not None
-                    and provider.tail_terminal_token_count == len(tokens),
-                )
-                if shared is not None:
-                    self._store_shared_tail(
-                        request_id, shared_tokens, *shared, key_ranges
-                    )
+            self.blocks.store_cache(
+                request_id,
+                tokens,
+                data,
+                boundary_snapshots=provider,
+                extra_key_ranges=key_ranges,
+                _store_tail_terminal=provider is not None
+                and provider.tail_terminal_token_count == len(tokens),
+            )
+            if shared is not None:
+                self._store_shared_tail(request_id, shared_tokens, *shared, key_ranges)
         finally:
             self.release(request_id)
 

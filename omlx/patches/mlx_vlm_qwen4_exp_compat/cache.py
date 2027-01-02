@@ -333,6 +333,10 @@ class BatchKVCache(_BaseCache):
         return self.keys.nbytes + self.values.nbytes
 
 
+def own_row(row, bank_rows):
+    return row if bank_rows == 1 else mx.contiguous(row)
+
+
 class BatchQuantizedKVCache(_UpstreamBatchQuantizedKVCache):
     def extract(self, idx):
         cache = QuantizedKVCache(group_size=self.group_size, bits=self.bits)
@@ -342,11 +346,12 @@ class BatchQuantizedKVCache(_UpstreamBatchQuantizedKVCache):
         end = self._idx
         if padding >= end:
             return cache
+        rows = self.keys[0].shape[0]
         cache.keys = tuple(
-            mx.contiguous(k[idx : idx + 1, :, padding:end, :]) for k in self.keys
+            own_row(k[idx : idx + 1, :, padding:end, :], rows) for k in self.keys
         )
         cache.values = tuple(
-            mx.contiguous(v[idx : idx + 1, :, padding:end, :]) for v in self.values
+            own_row(v[idx : idx + 1, :, padding:end, :], rows) for v in self.values
         )
         cache.offset = int(cache.keys[0].shape[2])
         return cache
