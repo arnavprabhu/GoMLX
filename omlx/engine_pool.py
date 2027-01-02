@@ -91,40 +91,47 @@ from .utils.proc_memory import get_phys_footprint
 logger = logging.getLogger(__name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    'BaseEngine': ('.engine', 'BaseEngine'),
-    'BatchedEngine': ('.engine', 'BatchedEngine'),
-    'DecisionEngine': ('.engine.decision', 'DecisionEngine'),
-    'EXTERNAL_ENGINES': ('.engine.splash', 'EXTERNAL_ENGINES'),
-    'EmbeddingEngine': ('.engine.embedding', 'EmbeddingEngine'),
-    'OCR_MODEL_GENERATION_DEFAULTS': ('.engine.vlm', 'OCR_MODEL_GENERATION_DEFAULTS'),
-    'RerankerEngine': ('.engine.reranker', 'RerankerEngine'),
-    'STSEngine': ('.engine.sts', 'STSEngine'),
-    'STTEngine': ('.engine.stt', 'STTEngine'),
-    'SplashEngine': ('.engine.splash', 'SplashEngine'),
-    'SplashOptions': ('.engine.splash', 'SplashOptions'),
-    'SplashTarget': ('.engine.splash', 'SplashTarget'),
-    'TRANSFORMERS_ENGINE': ('.engine.transformers_engine', 'TRANSFORMERS_ENGINE'),
-    'TTSEngine': ('.engine.tts', 'TTSEngine'),
-    'TransformersLLMEngine': ('.engine.transformers_llm', 'TransformersLLMEngine'),
-    'VLMBatchedEngine': ('.engine.vlm', 'VLMBatchedEngine'),
-    'attach_specprefill_draft': ('.specprefill.draft', 'attach_specprefill_draft'),
-    'bundled_dflash_draft': ('.utils.model_loading', 'bundled_dflash_draft'),
-    'bundled_dspark_path': ('.patches.minimax_m3_dspark', 'bundled_dspark_path'),
-    'context_bytes_per_row': ('.speculative.dflash', 'context_bytes_per_row'),
-    'dflash_batched_supported': ('.utils.model_loading', 'dflash_batched_supported'),
-    'dflash_draft_for': ('.utils.model_loading', 'dflash_draft_for'),
-    'ernie5_5_draft_head_bytes': ('.patches.ernie5_5.loading', 'draft_head_bytes'),
-    'find_splash_binary': ('.engine.splash', 'find_splash_binary'),
-    'lightning_mtp_supported': ('.utils.model_loading', 'lightning_mtp_supported'),
-    'load_dflash_drafter': ('.speculative.dflash', 'load_dflash_drafter'),
-    'load_minimax_dspark_drafter': ('.patches.minimax_m3_dspark', 'load_minimax_dspark_drafter'),
-    'resolve_splash_target': ('.engine.splash', 'resolve_splash_target'),
-    'scan_splash_ssd_cache': ('.engine.splash', 'scan_ssd_cache'),
-    'splash_draft_to_download': ('.engine.splash', 'splash_draft_to_download'),
-    'splash_memory_estimate': ('.engine.splash', 'splash_memory_estimate'),
-    'splash_repo_id': ('.engine.splash', 'splash_repo_id'),
-    'transformers_engine_problem': ('.engine.transformers_engine', 'transformers_engine_problem'),
-    'yarn_factor': ('.patches.qwen35_yarn', 'yarn_factor'),
+    "BaseEngine": (".engine", "BaseEngine"),
+    "BatchedEngine": (".engine", "BatchedEngine"),
+    "DecisionEngine": (".engine.decision", "DecisionEngine"),
+    "EXTERNAL_ENGINES": (".engine.splash", "EXTERNAL_ENGINES"),
+    "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
+    "OCR_MODEL_GENERATION_DEFAULTS": (".engine.vlm", "OCR_MODEL_GENERATION_DEFAULTS"),
+    "RerankerEngine": (".engine.reranker", "RerankerEngine"),
+    "STSEngine": (".engine.sts", "STSEngine"),
+    "STTEngine": (".engine.stt", "STTEngine"),
+    "SplashEngine": (".engine.splash", "SplashEngine"),
+    "SplashOptions": (".engine.splash", "SplashOptions"),
+    "SplashTarget": (".engine.splash", "SplashTarget"),
+    "TRANSFORMERS_ENGINE": (".engine.transformers_engine", "TRANSFORMERS_ENGINE"),
+    "TTSEngine": (".engine.tts", "TTSEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
+    "VLMBatchedEngine": (".engine.vlm", "VLMBatchedEngine"),
+    "attach_specprefill_draft": (".specprefill.draft", "attach_specprefill_draft"),
+    "bundled_dflash_draft": (".utils.model_loading", "bundled_dflash_draft"),
+    "bundled_dspark_path": (".patches.minimax_m3_dspark", "bundled_dspark_path"),
+    "context_bytes_per_row": (".speculative.dflash", "context_bytes_per_row"),
+    "dflash_batched_supported": (".utils.model_loading", "dflash_batched_supported"),
+    "dflash_draft_for": (".utils.model_loading", "dflash_draft_for"),
+    "ernie5_5_draft_head_bytes": (".patches.ernie5_5.loading", "draft_head_bytes"),
+    "EXPERT_STREAM_FAMILIES": (".engine.splash", "EXPERT_STREAM_FAMILIES"),
+    "find_splash_binary": (".engine.splash", "find_splash_binary"),
+    "lightning_mtp_supported": (".utils.model_loading", "lightning_mtp_supported"),
+    "load_dflash_drafter": (".speculative.dflash", "load_dflash_drafter"),
+    "load_minimax_dspark_drafter": (
+        ".patches.minimax_m3_dspark",
+        "load_minimax_dspark_drafter",
+    ),
+    "resolve_splash_target": (".engine.splash", "resolve_splash_target"),
+    "scan_splash_ssd_cache": (".engine.splash", "scan_ssd_cache"),
+    "splash_draft_to_download": (".engine.splash", "splash_draft_to_download"),
+    "splash_memory_estimate": (".engine.splash", "splash_memory_estimate"),
+    "splash_repo_id": (".engine.splash", "splash_repo_id"),
+    "transformers_engine_problem": (
+        ".engine.transformers_engine",
+        "transformers_engine_problem",
+    ),
+    "yarn_factor": (".patches.qwen35_yarn", "yarn_factor"),
 }
 
 
@@ -2786,12 +2793,21 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < _lazy_import("splash_memory_estimate")(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in _lazy_import("EXPERT_STREAM_FAMILIES")
+            and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < _lazy_import("splash_memory_estimate")(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2836,6 +2852,7 @@ class EnginePool:
                 sparse_kv_memory_bytes=int(
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
+                exact_cached_states=integrations.splash_exact_cached_states,
             ),
         )
 

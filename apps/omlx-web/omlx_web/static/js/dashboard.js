@@ -783,6 +783,7 @@
                     splash_sparse_kv_memory_gb: null,
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
+                    splash_exact_cached_states: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -6880,6 +6881,7 @@
                     splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
                     splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                     splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
+                    splash_exact_cached_states: this.globalSettings.integrations.splash_exact_cached_states,
                 }, {
                     redirectOn401: true,
                     fallbackErrorKey: 'settings.integrations.save_failed',
