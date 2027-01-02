@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
+from .custom_kernels.quant_matmul import fast as quant_fast
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
@@ -62,14 +63,13 @@ from .model_discovery import (
     format_size,
     is_realtime_stt_model,
 )
-from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
     a8_prefill_on,
-    ced_prefill_on,
-    dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ced_prefill_on,
+    dflash_draft_quant_on,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,

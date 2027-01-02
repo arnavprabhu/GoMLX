@@ -9531,7 +9531,12 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_qwen4_exp or is_glm5_next or is_hy_v4 or model_type in ("flint", "muse_glimmer"):
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or model_type in ("flint", "muse_glimmer")
+        ):
             if is_qwen4_exp:
                 head_entries = _collect_streamed_qwen4_exp_final(source, config, collector, working)
             else:
