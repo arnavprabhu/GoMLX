@@ -2166,6 +2166,25 @@ final class AskAITests: XCTestCase {
         XCTAssertNil(historyStore.pendingDeletion)
     }
 
+    func testPrivacySettingsURLs() {
+        XCTAssertEqual(
+            PrivacySettings.url(pane: nil)?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url()?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url(pane: "Privacy_ScreenCapture")?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url(pane: "Privacy_Microphone")?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        )
+    }
+
     @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)

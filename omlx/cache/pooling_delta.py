@@ -105,7 +105,7 @@ def compact_pooling_cache_snapshot(
             # because serialization copies the bytes out. (PoolingCache
             # .extract() copies for the same reason, cache_extras.py:930.)
             delta = pooled[:, expected_start:expected_end]
-            if HAS_MLX and hasattr(mx, "contiguous"):
+            if HAS_MLX:
                 delta = mx.contiguous(delta)
             compacted_states[sub_idx] = (
                 state[0],

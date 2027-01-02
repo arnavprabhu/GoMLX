@@ -18,6 +18,8 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+from omlx._sqlite_store import connect_sqlite_store, initialize_sqlite_store
+
 logger = logging.getLogger(__name__)
 
 ATTACHMENT_URL_PREFIX = "/admin/api/chats/attachments/"
@@ -322,12 +324,58 @@ def _safe_json_loads(raw: str | None, default):
         return default
 
 
+def _create_chat_schema(connection: sqlite3.Connection) -> None:
+    connection.execute("""
+        CREATE TABLE chats (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            manual_title INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            model TEXT,
+            system_prompt TEXT NOT NULL DEFAULT '',
+            active_profile TEXT,
+            model_settings_json TEXT,
+            speculative_engine TEXT,
+            speculative_draft_model TEXT,
+            model_settings_by_model_json TEXT NOT NULL DEFAULT '{}',
+            context_tokens INTEGER NOT NULL DEFAULT 0,
+            messages_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        )
+        """)
+    connection.execute("""
+        CREATE TABLE attachments (
+            id TEXT PRIMARY KEY,
+            mime_type TEXT NOT NULL,
+            filename TEXT NOT NULL DEFAULT '',
+            size_bytes INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'image',
+            created_at TEXT NOT NULL
+        )
+        """)
+    connection.execute("""
+        CREATE TABLE chat_attachments (
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            attachment_id TEXT NOT NULL REFERENCES attachments(id),
+            PRIMARY KEY (chat_id, attachment_id)
+        )
+        """)
+    connection.execute("""
+        CREATE INDEX idx_chats_pinned_updated
+        ON chats(pinned DESC, updated_at DESC)
+        """)
+    connection.execute("""
+        CREATE INDEX idx_chat_attachments_attachment_id
+        ON chat_attachments(attachment_id)
+        """)
+
+
 class ChatStore:
     """SQLite and content-addressed file storage for Web Chat conversations.
 
-    Follows the WAL, schema versioning, and corruption-recovery pattern in
-    ``omlx.usage_history.UsageHistory``. All methods are synchronous and safe
-    to invoke from FastAPI sync endpoints or worker threads.
+    Uses the shared WAL, schema versioning, and corruption-recovery helpers in
+    ``omlx._sqlite_store``. All methods are synchronous and safe to invoke from
+    FastAPI sync endpoints or worker threads.
     """
 
     def __init__(self, base_path: Path):
@@ -340,99 +388,27 @@ class ChatStore:
     def _initialize(self) -> None:
         self.base_path.mkdir(parents=True, exist_ok=True)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
-        connection: sqlite3.Connection | None = None
-        try:
-            connection = self._connect()
-            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise sqlite3.DatabaseError("Chat store integrity check failed")
-        except sqlite3.DatabaseError as exc:
-            code = getattr(exc, "sqlite_errorcode", None)
-            if (
-                code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
-                and str(exc) != "Chat store integrity check failed"
-            ):
-                raise
-            if connection is not None:
-                connection.close()
-                connection = None
-            if self.db_path.exists():
-                self.db_path.replace(self.db_path.with_suffix(".sqlite3.corrupt"))
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(self.db_path) + suffix)
-                if sidecar.exists():
-                    sidecar.replace(Path(str(self.db_path) + ".corrupt" + suffix))
-            logger.warning(
-                "Corrupt chat history preserved as chats.sqlite3.corrupt; starting fresh"
-            )
-            connection = self._connect()
-        finally:
-            if connection is not None:
-                connection.close()
+        initialize_sqlite_store(
+            self.db_path,
+            connect=self._connect,
+            integrity_error_message="Chat store integrity check failed",
+            corrupt_warning_message=(
+                "Corrupt chat history preserved as chats.sqlite3.corrupt; "
+                "starting fresh"
+            ),
+            store_logger=logger,
+        )
 
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.db_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
-                raise ValueError("Unsupported chat store schema version")
-            if version == 0:
-                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            connection.execute("PRAGMA foreign_keys=ON")
-            if version == 0:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("""
-                        CREATE TABLE chats (
-                            id TEXT PRIMARY KEY,
-                            title TEXT NOT NULL DEFAULT '',
-                            manual_title INTEGER NOT NULL DEFAULT 0,
-                            pinned INTEGER NOT NULL DEFAULT 0,
-                            model TEXT,
-                            system_prompt TEXT NOT NULL DEFAULT '',
-                            active_profile TEXT,
-                            model_settings_json TEXT,
-                            speculative_engine TEXT,
-                            speculative_draft_model TEXT,
-                            model_settings_by_model_json TEXT NOT NULL DEFAULT '{}',
-                            context_tokens INTEGER NOT NULL DEFAULT 0,
-                            messages_json TEXT NOT NULL DEFAULT '[]',
-                            updated_at TEXT NOT NULL
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE TABLE attachments (
-                            id TEXT PRIMARY KEY,
-                            mime_type TEXT NOT NULL,
-                            filename TEXT NOT NULL DEFAULT '',
-                            size_bytes INTEGER NOT NULL,
-                            kind TEXT NOT NULL DEFAULT 'image',
-                            created_at TEXT NOT NULL
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE TABLE chat_attachments (
-                            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-                            attachment_id TEXT NOT NULL REFERENCES attachments(id),
-                            PRIMARY KEY (chat_id, attachment_id)
-                        )
-                        """)
-                    connection.execute("""
-                        CREATE INDEX idx_chats_pinned_updated
-                        ON chats(pinned DESC, updated_at DESC)
-                        """)
-                    connection.execute("""
-                        CREATE INDEX idx_chat_attachments_attachment_id
-                        ON chat_attachments(attachment_id)
-                        """)
-                    connection.execute("PRAGMA user_version=1")
-            return connection
-        except Exception:
-            connection.close()
-            raise
+        return connect_sqlite_store(
+            self.db_path,
+            connect_fn=sqlite3.connect,
+            timeout=5.0,
+            create_schema=_create_chat_schema,
+            unsupported_version_error="Unsupported chat store schema version",
+            row_factory=sqlite3.Row,
+            foreign_keys=True,
+        )
 
     def _confined_attachment_path(self, attachment_id: str) -> Path:
         if not is_valid_attachment_id(attachment_id):
