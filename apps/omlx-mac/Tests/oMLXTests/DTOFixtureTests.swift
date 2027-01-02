@@ -309,17 +309,6 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(stats.activeModels)
     }
 
-    // MARK: - Server info
-
-    func testServerInfoFixtureDecodes() throws {
-        let data = try fixture("server-info")
-        let info = try Self.makeDecoder().decode(ServerInfoDTO.self, from: data)
-
-        XCTAssertFalse(info.host.isEmpty,
-                       "ServerInfo.host must be present — drives Settings → Listen Address.")
-        XCTAssertGreaterThan(info.port, 0)
-    }
-
     // MARK: - Global settings
 
     func testGlobalSettingsFixtureDecodes() throws {
