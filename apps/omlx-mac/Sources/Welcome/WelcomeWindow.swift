@@ -60,9 +60,6 @@ final class WelcomeWindowController: NSObject, NSWindowDelegate {
         vm.onOpenDashboard = { [weak self] in
             self?.close()
         }
-        vm.onClose = { [weak self] in
-            self?.close()
-        }
         self.vm = vm
 
         let root = WelcomeView(vm: vm)
@@ -169,7 +166,6 @@ final class WelcomeViewModel {
     @ObservationIgnored var onFinish: ((AppConfig, ServerProcess?) -> Void)?
     @ObservationIgnored var onOpenAppView: (() -> Void)?
     @ObservationIgnored var onOpenDashboard: (() -> Void)?
-    @ObservationIgnored var onClose: (() -> Void)?
 
     @ObservationIgnored private weak var services: AppServices?
     @ObservationIgnored private weak var server: ServerProcess?
@@ -242,12 +238,6 @@ final class WelcomeViewModel {
         starterPollTask = nil
         starterError = nil
         step = .complete
-    }
-
-    func requestClose() {
-        starterPollTask?.cancel()
-        starterPollTask = nil
-        onClose?()
     }
 
     // MARK: Starter models
@@ -448,23 +438,6 @@ final class WelcomeViewModel {
     }
 
     // MARK: Folder picker
-
-    func browseBaseDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = String(localized: "welcome.browse.prompt",
-                              defaultValue: "Select",
-                              comment: "NSOpenPanel button label for the Welcome wizard's folder pickers")
-        panel.message = String(localized: "welcome.browse.base_message",
-                               defaultValue: "Choose a parent folder. An .omlx directory will be created inside it.",
-                               comment: "NSOpenPanel message when picking the Base Directory in Welcome wizard")
-        if panel.runModal() == .OK, let url = panel.url {
-            basePath = url.appendingPathComponent(".omlx", isDirectory: true).path
-        }
-    }
 
     func browseModelDirectory() {
         let panel = NSOpenPanel()
