@@ -103,7 +103,7 @@ struct AskAIFile: Identifiable, Equatable, Codable, Sendable {
     }
 
     static func kind(for filename: String) -> Kind {
-        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        let ext = URL(filePath: filename, directoryHint: .notDirectory).pathExtension.lowercased()
         if documentExtensions.contains(ext) { return .document }
         if plainTextExtensions.contains(ext) { return .text }
         return .code
