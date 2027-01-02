@@ -1148,7 +1148,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
-            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchError'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchLoading'",
+            "ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],

@@ -201,7 +201,9 @@
                                 <span>{{ t('logs.col.message') }}</span>
                             </div>
                             <div class="log-viewport h-[400px] sm:h-[600px]" x-ref="logViewport" tabindex="-1"
-                                 @scroll="onLogScroll($event)" @resize.window="measureLogViewport()">
+                                 @scroll="onLogScroll($event)"
+                                 @resize.window="measureLogViewport(); measureLogRowHeight()"
+                                 x-effect="if (mainTab === 'logs') $nextTick(() => { measureLogViewport(); measureLogRowHeight(); })">
                                 {% call ui.status_banner('!logLoading && logRows.length === 0', kind='status', cls='log-empty', attrs='x-text="logTotalLines > 0 ? window.t(\'logs.empty_filtered\') : window.t(\'logs.empty_file\')"') %}{% endcall %}
                                 <div class="log-spacer" :style="'height: ' + (logRows.length * logRowHeight) + 'px'">
                                     <template x-for="(row, i) in visibleLogRows" :key="row.key">

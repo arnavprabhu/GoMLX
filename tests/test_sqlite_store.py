@@ -260,3 +260,58 @@ def test_initialize_sqlite_store_reraises_non_corrupt_database_error(tmp_path: P
     assert db_path.read_bytes() == b"intact"
     assert not Path(str(db_path) + ".corrupt").exists()
     test_logger.warning.assert_not_called()
+
+
+def test_connect_sqlite_store_runs_migrations_and_rolls_back_on_error(tmp_path: Path):
+    db_path = tmp_path / "migrated.sqlite3"
+    conn_v1 = connect_sqlite_store(
+        db_path,
+        connect_fn=sqlite3.connect,
+        timeout=1.0,
+        create_schema=_create_items_table,
+        unsupported_version_error="Unsupported test schema version",
+    )
+    try:
+        conn_v1.execute("INSERT INTO items (id, name) VALUES (1, 'alpha')")
+        conn_v1.commit()
+        assert conn_v1.execute("PRAGMA user_version").fetchone()[0] == 1
+    finally:
+        conn_v1.close()
+
+    def failing_migration(connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT ''")
+        raise RuntimeError("migration boom")
+
+    with pytest.raises(RuntimeError, match="migration boom"):
+        connect_sqlite_store(
+            db_path,
+            connect_fn=sqlite3.connect,
+            timeout=1.0,
+            create_schema=_create_items_table,
+            unsupported_version_error="Unsupported test schema version",
+            schema_version=2,
+            migrations={1: failing_migration},
+        )
+
+    with sqlite3.connect(db_path) as check:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    def migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+        connection.execute("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'migrated'")
+
+    conn_v2 = connect_sqlite_store(
+        db_path,
+        connect_fn=sqlite3.connect,
+        timeout=1.0,
+        create_schema=_create_items_table,
+        unsupported_version_error="Unsupported test schema version",
+        schema_version=2,
+        migrations={1: migrate_v1_to_v2},
+    )
+    try:
+        assert conn_v2.execute("PRAGMA user_version").fetchone()[0] == 2
+        row = conn_v2.execute("SELECT name, tag FROM items WHERE id = 1").fetchone()
+        assert row == ("alpha", "migrated")
+    finally:
+        conn_v2.close()
+
