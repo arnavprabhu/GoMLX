@@ -1296,6 +1296,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "保存设置",
+  "settings.save.retry": "重试保存",
   "settings.save.saving": "保存中…",
   "settings.models.table.pin": "固定",
   "settings.models.table.pin_on_tooltip": "已固定：预加载，不自动卸载；注意 OOM",

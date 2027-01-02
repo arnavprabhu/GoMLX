@@ -1135,8 +1135,28 @@ def test_live_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
 
         async with pool._lock:
             assert pool._mark_pending_unload_locked(
-                "unloading-model", "memory pressure eviction"
+                "unloading-model",
+                "memory pressure eviction",
+                abort_requested=True,
             )
+            # Lower-priority residency mark cannot clobber eviction or abort_requested.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                pool._REQUEST_UNLOAD_REASON,
+                abort_requested=False,
+                allow_pinned=False,
+            )
+            assert entry.pending_unload_reason == "memory pressure eviction"
+            assert entry.abort_requested is True
+            # Escalating to admin unload raises priority and allow_pinned monotonically.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                "manual admin unload",
+                abort_requested=True,
+                allow_pinned=True,
+            )
+            assert entry.pending_unload_reason == "manual admin unload"
+            assert entry.pending_unload_allow_pinned is True
             assert pool._find_pending_unload_ready_locked() is None
             assert pool._claim_pending_unload_locked("unloading-model") is False
             assert await pool._unload_pending_if_idle_locked("unloading-model") is False
@@ -9954,8 +9974,8 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
                 assert s_sub.offset == expected_offset == r_sub.offset
 
 
-def test_live_inv_ml5_01_open_think_respects_turn_boundary() -> None:
-    """Live conformance for INV-ML5-01: prompt_opens_thinking respects Mistral 5 turn boundaries."""
+def test_live_inv_ml5_04_open_think_respects_turn_boundary() -> None:
+    """Live conformance for INV-ML5-04: prompt_opens_thinking respects Mistral 5 turn boundaries."""
     from omlx.api.thinking import final_turn_start, prompt_opens_thinking
 
     class _Tok:
@@ -9981,8 +10001,8 @@ def test_live_inv_ml5_01_open_think_respects_turn_boundary() -> None:
     assert prompt_opens_thinking(tok, current_open, current_ids)[0] is True
 
 
-def test_live_inv_ml5_02_kv_affine8_row_width_alignment_and_compression() -> None:
-    """Live conformance for INV-ML5-02: kv_affine8.row_width strictly compresses BF16 rows."""
+def test_live_inv_ml5_05_kv_affine8_row_width_alignment_and_compression() -> None:
+    """Live conformance for INV-ML5-05: kv_affine8.row_width strictly compresses BF16 rows."""
     from omlx.patches.mistral_large5.kv_affine8 import GROUP, pack, row_width
 
     assert GROUP == 64
@@ -9994,8 +10014,8 @@ def test_live_inv_ml5_02_kv_affine8_row_width_alignment_and_compression() -> Non
     assert pack(sample).shape[-1] == row_width(64)
 
 
-def test_live_inv_ml5_03_compact_restore_workspace_gating() -> None:
-    """Live conformance for INV-ML5-03: compact.RESTORE_MIN_TOKENS gates restore workspace."""
+def test_live_inv_ml5_06_compact_restore_workspace_gating() -> None:
+    """Live conformance for INV-ML5-06: compact.RESTORE_MIN_TOKENS gates restore workspace."""
     from omlx.patches.mistral_large5.compact import RESTORE_MIN_TOKENS, _use_qmv
 
     assert RESTORE_MIN_TOKENS == 29960
@@ -10003,8 +10023,8 @@ def test_live_inv_ml5_03_compact_restore_workspace_gating() -> None:
     assert _use_qmv(RESTORE_MIN_TOKENS, 16) is False
 
 
-def test_live_inv_ml5_04_mtp_verify_window_and_copy_budget_bound() -> None:
-    """Live conformance for INV-ML5-04: _max_verify_rows and _draft_candidates_kwargs read target caps."""
+def test_live_inv_ml5_07_mtp_verify_window_and_copy_budget_bound() -> None:
+    """Live conformance for INV-ML5-07: _max_verify_rows and _draft_candidates_kwargs read target caps."""
     from omlx.patches.mlx_lm_mtp.batch_generator import (
         _draft_candidates_kwargs,
         _max_verify_rows,
@@ -10116,6 +10136,205 @@ def test_live_inv_dec_06_hindsight_softmax_probability_bounds():
     assert all(0.0 <= p <= 1.0 for p in probs)
     assert math.isclose(sum(probs), 1.0, rel_tol=1e-9, abs_tol=1e-9)
     assert probs[2] > probs[1] >= probs[0]
+
+
+def test_live_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping():
+    """INV-ML5-01 live: indexer_mask_sentinel and indexer_scores_h4_d128 produce finite 16-bit sentinels."""
+    from omlx.patches.mistral_large5.kernels import (
+        indexer_mask_sentinel,
+        indexer_scores_h4_d128,
+    )
+
+    s = z3.Solver()
+    q_offset_v, lc_v, kv_len_v = z3.Ints("q_offset lc kv_len")
+    s.add(
+        q_offset_v >= 1,
+        q_offset_v <= 8,
+        lc_v >= 1,
+        lc_v <= 4,
+        kv_len_v >= q_offset_v + lc_v + 4,
+        kv_len_v <= 32,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-01-live-synth")
+    q_offset = eval_int(m, q_offset_v)
+    lc = eval_int(m, lc_v)
+    kv_len = eval_int(m, kv_len_v)
+
+    assert indexer_mask_sentinel(mx.float16) == -65504.0
+    assert indexer_mask_sentinel(mx.bfloat16) == float(mx.finfo(mx.bfloat16).min)
+    assert indexer_mask_sentinel(mx.float32) == -float("inf")
+
+    mx.random.seed(19)
+    w = mx.random.normal((1, lc, 4)).astype(mx.float32)
+    for dt, expected_bits in ((mx.float16, 0xFBFF), (mx.bfloat16, 0xFF7F)):
+        q = mx.random.normal((1, lc, 4, 128)).astype(dt)
+        k = mx.random.normal((1, 1, kv_len, 128)).astype(dt)
+        scores = indexer_scores_h4_d128(
+            q,
+            k,
+            w,
+            q_offset,
+            out_dtype=dt,
+            sentinel=indexer_mask_sentinel(dt),
+        )
+        mx.eval(scores)
+        assert scores.dtype == dt
+        assert not bool(mx.any(mx.isinf(scores)).item())
+        assert not bool(mx.any(mx.isnan(scores)).item())
+        for row in range(lc):
+            masked_bits = scores[0, row, q_offset + row + 1 :].view(mx.uint16).tolist()
+            assert masked_bits and all(b == expected_bits for b in masked_bits)
+
+
+def test_live_inv_ml5_02_sparse_mqa_mask_dtype_dispatch_and_causal_precedence():
+    """INV-ML5-02 live: _sparse_mqa and _score_chunk handle bool and additive float 4D masks consistently."""
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.sparse_mqa import (
+        MistralLarge5Indexer,
+        MistralSparseMQAAttention,
+    )
+
+    s = z3.Solver()
+    q_len_v, kv_len_v, topk_v = z3.Ints("q_len kv_len topk")
+    s.add(
+        q_len_v >= 4,
+        q_len_v <= 8,
+        kv_len_v >= 16,
+        kv_len_v <= 24,
+        topk_v == 8,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-02-live-synth")
+    q_len = eval_int(m, q_len_v)
+    kv_len = eval_int(m, kv_len_v)
+    topk = eval_int(m, topk_v)
+
+    mx.random.seed(23)
+    cfg = TextConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=128,
+        hybrid_layer_pattern="*",
+        index_topk=topk,
+    )
+    attn = MistralSparseMQAAttention(cfg, has_indexer=False)
+    indexer = MistralLarge5Indexer(hidden_size=64, n_heads=4, head_dim=32, topk=topk)
+
+    q_idx = mx.random.normal((1, q_len, 4, 32)).astype(mx.float16)
+    k_idx = mx.random.normal((1, 1, kv_len, 32)).astype(mx.float16)
+    w_idx = mx.random.normal((1, q_len, 4)).astype(mx.float32)
+    add_mask_f32 = (mx.random.normal((1, 1, q_len, kv_len)) * 0.5).astype(mx.float32)
+    bool_mask = mx.ones((1, 1, q_len, kv_len), dtype=mx.bool_)
+    bool_mask = bool_mask.at[:, :, :, kv_len - 1].multiply(False)
+
+    idx_scores_add = indexer._score_chunk(
+        q_idx, k_idx, w_idx, kv_len - q_len, add_mask_f32
+    )
+    idx_scores_bool = indexer._score_chunk(
+        q_idx, k_idx, w_idx, kv_len - q_len, bool_mask
+    )
+    mx.eval(idx_scores_add, idx_scores_bool)
+    assert idx_scores_add.shape == (1, q_len, kv_len)
+    assert idx_scores_bool.shape == (1, q_len, kv_len)
+
+    for cur_q_len in (1, q_len):
+        q = mx.random.normal((1, 4, cur_q_len, 32)).astype(mx.bfloat16)
+        k = mx.random.normal((1, 1, kv_len, 32)).astype(mx.bfloat16)
+        v = mx.random.normal((1, 1, kv_len, 32)).astype(mx.bfloat16)
+        q_pos = mx.arange(kv_len - cur_q_len, kv_len, dtype=mx.int32)[None, :, None]
+        rand_scores = mx.where(
+            mx.arange(kv_len)[None, None, :] <= q_pos,
+            mx.random.normal((1, cur_q_len, kv_len)),
+            -1e9,
+        )
+        topk_idx = mx.argpartition(-rand_scores, kth=topk - 1, axis=-1)[
+            ..., :topk
+        ].astype(mx.int32)
+        valid = topk_idx <= q_pos
+
+        for mask_dt in (mx.float32, mx.float16):
+            bias = (mx.random.normal((1, 1, cur_q_len, kv_len)) * 0.5).astype(mask_dt)
+            got = attn._sparse_mqa(q, k, v, topk_idx, bias)
+            sel_valid = mx.zeros((1, cur_q_len, kv_len), dtype=mx.bool_)
+            b_i = mx.arange(1, dtype=mx.int32)[:, None, None]
+            l_i = mx.arange(cur_q_len, dtype=mx.int32)[None, :, None]
+            sel_valid = sel_valid.at[b_i, l_i, topk_idx].add(valid)
+            dense_bias = mx.where(
+                sel_valid[:, None, :, :],
+                bias.astype(mx.float32),
+                mx.array(-mx.inf, dtype=mx.float32),
+            )
+            ref = mx.fast.scaled_dot_product_attention(
+                q.astype(mx.float32),
+                k.astype(mx.float32),
+                v.astype(mx.float32),
+                scale=attn.scale,
+                mask=dense_bias,
+            )
+            diff = mx.max(mx.abs(got.astype(mx.float32) - ref)).item()
+            assert diff < 2e-2, f"q_len={cur_q_len}, mask_dt={mask_dt}, diff={diff}"
+
+
+def test_live_inv_ml5_03_sparse_mqa_nax_supports_guard_completeness():
+    """INV-ML5-03 live: sparse_mqa_nax.supports() rejects invalid dtypes, dims, heads, batches, and ranks."""
+    from omlx.patches.mistral_large5 import sparse_mqa_nax
+
+    s = z3.Solver()
+    bad_k_dim_v, bad_v_heads_v = z3.Ints("bad_k_dim bad_v_heads")
+    s.add(
+        bad_k_dim_v >= 64,
+        bad_k_dim_v <= 512,
+        bad_k_dim_v != sparse_mqa_nax.HEAD_DIM,
+        bad_k_dim_v % 64 == 0,
+        bad_v_heads_v >= 2,
+        bad_v_heads_v <= 8,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-03-live-synth")
+    bad_k_dim = eval_int(m, bad_k_dim_v)
+    bad_v_heads = eval_int(m, bad_v_heads_v)
+
+    q_ok = mx.zeros(
+        (1, sparse_mqa_nax.HEADS_PER_TILE, 64, sparse_mqa_nax.HEAD_DIM),
+        dtype=mx.bfloat16,
+    )
+    k_ok = mx.zeros((1, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    v_ok = mx.zeros((1, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    idx_ok = mx.zeros((1, 64, 64), dtype=mx.int32)
+
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok, idx_ok) is True
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float16), idx_ok) is False
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float32), idx_ok) is False
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, mx.zeros((1, 1, 96, bad_k_dim), dtype=mx.bfloat16), v_ok, idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok,
+            k_ok,
+            mx.zeros((1, bad_v_heads, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16),
+            idx_ok,
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok,
+            mx.zeros((2, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16),
+            v_ok,
+            idx_ok,
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, k_ok, v_ok, mx.zeros((1, 64, 64, 1), dtype=mx.int32)
+        )
+        is False
+    )
 
 
 def test_live_inv_eng_08_moe_offload_admission_non_negativity():

@@ -9,7 +9,7 @@ GRAMMAR_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['grammar']; \
 	print(' '.join(repr(r) for r in reqs))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck lint-js format-check-js web test-web test-web-py test-web-browser app check-guardrails
+.PHONY: install install-no-kernels mcp dev dev-no-kernels hooks pre-commit kernels test-kernels clean-kernels lint format-check typecheck lint-js format-check-js lint-swift format-check-swift web test-web test-web-py test-web-browser app check-guardrails
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -86,6 +86,12 @@ format-check-js:
 	$(PYTHON) scripts/check_js.py --check syntax $(FILES)
 	$(PYTHON) scripts/check_js.py --check format $(STATIC_ARGS)
 
+lint-swift:
+	$(PYTHON) scripts/check_swift.py --check lint $(STATIC_ARGS)
+
+format-check-swift:
+	$(PYTHON) scripts/check_swift.py --check format $(STATIC_ARGS)
+
 # Rebuild the web UI CSS and normalize its translation files.
 web:
 	cd apps/omlx-web && $(PYTHON) build_css.py && $(PYTHON) normalize_i18n.py
@@ -102,7 +108,6 @@ test-web-py:
 # python3 -m pip install --group web-ui && python3 -m playwright install chromium).
 test-web-browser:
 	$(PYTHON) -m pytest -o addopts="" --noconftest -v -m integration \
-		-k "not test_dashboard_cluster_dark_has_zero_contrast_violations" \
 		apps/omlx-web/tests/test_admin_a11y_changes.py \
 		apps/omlx-web/tests/test_feedback_and_chat_errors.py \
 		apps/omlx-web/tests/ui

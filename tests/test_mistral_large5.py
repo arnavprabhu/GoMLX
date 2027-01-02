@@ -858,6 +858,170 @@ def test_sparse_mqa_gathered_matches_dense_masked_sdpa(
 
 
 @pytest.mark.parametrize(
+    ("dtype", "expected_bits"),
+    [(mx.float16, 0xFBFF), (mx.bfloat16, 0xFF7F)],
+)
+def test_indexer_16bit_sentinels_are_finite_and_clamped(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype, expected_bits: int
+) -> None:
+    from omlx.patches.mistral_large5.kernels import (
+        indexer_mask_sentinel,
+        indexer_scores_h4_d128,
+    )
+
+    assert indexer_mask_sentinel(dtype) == float(mx.finfo(dtype).min)
+    assert indexer_mask_sentinel(mx.float32) == -float("inf")
+
+    mx.random.seed(41)
+    lc, kv_len, q_offset = 4, 16, 4
+    q = mx.random.normal((1, lc, 4, 128)).astype(dtype)
+    k = mx.random.normal((1, 1, kv_len, 128)).astype(dtype)
+    w = (mx.random.normal((1, lc, 4)) * 1e4).astype(mx.float32)
+
+    scores_k = indexer_scores_h4_d128(
+        q, k, w, q_offset, out_dtype=dtype, sentinel=indexer_mask_sentinel(dtype)
+    )
+    mx.eval(scores_k)
+    assert scores_k.dtype == dtype
+    assert not bool(mx.any(mx.isinf(scores_k)).item())
+    assert not bool(mx.any(mx.isnan(scores_k)).item())
+    for row in range(lc):
+        future = scores_k[0, row, q_offset + row + 1 :].view(mx.uint16)
+        assert future.size > 0 and bool(mx.all(future == expected_bits).item())
+
+    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+        hidden_size=128, n_heads=4, head_dim=128, topk=512
+    )
+    add_mask = (mx.random.normal((1, 1, lc, kv_len)) * 1e4).astype(mx.float32)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(
+        mistral5_sparse_mqa.index_fast, "is_native_available", lambda: True
+    )
+    monkeypatch.setattr(mistral5_sparse_mqa, "is_nax_available", lambda: False)
+    scores_chunk = indexer._score_chunk(q, k, w, q_offset, add_mask)
+    mx.eval(scores_chunk)
+    assert scores_chunk.dtype == dtype
+    assert not bool(mx.any(mx.isinf(scores_chunk)).item())
+    assert not bool(mx.any(mx.isnan(scores_chunk)).item())
+    for row in range(lc):
+        future = scores_chunk[0, row, q_offset + row + 1 :].view(mx.uint16)
+        assert future.size > 0 and bool(mx.all(future == expected_bits).item())
+
+
+@pytest.mark.parametrize(
+    ("q_len", "kv_len", "topk"),
+    [(1, 24, 16), (10, 32, 16), (64, 80, 32)],
+)
+@pytest.mark.parametrize("mask_dtype", [mx.bool_, mx.float32, mx.float16])
+def test_sparse_mqa_4d_boolean_and_additive_float_masks(
+    q_len: int, kv_len: int, topk: int, mask_dtype: mx.Dtype
+) -> None:
+    mx.random.seed(53)
+    cfg = TextConfig(
+        hidden_size=128,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=64,
+        intermediate_size=256,
+        hybrid_layer_pattern="*",
+        index_topk=topk,
+    )
+    attn = mistral5_sparse_mqa.MistralSparseMQAAttention(cfg, has_indexer=False)
+
+    for batch in (1, 2):
+        q = mx.random.normal((batch, 16, q_len, 64)).astype(mx.bfloat16)
+        k = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
+        v = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
+        q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
+        rand_scores = mx.where(
+            mx.arange(kv_len)[None, None, :] <= q_pos,
+            mx.random.normal((batch, q_len, kv_len)),
+            -1e9,
+        )
+        rand_scores = rand_scores.at[:, :, 0].add(1e6)
+        idx = mx.argpartition(-rand_scores, kth=topk - 1, axis=-1)[..., :topk].astype(
+            mx.int32
+        )
+        valid = idx <= q_pos
+        sel_mask = mx.zeros((batch, q_len, kv_len), dtype=mx.bool_)
+        b_i = mx.arange(batch, dtype=mx.int32)[:, None, None]
+        l_i = mx.arange(q_len, dtype=mx.int32)[None, :, None]
+        sel_mask = sel_mask.at[b_i, l_i, idx].add(valid)
+
+        if mask_dtype == mx.bool_:
+            mask = mx.random.uniform(shape=(batch, 1, q_len, kv_len)) > 0.25
+            mask = mask.at[:, :, :, 0].add(True)
+            dense_mask = sel_mask[:, None, :, :] & mask
+        else:
+            mask = (mx.random.normal((batch, 1, q_len, kv_len)) * 0.5).astype(
+                mask_dtype
+            )
+            dense_mask = mx.where(
+                sel_mask[:, None, :, :],
+                mask.astype(mx.float32),
+                mx.array(-mx.inf, dtype=mx.float32),
+            )
+
+        got = attn._sparse_mqa(q, k, v, idx, mask)
+        ref = mx.fast.scaled_dot_product_attention(
+            q.astype(mx.float32),
+            k.astype(mx.float32),
+            v.astype(mx.float32),
+            scale=attn.scale,
+            mask=dense_mask,
+        )
+        max_diff = mx.max(mx.abs(got.astype(mx.float32) - ref))
+        assert bool((max_diff < 2e-2).item())
+
+
+def test_sparse_mqa_nax_supports_rejects_invalid_layouts_and_dtypes() -> None:
+    from omlx.patches.mistral_large5 import sparse_mqa_nax
+
+    q_ok = mx.zeros((1, 16, 64, 256), dtype=mx.bfloat16)
+    k_ok = mx.zeros((1, 1, 96, 256), dtype=mx.bfloat16)
+    v_ok = mx.zeros((1, 1, 96, 256), dtype=mx.bfloat16)
+    idx_ok = mx.zeros((1, 64, 64), dtype=mx.int32)
+
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok, idx_ok) is True
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float16), idx_ok) is False
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float32), idx_ok) is False
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, mx.zeros((1, 1, 96, 128), dtype=mx.bfloat16), v_ok, idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, k_ok, mx.zeros((1, 2, 96, 256), dtype=mx.bfloat16), idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, mx.zeros((2, 1, 96, 256), dtype=mx.bfloat16), v_ok, idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, k_ok, mx.zeros((2, 1, 96, 256), dtype=mx.bfloat16), idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(q_ok, k_ok, v_ok, mx.zeros((2, 64, 64), dtype=mx.int32))
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, k_ok, v_ok, mx.zeros((1, 64, 64, 1), dtype=mx.int32)
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
     ("kwargs", "effort"),
     [
         ({"enable_thinking": False}, "low"),

@@ -8,8 +8,8 @@ import z3
 from ._z3_helpers import assert_proven_invariant
 
 
-def test_inv_ml5_01_open_think_respects_turn_boundary() -> None:
-    """INV-ML5-01: Open [THINK] detection considers only markers after the final turn boundary."""
+def test_inv_ml5_04_open_think_respects_turn_boundary() -> None:
+    """INV-ML5-04: Open [THINK] detection considers only markers after the final turn boundary."""
     turn_pos = z3.Int("turn_pos")
     last_open = z3.Int("last_open")
     last_close = z3.Int("last_close")
@@ -39,15 +39,15 @@ def test_inv_ml5_01_open_think_respects_turn_boundary() -> None:
     mutated_violation = mutated_open
 
     assert_proven_invariant(
-        name="INV-ML5-01",
+        name="INV-ML5-04",
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
     )
 
 
-def test_inv_ml5_02_kv_affine8_row_width_alignment_and_compression() -> None:
-    """INV-ML5-02: Affine8 K/V rows (GROUP=64) strictly compress BF16 rows and preserve exact byte width."""
+def test_inv_ml5_05_kv_affine8_row_width_alignment_and_compression() -> None:
+    """INV-ML5-05: Affine8 K/V rows (GROUP=64) strictly compress BF16 rows and preserve exact byte width."""
     group = 64
     head_dim = z3.Int("head_dim")
     n_groups = z3.Int("n_groups")
@@ -69,15 +69,15 @@ def test_inv_ml5_02_kv_affine8_row_width_alignment_and_compression() -> None:
     )
 
     assert_proven_invariant(
-        name="INV-ML5-02",
+        name="INV-ML5-05",
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
     )
 
 
-def test_inv_ml5_03_compact_restore_workspace_gating() -> None:
-    """INV-ML5-03: Compact expert restore workspace is charged iff chunk rows reach RESTORE_MIN_TOKENS."""
+def test_inv_ml5_06_compact_restore_workspace_gating() -> None:
+    """INV-ML5-06: Compact expert restore workspace is charged iff chunk rows reach RESTORE_MIN_TOKENS."""
     restore_min_tokens = 29960
     chunk_rows = z3.Int("chunk_rows")
     workspace_bytes = z3.Int("workspace_bytes")
@@ -94,15 +94,15 @@ def test_inv_ml5_03_compact_restore_workspace_gating() -> None:
     mutated_violation = workspace_bytes > 0
 
     assert_proven_invariant(
-        name="INV-ML5-03",
+        name="INV-ML5-06",
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,
     )
 
 
-def test_inv_ml5_04_mtp_verify_window_and_copy_budget_bound() -> None:
-    """INV-ML5-04: Mistral 5 wide context-copy verify proposals stay within [0, min(room, cap - 1)]."""
+def test_inv_ml5_07_mtp_verify_window_and_copy_budget_bound() -> None:
+    """INV-ML5-07: Mistral 5 wide context-copy verify proposals stay within [0, min(room, cap - 1)]."""
     cap = 256
     room = z3.Int("room")
     match_len = z3.Int("match_len")
@@ -129,7 +129,7 @@ def test_inv_ml5_04_mtp_verify_window_and_copy_budget_bound() -> None:
     )
 
     assert_proven_invariant(
-        name="INV-ML5-04",
+        name="INV-ML5-07",
         premises=premises,
         violation=violation,
         mutated_violation=mutated_violation,

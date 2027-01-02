@@ -350,6 +350,8 @@ _INDEXER_SCORES_H4_D128_SOURCE = """
                      + (d1 > 0.0f ? d1 : 0.0f) * w1
                      + (d2 > 0.0f ? d2 : 0.0f) * w2
                      + (d3 > 0.0f ? d3 : 0.0f) * w3;
+            const float sent = sentinel[0];
+            sc = isfinite(sc) ? clamp(sc, sent, -sent) : sent;
             out[out_base + kp] = T_OUT(sc);
         }
     }
@@ -1496,6 +1498,20 @@ def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     return out.reshape(x.shape)
 
 
+def indexer_mask_sentinel(dtype: mx.Dtype) -> float:
+    """Return the dtype-safe masked-position sentinel for DSA indexer scores.
+
+    Matches ``omlx/custom_kernels/sparse_index/fast.py`` and
+    ``steel_dsa_indexer_score.h``: finite ``finfo(dtype).min`` for 16-bit
+    native top-k outputs (``-65504.0`` / ``0xFBFF`` for float16 and
+    ``-3.3895313892515355e+38`` / ``0xFF7F`` for bfloat16) and ``-inf`` for
+    float32.
+    """
+    if dtype in (mx.float16, mx.bfloat16):
+        return float(mx.finfo(dtype).min)
+    return -float("inf")
+
+
 def indexer_scores_h4_d128(
     q_chunk: mx.array,
     k: mx.array,
@@ -1503,7 +1519,7 @@ def indexer_scores_h4_d128(
     q_offset: int,
     *,
     out_dtype: mx.Dtype,
-    sentinel: float,
+    sentinel: float | None = None,
 ) -> mx.array:
     """Fused NoPE DSA indexer score kernel for H=4, D=128.
 
@@ -1513,11 +1529,47 @@ def indexer_scores_h4_d128(
         w_chunk: [B, lc, 4] (float32)
         q_offset: causal starting position of q_chunk[:, 0]
         out_dtype: bfloat16/float16 (for native topk) or float32
-        sentinel: causal mask fill value (-1e30 for bf16/fp16, -inf for fp32)
+        sentinel: causal mask fill value (defaults to ``indexer_mask_sentinel(out_dtype)``:
+            ``finfo(out_dtype).min`` for bf16/fp16, ``-inf`` for fp32)
     """
     batch, lc, n_heads, head_dim = q_chunk.shape
     kv_len = k.shape[2]
     assert n_heads == 4 and head_dim == 128
+
+    if sentinel is None:
+        resolved_sentinel = indexer_mask_sentinel(out_dtype)
+    elif out_dtype in (mx.float16, mx.bfloat16):
+        finfo = mx.finfo(out_dtype)
+        resolved_sentinel = max(
+            float(finfo.min), min(float(finfo.max), float(sentinel))
+        )
+    else:
+        resolved_sentinel = float(sentinel)
+
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        q_h = q_chunk.transpose(0, 2, 1, 3)
+        dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
+        scores = mx.sum(
+            mx.maximum(dots, 0.0)
+            * w_chunk.astype(mx.float32).transpose(0, 2, 1)[..., None],
+            axis=1,
+        )
+        q_pos = mx.arange(q_offset, q_offset + lc, dtype=mx.int32)[None, :, None]
+        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
+        causal_allowed = k_pos <= q_pos
+        sent_arr = mx.array(resolved_sentinel, dtype=mx.float32)
+        if out_dtype in (mx.float16, mx.bfloat16):
+            finfo = mx.finfo(out_dtype)
+            lo = mx.array(float(finfo.min), dtype=mx.float32)
+            hi = mx.array(float(finfo.max), dtype=mx.float32)
+            clamped = mx.clip(scores, lo, hi)
+            scores = mx.where(
+                causal_allowed & mx.isfinite(scores), clamped, sent_arr
+            ).astype(out_dtype)
+        else:
+            scores = mx.where(causal_allowed, scores, sent_arr).astype(out_dtype)
+        return scores
+
     kernel = _get_kernel(
         "ml5_indexer_scores_h4_d128",
         ["q", "k", "w", "q_offset", "sentinel"],
@@ -1531,7 +1583,7 @@ def indexer_scores_h4_d128(
             mx.contiguous(k.squeeze(1)),
             mx.contiguous(w_chunk.astype(mx.float32)),
             mx.array([q_offset], dtype=mx.int32),
-            mx.array([sentinel], dtype=mx.float32),
+            mx.array([resolved_sentinel], dtype=mx.float32),
         ],
         template=[("T_IO", q_chunk.dtype), ("T_OUT", out_dtype)],
         grid=(32, n_tiles, batch * lc),

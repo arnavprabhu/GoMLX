@@ -31,10 +31,10 @@ from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import requests
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -84,6 +84,7 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
@@ -3029,7 +3030,8 @@ def _model_options(
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
@@ -6293,22 +6295,8 @@ async def update_global_settings(
 
     runtime_applied: list[str] = []
     sent = request.model_fields_set
-    pending_embedding_batch_size: int | None = None
-    previous_embedding_batch_size: int | None = None
-    pending_max_concurrent_requests: int | None = None
-    previous_max_concurrent_requests: int | None = None
 
-    for req_attr, section_name, section_attr, runtime_name, coerce in _GLOBAL_SIMPLE_FIELDS:
-        value = getattr(request, req_attr)
-        if value is not None:
-            setattr(
-                getattr(global_settings, section_name),
-                section_attr,
-                coerce(value) if coerce else value,
-            )
-            if runtime_name:
-                runtime_applied.append(runtime_name)
-
+    # Phase 1: Validate all request fields before mutating global_settings or runtime state.
     previous_mcp_config = global_settings.mcp.config_path
     mcp_config_updated = False
     should_reload_mcp = False
@@ -6342,16 +6330,6 @@ async def update_global_settings(
                 ) from exc
         mcp_config_updated = should_reload_mcp
 
-    if request.single_model_mode is not None:
-        global_settings.model.single_model_mode = request.single_model_mode
-        if _server_state.engine_pool is not None:
-            _server_state.engine_pool.single_model_mode = request.single_model_mode
-        runtime_applied.append("single_model_mode")
-
-    if request.log_level is not None:
-        global_settings.server.log_level = request.log_level
-        _apply_log_level_runtime(request.log_level)
-        runtime_applied.append("log_level")
     if request.sse_keepalive_mode is not None:
         valid_modes = {"chunk", "comment", "off"}
         if request.sse_keepalive_mode not in valid_modes:
@@ -6360,8 +6338,6 @@ async def update_global_settings(
                 detail=f"Invalid sse_keepalive_mode: {request.sse_keepalive_mode} "
                 f"(must be one of {sorted(valid_modes)})",
             )
-        global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
-        runtime_applied.append("sse_keepalive_mode")
     if request.json_keepalive_mode is not None:
         valid_json_modes = {"off", "space"}
         if request.json_keepalive_mode not in valid_json_modes:
@@ -6370,43 +6346,15 @@ async def update_global_settings(
                 detail=f"Invalid json_keepalive_mode: {request.json_keepalive_mode} "
                 f"(must be one of {sorted(valid_json_modes)})",
             )
-        global_settings.server.json_keepalive_mode = request.json_keepalive_mode
-        runtime_applied.append("json_keepalive_mode")
-    if request.burst_decode_mode is not None:
-        if request.burst_decode_mode not in BURST_DECODE_MODES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid burst_decode_mode: {request.burst_decode_mode} "
-                f"(must be one of {sorted(BURST_DECODE_MODES)})",
-            )
-        mode = request.burst_decode_mode
-        global_settings.server.burst_decode_mode = mode
-        for _key, _value in burst_decode_env(mode).items():
-            os.environ[_key] = _value
-        max_steps, single_s = BURST_DECODE_MODES[mode]
-        for _core, _sched, cfg in _iter_pool_cores(_server_state.engine_pool):
-            if cfg is not None and hasattr(cfg, "decode_burst_budget_single_s"):
-                cfg.decode_burst_max_steps = max_steps
-                cfg.decode_burst_budget_single_s = single_s
-        runtime_applied.append("burst_decode_mode")
-        logger.info(f"Burst Decode mode set to '{mode}'")
-    if request.gpu_keep_warm_interval is not None:
-        interval = max(0.0, float(request.gpu_keep_warm_interval))
-        global_settings.server.gpu_keep_warm_interval = interval
-        keep_warm_pool = _server_state.engine_pool
-        if keep_warm_pool is not None:
-            keep_warm_pool.configure_gpu_keep_warm(interval)
-            keep_warm_pool._ensure_gpu_keep_warm_task()
-        runtime_applied.append("gpu_keep_warm_interval")
-    if request.gpu_keep_warm_idle_window is not None:
-        window = max(0.0, float(request.gpu_keep_warm_idle_window))
-        global_settings.server.gpu_keep_warm_idle_window = window
-        window_pool = _server_state.engine_pool
-        if window_pool is not None:
-            window_pool.configure_gpu_keep_warm(
-                global_settings.server.gpu_keep_warm_interval, window
-            )
-        runtime_applied.append("gpu_keep_warm_idle_window")
+    if (
+        request.burst_decode_mode is not None
+        and request.burst_decode_mode not in BURST_DECODE_MODES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid burst_decode_mode: {request.burst_decode_mode} "
+            f"(must be one of {sorted(BURST_DECODE_MODES)})",
+        )
     if request.max_audio_upload_size is not None:
         from ..config import parse_size
 
@@ -6420,11 +6368,11 @@ async def update_global_settings(
             raise HTTPException(
                 status_code=400, detail="max_audio_upload_size must be positive"
             )
-        global_settings.server.max_audio_upload_size = request.max_audio_upload_size
-        runtime_applied.append("max_audio_upload_size")
+
+    cleaned_server_aliases: list[str] | None = None
     if request.server_aliases is not None:
-        cleaned: list[str] = []
-        seen: set[str] = set()
+        cleaned_server_aliases = []
+        seen_aliases: set[str] = set()
         for alias in request.server_aliases:
             if not isinstance(alias, str):
                 raise HTTPException(
@@ -6432,39 +6380,16 @@ async def update_global_settings(
                     detail="Invalid server alias: each alias must be a string",
                 )
             value = alias.strip()
-            if not value or value in seen:
+            if not value or value in seen_aliases:
                 continue
             if not is_valid_alias(value):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Invalid server alias: {value!r} (must be a hostname or IP address)",
                 )
-            seen.add(value)
-            cleaned.append(value)
-        global_settings.server.server_aliases = cleaned
-        runtime_applied.append("server_aliases")
+            seen_aliases.add(value)
+            cleaned_server_aliases.append(value)
 
-    # Apply model settings
-    new_dirs = None
-    if request.model_dirs is not None:
-        new_dirs = [d for d in request.model_dirs if d.strip()]
-    elif request.model_dir is not None:
-        new_dirs = [request.model_dir]
-    if new_dirs is not None and new_dirs != global_settings.model.model_dirs:
-        effective_dirs = [
-            str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
-        ]
-        success, msg = await _apply_model_dirs_runtime(effective_dirs)
-        if not success:
-            raise HTTPException(
-                status_code=400, detail=f"Failed to change model directories: {msg}"
-            )
-        global_settings.model.model_dirs = new_dirs
-        global_settings.model.model_dir = new_dirs[0] if new_dirs else None
-        runtime_applied.append("model_dirs")
-        logger.info(msg)
-
-    # Apply memory guard tier + custom ceiling change (Live)
     if (
         request.memory_guard_tier is not None
         or request.memory_guard_custom_ceiling_gb is not None
@@ -6487,48 +6412,8 @@ async def update_global_settings(
                     "memory_guard_tier is 'custom'"
                 ],
             )
-        if request.memory_guard_tier is not None:
-            global_settings.memory.memory_guard_tier = request.memory_guard_tier
-        if request.memory_guard_custom_ceiling_gb is not None:
-            global_settings.memory.memory_guard_custom_ceiling_gb = float(
-                request.memory_guard_custom_ceiling_gb
-            )
-        try:
-            success, msg = await _apply_memory_guard_tier_runtime(
-                tier=request.memory_guard_tier,
-                custom_ceiling_gb=request.memory_guard_custom_ceiling_gb,
-            )
-            if success:
-                runtime_applied.append("memory_guard_tier")
-                logger.info(msg)
-            else:
-                logger.warning(f"Failed to apply memory_guard_tier: {msg}")
-        except Exception as e:
-            logger.warning(f"Error applying memory_guard_tier: {e}")
 
-    if request.memory_prefill_memory_guard is not None:
-        global_settings.memory.prefill_memory_guard = request.memory_prefill_memory_guard
-        if _server_state.process_memory_enforcer is not None:
-            _server_state.process_memory_enforcer.prefill_memory_guard = (
-                request.memory_prefill_memory_guard
-            )
-        runtime_applied.append("prefill_memory_guard")
-        logger.info(
-            f"Prefill memory guard "
-            f"{'enabled' if request.memory_prefill_memory_guard else 'disabled'}"
-        )
-
-    # Apply scheduler settings
-    if request.max_concurrent_requests is not None:
-        if request.max_concurrent_requests != global_settings.scheduler.max_concurrent_requests:
-            previous_max_concurrent_requests = (
-                global_settings.scheduler.max_concurrent_requests
-            )
-            global_settings.scheduler.max_concurrent_requests = (
-                request.max_concurrent_requests
-            )
-            pending_max_concurrent_requests = request.max_concurrent_requests
-
+    pending_embedding_batch_size: int | None = None
     if request.embedding_batch_size is not None:
         if request.embedding_batch_size <= 0:
             raise HTTPException(
@@ -6536,21 +6421,10 @@ async def update_global_settings(
             )
         pending_embedding_batch_size = request.embedding_batch_size
 
-    pool = getattr(_server_state, "engine_pool", None)
-    if request.chunked_prefill is not None:
-        global_settings.scheduler.chunked_prefill = request.chunked_prefill
-        if pool is not None:
-            pool_config = getattr(pool, "_scheduler_config", None)
-            if pool_config is not None:
-                pool_config.chunked_prefill = request.chunked_prefill
-            for _core, scheduler, _cfg in _iter_pool_cores(pool):
-                if scheduler is not None and hasattr(scheduler, "config"):
-                    scheduler.config.chunked_prefill = request.chunked_prefill
-        runtime_applied.append("chunked_prefill")
-
+    normalized_prefill_priority: str | None = None
     if request.prefill_priority is not None:
-        value = request.prefill_priority.strip().lower()
-        if value not in ("context", "speed"):
+        normalized_prefill_priority = request.prefill_priority.strip().lower()
+        if normalized_prefill_priority not in ("context", "speed"):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -6558,45 +6432,6 @@ async def update_global_settings(
                     f"(must be 'context' or 'speed')"
                 ),
             )
-        global_settings.scheduler.prefill_priority = value
-        if pool is not None:
-            pool_config = getattr(pool, "_scheduler_config", None)
-            if pool_config is not None:
-                pool_config.prefill_speed_priority = value == "speed"
-            for _core, scheduler, _cfg in _iter_pool_cores(pool):
-                if scheduler is not None:
-                    scheduler._prefill_speed_priority = value == "speed"
-                    if hasattr(scheduler, "config"):
-                        scheduler.config.prefill_speed_priority = value == "speed"
-        runtime_applied.append("prefill_priority")
-
-    concurrent_priority = request.concurrent_priority
-    if concurrent_priority is None and request.decode_fairness is not None:
-        current = global_settings.scheduler.concurrent_priority
-        if not request.decode_fairness:
-            concurrent_priority = "prefill"
-        elif current == "prefill":
-            concurrent_priority = "balanced"
-        else:
-            concurrent_priority = current
-    if concurrent_priority is not None:
-        global_settings.scheduler.concurrent_priority = concurrent_priority
-        enabled = concurrent_priority != "prefill"
-        adaptive = concurrent_priority == "balanced"
-        if pool is not None:
-            pool_config = getattr(pool, "_scheduler_config", None)
-            if pool_config is not None:
-                pool_config.decode_fairness = enabled
-                pool_config.adaptive_decode_share = adaptive
-            for _core, scheduler, _cfg in _iter_pool_cores(pool):
-                if scheduler is not None:
-                    scheduler._decode_fairness = enabled
-                    scheduler._adaptive_decode_share = adaptive
-                    scheduler._decode_time_owed_s = 0.0
-                    if hasattr(scheduler, "config"):
-                        scheduler.config.decode_fairness = enabled
-                        scheduler.config.adaptive_decode_share = adaptive
-        runtime_applied.append("concurrent_priority")
 
     if request.hot_cache_max_size is not None:
         try:
@@ -6628,7 +6463,9 @@ async def update_global_settings(
     current_gdn_raw = getattr(global_settings.cache, "gdn_ssd_split_enabled", False)
     current_hot_only = getattr(global_settings.cache, "hot_cache_only", False)
     effective_hot_only = (
-        request.hot_cache_only if request.hot_cache_only is not None else current_hot_only is True
+        request.hot_cache_only
+        if request.hot_cache_only is not None
+        else current_hot_only is True
     )
     current_cache_enabled = getattr(global_settings.cache, "enabled", True)
     effective_cache_enabled = (
@@ -6676,12 +6513,93 @@ async def update_global_settings(
             detail="gdn_sidecar_precision must be one of: fp32, bf16, int8, rht_int8, rht_int16",
         )
 
-    cache_changed = False
-    for req_attr, cache_attr in _GLOBAL_CACHE_SIMPLE_FIELDS:
-        val = getattr(request, req_attr)
-        if val is not None and val != getattr(global_settings.cache, cache_attr):
-            setattr(global_settings.cache, cache_attr, val)
-            cache_changed = True
+    normalized_splash_path: str | None = None
+    if "splash_path" in sent:
+        normalized_splash_path = (request.splash_path or "").strip() or None
+        if (
+            normalized_splash_path
+            and normalized_splash_path != global_settings.integrations.splash_path
+        ):
+            binary, reason = await asyncio.to_thread(
+                inspect_splash_binary,
+                Path(normalized_splash_path).expanduser(),
+                auto_detected=False,
+            )
+            if binary is None:
+                raise HTTPException(status_code=400, detail=reason)
+    for req_attr, valid_set, label in _GLOBAL_INTEGRATION_CHOICES:
+        if req_attr in sent:
+            val = getattr(request, req_attr)
+            if val not in valid_set:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{label} must be one of {sorted(valid_set)}",
+                )
+    for req_attr, check_fn, msg in _GLOBAL_INTEGRATION_RANGES:
+        if req_attr in sent:
+            val = getattr(request, req_attr)
+            if check_fn(val):
+                raise HTTPException(status_code=400, detail=msg)
+    transformed_integrations: dict[str, Any] = {}
+    for req_attr, transform in _GLOBAL_INTEGRATION_TRANSFORMS:
+        if req_attr in sent:
+            transformed_integrations[req_attr] = transform(getattr(request, req_attr))
+    if "transformers_engine_enabled" in sent:
+        enabled = bool(request.transformers_engine_enabled)
+        if (
+            enabled
+            and not global_settings.integrations.transformers_engine_enabled
+            and pytorch_version() is None
+            and not torch_runtime(global_settings.base_path).installed()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download the PyTorch runtime before turning on the Transformers engine",
+            )
+    if "latest_transformers_enabled" in sent:
+        enabled = bool(request.latest_transformers_enabled)
+        if (
+            enabled
+            and latest_transformers(global_settings.base_path).installed() is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download a transformers release that passes the import check before turning on latest transformers",
+            )
+
+    # Compute derived state transitions before mutating global_settings.
+    new_dirs: list[str] | None = None
+    if request.model_dirs is not None:
+        new_dirs = [d for d in request.model_dirs if d.strip()]
+    elif request.model_dir is not None:
+        new_dirs = [request.model_dir]
+    model_dirs_changed = (
+        new_dirs is not None and new_dirs != global_settings.model.model_dirs
+    )
+
+    pending_max_concurrent_requests: int | None = None
+    if (
+        request.max_concurrent_requests is not None
+        and request.max_concurrent_requests
+        != global_settings.scheduler.max_concurrent_requests
+    ):
+        pending_max_concurrent_requests = request.max_concurrent_requests
+
+    concurrent_priority = request.concurrent_priority
+    if concurrent_priority is None and request.decode_fairness is not None:
+        current = global_settings.scheduler.concurrent_priority
+        if not request.decode_fairness:
+            concurrent_priority = "prefill"
+        elif current == "prefill":
+            concurrent_priority = "balanced"
+        else:
+            concurrent_priority = current
+
+    cache_changed = any(
+        (val := getattr(request, req_attr)) is not None
+        and val != getattr(global_settings.cache, cache_attr)
+        for req_attr, cache_attr in _GLOBAL_CACHE_SIMPLE_FIELDS
+    )
     if request.ssd_cache_dir is not None:
         requested_cache_dir = (
             Path(request.ssd_cache_dir).expanduser().resolve()
@@ -6690,25 +6608,404 @@ async def update_global_settings(
         )
         if (
             requested_cache_dir
-            != global_settings.cache.get_ssd_cache_dir(global_settings.base_path).resolve()
+            != global_settings.cache.get_ssd_cache_dir(
+                global_settings.base_path
+            ).resolve()
         ):
-            global_settings.cache.ssd_cache_dir = request.ssd_cache_dir
             cache_changed = True
     if requested_storage is not None:
         if requested_storage != global_settings.cache.get_gdn_snapshot_storage():
-            global_settings.cache.set_gdn_snapshot_storage(requested_storage)
             cache_changed = True
     elif request.gdn_ssd_split_enabled is not None:
         if request.gdn_ssd_split_enabled != global_settings.cache.gdn_ssd_split_enabled:
-            global_settings.cache.gdn_ssd_split_enabled = request.gdn_ssd_split_enabled
             cache_changed = True
-    if request.gdn_sidecar_precision is not None:
-        new_sidecar_dtype = request.gdn_sidecar_precision.lower()
-        if new_sidecar_dtype != global_settings.cache.gdn_sidecar_state_dtype:
-            global_settings.cache.gdn_sidecar_state_dtype = new_sidecar_dtype
-            cache_changed = True
+    if (
+        request.gdn_sidecar_precision is not None
+        and request.gdn_sidecar_precision.lower()
+        != global_settings.cache.gdn_sidecar_state_dtype
+    ):
+        cache_changed = True
+
+    external_store_changes: list[str] = []
+    if (
+        request.hf_cache_enabled is not None
+        and global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled
+    ):
+        external_store_changes.append("hf_cache_enabled")
+    if (
+        request.ollama_models_enabled is not None
+        and global_settings.model.ollama_models_enabled != request.ollama_models_enabled
+    ):
+        external_store_changes.append("ollama_models_enabled")
+    if (
+        request.lmstudio_models_enabled is not None
+        and global_settings.model.lmstudio_models_enabled
+        != request.lmstudio_models_enabled
+    ):
+        external_store_changes.append("lmstudio_models_enabled")
+
+    desktop_previously_enabled: bool | None = (
+        bool(getattr(global_settings.claude_code, "desktop_enabled", False))
+        if "claude_code_desktop_enabled" in sent
+        else None
+    )
+
+    previous_api_key = global_settings.auth.api_key
+    new_secret_key: str | None = None
+    caller_session_remember: bool | None = None
+    api_key_changed = False
+    if request.api_key is not None:
+        api_key_changed = previous_api_key is None or not compare_keys(
+            request.api_key, previous_api_key
+        )
+        if api_key_changed:
+            caller_session_remember = get_session_remember(http_request)
+            new_secret_key = secrets.token_hex(32)
+
+    def _apply_fields(target: Any) -> None:
+        for (
+            req_attr,
+            section_name,
+            section_attr,
+            _runtime_name,
+            coerce,
+        ) in _GLOBAL_SIMPLE_FIELDS:
+            val = getattr(request, req_attr)
+            if val is not None:
+                setattr(
+                    getattr(target, section_name),
+                    section_attr,
+                    coerce(val) if coerce else val,
+                )
+        if request.single_model_mode is not None:
+            target.model.single_model_mode = request.single_model_mode
+        if request.log_level is not None:
+            target.server.log_level = request.log_level
+        if request.sse_keepalive_mode is not None:
+            target.server.sse_keepalive_mode = request.sse_keepalive_mode
+        if request.json_keepalive_mode is not None:
+            target.server.json_keepalive_mode = request.json_keepalive_mode
+        if request.burst_decode_mode is not None:
+            target.server.burst_decode_mode = request.burst_decode_mode
+        if request.gpu_keep_warm_interval is not None:
+            target.server.gpu_keep_warm_interval = max(
+                0.0, float(request.gpu_keep_warm_interval)
+            )
+        if request.gpu_keep_warm_idle_window is not None:
+            target.server.gpu_keep_warm_idle_window = max(
+                0.0, float(request.gpu_keep_warm_idle_window)
+            )
+        if request.max_audio_upload_size is not None:
+            target.server.max_audio_upload_size = request.max_audio_upload_size
+        if cleaned_server_aliases is not None:
+            target.server.server_aliases = list(cleaned_server_aliases)
+        if model_dirs_changed and new_dirs is not None:
+            target.model.model_dirs = list(new_dirs)
+            target.model.model_dir = new_dirs[0] if new_dirs else None
+        if request.memory_guard_tier is not None:
+            target.memory.memory_guard_tier = request.memory_guard_tier
+        if request.memory_guard_custom_ceiling_gb is not None:
+            target.memory.memory_guard_custom_ceiling_gb = float(
+                request.memory_guard_custom_ceiling_gb
+            )
+        if request.memory_prefill_memory_guard is not None:
+            target.memory.prefill_memory_guard = request.memory_prefill_memory_guard
+        if pending_max_concurrent_requests is not None:
+            target.scheduler.max_concurrent_requests = pending_max_concurrent_requests
+        if pending_embedding_batch_size is not None:
+            target.scheduler.embedding_batch_size = pending_embedding_batch_size
+        if request.chunked_prefill is not None:
+            target.scheduler.chunked_prefill = request.chunked_prefill
+        if normalized_prefill_priority is not None:
+            target.scheduler.prefill_priority = normalized_prefill_priority
+        if concurrent_priority is not None:
+            target.scheduler.concurrent_priority = concurrent_priority
+        for req_attr, cache_attr in _GLOBAL_CACHE_SIMPLE_FIELDS:
+            val = getattr(request, req_attr)
+            if val is not None and val != getattr(target.cache, cache_attr):
+                setattr(target.cache, cache_attr, val)
+        if request.ssd_cache_dir is not None:
+            requested_dir = (
+                Path(request.ssd_cache_dir).expanduser().resolve()
+                if request.ssd_cache_dir
+                else (target.base_path / "cache").resolve()
+            )
+            if (
+                requested_dir
+                != target.cache.get_ssd_cache_dir(target.base_path).resolve()
+            ):
+                target.cache.ssd_cache_dir = request.ssd_cache_dir
+        if (
+            requested_storage is not None
+            and requested_storage != target.cache.get_gdn_snapshot_storage()
+        ):
+            target.cache.set_gdn_snapshot_storage(requested_storage)
+        elif (
+            requested_storage is None
+            and request.gdn_ssd_split_enabled is not None
+            and request.gdn_ssd_split_enabled != target.cache.gdn_ssd_split_enabled
+        ):
+            target.cache.gdn_ssd_split_enabled = request.gdn_ssd_split_enabled
+        if request.gdn_sidecar_precision is not None:
+            new_sidecar_dtype = request.gdn_sidecar_precision.lower()
+            if new_sidecar_dtype != target.cache.gdn_sidecar_state_dtype:
+                target.cache.gdn_sidecar_state_dtype = new_sidecar_dtype
+        if request.ane_compile_cache is not None:
+            target.cache.ane_compile_cache = request.ane_compile_cache
+        if request.usage_history is not None:
+            target.usage.usage_history = request.usage_history
+        for (
+            req_attr,
+            section_name,
+            section_attr,
+            _env_keys,
+            _runtime_tag,
+        ) in _GLOBAL_ENV_SPECS:
+            val = getattr(request, req_attr)
+            if val is not None:
+                setattr(getattr(target, section_name), section_attr, val)
+        if request.hf_cache_enabled is not None:
+            target.huggingface.hf_cache_enabled = request.hf_cache_enabled
+        if request.ollama_models_enabled is not None:
+            target.model.ollama_models_enabled = request.ollama_models_enabled
+        if request.lmstudio_models_enabled is not None:
+            target.model.lmstudio_models_enabled = request.lmstudio_models_enabled
+        for req_attr, section_attr, use_set in _GLOBAL_SAMPLING_FIELDS:
+            val = getattr(request, req_attr)
+            if (req_attr in sent) if use_set else (val is not None):
+                setattr(target.sampling, section_attr, val)
+        for req_attr, section_attr, use_set in _GLOBAL_CLAUDE_CODE_FIELDS:
+            val = getattr(request, req_attr)
+            if (req_attr in sent) if use_set else (val is not None):
+                setattr(target.claude_code, section_attr, val)
+        if "claude_code_desktop_enabled" in sent:
+            target.claude_code.desktop_enabled = bool(
+                request.claude_code_desktop_enabled
+            )
+        for req_attr, section_attr in _GLOBAL_INTEGRATION_PASSTHROUGH:
+            if req_attr in sent:
+                setattr(target.integrations, section_attr, getattr(request, req_attr))
+        for req_attr, section_attr in _GLOBAL_INTEGRATION_BOOLS:
+            if req_attr in sent:
+                setattr(
+                    target.integrations, section_attr, bool(getattr(request, req_attr))
+                )
+        if "splash_path" in sent:
+            target.integrations.splash_path = normalized_splash_path
+        for req_attr, _valid_set, _label in _GLOBAL_INTEGRATION_CHOICES:
+            if req_attr in sent:
+                setattr(target.integrations, req_attr, getattr(request, req_attr))
+        for req_attr, _check_fn, _msg in _GLOBAL_INTEGRATION_RANGES:
+            if req_attr in sent:
+                setattr(target.integrations, req_attr, getattr(request, req_attr))
+        for req_attr, transformed_val in transformed_integrations.items():
+            setattr(target.integrations, req_attr, transformed_val)
+        if "transformers_engine_enabled" in sent:
+            target.integrations.transformers_engine_enabled = bool(
+                request.transformers_engine_enabled
+            )
+        if "latest_transformers_enabled" in sent:
+            target.integrations.latest_transformers_enabled = bool(
+                request.latest_transformers_enabled
+            )
+        if "ui_dashboard_layout" in sent:
+            layout = request.ui_dashboard_layout
+            target.ui.dashboard_layout = (
+                layout.model_dump() if layout is not None else None
+            )
+        if "ui_custom_theme" in sent:
+            theme = request.ui_custom_theme
+            target.ui.custom_theme = (
+                theme.model_dump()
+                if theme is not None and (theme.light or theme.dark)
+                else None
+            )
+        if "idle_timeout_seconds" in sent:
+            target.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
+        if request.api_key is not None:
+            if api_key_changed and new_secret_key is not None:
+                target.auth.secret_key = new_secret_key
+            target.auth.api_key = request.api_key
+        if request.allow_unauthenticated_inference is not None:
+            target.auth.allow_unauthenticated_inference = (
+                request.allow_unauthenticated_inference
+            )
+        if mcp_config_updated:
+            target.mcp.config_path = normalized_mcp_config
+
+    # Validate full settings model on a candidate copy before mutating global_settings.
+    candidate_settings = copy.deepcopy(global_settings)
+    _apply_fields(candidate_settings)
+    errors = candidate_settings.validate()
+    if errors:
+        raise HTTPException(status_code=400, detail=errors)
+
+    # Validate runtime directory changes before mutating global_settings.
+    if model_dirs_changed and new_dirs is not None:
+        effective_dirs = [
+            str(d) for d in candidate_settings.get_effective_model_dirs(new_dirs)
+        ]
+        success, msg = await _apply_model_dirs_runtime(effective_dirs)
+        if not success:
+            raise HTTPException(
+                status_code=400, detail=f"Failed to change model directories: {msg}"
+            )
+        runtime_applied.append("model_dirs")
+        logger.info(msg)
+
+    if external_store_changes:
+        effective_dirs = [str(d) for d in candidate_settings.get_effective_model_dirs()]
+        success, msg = await _apply_model_dirs_runtime(effective_dirs, writable=False)
+        if not success:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to update external model store discovery: {msg}",
+            )
+        runtime_applied.extend(external_store_changes)
+
+    # Phase 2: Commit validated changes to global_settings and persist to disk.
+    previous_settings = copy.deepcopy(global_settings)
+    _apply_fields(global_settings)
+    try:
+        await _save_global_settings_async(global_settings)
+    except Exception as e:
+        for section_name, _section_cls in global_settings._section_fields():
+            setattr(
+                global_settings, section_name, getattr(previous_settings, section_name)
+            )
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save settings: {e}"
+        ) from e
+
+    # Phase 3: Apply runtime side effects after settings are validated and persisted.
+    for (
+        req_attr,
+        _section_name,
+        _section_attr,
+        runtime_name,
+        _coerce,
+    ) in _GLOBAL_SIMPLE_FIELDS:
+        if getattr(request, req_attr) is not None and runtime_name:
+            runtime_applied.append(runtime_name)
+
+    if request.single_model_mode is not None:
+        if _server_state.engine_pool is not None:
+            _server_state.engine_pool.single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
+
+    if request.log_level is not None:
+        _apply_log_level_runtime(request.log_level)
+        runtime_applied.append("log_level")
+    if request.sse_keepalive_mode is not None:
+        runtime_applied.append("sse_keepalive_mode")
+    if request.json_keepalive_mode is not None:
+        runtime_applied.append("json_keepalive_mode")
+    if request.burst_decode_mode is not None:
+        mode = request.burst_decode_mode
+        for _key, _value in burst_decode_env(mode).items():
+            os.environ[_key] = _value
+        max_steps, single_s = BURST_DECODE_MODES[mode]
+        for _core, _sched, cfg in _iter_pool_cores(_server_state.engine_pool):
+            if cfg is not None and hasattr(cfg, "decode_burst_budget_single_s"):
+                cfg.decode_burst_max_steps = max_steps
+                cfg.decode_burst_budget_single_s = single_s
+        runtime_applied.append("burst_decode_mode")
+        logger.info(f"Burst Decode mode set to '{mode}'")
+    if request.gpu_keep_warm_interval is not None:
+        interval = global_settings.server.gpu_keep_warm_interval
+        keep_warm_pool = _server_state.engine_pool
+        if keep_warm_pool is not None:
+            keep_warm_pool.configure_gpu_keep_warm(interval)
+            keep_warm_pool._ensure_gpu_keep_warm_task()
+        runtime_applied.append("gpu_keep_warm_interval")
+    if request.gpu_keep_warm_idle_window is not None:
+        window = global_settings.server.gpu_keep_warm_idle_window
+        window_pool = _server_state.engine_pool
+        if window_pool is not None:
+            window_pool.configure_gpu_keep_warm(
+                global_settings.server.gpu_keep_warm_interval, window
+            )
+        runtime_applied.append("gpu_keep_warm_idle_window")
+    if request.max_audio_upload_size is not None:
+        runtime_applied.append("max_audio_upload_size")
+    if cleaned_server_aliases is not None:
+        runtime_applied.append("server_aliases")
+
+    if (
+        request.memory_guard_tier is not None
+        or request.memory_guard_custom_ceiling_gb is not None
+    ):
+        try:
+            success, msg = await _apply_memory_guard_tier_runtime(
+                tier=request.memory_guard_tier,
+                custom_ceiling_gb=request.memory_guard_custom_ceiling_gb,
+            )
+            if success:
+                runtime_applied.append("memory_guard_tier")
+                logger.info(msg)
+            else:
+                logger.warning(f"Failed to apply memory_guard_tier: {msg}")
+        except Exception as e:
+            logger.warning(f"Error applying memory_guard_tier: {e}")
+
+    if request.memory_prefill_memory_guard is not None:
+        enforcer: Any = _server_state.process_memory_enforcer
+        if enforcer is not None:
+            enforcer.prefill_memory_guard = request.memory_prefill_memory_guard
+        runtime_applied.append("prefill_memory_guard")
+        logger.info(
+            f"Prefill memory guard "
+            f"{'enabled' if request.memory_prefill_memory_guard else 'disabled'}"
+        )
+
+    pool = getattr(_server_state, "engine_pool", None)
+    if request.chunked_prefill is not None:
+        if pool is not None:
+            pool_config = getattr(pool, "_scheduler_config", None)
+            if pool_config is not None:
+                pool_config.chunked_prefill = request.chunked_prefill
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
+                if scheduler is not None and hasattr(scheduler, "config"):
+                    scheduler.config.chunked_prefill = request.chunked_prefill
+        runtime_applied.append("chunked_prefill")
+
+    if normalized_prefill_priority is not None:
+        if pool is not None:
+            pool_config = getattr(pool, "_scheduler_config", None)
+            if pool_config is not None:
+                pool_config.prefill_speed_priority = (
+                    normalized_prefill_priority == "speed"
+                )
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
+                if scheduler is not None:
+                    scheduler._prefill_speed_priority = (
+                        normalized_prefill_priority == "speed"
+                    )
+                    if hasattr(scheduler, "config"):
+                        scheduler.config.prefill_speed_priority = (
+                            normalized_prefill_priority == "speed"
+                        )
+        runtime_applied.append("prefill_priority")
+
+    if concurrent_priority is not None:
+        enabled = concurrent_priority != "prefill"
+        adaptive = concurrent_priority == "balanced"
+        if pool is not None:
+            pool_config = getattr(pool, "_scheduler_config", None)
+            if pool_config is not None:
+                pool_config.decode_fairness = enabled
+                pool_config.adaptive_decode_share = adaptive
+            for _core, scheduler, _cfg in _iter_pool_cores(pool):
+                if scheduler is not None:
+                    scheduler._decode_fairness = enabled
+                    scheduler._adaptive_decode_share = adaptive
+                    scheduler._decode_time_owed_s = 0.0
+                    if hasattr(scheduler, "config"):
+                        scheduler.config.decode_fairness = enabled
+                        scheduler.config.adaptive_decode_share = adaptive
+        runtime_applied.append("concurrent_priority")
+
     if request.ane_compile_cache is not None:
-        global_settings.cache.ane_compile_cache = request.ane_compile_cache
         _sync_env_vars(
             ("OMLX_QWEN35_ANE_COMPILE_CACHE",),
             "1" if request.ane_compile_cache else "",
@@ -6726,7 +7023,6 @@ async def update_global_settings(
             logger.warning(f"Failed to apply cache settings runtime: {msg}")
 
     if request.usage_history is not None:
-        global_settings.usage.usage_history = request.usage_history
         from ..server_metrics import get_server_metrics
 
         history = get_server_metrics().usage_history
@@ -6735,11 +7031,16 @@ async def update_global_settings(
         runtime_applied.append("usage_history")
 
     network_changed = False
-    for req_attr, section_name, section_attr, env_keys, runtime_tag in _GLOBAL_ENV_SPECS:
+    for (
+        req_attr,
+        _section_name,
+        _section_attr,
+        env_keys,
+        runtime_tag,
+    ) in _GLOBAL_ENV_SPECS:
         val = getattr(request, req_attr)
         if val is None:
             continue
-        setattr(getattr(global_settings, section_name), section_attr, val)
         _sync_env_vars(env_keys, val)
         if runtime_tag:
             runtime_applied.append(runtime_tag)
@@ -6749,42 +7050,10 @@ async def update_global_settings(
         runtime_applied.append("network")
         logger.info("Network settings updated")
 
-    external_store_changes: list[str] = []
-    if (
-        request.hf_cache_enabled is not None
-        and global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled
-    ):
-        global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
-        external_store_changes.append("hf_cache_enabled")
-    if (
-        request.ollama_models_enabled is not None
-        and global_settings.model.ollama_models_enabled != request.ollama_models_enabled
-    ):
-        global_settings.model.ollama_models_enabled = request.ollama_models_enabled
-        external_store_changes.append("ollama_models_enabled")
-    if (
-        request.lmstudio_models_enabled is not None
-        and global_settings.model.lmstudio_models_enabled
-        != request.lmstudio_models_enabled
-    ):
-        global_settings.model.lmstudio_models_enabled = request.lmstudio_models_enabled
-        external_store_changes.append("lmstudio_models_enabled")
-    if external_store_changes:
-        effective_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
-        success, msg = await _apply_model_dirs_runtime(effective_dirs, writable=False)
-        if not success:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Failed to update external model store discovery: {msg}",
-            )
-        runtime_applied.extend(external_store_changes)
-
-    sampling_changed = False
-    for req_attr, section_attr, use_set in _GLOBAL_SAMPLING_FIELDS:
-        val = getattr(request, req_attr)
-        if (req_attr in sent) if use_set else (val is not None):
-            setattr(global_settings.sampling, section_attr, val)
-            sampling_changed = True
+    sampling_changed = any(
+        (req_attr in sent) if use_set else (getattr(request, req_attr) is not None)
+        for req_attr, _section_attr, use_set in _GLOBAL_SAMPLING_FIELDS
+    )
     if sampling_changed:
         success, msg = _apply_sampling_settings_runtime(
             request.sampling_max_context_window,
@@ -6800,170 +7069,46 @@ async def update_global_settings(
             runtime_applied.append("sampling")
             logger.info(msg)
 
-    claude_code_changed = False
-    for req_attr, section_attr, use_set in _GLOBAL_CLAUDE_CODE_FIELDS:
-        val = getattr(request, req_attr)
-        if (req_attr in sent) if use_set else (val is not None):
-            setattr(global_settings.claude_code, section_attr, val)
-            claude_code_changed = True
-    if "claude_code_desktop_enabled" in sent:
-        desktop_previously_enabled = bool(
-            getattr(global_settings.claude_code, "desktop_enabled", False)
+    claude_code_changed = (
+        any(
+            (req_attr in sent) if use_set else (getattr(request, req_attr) is not None)
+            for req_attr, _section_attr, use_set in _GLOBAL_CLAUDE_CODE_FIELDS
         )
-        global_settings.claude_code.desktop_enabled = bool(
-            request.claude_code_desktop_enabled
-        )
-        claude_code_changed = True
-    else:
-        desktop_previously_enabled = None
+        or "claude_code_desktop_enabled" in sent
+    )
     if claude_code_changed:
         runtime_applied.append("claude_code")
 
-    integrations_changed = False
-    for req_attr, section_attr in _GLOBAL_INTEGRATION_PASSTHROUGH:
-        if req_attr in sent:
-            setattr(global_settings.integrations, section_attr, getattr(request, req_attr))
-            integrations_changed = True
-    for req_attr, section_attr in _GLOBAL_INTEGRATION_BOOLS:
-        if req_attr in sent:
-            setattr(
-                global_settings.integrations,
-                section_attr,
-                bool(getattr(request, req_attr)),
-            )
-            integrations_changed = True
-    if "splash_path" in sent:
-        splash_path = (request.splash_path or "").strip() or None
-        if splash_path and splash_path != global_settings.integrations.splash_path:
-            binary, reason = await asyncio.to_thread(
-                inspect_splash_binary, Path(splash_path).expanduser(), auto_detected=False
-            )
-            if binary is None:
-                raise HTTPException(status_code=400, detail=reason)
-        global_settings.integrations.splash_path = splash_path
-        integrations_changed = True
-    for req_attr, valid_set, label in _GLOBAL_INTEGRATION_CHOICES:
-        if req_attr in sent:
-            val = getattr(request, req_attr)
-            if val not in valid_set:
-                raise HTTPException(
-                    status_code=400, detail=f"{label} must be one of {sorted(valid_set)}"
-                )
-            setattr(global_settings.integrations, req_attr, val)
-            integrations_changed = True
-    for req_attr, check_fn, msg in _GLOBAL_INTEGRATION_RANGES:
-        if req_attr in sent:
-            val = getattr(request, req_attr)
-            if check_fn(val):
-                raise HTTPException(status_code=400, detail=msg)
-            setattr(global_settings.integrations, req_attr, val)
-            integrations_changed = True
-    for req_attr, transform in _GLOBAL_INTEGRATION_TRANSFORMS:
-        if req_attr in sent:
-            setattr(
-                global_settings.integrations, req_attr, transform(getattr(request, req_attr))
-            )
-            integrations_changed = True
-    if "transformers_engine_enabled" in sent:
-        enabled = bool(request.transformers_engine_enabled)
-        if (
-            enabled
-            and not global_settings.integrations.transformers_engine_enabled
-            and pytorch_version() is None
-            and not torch_runtime(global_settings.base_path).installed()
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="Download the PyTorch runtime before turning on the Transformers engine",
-            )
-        global_settings.integrations.transformers_engine_enabled = enabled
-        integrations_changed = True
-    if "latest_transformers_enabled" in sent:
-        enabled = bool(request.latest_transformers_enabled)
-        if enabled and latest_transformers(global_settings.base_path).installed() is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Download a transformers release that passes the import check before turning on latest transformers",
-            )
-        global_settings.integrations.latest_transformers_enabled = enabled
-        integrations_changed = True
+    integrations_changed = (
+        any(req_attr in sent for req_attr, _ in _GLOBAL_INTEGRATION_PASSTHROUGH)
+        or any(req_attr in sent for req_attr, _ in _GLOBAL_INTEGRATION_BOOLS)
+        or "splash_path" in sent
+        or any(req_attr in sent for req_attr, _, _ in _GLOBAL_INTEGRATION_CHOICES)
+        or any(req_attr in sent for req_attr, _, _ in _GLOBAL_INTEGRATION_RANGES)
+        or bool(transformed_integrations)
+        or "transformers_engine_enabled" in sent
+        or "latest_transformers_enabled" in sent
+    )
     if integrations_changed:
         runtime_applied.append("integrations")
 
     if "ui_dashboard_layout" in sent:
-        layout = request.ui_dashboard_layout
-        global_settings.ui.dashboard_layout = (
-            layout.model_dump() if layout is not None else None
-        )
         runtime_applied.append("ui_dashboard_layout")
     if "ui_custom_theme" in sent:
-        theme = request.ui_custom_theme
-        global_settings.ui.custom_theme = (
-            theme.model_dump() if theme is not None and (theme.light or theme.dark) else None
-        )
         runtime_applied.append("ui_custom_theme")
     if "idle_timeout_seconds" in sent:
-        global_settings.idle_timeout.idle_timeout_seconds = request.idle_timeout_seconds
         runtime_applied.append("idle_timeout_seconds")
-    previous_api_key = global_settings.auth.api_key
-    previous_server_api_key = getattr(_server_state, "api_key", None)
-    previous_secret_key = global_settings.auth.secret_key
-    new_secret_key: str | None = None
-    caller_session_remember: bool | None = None
-    api_key_changed = False
     if request.api_key is not None:
-        api_key_changed = previous_api_key is None or not compare_keys(
-            request.api_key, previous_api_key
-        )
-        if api_key_changed:
-            caller_session_remember = get_session_remember(http_request)
-            new_secret_key = secrets.token_hex(32)
-            global_settings.auth.secret_key = new_secret_key
-        global_settings.auth.api_key = request.api_key
         _server_state.api_key = request.api_key
         runtime_applied.append("api_key")
         logger.info("API key updated via admin settings")
     if request.allow_unauthenticated_inference is not None:
         if (
             request.allow_unauthenticated_inference
-            and not global_settings.auth.allow_unauthenticated_inference
+            and not previous_settings.auth.allow_unauthenticated_inference
         ):
             logger.warning("Unauthenticated inference enabled via admin settings")
-        global_settings.auth.allow_unauthenticated_inference = (
-            request.allow_unauthenticated_inference
-        )
         runtime_applied.append("allow_unauthenticated_inference")
-
-    if pending_embedding_batch_size is not None:
-        previous_embedding_batch_size = global_settings.scheduler.embedding_batch_size
-        global_settings.scheduler.embedding_batch_size = pending_embedding_batch_size
-
-    def _rollback_pending():
-        if previous_embedding_batch_size is not None:
-            global_settings.scheduler.embedding_batch_size = previous_embedding_batch_size
-        if previous_max_concurrent_requests is not None:
-            global_settings.scheduler.max_concurrent_requests = (
-                previous_max_concurrent_requests
-            )
-        if api_key_changed:
-            global_settings.auth.api_key = previous_api_key
-            _server_state.api_key = previous_server_api_key
-            global_settings.auth.secret_key = previous_secret_key
-        if mcp_config_updated:
-            global_settings.mcp.config_path = previous_mcp_config
-
-    if mcp_config_updated:
-        global_settings.mcp.config_path = normalized_mcp_config
-
-    errors = global_settings.validate()
-    if errors:
-        _rollback_pending()
-        raise HTTPException(status_code=400, detail=errors)
-    try:
-        await _save_global_settings_async(global_settings)
-    except Exception as e:
-        _rollback_pending()
-        raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
     if mcp_config_updated:
         from ..server import reload_mcp
@@ -9936,16 +10081,22 @@ async def get_ms_recommended_models(
     is_admin: AdminDep,
 ):
     """Get recommended models from ModelScope filtered by system memory."""
-    _require_downloader(_ms_downloader, _MS_NOT_INIT)
+    dl = _require_downloader(_ms_downloader, _MS_NOT_INIT)
     max_memory = _recommended_max_memory_bytes()
     from .ms_downloader import MSDownloader
 
-    return await _hub_call(
+    result = await _hub_call(
         "ModelScope",
         MSDownloader.get_recommended_models(
             max_memory_bytes=max_memory, result_limit=50, mlx_only=mlx_only
         ),
     )
+    model_dir = dl.model_dir
+    result["disk"] = {
+        "model_dir": str(model_dir),
+        "free_bytes": await asyncio.to_thread(_free_disk_bytes, model_dir),
+    }
+    return result
 
 
 @router.get("/api/ms/search")
@@ -9954,6 +10105,7 @@ async def search_ms_models(
     sort: str = "trending",
     limit: int = 100,
     mlx_only: bool = True,
+    model_format: str | None = None,
     capabilities: str | None = None,
     *,
     is_admin: AdminDep,
@@ -9961,6 +10113,7 @@ async def search_ms_models(
     """Search ModelScope models by query."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
+    resolved_format = _hf_model_format(model_format, mlx_only)
     from .hf_downloader import parse_capabilities_param
     from .ms_downloader import MSDownloader
 
@@ -9975,7 +10128,8 @@ async def search_ms_models(
             query=q.strip(),
             sort=sort,
             limit=min(limit, 100),
-            mlx_only=mlx_only,
+            mlx_only=(resolved_format == "mlx"),
+            model_format=resolved_format,
             capabilities=parsed_capabilities or None,
         ),
     )
@@ -9983,6 +10137,7 @@ async def search_ms_models(
 
 @router.get("/api/ms/model-info")
 async def get_ms_model_info(
+    request: Request,
     model_id: str = "",
     *,
     is_admin: AdminDep,
@@ -9994,8 +10149,18 @@ async def get_ms_model_info(
         )
     from .ms_downloader import MSDownloader
 
+    cleaned_id = model_id.strip()
+    local_dir = (
+        _ms_downloader.model_dir / cleaned_id
+        if _ms_downloader is not None and _is_repo_id(cleaned_id)
+        else None
+    )
     try:
-        result = await MSDownloader.get_model_info(model_id=model_id.strip())
+        result = await MSDownloader.get_model_info(
+            model_id=cleaned_id,
+            local_dir=local_dir,
+            token=request.headers.get("x-ms-token") or None,
+        )
     except TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -10006,8 +10171,8 @@ async def get_ms_model_info(
     except Exception as e:
         if "NotExistError" in type(e).__name__ or "404" in str(e):
             raise HTTPException(
-                status_code=404, detail=f"Model '{model_id.strip()}' not found"
-            )
+                status_code=404, detail=f"Model '{cleaned_id}' not found"
+            ) from e
         raise HTTPException(status_code=502, detail=str(e))
     if _ms_downloader is not None:
         result["disk_free"] = await asyncio.to_thread(
@@ -11457,6 +11622,25 @@ def list_chats(is_admin: AdminDep):
         raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
 
 
+@router.get("/api/chats/search")
+def search_chats(
+    is_admin: AdminDep,
+    q: Annotated[str, Query(max_length=500)] = "",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """Search persisted chats across titles and message bodies using SQLite FTS5."""
+    trimmed = q.strip()
+    if not trimmed:
+        return {"chats": [], "query": ""}
+    try:
+        return {
+            "chats": _get_chat_store().search_chats(trimmed, limit=limit),
+            "query": trimmed,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
 @router.get("/api/chats/export")
 def export_chats(
     is_admin: AdminDep,
@@ -11679,3 +11863,149 @@ def delete_chat(chat_id: str, is_admin: AdminDep):
     if not deleted:
         raise HTTPException(status_code=404, detail="Chat not found")
     return {"success": True, "deleted_attachments": deleted_attachments}
+
+
+class PromptProfilePayloadRequest(BaseModel):
+    """Create or update payload for a persisted Web Chat prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: str | None = None
+    content: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    structured_output: dict[str, Any] | None = Field(
+        default=None, alias="structuredOutput"
+    )
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class PromptProfileRenameRequest(BaseModel):
+    """Rename request for an existing prompt profile."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    old_name: str = Field(alias="oldName")
+    new_name: str = Field(alias="newName")
+
+
+class PromptProfileImportRequest(BaseModel):
+    """Batch prompt profile import or localStorage migration request."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    profiles: Any
+    only_missing: bool = False
+
+
+@router.get("/api/prompt-profiles")
+def list_prompt_profiles(is_admin: AdminDep):
+    """List all persisted prompt profiles. Sync route keeps SQLite off the event loop."""
+    try:
+        return {"profiles": _get_chat_store().list_prompt_profiles()}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.get("/api/prompt-profiles/export")
+def export_prompt_profiles(is_admin: AdminDep):
+    """Export all persisted prompt profiles as a downloadable JSON file."""
+    try:
+        profiles = _get_chat_store().export_prompt_profiles()
+        return JSONResponse(
+            content=profiles,
+            headers={
+                "Content-Disposition": 'attachment; filename="omlx-prompt-profiles.json"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/import")
+def import_prompt_profiles(
+    payload: PromptProfileImportRequest,
+    is_admin: AdminDep,
+):
+    """Import prompt profiles or migrate localStorage entries without duplicating existing ones."""
+    try:
+        store = _get_chat_store()
+        imported = store.import_prompt_profiles(
+            payload.profiles,
+            only_missing=payload.only_missing,
+        )
+        return {"imported": imported, "profiles": store.list_prompt_profiles()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles/rename")
+def rename_prompt_profile(
+    payload: PromptProfileRenameRequest,
+    is_admin: AdminDep,
+):
+    """Rename a prompt profile and update matching chats.active_profile in one transaction."""
+    try:
+        store = _get_chat_store()
+        profile = store.rename_prompt_profile(payload.old_name, payload.new_name)
+        return {"profile": profile, "profiles": store.list_prompt_profiles()}
+    except KeyError as exc:
+        detail = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail=detail) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.post("/api/prompt-profiles")
+def create_prompt_profile(
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create a new persisted prompt profile."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    try:
+        return _get_chat_store().create_prompt_profile(data)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.put("/api/prompt-profiles/{profile_name:path}")
+def upsert_prompt_profile(
+    profile_name: str,
+    payload: PromptProfilePayloadRequest,
+    is_admin: AdminDep,
+):
+    """Create or update a persisted prompt profile by name."""
+    data = payload.model_dump(by_alias=True, exclude_none=True)
+    data["name"] = profile_name
+    try:
+        return _get_chat_store().upsert_prompt_profile(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+
+
+@router.delete("/api/prompt-profiles/{profile_name:path}")
+def delete_prompt_profile(profile_name: str, is_admin: AdminDep):
+    """Delete a persisted prompt profile and clear matching chats.active_profile."""
+    try:
+        store = _get_chat_store()
+        deleted = store.delete_prompt_profile(profile_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Chat storage unavailable") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Prompt profile not found")
+    return {"success": True, "profiles": store.list_prompt_profiles()}

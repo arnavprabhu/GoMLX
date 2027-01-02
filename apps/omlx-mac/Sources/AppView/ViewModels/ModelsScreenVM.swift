@@ -4,6 +4,7 @@ import SwiftUI
 @Observable
 final class ModelsScreenVM {
     private(set) var allModels: [ModelDTO] = []
+    var librarySearch = ""
     /// Top-level error for list fetches and non-load/unload library actions.
     var pollError: String?
     /// Per-model load/unload errors keyed by model ID, preserved across 2 s polls.

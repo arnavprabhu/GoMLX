@@ -2691,6 +2691,36 @@
                 this.showGlobalResetNotice = false;
             },
 
+        removeModelDir(index, sourceEl = null) {
+            const dirs = this.globalSettings?.model?.model_dirs;
+            if (!Array.isArray(dirs) || dirs.length <= 1 || index < 0 || index >= dirs.length)
+                return;
+            const row = sourceEl?.closest?.('[data-model-dir-row]') || null;
+            const listEl =
+                row?.closest?.('[data-model-dir-list]') ||
+                (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+                    ? document.querySelector('[data-model-dir-list]')
+                    : null);
+            dirs.splice(index, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            const getTargetRow = () => {
+                if (!listEl || typeof listEl.querySelectorAll !== 'function') return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-model-dir-row]'));
+                if (!rows.length) return null;
+                return rows[Math.max(0, Math.min(index, rows.length - 1))] || null;
+            };
+            window.omlxRestoreFocus?.(
+                [
+                    () => getTargetRow()?.querySelector('[data-model-dir-remove]'),
+                    () => getTargetRow()?.querySelector('input[type="text"], input'),
+                    '[data-model-dir-add]',
+                    '#main-content',
+                ],
+                { nextTick },
+            );
+        },
+
             async loadGlobalSettings() {
                 this.loadingGlobalSettings = true;
                 try {
@@ -3095,8 +3125,6 @@
                     } else {
                         if (res.error) console.error('Failed to save global settings:', res.error);
                         this.saveError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
-                        // Reload settings to revert to server values
-                        await this.loadGlobalSettings();
                     }
                 } finally {
                     this.saving = false;
@@ -3122,18 +3150,28 @@
                     this.subKeyError = window.t('js.error.api_key_no_whitespace');
                     return;
                 }
+                const keyVal = this.newSubKeyValue;
+                const keyName = this.newSubKeyName;
                 const res = await this._apiJson('/admin/api/sub-keys', {
                     method: 'POST',
-                    body: { key: this.newSubKeyValue, name: this.newSubKeyName },
+                    body: { key: keyVal, name: keyName },
                     fallbackErrorKey: 'js.error.save_settings_failed',
                 });
                 if (res.redirected) return;
                 if (res.ok) {
+                    const createdSubKey = res.data?.sub_key || {
+                        key: keyVal,
+                        name: keyName || '',
+                        created_at: new Date().toISOString(),
+                    };
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = [...currentKeys, createdSubKey];
                     this.newSubKeyValue = '';
                     this.newSubKeyName = '';
                     this.showNewSubKeyForm = false;
                     this.showNewSubKey = false;
-                    await this.loadGlobalSettings();
                 } else {
                     this.subKeyError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                 }
@@ -3153,7 +3191,13 @@
                     alertError: true,
                 });
                 if (res.ok) {
-                    await this.loadGlobalSettings();
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = currentKeys.filter(sk => sk?.key !== key);
+                    if (this.showSubKeys && Object.hasOwn(this.showSubKeys, key)) {
+                        delete this.showSubKeys[key];
+                    }
                     window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                 } else if (res.error) {
                     console.error('Failed to delete sub key:', res.error);
@@ -3909,6 +3953,29 @@
                 return entries;
             },
 
+        removeCtKwargEntry(idx, sourceEl = null) {
+            const entries = this.modelSettings?.ctKwargEntries;
+            if (!Array.isArray(entries) || idx < 0 || idx >= entries.length) return;
+            const row = sourceEl?.closest?.('[data-ct-kwarg-row]') || null;
+            const root = row?.parentElement || (typeof document !== 'undefined' ? document : null);
+            entries.splice(idx, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            window.omlxRestoreFocus?.(
+                [
+                    () => {
+                        if (!root || typeof root.querySelectorAll !== 'function') return null;
+                        const rows = Array.from(root.querySelectorAll('[data-ct-kwarg-row]'));
+                        if (!rows.length) return null;
+                        const targetIdx = Math.max(0, Math.min(idx, rows.length - 1));
+                        return rows[targetIdx]?.querySelector('[data-ct-kwarg-remove]');
+                    },
+                    '#mms-add-kwarg-trigger',
+                ],
+                { nextTick },
+            );
+        },
+
             buildModelSettingsState(model, settings) {
                 const s = settings || {};
                 const isDiffusion = this.isDiffusionModel(model);
@@ -4568,6 +4635,12 @@
                     }
                     this.aneTuning.tuningId = data.tuning_id;
                     this.aneTuning.total = Number(data.total || 0);
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(
+                        window.t('modal.model_settings.qwen_ane_tune_preparing'),
+                        'polite',
+                    );
+                }
                     await this.pollANETuning();
                 } catch (error) {
                     this.aneTuning.running = false;
@@ -4617,6 +4690,9 @@
                     this.aneTuning.error = data.detail || error?.message || window.t('js.error.cancel_ane_tuning_failed');
                     return;
                 }
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('bench.progress.cancelling'), 'polite');
+            }
                 await this.pollANETuning();
             },
 
@@ -4691,6 +4767,12 @@
                         model.settings = { ...res.data.settings };
                     }
                     this.aneTuning.applied = true;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(
+                        window.t('modal.model_settings.qwen_ane_tune_applied'),
+                        'polite',
+                    );
+                }
                 } finally {
                     this.aneTuning.applying = false;
                 }
