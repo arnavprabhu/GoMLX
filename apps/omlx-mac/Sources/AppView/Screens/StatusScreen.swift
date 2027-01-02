@@ -220,7 +220,7 @@ struct StatusScreen: View {
                 onDismiss: { services.serverActionError = nil }
             )
         } else if vm.stats == nil {
-            if services.serverState == .starting || (vm.isConnecting && vm.lastError == nil) {
+            if services.serverState == .starting || (vm.isConnecting && vm.bannerError.displayedError == nil) {
                 ErrorBanner(
                     message: String(localized: "status.banner.connecting",
                                     defaultValue: "Connecting to local server…",
@@ -231,19 +231,21 @@ struct StatusScreen: View {
                 )
             } else {
                 ErrorBanner(
-                    message: vm.lastError ?? String(localized: "status.banner.offline",
-                                                    defaultValue: "Server is offline. Start the server or retry to load metrics.",
-                                                    comment: "Banner shown on StatusScreen when the server is offline or unreachable"),
+                    message: vm.bannerError.displayedError ?? String(localized: "status.banner.offline",
+                                                                     defaultValue: "Server is offline. Start the server or retry to load metrics.",
+                                                                     comment: "Banner shown on StatusScreen when the server is offline or unreachable"),
                     tone: .error,
-                    onRetry: { Task { await vm.retryNow() } },
-                    onDismiss: vm.lastError != nil ? { vm.lastError = nil } : nil
+                    onRetry: vm.bannerError.displayedError == nil
+                        ? { Task { await vm.retryNow() } }
+                        : (vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil),
+                    onDismiss: vm.bannerError.displayedError != nil ? { vm.bannerError.dismiss() } : nil
                 )
             }
-        } else if let error = vm.lastError {
+        } else if let error = vm.bannerError.displayedError {
             ErrorBanner(
                 message: error,
-                onRetry: { Task { await vm.retryNow() } },
-                onDismiss: { vm.lastError = nil }
+                onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                onDismiss: { vm.bannerError.dismiss() }
             )
         }
     }

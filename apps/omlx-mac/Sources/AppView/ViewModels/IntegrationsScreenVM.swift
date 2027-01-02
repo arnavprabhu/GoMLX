@@ -11,6 +11,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         case mcpConfig, mcpExposeTools
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests
+        case splashExactCachedStates
         case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
@@ -43,6 +44,7 @@ final class IntegrationsScreenVM: SettingsBindable {
     var splashKvFormat: String = "int8"
     var splashActivations: String = "bf16"
     var splashAnePrefill = true
+    var splashExactCachedStates = false
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
@@ -118,7 +120,18 @@ final class IntegrationsScreenVM: SettingsBindable {
     private(set) var mcpError: String?
 
     private(set) var availableModels: [String] = []
-    var lastError: String?
+    private(set) var isLoading: Bool = false
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
 
     // Server-resolved fields used by the command builders. Populated from
     // /admin/api/stats so the shell strings reflect whatever host/port/key
@@ -306,7 +319,7 @@ final class IntegrationsScreenVM: SettingsBindable {
             let status = try await client.reloadMCP()
             self.mcpStatus = status
             self.mcpError = status.lastError
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             self.mcpError = error.omlxDescription
         }
@@ -322,7 +335,7 @@ final class IntegrationsScreenVM: SettingsBindable {
             let status = try await client.reconnectMCP(server: server)
             self.mcpStatus = status
             self.mcpError = status.lastError
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             self.mcpError = error.omlxDescription
         }
@@ -337,7 +350,7 @@ final class IntegrationsScreenVM: SettingsBindable {
             let status = try await client.refreshMCPTools()
             self.mcpStatus = status
             self.mcpError = status.lastError
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             self.mcpError = error.omlxDescription
         }
@@ -361,6 +374,9 @@ final class IntegrationsScreenVM: SettingsBindable {
     }
 
     func load(client: OMLXClient) async {
+        guard !isLoading else { return }
+        isLoading = true
+        defer { isLoading = false }
         do {
             // Settings
             let settings = try await client.getGlobalSettings()
@@ -385,6 +401,7 @@ final class IntegrationsScreenVM: SettingsBindable {
                 self.splashKvFormat       = it.splashKvFormat ?? "int8"
                 self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
+                self.splashExactCachedStates = it.splashExactCachedStates ?? false
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
@@ -439,9 +456,12 @@ final class IntegrationsScreenVM: SettingsBindable {
                     self.cliPrefix = prefix
                 }
             }
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(client: client)
+            }
         }
     }
 
@@ -472,6 +492,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         case .splashKvFormat:       patch.splashKvFormat = splashKvFormat
         case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
+        case .splashExactCachedStates: patch.splashExactCachedStates = splashExactCachedStates
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
         case .transformersEngineEnabled:
@@ -482,9 +503,9 @@ final class IntegrationsScreenVM: SettingsBindable {
             guard let memory = Self.gigabytesPatch(splashMaxMemoryGb, minimum: 1),
                   let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0),
                   let sparseKv = Self.gigabytesPatch(splashSparseKvMemoryGb, minimum: 1) else {
-                self.lastError = String(localized: "integrations.splash.limits.invalid",
-                                        defaultValue: "Enter whole gigabytes, or leave the field empty for automatic.",
-                                        comment: "Error when a Splash memory or SSD cache size is not a whole number")
+                bannerError.setValidationError(String(localized: "integrations.splash.limits.invalid",
+                                                      defaultValue: "Enter whole gigabytes, or leave the field empty for automatic.",
+                                                      comment: "Error when a Splash memory or SSD cache size is not a whole number"))
                 return
             }
             patch.splashMaxMemoryGb = memory
@@ -500,20 +521,20 @@ final class IntegrationsScreenVM: SettingsBindable {
         case .markitdownMaxFileSize, .markitdownMaxFiles:
             let text = field == .markitdownMaxFileSize ? markitdownMaxFileSizeText : markitdownMaxFilesText
             guard let value = Int(Self.trimmed(text)), value > 0 else {
-                self.lastError = String(localized: "integrations.markitdown.limits.invalid",
-                                        defaultValue: "Enter a whole number greater than zero.",
-                                        comment: "Error when a MarkItDown file limit is not a positive integer")
+                bannerError.setValidationError(String(localized: "integrations.markitdown.limits.invalid",
+                                                      defaultValue: "Enter a whole number greater than zero.",
+                                                      comment: "Error when a MarkItDown file limit is not a positive integer"))
                 return
             }
             if field == .markitdownMaxFileSize {
                 if value == markitdownLoaded.maxFileSizeMb {
-                    lastError = nil
+                    bannerError.clearActionError()
                     return
                 }
                 patch.markitdownMaxFileSizeMb = value
             } else {
                 if value == markitdownLoaded.maxFilesPerRequest {
-                    lastError = nil
+                    bannerError.clearActionError()
                     return
                 }
                 patch.markitdownMaxFilesPerRequest = value
@@ -532,7 +553,7 @@ final class IntegrationsScreenVM: SettingsBindable {
         defer { savingMarkitdownFields.remove(field) }
         do {
             _ = try await client.updateGlobalSettings(patch)
-            self.lastError = nil
+            bannerError.clearActionError()
             switch field {
             case .mcpConfig:
                 self.mcpConfigLoaded = mcpConfigPath.trimmingCharacters(in: .whitespaces)
@@ -572,6 +593,12 @@ final class IntegrationsScreenVM: SettingsBindable {
                 break
             }
         } catch {
+            let attemptedMarkitdownEnabled = markitdownEnabled
+            let attemptedMarkitdownExposeModel = markitdownExposeModel
+            let attemptedMarkitdownPdf = markitdownPdfProcessingEngine
+            let attemptedMcpExposeTools = mcpExposeTools
+            let attemptedTransformersEnabled = transformersEngineEnabled
+            let attemptedLatestTransformers = latestTransformersEnabled
             switch field {
             case .markitdownEnabled: markitdownEnabled = markitdownLoaded.enabled
             case .markitdownExposeModel: markitdownExposeModel = markitdownLoaded.exposeModel
@@ -581,7 +608,19 @@ final class IntegrationsScreenVM: SettingsBindable {
             case .latestTransformersEnabled: latestTransformersEnabled.toggle()
             default: break
             }
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                switch field {
+                case .markitdownEnabled: self.markitdownEnabled = attemptedMarkitdownEnabled
+                case .markitdownExposeModel: self.markitdownExposeModel = attemptedMarkitdownExposeModel
+                case .markitdownPdfProcessingEngine: self.markitdownPdfProcessingEngine = attemptedMarkitdownPdf
+                case .mcpExposeTools: self.mcpExposeTools = attemptedMcpExposeTools
+                case .transformersEngineEnabled: self.transformersEngineEnabled = attemptedTransformersEnabled
+                case .latestTransformersEnabled: self.latestTransformersEnabled = attemptedLatestTransformers
+                default: break
+                }
+                await self.save(field, client: client)
+            }
         }
     }
 
@@ -597,22 +636,41 @@ final class IntegrationsScreenVM: SettingsBindable {
     func loadLatestTransformersOnPyPI(client: OMLXClient) async {
         do {
             latestTransformersOnPyPI = try await client.getLatestTransformersOnPyPI()
+            bannerError.clearActionError()
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.loadLatestTransformersOnPyPI(client: client)
+            }
         }
     }
 
     func downloadTorchRuntime(client: OMLXClient) async {
-        await followDownload(client: client) { try await client.downloadTransformersRuntime() }
+        await followDownload(
+            client: client,
+            start: { try await client.downloadTransformersRuntime() },
+            retry: { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.downloadTorchRuntime(client: client)
+            }
+        )
     }
 
     func downloadLatestTransformers(client: OMLXClient) async {
-        await followDownload(client: client) { try await client.downloadLatestTransformers() }
+        await followDownload(
+            client: client,
+            start: { try await client.downloadLatestTransformers() },
+            retry: { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.downloadLatestTransformers(client: client)
+            }
+        )
     }
 
     private func followDownload(
         client: OMLXClient,
-        start: () async throws -> GlobalSettingsDTO.TransformersStatus
+        start: () async throws -> GlobalSettingsDTO.TransformersStatus,
+        retry: @escaping @MainActor () async -> Void
     ) async {
         do {
             transformers = try await start()
@@ -621,9 +679,9 @@ final class IntegrationsScreenVM: SettingsBindable {
                 try await Task.sleep(for: .seconds(1))
                 transformers = try await client.getTransformersRuntime()
             }
-            lastError = nil
+            bannerError.clearActionError()
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription, retry: retry)
         }
     }
 
@@ -636,7 +694,15 @@ final class IntegrationsScreenVM: SettingsBindable {
         do {
             try await services.restartServer()
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak services, weak client] in
+                guard let self, let services, let client else { return }
+                await self.restartServer(
+                    services: services,
+                    client: client,
+                    pollAttempts: pollAttempts,
+                    pollInterval: pollInterval
+                )
+            }
             return
         }
         await waitForServerAfterRestart(client: client, pollAttempts: pollAttempts, pollInterval: pollInterval)
@@ -656,41 +722,63 @@ final class IntegrationsScreenVM: SettingsBindable {
             }
             if let status = try? await client.getTransformersRuntime() {
                 transformers = status
-                lastError = nil
+                bannerError.clearActionError()
                 return
             }
         }
-        lastError = String(
+        bannerError.setActionError(String(
             localized: "integrations.transformers.restart_timeout",
             defaultValue: "The server did not respond within 60 seconds after restarting. Check the server status or logs.",
             comment: "Error banner shown when polling the server after a Transformers restart times out"
-        )
+        )) { [weak self, weak client] in
+            guard let self, let client else { return }
+            await self.waitForServerAfterRestart(
+                client: client,
+                pollAttempts: pollAttempts,
+                pollInterval: pollInterval
+            )
+        }
     }
 
     func removeTorchRuntime(client: OMLXClient) async {
         guard !removingTorchRuntime else { return }
         removingTorchRuntime = true
         defer { removingTorchRuntime = false }
-        await remove(client: client) { try await client.removeTransformersRuntime() }
+        await remove(
+            client: client,
+            call: { try await client.removeTransformersRuntime() },
+            retry: { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.removeTorchRuntime(client: client)
+            }
+        )
     }
 
     func removeLatestTransformers(client: OMLXClient) async {
         guard !removingLatestTransformers else { return }
         removingLatestTransformers = true
         defer { removingLatestTransformers = false }
-        await remove(client: client) { try await client.removeLatestTransformers() }
+        await remove(
+            client: client,
+            call: { try await client.removeLatestTransformers() },
+            retry: { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.removeLatestTransformers(client: client)
+            }
+        )
     }
 
     private func remove(
         client: OMLXClient,
-        call: () async throws -> GlobalSettingsDTO.TransformersStatus
+        call: () async throws -> GlobalSettingsDTO.TransformersStatus,
+        retry: @escaping @MainActor () async -> Void
     ) async {
         do {
             transformers = try await call()
-            lastError = nil
+            bannerError.clearActionError()
             await load(client: client)
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription, retry: retry)
         }
     }
 
@@ -711,44 +799,44 @@ final class IntegrationsScreenVM: SettingsBindable {
         var patch = GlobalSettingsPatch()
         switch field {
         case .provider:
-            guard submitted.provider != webSearchLoaded.provider else { lastError = nil; return }
+            guard submitted.provider != webSearchLoaded.provider else { bannerError.clearActionError(); return }
             patch.webSearchProvider = submitted.provider
         case .braveApiKey:
             submitted.braveApiKey = Self.trimmed(submitted.braveApiKey)
-            guard submitted.braveApiKey != webSearchLoaded.braveApiKey else { lastError = nil; return }
+            guard submitted.braveApiKey != webSearchLoaded.braveApiKey else { bannerError.clearActionError(); return }
             patch.webSearchBraveApiKey = submitted.braveApiKey
         case .searxngUrl:
             submitted.searxngUrl = Self.trimmed(submitted.searxngUrl)
-            guard submitted.searxngUrl != webSearchLoaded.searxngUrl else { lastError = nil; return }
+            guard submitted.searxngUrl != webSearchLoaded.searxngUrl else { bannerError.clearActionError(); return }
             patch.webSearchSearxngUrl = submitted.searxngUrl
         case .ddgsBackends:
-            guard submitted.ddgsBackends != webSearchLoaded.ddgsBackends else { lastError = nil; return }
+            guard submitted.ddgsBackends != webSearchLoaded.ddgsBackends else { bannerError.clearActionError(); return }
             patch.webSearchDdgsBackends = submitted.ddgsBackends
         case .maxResults:
             guard let value = Int(Self.trimmed(submitted.maxResults)), (1...10).contains(value) else {
-                lastError = String(localized: "integrations.websearch.max_results_invalid",
-                                   defaultValue: "Enter a whole number between 1 and 10.",
-                                   comment: "Invalid web search numeric setting")
+                bannerError.setValidationError(String(localized: "integrations.websearch.max_results_invalid",
+                                                      defaultValue: "Enter a whole number between 1 and 10.",
+                                                      comment: "Invalid web search numeric setting"))
                 return
             }
             submitted.maxResults = String(value)
-            guard submitted.maxResults != webSearchLoaded.maxResults else { lastError = nil; return }
+            guard submitted.maxResults != webSearchLoaded.maxResults else { bannerError.clearActionError(); return }
             patch.webSearchMaxResults = value
         case .contentMode:
-            guard submitted.contentMode != webSearchLoaded.contentMode else { lastError = nil; return }
+            guard submitted.contentMode != webSearchLoaded.contentMode else { bannerError.clearActionError(); return }
             patch.webSearchContentMode = submitted.contentMode
         case .contentTruncate:
-            guard submitted.contentTruncate != webSearchLoaded.contentTruncate else { lastError = nil; return }
+            guard submitted.contentTruncate != webSearchLoaded.contentTruncate else { bannerError.clearActionError(); return }
             patch.webSearchContentTruncate = submitted.contentTruncate
         case .contentMaxChars:
             guard let value = Int(Self.trimmed(submitted.contentMaxChars)), value > 0 else {
-                lastError = String(localized: "integrations.websearch.content_limit_invalid",
-                                   defaultValue: "Enter a whole number greater than zero.",
-                                   comment: "Invalid web search numeric setting")
+                bannerError.setValidationError(String(localized: "integrations.websearch.content_limit_invalid",
+                                                      defaultValue: "Enter a whole number greater than zero.",
+                                                      comment: "Invalid web search numeric setting"))
                 return
             }
             submitted.contentMaxChars = String(value)
-            guard submitted.contentMaxChars != webSearchLoaded.contentMaxChars else { lastError = nil; return }
+            guard submitted.contentMaxChars != webSearchLoaded.contentMaxChars else { bannerError.clearActionError(); return }
             patch.webSearchContentMaxChars = value
         }
         savingWebSearchFields.insert(field)
@@ -757,16 +845,24 @@ final class IntegrationsScreenVM: SettingsBindable {
             _ = try await client.updateGlobalSettings(patch)
             Self.copy(field, from: submitted, to: &webSearchLoaded)
             Self.copy(field, from: submitted, to: &webSearch)
-            lastError = nil
+            bannerError.clearActionError()
         } catch {
+            let shouldRestoreOnRetry: Bool
             switch field {
             case .provider, .ddgsBackends, .contentMode, .contentTruncate:
                 Self.copy(field, from: webSearchLoaded, to: &webSearch)
+                shouldRestoreOnRetry = true
             case .braveApiKey, .searxngUrl, .maxResults, .contentMaxChars:
                 // Keep typed drafts available for correction or retry.
-                break
+                shouldRestoreOnRetry = false
             }
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                if shouldRestoreOnRetry {
+                    Self.copy(field, from: submitted, to: &self.webSearch)
+                }
+                await self.saveWebSearch(field, client: client)
+            }
         }
     }
 

@@ -431,7 +431,7 @@ class DistributedInferenceError(RuntimeError):
 
 
 def is_metal_out_of_memory(exc: BaseException | None) -> bool:
-    """True when *exc* or an exception in its cause chain is a Metal OOM."""
+    """True when *exc* or its cause chain is a Metal OOM or a Splash memory refusal."""
     # Track visited exceptions: a cause chain can loop (an exception raised
     # ``from`` itself), and this runs on the event loop during a failed load.
     seen: set[int] = set()
@@ -441,6 +441,7 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
         if (
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
+            or "not enough free memory to start" in text
             or "[metal::malloc] Resource limit" in text
         ):
             return True

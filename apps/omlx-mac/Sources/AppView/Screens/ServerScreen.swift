@@ -17,13 +17,13 @@ struct ServerScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: services.serverActionError ?? vm.lastError,
-                onRetry: services.serverActionError == nil
-                    ? { Task { await vm.load(client: services.client) } }
+                message: services.serverActionError ?? vm.bannerError.displayedError,
+                onRetry: services.serverActionError == nil && vm.bannerError.canRetry
+                    ? { vm.bannerError.retry() }
                     : nil,
                 onDismiss: {
                     services.serverActionError = nil
-                    vm.lastError = nil
+                    vm.bannerError.dismiss()
                 }
             )
             ServerHeroCard(vm: vm)

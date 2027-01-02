@@ -1424,6 +1424,7 @@ class TestExposedProfileModels:
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
                         {"id": "mistral5", "config_model_type": "mistral_large5"},
+                        {"id": "nano", "config_model_type": "nemochonk"},
                     ]
                 }
 
@@ -1437,6 +1438,7 @@ class TestExposedProfileModels:
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
             "mistral5": ["low", "high", "max"],
+            "nano": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio

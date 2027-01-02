@@ -10065,6 +10065,205 @@ def test_live_inv_dec_06_hindsight_softmax_probability_bounds():
     assert probs[2] > probs[1] >= probs[0]
 
 
+def test_live_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping():
+    """INV-ML5-01 live: indexer_mask_sentinel and indexer_scores_h4_d128 produce finite 16-bit sentinels."""
+    from omlx.patches.mistral_large5.kernels import (
+        indexer_mask_sentinel,
+        indexer_scores_h4_d128,
+    )
+
+    s = z3.Solver()
+    q_offset_v, lc_v, kv_len_v = z3.Ints("q_offset lc kv_len")
+    s.add(
+        q_offset_v >= 1,
+        q_offset_v <= 8,
+        lc_v >= 1,
+        lc_v <= 4,
+        kv_len_v >= q_offset_v + lc_v + 4,
+        kv_len_v <= 32,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-01-live-synth")
+    q_offset = eval_int(m, q_offset_v)
+    lc = eval_int(m, lc_v)
+    kv_len = eval_int(m, kv_len_v)
+
+    assert indexer_mask_sentinel(mx.float16) == -65504.0
+    assert indexer_mask_sentinel(mx.bfloat16) == float(mx.finfo(mx.bfloat16).min)
+    assert indexer_mask_sentinel(mx.float32) == -float("inf")
+
+    mx.random.seed(19)
+    w = mx.random.normal((1, lc, 4)).astype(mx.float32)
+    for dt, expected_bits in ((mx.float16, 0xFBFF), (mx.bfloat16, 0xFF7F)):
+        q = mx.random.normal((1, lc, 4, 128)).astype(dt)
+        k = mx.random.normal((1, 1, kv_len, 128)).astype(dt)
+        scores = indexer_scores_h4_d128(
+            q,
+            k,
+            w,
+            q_offset,
+            out_dtype=dt,
+            sentinel=indexer_mask_sentinel(dt),
+        )
+        mx.eval(scores)
+        assert scores.dtype == dt
+        assert not bool(mx.any(mx.isinf(scores)).item())
+        assert not bool(mx.any(mx.isnan(scores)).item())
+        for row in range(lc):
+            masked_bits = scores[0, row, q_offset + row + 1 :].view(mx.uint16).tolist()
+            assert masked_bits and all(b == expected_bits for b in masked_bits)
+
+
+def test_live_inv_ml5_02_sparse_mqa_mask_dtype_dispatch_and_causal_precedence():
+    """INV-ML5-02 live: _sparse_mqa and _score_chunk handle bool and additive float 4D masks consistently."""
+    from omlx.patches.mistral_large5.config import TextConfig
+    from omlx.patches.mistral_large5.sparse_mqa import (
+        MistralLarge5Indexer,
+        MistralSparseMQAAttention,
+    )
+
+    s = z3.Solver()
+    q_len_v, kv_len_v, topk_v = z3.Ints("q_len kv_len topk")
+    s.add(
+        q_len_v >= 4,
+        q_len_v <= 8,
+        kv_len_v >= 16,
+        kv_len_v <= 24,
+        topk_v == 8,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-02-live-synth")
+    q_len = eval_int(m, q_len_v)
+    kv_len = eval_int(m, kv_len_v)
+    topk = eval_int(m, topk_v)
+
+    mx.random.seed(23)
+    cfg = TextConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=32,
+        intermediate_size=128,
+        hybrid_layer_pattern="*",
+        index_topk=topk,
+    )
+    attn = MistralSparseMQAAttention(cfg, has_indexer=False)
+    indexer = MistralLarge5Indexer(hidden_size=64, n_heads=4, head_dim=32, topk=topk)
+
+    q_idx = mx.random.normal((1, q_len, 4, 32)).astype(mx.float16)
+    k_idx = mx.random.normal((1, 1, kv_len, 32)).astype(mx.float16)
+    w_idx = mx.random.normal((1, q_len, 4)).astype(mx.float32)
+    add_mask_f32 = (mx.random.normal((1, 1, q_len, kv_len)) * 0.5).astype(mx.float32)
+    bool_mask = mx.ones((1, 1, q_len, kv_len), dtype=mx.bool_)
+    bool_mask = bool_mask.at[:, :, :, kv_len - 1].multiply(False)
+
+    idx_scores_add = indexer._score_chunk(
+        q_idx, k_idx, w_idx, kv_len - q_len, add_mask_f32
+    )
+    idx_scores_bool = indexer._score_chunk(
+        q_idx, k_idx, w_idx, kv_len - q_len, bool_mask
+    )
+    mx.eval(idx_scores_add, idx_scores_bool)
+    assert idx_scores_add.shape == (1, q_len, kv_len)
+    assert idx_scores_bool.shape == (1, q_len, kv_len)
+
+    for cur_q_len in (1, q_len):
+        q = mx.random.normal((1, 4, cur_q_len, 32)).astype(mx.bfloat16)
+        k = mx.random.normal((1, 1, kv_len, 32)).astype(mx.bfloat16)
+        v = mx.random.normal((1, 1, kv_len, 32)).astype(mx.bfloat16)
+        q_pos = mx.arange(kv_len - cur_q_len, kv_len, dtype=mx.int32)[None, :, None]
+        rand_scores = mx.where(
+            mx.arange(kv_len)[None, None, :] <= q_pos,
+            mx.random.normal((1, cur_q_len, kv_len)),
+            -1e9,
+        )
+        topk_idx = mx.argpartition(-rand_scores, kth=topk - 1, axis=-1)[
+            ..., :topk
+        ].astype(mx.int32)
+        valid = topk_idx <= q_pos
+
+        for mask_dt in (mx.float32, mx.float16):
+            bias = (mx.random.normal((1, 1, cur_q_len, kv_len)) * 0.5).astype(mask_dt)
+            got = attn._sparse_mqa(q, k, v, topk_idx, bias)
+            sel_valid = mx.zeros((1, cur_q_len, kv_len), dtype=mx.bool_)
+            b_i = mx.arange(1, dtype=mx.int32)[:, None, None]
+            l_i = mx.arange(cur_q_len, dtype=mx.int32)[None, :, None]
+            sel_valid = sel_valid.at[b_i, l_i, topk_idx].add(valid)
+            dense_bias = mx.where(
+                sel_valid[:, None, :, :],
+                bias.astype(mx.float32),
+                mx.array(-mx.inf, dtype=mx.float32),
+            )
+            ref = mx.fast.scaled_dot_product_attention(
+                q.astype(mx.float32),
+                k.astype(mx.float32),
+                v.astype(mx.float32),
+                scale=attn.scale,
+                mask=dense_bias,
+            )
+            diff = mx.max(mx.abs(got.astype(mx.float32) - ref)).item()
+            assert diff < 2e-2, f"q_len={cur_q_len}, mask_dt={mask_dt}, diff={diff}"
+
+
+def test_live_inv_ml5_03_sparse_mqa_nax_supports_guard_completeness():
+    """INV-ML5-03 live: sparse_mqa_nax.supports() rejects invalid dtypes, dims, heads, batches, and ranks."""
+    from omlx.patches.mistral_large5 import sparse_mqa_nax
+
+    s = z3.Solver()
+    bad_k_dim_v, bad_v_heads_v = z3.Ints("bad_k_dim bad_v_heads")
+    s.add(
+        bad_k_dim_v >= 64,
+        bad_k_dim_v <= 512,
+        bad_k_dim_v != sparse_mqa_nax.HEAD_DIM,
+        bad_k_dim_v % 64 == 0,
+        bad_v_heads_v >= 2,
+        bad_v_heads_v <= 8,
+    )
+    m = assert_sat_counterexample(s, "INV-ML5-03-live-synth")
+    bad_k_dim = eval_int(m, bad_k_dim_v)
+    bad_v_heads = eval_int(m, bad_v_heads_v)
+
+    q_ok = mx.zeros(
+        (1, sparse_mqa_nax.HEADS_PER_TILE, 64, sparse_mqa_nax.HEAD_DIM),
+        dtype=mx.bfloat16,
+    )
+    k_ok = mx.zeros((1, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    v_ok = mx.zeros((1, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    idx_ok = mx.zeros((1, 64, 64), dtype=mx.int32)
+
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok, idx_ok) is True
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float16), idx_ok) is False
+    assert sparse_mqa_nax.supports(q_ok, k_ok, v_ok.astype(mx.float32), idx_ok) is False
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, mx.zeros((1, 1, 96, bad_k_dim), dtype=mx.bfloat16), v_ok, idx_ok
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok,
+            k_ok,
+            mx.zeros((1, bad_v_heads, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16),
+            idx_ok,
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok,
+            mx.zeros((2, 1, 96, sparse_mqa_nax.HEAD_DIM), dtype=mx.bfloat16),
+            v_ok,
+            idx_ok,
+        )
+        is False
+    )
+    assert (
+        sparse_mqa_nax.supports(
+            q_ok, k_ok, v_ok, mx.zeros((1, 64, 64, 1), dtype=mx.int32)
+        )
+        is False
+    )
+
+
 def test_live_inv_eng_08_moe_offload_admission_non_negativity():
     """Live conformance for INV-ENG-08: clamped MoE offload admission and zero-count savings."""
     from omlx.engine_pool import EngineEntry, EnginePool
@@ -10382,3 +10581,140 @@ def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety()
     )
     # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
     assert calibration_bytes(mixed_idx, cfg) == 500 + 1200
+
+
+def test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():
+    """INV-Q58 live: _search_wls_scales scores init_scales first and rejects non-finite updates."""
+    from omlx.sym_block_int import _search_wls_scales
+
+    s = z3.Solver()
+    e_init, e_cand = z3.Reals("e_init_live e_cand_live")
+    s.add(e_init == 0, e_cand > e_init)
+    assert_sat_counterexample(s, "INV-Q58-live-synth")
+
+    # 1. Exact init_scales (zero error) must not be overwritten by worse or non-finite candidates.
+    wf = mx.array([[1.0, 2.0, -1.0, -2.0], [3.0, -3.0, 1.5, -1.5]], dtype=mx.float32)
+    init_scales = mx.array([1.0, 1.5], dtype=mx.float32)
+    worse = mx.array([2.0, 3.0], dtype=mx.float32)
+    nan_cand = mx.array([float("nan"), float("nan")], dtype=mx.float32)
+    inf_cand = mx.array([float("inf"), float("inf")], dtype=mx.float32)
+
+    def _qfn(x: mx.array) -> mx.array:
+        return mx.clip(mx.round(x), -7.0, 7.0)
+
+    out_s = _search_wls_scales(
+        wf,
+        init_scales,
+        [worse, nan_cand, inf_cand],
+        mx.float32,
+        _qfn,
+        refit_iters=2,
+    )
+    mx.eval(out_s)
+    assert mx.allclose(
+        out_s, init_scales, atol=1e-6
+    ).item(), f"INV-Q58 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
+
+    # 2. Suboptimal init_scales must still accept strictly better finite candidate.
+    subopt = mx.array([4.0, 6.0], dtype=mx.float32)
+    better = mx.array([1.0, 1.5], dtype=mx.float32)
+    out_better = _search_wls_scales(wf, subopt, [better], mx.float32, _qfn)
+    mx.eval(out_better)
+    assert mx.allclose(out_better, better, atol=1e-6).item()
+
+
+def test_live_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
+    """INV-Q59 live: _validate_cd_sweep_step and _run_gpu_cd_refinement decode rounded LUT indices."""
+    from omlx.sym_block_int import _run_gpu_cd_refinement, _validate_cd_sweep_step
+
+    s = z3.Solver()
+    k = z3.Int("k_live_q59")
+    frac = z3.Real("frac_live_q59")
+    s.add(k == 0, frac == z3.RealVal("0.75"))
+    m = assert_sat_counterexample(s, "INV-Q59-live-synth")
+    cand_scalar = float(eval_int(m, k)) + 0.75
+
+    # LUT = [-1.0, 0.0, 1.0, 2.0]; cand=0.75 -> trunc=0 (-1.0), round=1 (0.0).
+    lut = mx.array([-1.0, 0.0, 1.0, 2.0], dtype=mx.float32)
+    w = mx.full((1, 1, 128), -1.0, dtype=mx.float32)
+    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
+    cand = mx.full((1, 1, 128), cand_scalar, dtype=mx.float32)
+
+    # Residual consistent with rounded index (err = 0.0 - (-1.0) = 1.0), H = I.
+    r_round = s_full * lut[mx.round(cand).astype(mx.int32)] - w
+    accepted, should_stop, updated_last = _validate_cd_sweep_step(
+        cand, s_full, w, r_round, last=1.0, base_scale=1.0, lut=lut
+    )
+    assert not accepted and should_stop and updated_last == 1.0, (
+        f"INV-Q59 violated: fractional LUT candidate accepted via truncation: "
+        f"{(accepted, should_stop, updated_last)}"
+    )
+
+    # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
+    # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
+    init_codes = mx.zeros(
+        (1, 1, 128), dtype=mx.float32
+    )  # exact match: lut[0] = -1.0 -> obj = 0
+    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
+    h_b = mx.eye(128, dtype=mx.float32)[None]
+
+    def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
+        new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
+        dw = (
+            lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]
+        ) * s_g[:, None]
+        return (new_c, dw)
+
+    out_codes, out_s, _, _ = _run_gpu_cd_refinement(
+        w,
+        init_codes,
+        cur_s,
+        h_b,
+        rounds=1,
+        sweeps_for_round=1,
+        eval_every=1,
+        group_step=_fractional_step,
+        lut=lut,
+    )
+    mx.eval(out_codes, out_s)
+    assert mx.allclose(
+        out_codes, init_codes, atol=1e-6
+    ).item(), "INV-Q59 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
+
+
+def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
+    """INV-Q60 live: _hessian_refine_codes rejects float32 -inf d_obj overflow and preserves q."""
+    from omlx.sym_block_int import _hessian_refine_codes
+
+    s = z3.Solver()
+    d_neg_inf = z3.Bool("d_neg_inf_live_q60")
+    s.add(d_neg_inf)
+    assert_sat_counterexample(s, "INV-Q60-live-synth")
+
+    # Construct inputs where g_j = 1e37 and denom = 1e36 are finite, raw_step = +1,
+    # dw = 1e18, and d_obj = dw * (hd_j * dw - 2 * g_j) overflows float32 to -inf.
+    wf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
+    scales_f = mx.array([[1e18]], dtype=mx.float32)
+    q_init = mx.zeros((1, 1, 4), dtype=mx.int32)
+    hessian = mx.eye(4, dtype=mx.float32)[None] * 1e18
+
+    q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
+    mx.eval(q_out)
+    assert mx.array_equal(
+        q_out, q_init
+    ).item(), f"INV-Q60 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
+
+    # On well-conditioned finite inputs, quadratic objective must not increase.
+    wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
+    scales_ok = mx.array([[0.5]], dtype=mx.float32)
+    q_ok_init = mx.array([[[0, 0, 0, 0]]], dtype=mx.int32)
+    h_ok = mx.eye(4, dtype=mx.float32)[None]
+    q_ok_out = _hessian_refine_codes(
+        wf_ok, scales_ok, q_ok_init, h_ok, qmax=7.0, sweeps=2
+    )
+    mx.eval(q_ok_out)
+    err0 = wf_ok - q_ok_init.astype(mx.float32) * scales_ok[..., None]
+    err1 = wf_ok - q_ok_out.astype(mx.float32) * scales_ok[..., None]
+    obj0 = float(mx.sum(err0 * err0).item())
+    obj1 = float(mx.sum(err1 * err1).item())
+    assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
