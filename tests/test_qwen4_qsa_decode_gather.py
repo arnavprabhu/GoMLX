@@ -2419,6 +2419,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(monkeypatch, bit
         batch_cache.filter(mx.array([0]))
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("bits", [8, 4])
 def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     if not (
