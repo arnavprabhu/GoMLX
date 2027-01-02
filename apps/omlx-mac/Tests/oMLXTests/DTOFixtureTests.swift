@@ -32,10 +32,10 @@ final class DTOFixtureTests: XCTestCase {
     }
 
     private func fixture(_ name: String) throws -> Data {
-        let dir = URL(fileURLWithPath: #filePath)
+        let dir = URL(filePath: #filePath, directoryHint: .notDirectory)
             .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-        let url = dir.appendingPathComponent("\(name).json")
+            .appending(path: "Fixtures", directoryHint: .isDirectory)
+        let url = dir.appending(path: "\(name).json", directoryHint: .notDirectory)
         return try Data(contentsOf: url)
     }
 
