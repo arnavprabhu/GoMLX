@@ -536,9 +536,6 @@
         outline: none;
         transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .settings-rail__search-input::placeholder {
-        color: var(--text-tertiary);
-    }
     .settings-rail__search-input:focus {
         outline: none;
         background-color: var(--bg-primary);
