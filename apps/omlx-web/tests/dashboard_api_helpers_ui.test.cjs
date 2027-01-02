@@ -503,6 +503,232 @@ test('loadGenerationDefaults populates defaults, warns on 404, toasts on error, 
     assert.equal(win.location.href, '/admin');
 });
 
+test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelSettingsState(selectedModel, {})', async () => {
+    let configPayload = {};
+    const { state } = createFixture({
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => configPayload,
+        }),
+    });
+
+    // Initial Alpine state should already match buildModelSettingsState(null, {}).
+    const initialExpected = state.buildModelSettingsState(null, {});
+    assert.equal(Object.keys(initialExpected).length, 105);
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(state.modelSettings)),
+        JSON.parse(JSON.stringify(initialExpected)),
+    );
+
+    const selectedModel = {
+        id: 'model-reset-test',
+        config_model_type: 'qwen3_5',
+        thinking_default: true,
+        ane_prefill_default_fraction: 0.42,
+        moe_expert_offload_supported: true,
+        moe_offload_allows_mtp: true,
+        gpu_power_limit_supported: true,
+        activation_fp16_supported: true,
+        dflash_compatible: false,
+        dflash_compatibility_reason: 'unsupported',
+        mtp_compatible: true,
+        mtp_compatibility_reason: 'native',
+        external_engines: ['splash'],
+        model_format: 'mlx',
+    };
+    state.selectedModel = selectedModel;
+    const baseline = state.buildModelSettingsState(selectedModel, {});
+    assert.equal(Object.keys(baseline).length, 105);
+
+    // Dirty every single field (including previously drifted and omitted fields).
+    state.modelSettings = {
+        ...baseline,
+        model_alias: 'custom-alias',
+        model_type_override: 'vlm',
+        max_context_window: 32768,
+        max_tokens: 4096,
+        temperature: 0.9,
+        top_p: 0.95,
+        top_k: 40,
+        repetition_penalty: 1.15,
+        min_p: 0.05,
+        presence_penalty: 0.4,
+        force_sampling: true,
+        enable_thinking: true,
+        qwen4_ple_ssd_offload: true,
+        qwen4_ple_ssd_offload_requested: true,
+        prefill_helper_node_id: 'node-1',
+        prefill_helper_layers: '12',
+        deepseek_v41_ced_prefill_enabled: false,
+        activation_fp16_enabled: true,
+        deepseek_v41_engram_ssd_offload: true,
+        deepseek_v41_engram_ssd_offload_requested: true,
+        hy4_engram_ssd_offload: true,
+        skip_vision_encoder: true,
+        enableThinkingBudget: true,
+        thinking_budget_tokens: 2048,
+        enableGpuPowerLimit: true,
+        gpu_power_limit_w: 45,
+        guided_grammar_enabled: true,
+        guided_grammar: 'root ::= "ok"',
+        enableToolResultLimit: true,
+        max_tool_result_tokens: 8192,
+        reasoning_parser: 'qwen',
+        ttl_seconds: 600,
+        enableIndexCache: true,
+        index_cache_freq: 4,
+        turboquant_kv_enabled: true,
+        turboquant_kv_scheme: 'affine8',
+        turboquant_kv_bits: 8,
+        moe_expert_offload_enabled: true,
+        moe_expert_offload_resident_fraction: 0.5,
+        moe_expert_offload_resident_percent: 50,
+        moe_expert_offload_resident_touched: true,
+        a8_prefill_enabled: true,
+        a8_prefill_min_tokens: 256,
+        qwen35_ane_prefill_enabled: true,
+        qwen35_ane_prefill_sequence_length: 4096,
+        qwen35_ane_prefill_tail_padding_min_tokens: 64,
+        qwen35_ane_prefill_fraction: 0.75,
+        qwen35_ane_prefill_fused_down: true,
+        qwen35_ane_prefill_max_layers: 32,
+        qwen35_ane_prefill_dual_ane: false,
+        qwen35_ane_prefill_gdn: false,
+        qwen35_ane_prefill_gdn_fraction: 0.25,
+        qwen35_ane_prefill_gdn_max_layers: 16,
+        qwen35_ane_prefill_cpu_enabled: true,
+        qwen35_ane_prefill_cpu_fraction: 0.2,
+        qwen35_ane_prefill_cpu_down_fraction: 0.1,
+        qwen35_ane_prefill_cpu_gdn_fraction: 0.1,
+        qwen35_ane_prefill_cpu_threads: 4,
+        qwen35_ane_prefill_cpu_shared_resource: false,
+        qwen35_ane_prefill_shared_fraction: 0.5,
+        specprefill_enabled: true,
+        specprefill_draft_model: 'draft-a',
+        specprefill_keep_pct: '0.5',
+        specprefill_threshold: 4096,
+        dflash_enabled: true,
+        dflash_draft_model: 'dflash-a',
+        dflash_draft_quant_enabled: false,
+        dflash_draft_quant_weight_bits: 8,
+        dflash_draft_quant_group_size: 128,
+        dflash_draft_window_size: 1024,
+        dflash_block_size: 16,
+        dflash_verify_mode: 'off',
+        mtp_enabled: true,
+        mtp_adaptive_max_depth: '6',
+        vlm_mtp_enabled: true,
+        vlm_mtp_draft_model: 'vlm-draft',
+        vlm_mtp_draft_block_size: 8,
+        lora_adapter: 'adapter-1',
+        loopcd_enabled: true,
+        loopcd_skip_thinking: true,
+        ctKwargEntries: [{ type: 'custom', key: 'foo', value: 'bar', force: false }],
+        external_engine: 'splash',
+        trust_remote_code: true,
+        embedding_audio_enabled: true,
+        embedding_audio_max_seconds: 60,
+    };
+
+    // Empty generation_config must reset all 105 fields to match buildModelSettingsState(selectedModel, {}).
+    await state.loadGenerationDefaults();
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(state.modelSettings)),
+        JSON.parse(JSON.stringify(baseline)),
+    );
+    assert.equal(state.modelSettings.enable_thinking, null);
+    assert.equal(state.modelSettings.index_cache_freq, null);
+    assert.equal(state.modelSettings.thinking_budget_tokens, null);
+    assert.equal(state.modelSettings.max_tool_result_tokens, null);
+    assert.equal(state.modelSettings.reasoning_parser, '');
+    assert.equal(state.modelSettings.specprefill_draft_model, '');
+    assert.equal(state.modelSettings.dflash_draft_model, '');
+    assert.equal(state.modelSettings.specprefill_keep_pct, '0.2');
+
+    // Non-empty generation_config overlays only returned generation_config keys.
+    configPayload = {
+        max_context_window: 16384,
+        temperature: 0.6,
+        top_p: 0.9,
+        top_k: 20,
+        repetition_penalty: 1.05,
+    };
+    state.modelSettings.lora_adapter = 'stale-lora';
+    state.modelSettings.moe_expert_offload_enabled = true;
+    await state.loadGenerationDefaults();
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(state.modelSettings)),
+        JSON.parse(JSON.stringify({ ...baseline, ...configPayload })),
+    );
+});
+
+test('_resetPresetApplicableFields uses canonical defaults and preserves non-preset fields', () => {
+    const { state } = createFixture({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
+    state.modelSettings = {
+        ...state.buildModelSettingsState({}, {}),
+        model_alias: 'keep-alias',
+        turboquant_kv_enabled: true,
+        temperature: 0.8,
+        reasoning_parser: 'qwen',
+        enable_thinking: true,
+        enableThinkingBudget: true,
+        thinking_budget_tokens: 1024,
+        enableToolResultLimit: true,
+        max_tool_result_tokens: 2048,
+        ctKwargEntries: [{ type: 'custom', key: 'k', value: 'v', force: false }],
+    };
+
+    state._resetPresetApplicableFields();
+    assert.equal(state.modelSettings.temperature, null);
+    assert.equal(state.modelSettings.reasoning_parser, '');
+    assert.equal(state.modelSettings.enable_thinking, null);
+    assert.equal(state.modelSettings.enableThinkingBudget, false);
+    assert.equal(state.modelSettings.thinking_budget_tokens, null);
+    assert.equal(state.modelSettings.enableToolResultLimit, false);
+    assert.equal(state.modelSettings.max_tool_result_tokens, null);
+    assert.deepEqual(Array.from(state.modelSettings.ctKwargEntries), []);
+    assert.equal(state.modelSettings.model_alias, 'keep-alias');
+    assert.equal(state.modelSettings.turboquant_kv_enabled, true);
+});
+
+test('buildModelSettingsPayload preserves diffusion wire contract including 0 for disabled limits', () => {
+    const { state } = createFixture({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
+    state.selectedModel = { id: 'diff-1', config_model_type: 'diffusion_gemma' };
+    state.modelSettings = {
+        ...state.buildModelSettingsState(state.selectedModel, {}),
+        top_p: 0.9,
+        reasoning_parser: 'qwen',
+        enableIndexCache: true,
+        index_cache_freq: 4,
+        enable_thinking: true,
+        enableThinkingBudget: true,
+        thinking_budget_tokens: 1024,
+        enableToolResultLimit: true,
+        max_tool_result_tokens: 4096,
+        qwen35_ane_prefill_enabled: true,
+        qwen35_ane_prefill_max_layers: 12,
+        lora_adapter: 'bad-lora',
+    };
+
+    const payload = state.buildModelSettingsPayload(state.modelSettings);
+    assert.equal(payload.top_p, null);
+    assert.equal(payload.reasoning_parser, null);
+    assert.equal(payload.index_cache_freq, 0);
+    assert.equal(payload.enable_thinking, null);
+    assert.equal(payload.thinking_budget_enabled, false);
+    assert.equal(payload.thinking_budget_tokens, 0);
+    assert.equal(payload.max_tool_result_tokens, 0);
+    assert.equal(payload.qwen35_ane_prefill_enabled, false);
+    assert.equal(payload.qwen35_ane_prefill_max_layers, 64);
+    assert.equal(payload.qwen35_ane_prefill_fraction, 0.53);
+    assert.equal(payload.lora_adapter, null);
+});
+
 test('downloadEngineDraft, transformersRuntimeRequest, and loadLatestTransformersPypi handle success, error, network error, and 401', async () => {
     let mode = 'ok';
     let hfLoaded = 0;

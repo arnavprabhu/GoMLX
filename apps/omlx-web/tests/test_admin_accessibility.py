@@ -1093,6 +1093,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('planFitFailure'",
             "ui.status_banner('stagingError'",
             "ui.status_banner('membershipError'",
+            "ui.status_banner('accelerator.running'",
+            "ui.status_banner('accelerator.error'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
@@ -1129,6 +1131,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
             "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\"",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\"",
+            "ui.status_banner('aneTuningForSelectedModel() && aneTuning.error'",
+        ],
+        "omlx_web/templates/dashboard/blocks/_cache_observability.html": [
+            "ui.status_banner('stats.runtime_cache?.ssd_cache_unavailable'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -3407,6 +3415,44 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     )
     assert '<svg aria-hidden="true"></svg>' in rendered_icon_caller
     assert "data-lucide=" not in rendered_icon_caller
+
+
+def test_cluster_ane_and_cache_observability_status_banners_render_persistent_live_regions():
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        '    <div x-show="accelerator.running" x-cloak class="mt-4 text-xs text-neutral-500">'
+    ) in rendered_cluster
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="accelerator.error" x-cloak class="mt-4 text-xs text-red-700" x-text="accelerator.error"></div>'
+    ) in rendered_cluster
+
+    rendered_modal = _render_template("dashboard/_modal_model_settings.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\""
+        ' x-cloak class="text-xs text-red-600" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\""
+        ' x-cloak class="text-xs text-amber-700" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="aneTuningForSelectedModel() && aneTuning.error" x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></div>'
+    ) in rendered_modal
+
+    rendered_cache = _render_template("dashboard/blocks/_cache_observability.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="stats.runtime_cache?.ssd_cache_unavailable" x-cloak'
+        ' class="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl flex items-center gap-2">'
+    ) in rendered_cache
+    assert (
+        '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
+    ) in rendered_cache
 
 
 def test_chat_workflows_adopt_shared_focus_helpers():
