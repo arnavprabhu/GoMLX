@@ -3861,3 +3861,56 @@ def test_inference_opt_in_keeps_network_management_requirements(
         allow_unauthenticated_inference=True,
     )
     assert any("non-loopback" in error for error in settings.validate())
+
+
+class TestUpdateGlobalSettingsAtomicValidation:
+    """Verify HTTP 400 rejections never leave partial mutations in global_settings."""
+
+    @pytest.mark.parametrize(
+        "invalid_kwargs",
+        [
+            {"mcp_config": "/nonexistent/path/to/mcp-config.json"},
+            {"sse_keepalive_mode": "invalid-mode"},
+            {"prefill_priority": "invalid-priority"},
+            {"gdn_sidecar_precision": "fp99"},
+            {"tls_port": 99999},
+        ],
+    )
+    def test_http_400_leaves_prior_fields_unmutated(
+        self, tmp_path, monkeypatch, invalid_kwargs
+    ):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        original_port = gs.server.port
+        original_fallback = gs.model.model_fallback
+        original_cache_enabled = gs.cache.enabled
+        original_mcp_path = gs.mcp.config_path
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+
+        request = admin_routes.GlobalSettingsRequest(
+            port=8123,
+            model_fallback=not original_fallback,
+            cache_enabled=not original_cache_enabled,
+            **invalid_kwargs,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                admin_routes.update_global_settings(
+                    request=request,
+                    is_admin=True,
+                    response=Response(),
+                    http_request=Request({"type": "http", "headers": []}),
+                )
+            )
+
+        assert exc_info.value.status_code == 400
+        assert gs.server.port == original_port
+        assert gs.model.model_fallback == original_fallback
+        assert gs.cache.enabled == original_cache_enabled
+        assert gs.mcp.config_path == original_mcp_path

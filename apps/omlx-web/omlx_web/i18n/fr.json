@@ -1477,5 +1477,15 @@
   "modal.model_settings.remove_alias": "Supprimer un alias",
   "settings.models.table.aliased": "Avec alias",
   "models.detail.weights_unchecked": "Vous avez décoché un fichier de poids. Le modèle risque de ne pas fonctionner sans lui. Ne décochez que les fichiers dont vous savez qu'il n'a pas besoin.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "settings.search.status_one": "{count} paramètre correspondant.",
+  "settings.search.status_many": "{count} paramètres correspondants.",
+  "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
+  "settings.search.status_switched_tab": "Basculé vers {tab}.",
+  "settings.search.status_cleared": "Recherche effacée.",
+  "models.search.filter.capabilities_aria": "Filtrer par capacité",
+  "models.capability.vision": "Vision",
+  "models.capability.tools": "Outils",
+  "models.capability.reasoning": "Raisonnement",
+  "models.capability.embedding": "Plongement"
 }

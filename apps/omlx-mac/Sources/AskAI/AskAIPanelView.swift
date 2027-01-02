@@ -323,18 +323,27 @@ struct AskAIPanelView: View {
 
     // MARK: Transcript
 
+    private var maxTranscriptHeight: CGFloat {
+        max(controller.maxPanelHeight - chromeHeight, 80)
+    }
+
     private var transcriptFrameHeight: CGFloat {
-        min(transcriptHeight, max(controller.maxPanelHeight - chromeHeight, 80))
+        AskAITranscriptSizing.frameHeight(
+            trackedHeight: transcriptHeight,
+            maxHeight: maxTranscriptHeight,
+            isEmpty: conversation.isEmpty
+        )
     }
 
     private var transcript: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                let rows = conversation.turnRows
                 let canModify = !conversation.isStreaming && !controller.isSubmitting
-                ForEach(Array(conversation.turns.enumerated()), id: \.element.id) { index, turn in
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, turn in
                     TurnView(
                         turn: turn,
-                        laterTurnsCount: conversation.turns.count - index - 1,
+                        laterTurnsCount: rows.count - index - 1,
                         autoCopied: conversation.autoCopiedTurnID == turn.id,
                         canModify: canModify,
                         isEditing: controller.editingTurnID == turn.id,
@@ -352,7 +361,18 @@ struct AskAIPanelView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { transcriptHeight = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured in
+                let next = AskAITranscriptSizing.nextHeight(
+                    current: transcriptHeight,
+                    measured: measured,
+                    maxHeight: maxTranscriptHeight,
+                    isStreaming: conversation.isStreaming,
+                    turnCount: conversation.turnRows.count
+                )
+                if abs(next - transcriptHeight) > 0.5 {
+                    transcriptHeight = next
+                }
+            }
         }
         .scrollPosition($scrollPosition)
         .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { old, new in
@@ -367,7 +387,15 @@ struct AskAIPanelView: View {
                 followsBottom = false
             }
         }
-        .onChange(of: conversation.turns.count) {
+        .onChange(of: conversation.id) {
+            transcriptHeight = 0
+            followsBottom = true
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+        .onChange(of: conversation.turnRows.count) { oldCount, newCount in
+            if newCount < oldCount {
+                transcriptHeight = 0
+            }
             followsBottom = true
             scrollPosition.scrollTo(edge: .bottom)
         }
@@ -747,7 +775,7 @@ private struct SuggestionList: View {
 // MARK: - Turn
 
 private struct TurnView: View {
-    let turn: AskAIConversation.Turn
+    let turn: AskAIConversation.TurnRow
     let laterTurnsCount: Int
     let autoCopied: Bool
     let canModify: Bool
@@ -816,13 +844,11 @@ private struct TurnView: View {
 
             if !turn.reasoning.isEmpty {
                 ThinkingView(text: turn.reasoning,
-                             isThinking: turn.isStreaming && turn.answer.isEmpty && !toolRunning)
+                             isThinking: turn.isStreaming && !turn.hasAnswer && !toolRunning)
             }
 
-            if !turn.answer.isEmpty {
-                Markdown(turn.answer)
-                    .markdownTheme(.askAI)
-                    .textSelection(.enabled)
+            if turn.hasAnswer {
+                TurnAnswerMarkdownView(turn: turn)
             } else if turn.isStreaming && turn.reasoning.isEmpty && !toolRunning {
                 ProgressView()
                     .controlSize(.small)
@@ -946,6 +972,63 @@ private struct TurnView: View {
 
 private extension TurnView {
     var toolRunning: Bool { turn.activities.contains(where: \.isRunning) }
+}
+
+/// Renders an Ask AI turn's Markdown answer: immutable completed blocks plus an
+/// isolated active tail during streaming, followed by a single canonical
+/// `Markdown` pass once streaming finishes or stops.
+private struct TurnAnswerMarkdownView: View {
+    let turn: AskAIConversation.TurnRow
+
+    var body: some View {
+        if let canonical = turn.canonicalMarkdown {
+            Markdown(canonical)
+                .markdownTheme(.askAI)
+                .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                CompletedMarkdownBlocksView(turn: turn)
+                ActiveMarkdownTailView(turn: turn)
+            }
+            .textSelection(.enabled)
+        }
+    }
+}
+
+private struct CompletedMarkdownBlocksView: View {
+    let turn: AskAIConversation.TurnRow
+
+    var body: some View {
+        ForEach(turn.completedMarkdownBlocks) { block in
+            CompletedMarkdownBlockView(block: block)
+                .equatable()
+        }
+    }
+}
+
+private struct CompletedMarkdownBlockView: View, Equatable {
+    let block: AskAIMarkdownBlock
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.block == rhs.block
+    }
+
+    var body: some View {
+        Markdown(block.markdown)
+            .markdownTheme(.askAI)
+    }
+}
+
+private struct ActiveMarkdownTailView: View {
+    let turn: AskAIConversation.TurnRow
+
+    var body: some View {
+        let tail = turn.activeMarkdownTail
+        if !tail.isEmpty {
+            Markdown(tail)
+                .markdownTheme(.askAI)
+        }
+    }
 }
 
 private struct TurnErrorView: View {

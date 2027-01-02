@@ -1484,5 +1484,15 @@
   "modal.model_settings.remove_alias": "Quitar alias",
   "settings.models.table.aliased": "Con alias",
   "models.detail.weights_unchecked": "Has desmarcado un archivo de pesos. Es posible que el modelo no funcione sin él. Desmarca solo los archivos que sepas que no necesita.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "settings.search.status_one": "{count} ajuste coincidente.",
+  "settings.search.status_many": "{count} ajustes coincidentes.",
+  "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
+  "settings.search.status_switched_tab": "Cambiado a {tab}.",
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "models.search.filter.capabilities_aria": "Filtrar por capacidad",
+  "models.capability.vision": "Visión",
+  "models.capability.tools": "Herramientas",
+  "models.capability.reasoning": "Razonamiento",
+  "models.capability.embedding": "Incrustación"
 }
