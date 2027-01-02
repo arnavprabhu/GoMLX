@@ -96,8 +96,48 @@ struct AskAIScreen: View {
             }
         }
         .sheet(isPresented: $showsMicrophoneGuide) {
-            MicrophoneGuideSheet(microphone: $microphone)
-                .environment(\.omlxTheme, theme)
+            PermissionGuideSheet(
+                title: String(localized: "talkai.guide.title",
+                              defaultValue: "Allow Microphone Access",
+                              comment: "Title of the Ask AI voice microphone permission guide"),
+                steps: [
+                    String(localized: "talkai.guide.step1",
+                           defaultValue: "Click Continue, then choose Allow when macOS asks to use the microphone.",
+                           comment: "First step of the microphone permission guide"),
+                    String(localized: "talkai.guide.step2",
+                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on \(DistributionConfig.productName()).",
+                           comment: "Second step of the microphone permission guide"),
+                    String(localized: "talkai.guide.step3",
+                           defaultValue: "Choose a voice model below, then press the hotkey and start talking.",
+                           comment: "Third step of the microphone permission guide"),
+                ]
+            ) { dismiss in
+                Button(String(localized: "talkai.guide.open_settings",
+                              defaultValue: "Open System Settings",
+                              comment: "Button that opens the macOS microphone privacy settings")) {
+                    MicrophoneAccess.openSystemSettings()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Spacer()
+                Button(String(localized: "talkai.guide.later",
+                              defaultValue: "Not Now",
+                              comment: "Button that closes the microphone permission guide")) {
+                    dismiss()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Button(String(localized: "talkai.guide.continue",
+                              defaultValue: "Continue",
+                              comment: "Button that asks macOS for microphone access")) {
+                    Task {
+                        _ = await MicrophoneAccess.request()
+                        microphone = MicrophoneAccess.state
+                        if microphone == .authorized { dismiss() }
+                    }
+                }
+                .buttonStyle(.omlx(.primary, size: .small))
+                .disabled(microphone == .denied)
+            }
+            .environment(\.omlxTheme, theme)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             microphone = MicrophoneAccess.state
@@ -581,11 +621,341 @@ private struct TextAdvancedSection: View {
                 }
             }
             ListGroup {
+                SamplingRows(
+                    temperature: $store.prefs.defaultTemperature,
+                    topP: $store.prefs.defaultTopP,
+                    maxTokens: $store.prefs.defaultMaxTokens
+                )
+                StructuredOutputRows(
+                    structuredOutput: $store.prefs.defaultStructuredOutput,
+                    isLast: true
+                )
+            }
+            .padding(.top, 14)
+            ListGroup {
                 ToolRows(tools: $store.prefs.defaultTools,
                          modelReadsImages: AskAIScreen.readsImages(store.prefs.defaultModel, in: visionModels),
                          isLast: true)
             }
             .padding(.top, 14)
+        }
+    }
+}
+
+/// Optional sampling controls (temperature, top_p, max_tokens) with clear-to-default actions.
+private struct SamplingRows: View {
+    @Binding var temperature: Double?
+    @Binding var topP: Double?
+    @Binding var maxTokens: Int?
+    var isLast = false
+
+    var body: some View {
+        Row(
+            label: AskAIScreenStrings.temperature,
+            sublabel: String(
+                localized: "askai.row.temperature.sub",
+                defaultValue: "Controls randomness (0.0 to 2.0). Leave empty to use the model default.",
+                comment: "Sublabel for the Ask AI temperature input"
+            )
+        ) {
+            OptionalDoubleField(
+                value: $temperature,
+                range: AskAISampling.temperatureRange,
+                step: 0.1
+            )
+        }
+        Row(
+            label: AskAIScreenStrings.topP,
+            sublabel: String(
+                localized: "askai.row.top_p.sub",
+                defaultValue: "Nucleus sampling cutoff (0.0 to 1.0). Leave empty to use the model default.",
+                comment: "Sublabel for the Ask AI top_p input"
+            )
+        ) {
+            OptionalDoubleField(
+                value: $topP,
+                range: AskAISampling.topPRange,
+                step: 0.05
+            )
+        }
+        Row(
+            label: AskAIScreenStrings.maxTokens,
+            sublabel: String(
+                localized: "askai.row.max_tokens.sub",
+                defaultValue: "Maximum output tokens (1 or more). Leave empty to use the model default.",
+                comment: "Sublabel for the Ask AI max_tokens input"
+            ),
+            isLast: isLast
+        ) {
+            OptionalIntField(
+                value: $maxTokens,
+                minValue: AskAISampling.minMaxTokens,
+                step: 64
+            )
+        }
+    }
+}
+
+private struct OptionalDoubleField: View {
+    @Binding var value: Double?
+    let range: ClosedRange<Double>
+    let step: Double
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var text = ""
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextInput(
+                text: $text,
+                placeholder: AskAIScreenStrings.defaultPlaceholder,
+                mono: true,
+                isNumeric: true,
+                range: range,
+                step: step,
+                width: .controlCompact,
+                onStep: commitText,
+                onBlur: commitText
+            )
+            .onAppear { syncFromValue() }
+            .onChange(of: value) { _, _ in syncFromValue() }
+            .onChange(of: text) { _, raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    value = nil
+                } else if let parsed = Double(trimmed), parsed.isFinite {
+                    value = min(max(parsed, range.lowerBound), range.upperBound)
+                }
+            }
+            if value != nil {
+                Button {
+                    value = nil
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .help(AskAIScreenStrings.clearToDefault)
+                .accessibilityLabel(Text(AskAIScreenStrings.clearToDefault))
+            }
+        }
+    }
+
+    private func syncFromValue() {
+        let formatted = value.map(AskAISampling.formatDecimal) ?? ""
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value, let parsed = Double(trimmed), abs(parsed - value) < 1e-9 {
+            return
+        }
+        if text != formatted {
+            text = formatted
+        }
+    }
+
+    private func commitText() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            value = nil
+            text = ""
+            return
+        }
+        if let parsed = Double(trimmed), parsed.isFinite {
+            let clamped = min(max(parsed, range.lowerBound), range.upperBound)
+            value = clamped
+            text = AskAISampling.formatDecimal(clamped)
+        } else {
+            text = value.map(AskAISampling.formatDecimal) ?? ""
+        }
+    }
+}
+
+private struct OptionalIntField: View {
+    @Binding var value: Int?
+    let minValue: Int
+    let step: Double
+
+    @Environment(\.omlxTheme) private var theme
+    @State private var text = ""
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextInput(
+                text: $text,
+                placeholder: AskAIScreenStrings.defaultPlaceholder,
+                mono: true,
+                isNumeric: true,
+                range: Double(minValue)...1_000_000,
+                step: step,
+                width: .controlCompact,
+                onStep: commitText,
+                onBlur: commitText
+            )
+            .onAppear { syncFromValue() }
+            .onChange(of: value) { _, _ in syncFromValue() }
+            .onChange(of: text) { _, raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    value = nil
+                } else if let parsed = Int(trimmed) {
+                    value = max(parsed, minValue)
+                }
+            }
+            if value != nil {
+                Button {
+                    value = nil
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .help(AskAIScreenStrings.clearToDefault)
+                .accessibilityLabel(Text(AskAIScreenStrings.clearToDefault))
+            }
+        }
+    }
+
+    private func syncFromValue() {
+        let formatted = value.map(String.init) ?? ""
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value, let parsed = Int(trimmed), parsed == value {
+            return
+        }
+        if text != formatted {
+            text = formatted
+        }
+    }
+
+    private func commitText() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            value = nil
+            text = ""
+            return
+        }
+        if let parsed = Int(trimmed) {
+            let clamped = max(parsed, minValue)
+            value = clamped
+            text = String(clamped)
+        } else if let parsedDouble = Double(trimmed), parsedDouble.isFinite {
+            let clamped = max(Int(parsedDouble.rounded()), minValue)
+            value = clamped
+            text = String(clamped)
+        } else {
+            text = value.map(String.init) ?? ""
+        }
+    }
+}
+
+/// Segmented response format editor (`Text`, `JSON Object`, `JSON Schema`) with starter templates and live validation.
+private struct StructuredOutputRows: View {
+    @Binding var structuredOutput: AskAIStructuredOutput
+    var isLast = false
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var modeBinding: Binding<AskAIResponseFormatMode> {
+        Binding(
+            get: { structuredOutput.mode },
+            set: { newMode in
+                structuredOutput.mode = newMode
+                if newMode == .jsonSchema,
+                   structuredOutput.schemaText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = AskAIStructuredOutput.starterTemplates.first {
+                    structuredOutput.applyTemplate(first)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        Row(
+            label: AskAIScreenStrings.responseFormat,
+            sublabel: String(
+                localized: "askai.row.response_format.sub",
+                defaultValue: "Ask the model for plain text, any JSON object, or JSON matching a schema.",
+                comment: "Sublabel for the Ask AI response format selector"
+            ),
+            isLast: isLast && structuredOutput.mode != .jsonSchema
+        ) {
+            Segmented(selection: modeBinding, options: [
+                (value: AskAIResponseFormatMode.text, label: AskAIScreenStrings.formatText),
+                (value: AskAIResponseFormatMode.jsonObject, label: AskAIScreenStrings.formatJSONObject),
+                (value: AskAIResponseFormatMode.jsonSchema, label: AskAIScreenStrings.formatJSONSchema),
+            ])
+            .frame(width: 260)
+        }
+        if structuredOutput.mode == .jsonSchema {
+            FreeRow(isLast: isLast) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text(AskAIScreenStrings.schemaName)
+                            .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        TextInput(
+                            text: $structuredOutput.schemaName,
+                            placeholder: AskAIStructuredOutput.defaultSchemaName,
+                            mono: true,
+                            width: .controlMedium
+                        )
+                        Spacer(minLength: 8)
+                        Text(AskAIScreenStrings.strictSchema)
+                            .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        RowSwitch(isOn: $structuredOutput.strict)
+                    }
+                    HStack(spacing: 8) {
+                        Text(AskAIScreenStrings.schemaLabel)
+                            .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                            .foregroundStyle(theme.text)
+                        Spacer(minLength: 8)
+                        Menu {
+                            ForEach(AskAIStructuredOutput.starterTemplates) { template in
+                                Button(template.label) {
+                                    structuredOutput.applyTemplate(template)
+                                }
+                            }
+                        } label: {
+                            Text(AskAIScreenStrings.starterTemplates)
+                                .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                    TextEditor(text: $structuredOutput.schemaText)
+                        .font(.omlxMono(DesignTokens.FontSize.callout))
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 120)
+                        .padding(6)
+                        .background(theme.inputBg)
+                        .overlay(alignment: .topLeading) {
+                            if structuredOutput.schemaText.isEmpty {
+                                Text(verbatim: #"{"type": "object", "properties": {}}"#)
+                                    .font(.omlxMono(DesignTokens.FontSize.callout))
+                                    .foregroundStyle(theme.textTertiary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    structuredOutput.validationError != nil ? theme.redDot : theme.inputBorder,
+                                    lineWidth: structuredOutput.validationError != nil ? 1 : 0.5
+                                )
+                        )
+                    if let error = structuredOutput.validationError {
+                        Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.redDot)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
     }
 }
@@ -664,8 +1034,40 @@ private struct ToolRows: View {
                                               comment: "Description of the Ask AI MCP tools toggle"))
                 }
                 .sheet(isPresented: $showsScreenGuide) {
-                    ScreenCaptureGuideSheet()
-                        .environment(\.omlxTheme, theme)
+                    // macOS applies a new screen recording permission only after oMLX restarts.
+                    // The sheet closes before System Settings opens, because an open sheet
+                    // blocks its Quit & Reopen.
+                    PermissionGuideSheet(
+                        title: String(localized: "askai.screen.guide.title",
+                                      defaultValue: "Allow Screen Recording",
+                                      comment: "Title of the screen recording permission guide"),
+                        steps: [
+                            String(localized: "askai.screen.guide.step1",
+                                   defaultValue: "Click Open System Settings, then turn on \(DistributionConfig.productName()) in Screen & System Audio Recording.",
+                                   comment: "First step of the screen recording permission guide"),
+                            String(localized: "askai.screen.guide.step2",
+                                   defaultValue: "The permission applies after \(DistributionConfig.productName()) restarts. Choose Quit & Reopen when macOS asks, or click Restart \(DistributionConfig.productName()) next to the warning.",
+                                   comment: "Second step of the screen recording permission guide"),
+                        ]
+                    ) { dismiss in
+                        Spacer()
+                        Button(String(localized: "askai.screen.guide.later",
+                                      defaultValue: "Not Now",
+                                      comment: "Button that closes the screen recording permission guide")) {
+                            dismiss()
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        Button(String(localized: "askai.screen.guide.open_settings",
+                                      defaultValue: "Open System Settings",
+                                      comment: "Button that opens the macOS screen recording privacy settings")) {
+                            // Only the first request shows the macOS prompt; it also lists oMLX in System Settings.
+                            ScreenCaptureAccess.request()
+                            ScreenCaptureAccess.openSystemSettings()
+                            dismiss()
+                        }
+                        .buttonStyle(.omlx(.primary, size: .small))
+                    }
+                    .environment(\.omlxTheme, theme)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     screenGranted = ScreenCaptureAccess.isGranted
@@ -690,43 +1092,26 @@ private struct ToolRows: View {
     }
 }
 
-/// macOS applies a new screen recording permission only after oMLX restarts.
-/// The sheet closes before System Settings opens, because an open sheet
-/// blocks its Quit & Reopen.
-private struct ScreenCaptureGuideSheet: View {
+/// Step-by-step permission guide sheet shared by Ask AI's screen recording,
+/// microphone, and clipboard guides.
+private struct PermissionGuideSheet<Footer: View>: View {
+    let title: String
+    let steps: [String]
+    @ViewBuilder let footer: (DismissAction) -> Footer
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "askai.screen.guide.title",
-                        defaultValue: "Allow Screen Recording",
-                        comment: "Title of the screen recording permission guide"))
+            Text(title)
                 .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
                 .foregroundStyle(theme.text)
-            step(1, String(localized: "askai.screen.guide.step1",
-                           defaultValue: "Click Open System Settings, then turn on \(DistributionConfig.productName()) in Screen & System Audio Recording.",
-                           comment: "First step of the screen recording permission guide"))
-            step(2, String(localized: "askai.screen.guide.step2",
-                           defaultValue: "The permission applies after \(DistributionConfig.productName()) restarts. Choose Quit & Reopen when macOS asks, or click Restart \(DistributionConfig.productName()) next to the warning.",
-                           comment: "Second step of the screen recording permission guide"))
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, text in
+                step(index + 1, text)
+            }
             HStack {
-                Spacer()
-                Button(String(localized: "askai.screen.guide.later",
-                              defaultValue: "Not Now",
-                              comment: "Button that closes the screen recording permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "askai.screen.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS screen recording privacy settings")) {
-                    // Only the first request shows the macOS prompt; it also lists oMLX in System Settings.
-                    ScreenCaptureAccess.request()
-                    ScreenCaptureAccess.openSystemSettings()
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
+                footer(dismiss)
             }
             .padding(.top, 6)
         }
@@ -1058,76 +1443,6 @@ private struct VoiceAdvancedSection: View {
     }
 }
 
-/// Step-by-step microphone permission guide shown when Ask via Voice is
-/// turned on without access.
-private struct MicrophoneGuideSheet: View {
-    @Binding var microphone: MicrophoneAccess.State
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "talkai.guide.title",
-                        defaultValue: "Allow Microphone Access",
-                        comment: "Title of the Ask AI voice microphone permission guide"))
-                .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
-                .foregroundStyle(theme.text)
-            step(1, String(localized: "talkai.guide.step1",
-                           defaultValue: "Click Continue, then choose Allow when macOS asks to use the microphone.",
-                           comment: "First step of the microphone permission guide"))
-            step(2, String(localized: "talkai.guide.step2",
-                           defaultValue: "If you denied it before, open System Settings > Privacy & Security > Microphone and turn on \(DistributionConfig.productName()).",
-                           comment: "Second step of the microphone permission guide"))
-            step(3, String(localized: "talkai.guide.step3",
-                           defaultValue: "Choose a voice model below, then press the hotkey and start talking.",
-                           comment: "Third step of the microphone permission guide"))
-            HStack {
-                Button(String(localized: "talkai.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS microphone privacy settings")) {
-                    MicrophoneAccess.openSystemSettings()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Spacer()
-                Button(String(localized: "talkai.guide.later",
-                              defaultValue: "Not Now",
-                              comment: "Button that closes the microphone permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "talkai.guide.continue",
-                              defaultValue: "Continue",
-                              comment: "Button that asks macOS for microphone access")) {
-                    Task {
-                        _ = await MicrophoneAccess.request()
-                        microphone = MicrophoneAccess.state
-                        if microphone == .authorized { dismiss() }
-                    }
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
-                .disabled(microphone == .denied)
-            }
-            .padding(.top, 6)
-        }
-        .padding(22)
-        .frame(width: 420)
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(number)")
-                .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
-                .foregroundStyle(theme.accentText)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(theme.accent))
-            Text(text)
-                .font(.omlxText(DesignTokens.FontSize.body))
-                .foregroundStyle(theme.text)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
 // MARK: - Presets
 
 private struct PresetsSection: View {
@@ -1288,6 +1603,23 @@ private struct PresetRow: View {
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if !preset.parameterBadges.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(preset.parameterBadges, id: \.self) { badge in
+                                Text(badge)
+                                    .font(.omlxMono(10.5, weight: .medium))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(theme.controlBg, in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(theme.separator.opacity(0.6), lineWidth: 0.5)
+                                    )
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
                     if !preset.promptPreview.isEmpty {
                         Text(preset.promptPreview)
                             .font(.omlxText(DesignTokens.FontSize.subheadline))
@@ -1360,6 +1692,12 @@ private struct PresetEditor: View {
         }
         ToolRows(tools: $preset.tools,
                  modelReadsImages: AskAIScreen.readsImages(preset.model, in: visionModels))
+        SamplingRows(
+            temperature: $preset.temperature,
+            topP: $preset.topP,
+            maxTokens: $preset.maxTokens
+        )
+        StructuredOutputRows(structuredOutput: $preset.structuredOutput)
         FreeRow {
             PromptField(text: $preset.systemPrompt,
                         placeholder: String(localized: "askai.prompt.preset_placeholder",
@@ -1385,6 +1723,7 @@ private struct PresetEditor: View {
                               defaultValue: "Save",
                               comment: "Common save button label"), action: onSave)
                     .buttonStyle(.omlx(.primary, size: .small))
+                    .disabled(!preset.structuredOutput.isValid)
             }
         }
     }
@@ -1474,8 +1813,40 @@ private struct PromptField: View {
             }
         }
         .sheet(isPresented: $showsClipboardGuide) {
-            ClipboardGuideSheet()
-                .environment(\.omlxTheme, theme)
+            PermissionGuideSheet(
+                title: String(localized: "askai.clipboard.guide.title",
+                              defaultValue: "Allow Clipboard Access",
+                              comment: "Title of the clipboard permission guide"),
+                steps: [
+                    String(localized: "askai.clipboard.guide.step1",
+                           defaultValue: "Click Test, then choose Allow when macOS asks to paste from another app.",
+                           comment: "First step of the clipboard permission guide"),
+                    String(localized: "askai.clipboard.guide.step2",
+                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for \(DistributionConfig.productName()).",
+                           comment: "Second step of the clipboard permission guide"),
+                ]
+            ) { dismiss in
+                Button(String(localized: "askai.clipboard.guide.open_settings",
+                              defaultValue: "Open System Settings",
+                              comment: "Button that opens the macOS Privacy & Security settings")) {
+                    ClipboardAccess.openSystemSettings()
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Spacer()
+                Button(String(localized: "askai.clipboard.guide.test",
+                              defaultValue: "Test",
+                              comment: "Button that reads the clipboard once so macOS asks for permission")) {
+                    _ = NSPasteboard.general.string(forType: .string)
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                Button(String(localized: "askai.clipboard.guide.done",
+                              defaultValue: "Done",
+                              comment: "Button that closes the clipboard permission guide")) {
+                    dismiss()
+                }
+                .buttonStyle(.omlx(.primary, size: .small))
+            }
+            .environment(\.omlxTheme, theme)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             clipboardNeedsPermission = ClipboardAccess.needsPermission
@@ -1537,66 +1908,6 @@ private struct PlaceholderList: View {
     }
 }
 
-/// Step-by-step guide for the paste permission that {clipboard} needs.
-private struct ClipboardGuideSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(String(localized: "askai.clipboard.guide.title",
-                        defaultValue: "Allow Clipboard Access",
-                        comment: "Title of the clipboard permission guide"))
-                .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
-                .foregroundStyle(theme.text)
-            step(1, String(localized: "askai.clipboard.guide.step1",
-                           defaultValue: "Click Test, then choose Allow when macOS asks to paste from another app.",
-                           comment: "First step of the clipboard permission guide"))
-            step(2, String(localized: "askai.clipboard.guide.step2",
-                           defaultValue: "To stop the question on every conversation, open System Settings > Privacy & Security and choose Always Allow for \(DistributionConfig.productName()).",
-                           comment: "Second step of the clipboard permission guide"))
-            HStack {
-                Button(String(localized: "askai.clipboard.guide.open_settings",
-                              defaultValue: "Open System Settings",
-                              comment: "Button that opens the macOS Privacy & Security settings")) {
-                    ClipboardAccess.openSystemSettings()
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Spacer()
-                Button(String(localized: "askai.clipboard.guide.test",
-                              defaultValue: "Test",
-                              comment: "Button that reads the clipboard once so macOS asks for permission")) {
-                    _ = NSPasteboard.general.string(forType: .string)
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                Button(String(localized: "askai.clipboard.guide.done",
-                              defaultValue: "Done",
-                              comment: "Button that closes the clipboard permission guide")) {
-                    dismiss()
-                }
-                .buttonStyle(.omlx(.primary, size: .small))
-            }
-            .padding(.top, 6)
-        }
-        .padding(22)
-        .frame(width: 420)
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(number)")
-                .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
-                .foregroundStyle(theme.accentText)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(theme.accent))
-            Text(text)
-                .font(.omlxText(DesignTokens.FontSize.body))
-                .foregroundStyle(theme.text)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
 private enum AskAIScreenStrings {
     static var advanced: String {
         String(localized: "askai.section.advanced", defaultValue: "Advanced Settings",
@@ -1647,5 +1958,57 @@ private enum AskAIScreenStrings {
         String(localized: "askai.row.auto_copy.sub",
                defaultValue: "Copy the answer to the clipboard when it finishes.",
                comment: "Sublabel for the Ask AI auto copy switch")
+    }
+    static var temperature: String {
+        String(localized: "askai.row.temperature", defaultValue: "Temperature",
+               comment: "Row label for the Ask AI temperature parameter")
+    }
+    static var topP: String {
+        String(localized: "askai.row.top_p", defaultValue: "Top P",
+               comment: "Row label for the Ask AI top_p parameter")
+    }
+    static var maxTokens: String {
+        String(localized: "askai.row.max_tokens", defaultValue: "Max Tokens",
+               comment: "Row label for the Ask AI max_tokens parameter")
+    }
+    static var defaultPlaceholder: String {
+        String(localized: "askai.sampling.default_placeholder", defaultValue: "Default",
+               comment: "Placeholder for an unset Ask AI sampling parameter")
+    }
+    static var clearToDefault: String {
+        String(localized: "askai.sampling.clear", defaultValue: "Clear to default",
+               comment: "Tooltip on the button that clears an Ask AI sampling parameter back to model default")
+    }
+    static var responseFormat: String {
+        String(localized: "askai.row.response_format", defaultValue: "Response Format",
+               comment: "Row label for the Ask AI response format selector")
+    }
+    static var formatText: String {
+        String(localized: "askai.response_format.text", defaultValue: "Text",
+               comment: "Response format option for standard plain text output")
+    }
+    static var formatJSONObject: String {
+        String(localized: "askai.response_format.json_object", defaultValue: "JSON Object",
+               comment: "Response format option for generic JSON object output")
+    }
+    static var formatJSONSchema: String {
+        String(localized: "askai.response_format.json_schema", defaultValue: "JSON Schema",
+               comment: "Response format option for schema-constrained JSON output")
+    }
+    static var schemaName: String {
+        String(localized: "askai.structured_output.schema_name", defaultValue: "Schema Name",
+               comment: "Label for the JSON Schema name field")
+    }
+    static var strictSchema: String {
+        String(localized: "askai.structured_output.strict", defaultValue: "Strict",
+               comment: "Label for the JSON Schema strict mode switch")
+    }
+    static var schemaLabel: String {
+        String(localized: "askai.structured_output.schema", defaultValue: "JSON Schema",
+               comment: "Label above the JSON Schema text editor")
+    }
+    static var starterTemplates: String {
+        String(localized: "askai.structured_output.templates", defaultValue: "Starter Templates",
+               comment: "Menu label for inserting a starter JSON Schema template")
     }
 }
