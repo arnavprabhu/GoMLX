@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 2,
     "total_runtime_invariants": 95,
-    "total_math_api_invariants": 94,
-    "total_quantization_invariants": 63,
-    "total_api_invariants": 31,
-    "total_invariants": 208,
+    "total_math_api_invariants": 96,
+    "total_quantization_invariants": 64,
+    "total_api_invariants": 32,
+    "total_invariants": 210,
     "total_speculative_invariants": 19
   },
   "invariants": {
@@ -2384,6 +2384,28 @@
       "production_symbols": [
         "OffloadSwitchGLU",
         "can_use_affine_verify"
+      ]
+    },
+    "INV-A31": {
+      "category": "api",
+      "subsystem": "thinking_budget",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a31_optional_thinking_budget_channel_guard",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a31_optional_thinking_budget_channel_guard",
+      "production_target": "omlx/adapter/output_parser.py",
+      "production_symbols": [
+        "OutputParserFactory",
+        "detect_output_parser"
+      ]
+    },
+    "INV-Q61": {
+      "category": "quantization",
+      "subsystem": "packed_rows",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds",
+      "production_target": "omlx/patches/mlx_lm_mtp/packed_rows.py",
+      "production_symbols": [
+        "RowLayout",
+        "KeptPath"
       ]
     }
   }

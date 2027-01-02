@@ -9584,13 +9584,15 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                optional_thinking = (
-                    getattr(
-                        sampling_params.compiled_grammar,
-                        "_omlx_thinking_phase_optional",
-                        False,
-                    )
-                    is True
+                parser_factory = getattr(self, "_output_parser_factory", None)
+                optional_thinking = getattr(
+                    sampling_params.compiled_grammar,
+                    "_omlx_thinking_phase_optional",
+                    False,
+                ) is True or (
+                    parser_factory is not None
+                    and parser_factory.thinking_optional
+                    and (not getattr(request, "needs_think_prefix", False))
                 )
                 start_in_thinking = (
                     bool(getattr(request, "needs_think_prefix", False))

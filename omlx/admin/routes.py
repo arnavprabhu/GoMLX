@@ -86,6 +86,7 @@ from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
     JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_lmstudio_models_dir,
@@ -3260,7 +3261,7 @@ async def list_models(is_admin: AdminDep):
                 "hy4_engram_ssd_offload_supported"
             ],
             "skip_vision_encoder_supported": (
-                model_info.get("config_model_type") == "mistral_large5"
+                model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES
                 and (model_info.get("text_only_size") or 0) > 0
                 and (
                     model_info["estimated_size"]
@@ -3270,7 +3271,8 @@ async def list_models(is_admin: AdminDep):
             ),
             "vision_encoder_bytes": (
                 model_info["estimated_size"] - (model_info.get("text_only_size") or 0)
-                if model_info.get("config_model_type") == "mistral_large5"
+                if model_info.get("config_model_type")
+                in SKIP_VISION_ENCODER_MODEL_TYPES
                 and (model_info.get("text_only_size") or 0) > 0
                 else 0
             ),
@@ -4263,12 +4265,18 @@ async def update_model_settings(
             entry.model_type = override_value
             entry.engine_type = type_to_engine.get(override_value, "batched")
         else:
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import (
+                TEXT_ONLY_VLM_ENGINE_MODEL_TYPES,
+                detect_model_type,
+            )
 
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
-            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+            if detected_type == "llm" and (
+                not engine_pool._has_mlx_lm_path(entry)
+                or entry.config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+            ):
                 entry.engine_type = "vlm"
 
     for field in _MODEL_PASSTHROUGH_FIELDS:

@@ -11253,3 +11253,41 @@ def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
     obj0 = float(mx.sum(err0 * err0).item())
     obj1 = float(mx.sum(err1 * err1).item())
     assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
+
+
+def test_live_inv_a31_optional_thinking_budget_channel_guard():
+    """Live conformance for INV-A31: Muse Glimmer OutputParserFactory sets thinking_optional=True."""
+    from omlx.adapter import output_parser
+
+    assert output_parser.OutputParserFactory.thinking_optional is False
+    factory = output_parser.detect_output_parser(
+        "muse-glimmer-live", None, {"model_type": "muse_glimmer"}
+    )
+    assert isinstance(factory, output_parser.OutputParserFactory)
+    assert factory.thinking_optional is True
+    assert factory.thinking_start_text == "=self<|message|>"
+
+
+def test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
+    """Live conformance for INV-Q61: RowLayout.spans/seen and KeptPath enforce bounds and hidden bitmask."""
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    req = mx.array([0, 0, 1], dtype=mx.int32)
+    depth = mx.array([0, 1, 0], dtype=mx.int32)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=2)
+    layout.hidden = mx.array([0, 0b10, 0], dtype=mx.int32)
+    spans = layout.spans((0, 1), (4, 5), window=3)
+    seen = packed_rows.RowLayout.seen(spans, 8)
+    mx.eval(spans, seen)
+
+    assert spans[0].tolist() == [2, 5, 0, 0]
+    assert spans[1].tolist() == [3, 6, 0, 0b10]
+    assert spans[2].tolist() == [3, 6, 1, 0]
+    # Row 1 has span [3, 6) with bit 1 hidden -> column 4 (6 - 1 - 1) is masked out.
+    assert seen[1].tolist() == [False, False, False, True, False, True, False, False]
+
+    bank = mx.arange(12, dtype=mx.float32).reshape(1, 1, 12, 1)
+    path = packed_rows.KeptPath([0, 2])
+    path.close_up(4, bank)
+    mx.eval(bank)
+    assert bank[0, 0, 4:6, 0].tolist() == [4.0, 6.0]
