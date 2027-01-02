@@ -24,9 +24,9 @@ struct SecurityScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: vm.lastError,
-                onRetry: { Task { await vm.load(client: services.client) } },
-                onDismiss: { vm.lastError = nil }
+                message: vm.bannerError.displayedError,
+                onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                onDismiss: { vm.bannerError.dismiss() }
             )
             APIKeySection(vm: vm, client: services.client)
             AuthenticationSection(vm: vm, client: services.client)

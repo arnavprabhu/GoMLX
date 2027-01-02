@@ -7,7 +7,7 @@ final class ModelsScreenVM {
     var librarySearch = ""
     /// Top-level error for list fetches and non-load/unload library actions.
     var pollError: String?
-    /// Per-model load/unload errors keyed by model ID, preserved across 2 s polls.
+    /// Per-model action errors (load, unload, favorite, remove) keyed by model ID, preserved across 2 s polls.
     private(set) var actionErrors: [String: ModelActionError] = [:]
     /// Library row the user just clicked "trash" on; non-nil drives the
     /// confirmation dialog. Cleared on cancel or after delete completes.
@@ -16,6 +16,8 @@ final class ModelsScreenVM {
     /// trash glyph and the whole row's button-stack is disabled to prevent
     /// double-tap deletes against a model the server is still unloading.
     private(set) var deletingID: String?
+    @ObservationIgnored
+    private var favoritingIDs: Set<String> = []
 
     /// Files tab of the model card opened from an update badge.
     var updateTarget: ModelCardTarget?
@@ -118,6 +120,10 @@ final class ModelsScreenVM {
             load(id: id, client: client)
         case .unload:
             unload(id: id, client: client)
+        case .setFavorite(let favorite):
+            setFavorite(id: id, favorite: favorite, client: client)
+        case .remove:
+            remove(id: id, client: client)
         }
     }
 
@@ -160,33 +166,56 @@ final class ModelsScreenVM {
     }
 
     func setFavorite(id: String, favorite: Bool, client: OMLXClient) {
+        actionErrors.removeValue(forKey: id)
         Task { [weak self] in
-            do {
-                var patch = ModelSettingsPatch()
-                patch.isFavorite = favorite
-                _ = try await client.updateModelSettings(id: id, patch: patch)
-                await self?.refresh(client: client)
-            } catch {
-                guard let self else { return }
-                self.pollError = error.omlxDescription
-            }
+            await self?.performSetFavorite(id: id, favorite: favorite, client: client)
+        }
+    }
+
+    func performSetFavorite(id: String, favorite: Bool, client: OMLXClient) async {
+        guard !favoritingIDs.contains(id) else { return }
+        self.client = client
+        favoritingIDs.insert(id)
+        defer { favoritingIDs.remove(id) }
+        actionErrors.removeValue(forKey: id)
+        do {
+            var patch = ModelSettingsPatch()
+            patch.isFavorite = favorite
+            _ = try await client.updateModelSettings(id: id, patch: patch)
+            actionErrors.removeValue(forKey: id)
+            await refresh(client: client)
+        } catch {
+            actionErrors[id] = ModelActionError(
+                action: .setFavorite(favorite),
+                message: error.omlxDescription
+            )
         }
     }
 
     func remove(id: String, client: OMLXClient) {
         pendingRemoveID = nil
-        deletingID = id
+        actionErrors.removeValue(forKey: id)
         Task { [weak self] in
-            defer { Task { @MainActor [weak self] in self?.deletingID = nil } }
-            do {
-                _ = try await client.deleteHFModel(modelName: id)
-                self?.actionErrors.removeValue(forKey: id)
-                await self?.refresh(client: client)
-                self?.pollError = nil
-            } catch {
-                guard let self else { return }
-                self.pollError = error.omlxDescription
-            }
+            await self?.performRemove(id: id, client: client)
+        }
+    }
+
+    func performRemove(id: String, client: OMLXClient) async {
+        guard deletingID != id else { return }
+        self.client = client
+        pendingRemoveID = nil
+        deletingID = id
+        defer { if deletingID == id { deletingID = nil } }
+        actionErrors.removeValue(forKey: id)
+        do {
+            _ = try await client.deleteHFModel(modelName: id)
+            actionErrors.removeValue(forKey: id)
+            await refresh(client: client)
+        } catch {
+            actionErrors[id] = ModelActionError(
+                action: .remove,
+                message: error.omlxDescription
+            )
         }
     }
 
