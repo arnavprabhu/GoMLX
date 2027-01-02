@@ -880,6 +880,146 @@ def test_inv_cac_03_block_refcount_and_pool_conservation():
         mutated_violation=mut_live_violation,
     )
 
+    # Token-count conservation across allocate, token-count update (store),
+    # lazy restore, free, and permanent eviction transitions.
+    num_blocks = 2
+    tok_steps = 4
+    block_size = 4
+
+    def build_token_conservation(update_total_on_store: bool):
+        tag = "fixed" if update_total_on_store else "mut"
+        t_alloc = [
+            [z3.Bool(f"tok_alloc_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_tok = [
+            [z3.Int(f"tok_cnt_{tag}_{t}_{i}") for i in range(num_blocks)]
+            for t in range(tok_steps + 1)
+        ]
+        t_total = [z3.Int(f"tok_total_{tag}_{t}") for t in range(tok_steps + 1)]
+        t_op = [z3.Int(f"tok_op_{tag}_{t}") for t in range(tok_steps)]
+        t_target = [z3.Int(f"tok_tgt_{tag}_{t}") for t in range(tok_steps)]
+        t_new = [z3.Int(f"tok_new_{tag}_{t}") for t in range(tok_steps)]
+
+        t_premises = [t_total[0] == 0]
+        for i in range(num_blocks):
+            t_premises.extend([z3.Not(t_alloc[0][i]), t_tok[0][i] == 0])
+
+        for t in range(tok_steps):
+            op = t_op[t]
+            tgt = t_target[t]
+            new_tok = t_new[t]
+            t_premises.extend(
+                [
+                    op >= 0,
+                    op <= 4,
+                    tgt >= 0,
+                    tgt < num_blocks,
+                    new_tok >= 0,
+                    new_tok <= block_size,
+                ]
+            )
+            step_choices = []
+            for i in range(num_blocks):
+                unchanged = [
+                    z3.And(
+                        t_alloc[t + 1][j] == t_alloc[t][j],
+                        t_tok[t + 1][j] == t_tok[t][j],
+                    )
+                    for j in range(num_blocks)
+                    if j != i
+                ]
+                # op == 0: allocate_block from free queue (starts with 0 tokens)
+                o0 = z3.And(
+                    tgt == i,
+                    op == 0,
+                    z3.Not(t_alloc[t][i]),
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == t_total[t],
+                    *unchanged,
+                )
+                # op == 1: set_block_token_count on an allocated block (store/update)
+                delta = new_tok - t_tok[t][i]
+                next_total_store = (
+                    z3.If(t_total[t] + delta >= 0, t_total[t] + delta, 0)
+                    if update_total_on_store
+                    else t_total[t]
+                )
+                o1 = z3.And(
+                    tgt == i,
+                    op == 1,
+                    t_alloc[t][i],
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == next_total_store,
+                    *unchanged,
+                )
+                # op == 2: lazy SSD restore (allocates and sets token_count)
+                o2 = z3.And(
+                    tgt == i,
+                    op == 2,
+                    z3.Not(t_alloc[t][i]),
+                    new_tok > 0,
+                    t_alloc[t + 1][i],
+                    t_tok[t + 1][i] == new_tok,
+                    t_total[t + 1] == t_total[t] + new_tok,
+                    *unchanged,
+                )
+                # op == 3: free_block (zeros token_count and subtracts, clamped at 0)
+                sub_clamped = z3.If(
+                    t_total[t] - t_tok[t][i] >= 0, t_total[t] - t_tok[t][i], 0
+                )
+                o3 = z3.And(
+                    tgt == i,
+                    op == 3,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                # op == 4: evict_block_permanently (zeros token_count and subtracts, clamped at 0)
+                o4 = z3.And(
+                    tgt == i,
+                    op == 4,
+                    t_alloc[t][i],
+                    z3.Not(t_alloc[t + 1][i]),
+                    t_tok[t + 1][i] == 0,
+                    t_total[t + 1] == sub_clamped,
+                    *unchanged,
+                )
+                step_choices.extend([o0, o1, o2, o3, o4])
+            t_premises.append(z3.Or(*step_choices))
+
+        t_bad = []
+        for t in range(tok_steps + 1):
+            t_inv = z3.And(
+                t_total[t] >= 0,
+                t_total[t] == z3.Sum([t_tok[t][i] for i in range(num_blocks)]),
+                *[
+                    z3.And(
+                        t_tok[t][i] >= 0,
+                        z3.Implies(z3.Not(t_alloc[t][i]), t_tok[t][i] == 0),
+                    )
+                    for i in range(num_blocks)
+                ],
+            )
+            t_bad.append(z3.Not(t_inv))
+        return t_premises, z3.Or(*t_bad)
+
+    tok_premises, tok_violation = build_token_conservation(update_total_on_store=True)
+    mut_tok_premises, mut_tok_violation = build_token_conservation(
+        update_total_on_store=False
+    )
+    assert_proven_invariant(
+        name="INV-CAC-03-tokens",
+        premises=tok_premises,
+        violation=tok_violation,
+        mutated_premises=mut_tok_premises,
+        mutated_violation=mut_tok_violation,
+    )
+
 
 def test_inv_cac_04_two_generation_tip_lineage_bound():
     """INV-CAC-04: Extending an unbranched chain retains at most 2 heavy tip blocks."""
@@ -1953,28 +2093,37 @@ def test_inv_mem_04_residency_ceiling_vs_final_ceiling():
     final_pre = z3_min(static_c, z3_min(custom_c, metal_raw + cpu_fp))
     s_pre.add(residency_pre > final_pre)
 
-    # Post-fix matches omlx/process_memory_enforcer.py:L882-L952 for ALL dyn > 0:
-    # get_residency_ceiling excludes transient dynamic_ceiling intentionally,
-    # while including custom_ceiling (under tier=="custom") and metal_raw + cpu_fp.
+    # Post-fix matches omlx/process_memory_enforcer.py for ALL dyn > 0:
+    # get_residency_ceiling and _get_abort_limit_bytes exclude transient
+    # dynamic_ceiling intentionally, while including custom_ceiling (under
+    # tier=="custom") and metal_raw + cpu_fp.
     # Therefore:
-    #   - tier == "custom" => residency == final
-    #   - tier != "custom" => final == min(residency, dyn) <= residency
-    #   - always: residency <= static and residency <= metal_raw + cpu_fp.
+    #   - tier == "custom" => residency == final == abort
+    #   - tier != "custom" => final == min(residency, dyn) <= residency and abort == residency
+    #   - always: residency <= static, residency <= metal_raw + cpu_fp,
+    #     abort <= static, abort <= metal_raw + cpu_fp.
     st, mr, cc, cf, dyn = z3.Ints("st mr cc cf dyn")
     is_custom = z3.Bool("is_custom")
     premises = [st > 0, mr > 0, cc > 0, cf >= 0, dyn > 0]
     metal = mr + cf
+    wired_target = z3.If(is_custom, z3_min(st, cc), st)
     residency_post = z3.If(is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, metal))
+    abort_post = z3_min(wired_target, metal)
     final_post = z3.If(
         is_custom, z3_min(st, z3_min(cc, metal)), z3_min(st, z3_min(dyn, metal))
     )
 
     violation = z3.Or(
         z3.And(is_custom, residency_post != final_post),
+        z3.And(is_custom, abort_post != final_post),
         z3.And(z3.Not(is_custom), final_post != z3_min(residency_post, dyn)),
+        z3.And(z3.Not(is_custom), abort_post != residency_post),
         final_post > residency_post,
+        final_post > abort_post,
         residency_post > st,
         residency_post > metal,
+        abort_post > st,
+        abort_post > metal,
     )
     m = assert_proven_invariant(
         name="INV-MEM-04",
@@ -2689,22 +2838,85 @@ def test_inv_eng_05_load_reservation_conservation_and_non_negativity():
 
 
 def test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
-    """INV-ENG-06: _find_pending_unload_ready_locked and claim/schedule helpers exclude _unloading_models."""
+    """INV-ENG-06: Pending-unload priority lattice monotonicity, abort coupling, and _unloading_models mutual exclusion."""
+    p_none = 0
+    p_residency = 1
+    p_admin = 4
 
-    def build_model(guard_unloading_in_find: bool):
-        tag = "ok" if guard_unloading_in_find else "bug"
+    def build_model(
+        *,
+        guard_unloading_in_find: bool = True,
+        enforce_priority_monotonic: bool = True,
+        enforce_allow_pinned_monotonic: bool = True,
+        enforce_abort_coupling: bool = True,
+    ):
+        tag = (
+            f"u{int(guard_unloading_in_find)}"
+            f"_p{int(enforce_priority_monotonic)}"
+            f"_a{int(enforce_allow_pinned_monotonic)}"
+            f"_c{int(enforce_abort_coupling)}"
+        )
         has_engine = z3.Bool(f"eng_{tag}")
-        pending = z3.Bool(f"pend_{tag}")
         is_loading = z3.Bool(f"load_{tag}")
         in_unloading = z3.Bool(f"unld_{tag}")
         pinned = z3.Bool(f"pin_{tag}")
-        allow_pinned = z3.Bool(f"apin_{tag}")
         quiescent = z3.Bool(f"quiesc_{tag}")
 
-        pin_blocked = z3.And(pinned, z3.Not(allow_pinned))
+        # Initial lattice state (0=NONE, 1=REQUEST_RESIDENCY, 2=CACHE_MAINTENANCE,
+        # 3=MEMORY_PRESSURE, 4=ADMIN_UNLOAD).
+        cur_prio = z3.Int(f"cprio_{tag}")
+        cur_allow_pinned = z3.Bool(f"capin_{tag}")
+        cur_abort = z3.Bool(f"cabort_{tag}")
+
+        # Incoming _mark_pending_unload_locked request.
+        mark_prio = z3.Int(f"mprio_{tag}")
+        mark_allow_pinned = z3.Bool(f"mapin_{tag}")
+        mark_abort = z3.Bool(f"mabort_{tag}")
+        clear_residency = z3.Bool(f"clr_res_{tag}")
+
+        mark_accepted = z3.And(
+            has_engine,
+            z3.Not(is_loading),
+            z3.Or(z3.Not(pinned), mark_allow_pinned),
+        )
+
+        if enforce_priority_monotonic:
+            next_prio = z3.If(mark_accepted, z3_max(cur_prio, mark_prio), cur_prio)
+        else:
+            next_prio = z3.If(mark_accepted, mark_prio, cur_prio)
+
+        if enforce_allow_pinned_monotonic:
+            next_allow_pinned = z3.If(
+                mark_accepted,
+                z3.Or(cur_allow_pinned, mark_allow_pinned),
+                cur_allow_pinned,
+            )
+        else:
+            next_allow_pinned = z3.If(
+                mark_accepted, mark_allow_pinned, cur_allow_pinned
+            )
+
+        next_abort = z3.If(mark_accepted, z3.Or(cur_abort, mark_abort), cur_abort)
+
+        # Follow-up apply_request_residency(>0 or -1) clears only REQUEST_RESIDENCY (1).
+        after_clear_prio = z3.If(
+            z3.And(clear_residency, next_prio == p_residency),
+            p_none,
+            next_prio,
+        )
+        if enforce_abort_coupling:
+            after_clear_abort = z3.If(
+                after_clear_prio == p_none,
+                z3.BoolVal(False),
+                next_abort,
+            )
+        else:
+            after_clear_abort = next_abort
+
+        pin_blocked = z3.And(pinned, z3.Not(next_allow_pinned))
         common_ready = z3.And(
             has_engine,
-            pending,
+            after_clear_prio > p_none,
             z3.Not(is_loading),
             z3.Not(pin_blocked),
             quiescent,
@@ -2715,14 +2927,205 @@ def test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
         )
         can_claim = z3.And(common_ready, z3.Not(in_unloading))
 
-        premises = [z3.BoolVal(True)]
-        violation = z3.And(in_unloading, z3.Or(find_ready, can_claim))
+        premises = [
+            cur_prio >= p_none,
+            cur_prio <= p_admin,
+            mark_prio >= p_residency,
+            mark_prio <= p_admin,
+            z3.Implies(
+                cur_prio == p_none,
+                z3.And(z3.Not(cur_allow_pinned), z3.Not(cur_abort)),
+            ),
+        ]
+        violation = z3.Or(
+            z3.And(in_unloading, z3.Or(find_ready, can_claim)),
+            z3.And(mark_accepted, next_prio < cur_prio),
+            z3.And(mark_accepted, cur_allow_pinned, z3.Not(next_allow_pinned)),
+            z3.And(after_clear_prio == p_none, after_clear_abort),
+        )
         return premises, violation
 
-    premises, violation = build_model(guard_unloading_in_find=True)
-    mut_premises, mut_violation = build_model(guard_unloading_in_find=False)
+    premises, violation = build_model()
+    for mut_name, kwargs in (
+        ("INV-ENG-06-unloading", {"guard_unloading_in_find": False}),
+        ("INV-ENG-06-priority", {"enforce_priority_monotonic": False}),
+        ("INV-ENG-06-allow-pinned", {"enforce_allow_pinned_monotonic": False}),
+        ("INV-ENG-06-abort-coupling", {"enforce_abort_coupling": False}),
+    ):
+        mut_premises, mut_violation = build_model(**kwargs)
+        assert_proven_invariant(
+            name=mut_name,
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
+
+
+def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
+    """INV-ENG-07: Lock-safe pending unload never re-enters _lock and priority-scoped abort recovery never wedges or orphans abort_requested."""
+    p_none = 0
+    p_residency = 1
+    p_memory = 3
+
+    def build_model(
+        *,
+        recover_on_abort_error: bool = True,
+        preserve_enforcer_priority: bool = True,
+    ):
+        tag = f"r{int(recover_on_abort_error)}_p{int(preserve_enforcer_priority)}"
+        # Part 1: _unload_pending_if_idle_locked runs under pool._lock (depth=1)
+        # and schedules teardown instead of awaiting _unload_engine under lock.
+        can_claim = z3.Bool(f"cc_{tag}")
+        lock_depth_during_call = z3.Int(f"ldepth_{tag}")
+        scheduled_after_call = z3.Bool(f"sched_{tag}")
+        prio_after_drain = z3.Int(f"pdrain_{tag}")
+
+        # Part 2: ProcessMemoryEnforcer marks MEMORY_PRESSURE (3, abort=True) under lock,
+        # while concurrent client traffic may send keep_alive=0 (prio=1, abort=False)
+        # and/or keep_alive>0 (clearing only prio=1).
+        abort_raises = z3.Bool(f"aberr_{tag}")
+        unload_raises = z3.Bool(f"unerr_{tag}")
+        req_keep_alive_zero = z3.Bool(f"ka0_{tag}")
+        req_keep_alive_pos = z3.Bool(f"kapos_{tag}")
+
+        residency_remaining = z3.And(req_keep_alive_zero, z3.Not(req_keep_alive_pos))
+
+        if preserve_enforcer_priority:
+            # Lattice keeps MEMORY_PRESSURE active alongside optional REQUEST_RESIDENCY.
+            prio_before_finally = z3.IntVal(p_memory)
+            abort_before_finally = z3.BoolVal(True)
+        else:
+            # Pre-fix defect: keep_alive=0 overwrote reason to REQUEST_RESIDENCY (1),
+            # then keep_alive>0 cleared reason to NONE (0) while leaving abort_requested=True.
+            prio_after_ka0 = z3.If(req_keep_alive_zero, p_residency, p_memory)
+            prio_before_finally = z3.If(
+                z3.And(req_keep_alive_pos, prio_after_ka0 == p_residency),
+                p_none,
+                prio_after_ka0,
+            )
+            abort_before_finally = z3.BoolVal(True)
+
+        if recover_on_abort_error:
+            # On abort exception, enforcer logs and still attempts _unload_engine;
+            # on unload exception, finally clears ONLY MEMORY_PRESSURE (3) and recomputes
+            # abort_requested from any remaining markers (REQUEST_RESIDENCY has abort=False).
+            unload_ran = z3.BoolVal(True)
+            unloaded_cleanly = z3.Not(unload_raises)
+            entry_has_engine_after = unload_raises
+            if preserve_enforcer_priority:
+                prio_after = z3.If(
+                    entry_has_engine_after,
+                    z3.If(residency_remaining, p_residency, p_none),
+                    p_none,
+                )
+                abort_after = z3.BoolVal(False)
+            else:
+                # Pre-fix recovery only matched exact string "memory pressure eviction" (p_memory).
+                finally_cleared = z3.And(
+                    entry_has_engine_after, prio_before_finally == p_memory
+                )
+                prio_after = z3.If(
+                    z3.And(entry_has_engine_after, z3.Not(finally_cleared)),
+                    prio_before_finally,
+                    p_none,
+                )
+                abort_after = z3.If(
+                    z3.And(entry_has_engine_after, z3.Not(finally_cleared)),
+                    abort_before_finally,
+                    z3.BoolVal(False),
+                )
+        else:
+            # Pre-fix defect: abort_raises exits before _unload_engine and leaves MEMORY_PRESSURE set.
+            unload_ran = z3.Not(abort_raises)
+            unloaded_cleanly = z3.And(unload_ran, z3.Not(unload_raises))
+            entry_has_engine_after = z3.Not(unloaded_cleanly)
+            prio_after = z3.If(entry_has_engine_after, prio_before_finally, p_none)
+            abort_after = z3.If(
+                entry_has_engine_after, abort_before_finally, z3.BoolVal(False)
+            )
+
+        premises = [
+            lock_depth_during_call == 1,
+            scheduled_after_call == can_claim,
+            prio_after_drain == z3.If(scheduled_after_call, p_none, p_memory),
+        ]
+
+        # Violation if:
+        # 1. lock is re-entered (depth > 1),
+        # 2. a claimable pending entry fails to drain to p_none,
+        # 3. an enforcer victim remains wedged with MEMORY_PRESSURE after failure recovery,
+        # 4. abort_requested is left True when pending priority is NONE (orphaned abort),
+        # 5. concurrent keep_alive traffic cancels MEMORY_PRESSURE before teardown/recovery.
+        violation = z3.Or(
+            lock_depth_during_call > 1,
+            z3.And(can_claim, prio_after_drain > p_none),
+            z3.And(entry_has_engine_after, prio_after == p_memory),
+            z3.And(prio_before_finally == p_none, abort_before_finally),
+            z3.And(prio_after == p_none, abort_after),
+            prio_before_finally < p_memory,
+        )
+        return premises, violation
+
+    premises, violation = build_model()
+    for mut_name, kwargs in (
+        ("INV-ENG-07-abort-recovery", {"recover_on_abort_error": False}),
+        ("INV-ENG-07-priority-clobber", {"preserve_enforcer_priority": False}),
+    ):
+        mut_premises, mut_violation = build_model(**kwargs)
+        assert_proven_invariant(
+            name=mut_name,
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
+
+
+def test_inv_eng_08_moe_offload_admission_non_negativity():
+    """INV-ENG-08: MoE offload admission bytes are non-negative and never lower projected memory."""
+
+    def build_model(clamp_admission: bool):
+        tag = "ok" if clamp_admission else "bug"
+        full_size, saved, current, ceiling = z3.Ints(
+            f"full_{tag} saved_{tag} cur_{tag} ceil_{tag}"
+        )
+        raw_admission = z3.If(saved <= 0, full_size, full_size - saved)
+        if clamp_admission:
+            clamped_full = z3_max(0, full_size)
+            admission = z3.If(
+                saved <= 0,
+                clamped_full,
+                z3_max(0, clamped_full - saved),
+            )
+            base = z3_max(0, admission)
+        else:
+            admission = raw_admission
+            base = admission
+
+        projected = current + base
+        admitted = projected <= ceiling
+
+        premises = [
+            full_size >= 0,
+            saved >= 0,
+            current >= 0,
+            ceiling > 0,
+        ]
+        # Violation: negative admission/base, projected memory dropping below current,
+        # or admitting when current already exceeds ceiling.
+        violation = z3.Or(
+            admission < 0,
+            base < 0,
+            projected < current,
+            z3.And(current > ceiling, admitted),
+        )
+        return premises, violation
+
+    premises, violation = build_model(clamp_admission=True)
+    mut_premises, mut_violation = build_model(clamp_admission=False)
     assert_proven_invariant(
-        name="INV-ENG-06",
+        name="INV-ENG-08",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -2730,59 +3133,118 @@ def test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
     )
 
 
-def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
-    """INV-ENG-07: Lock-safe pending unload never re-enters _lock and abort failures never wedge entries."""
+def test_inv_eng_09_residency_cache_key_isolation_and_invalidation():
+    """INV-ENG-09: _EntryResidencyCache isolates mtp_resident keys and invalidates on clear."""
+    steps = 3
 
-    def build_model(recover_on_abort_error: bool):
-        tag = "ok" if recover_on_abort_error else "bug"
-        # Part 1: _unload_pending_if_idle_locked runs under pool._lock (depth=1)
-        # and schedules teardown instead of awaiting _unload_engine under lock.
-        can_claim = z3.Bool(f"cc_{tag}")
-        lock_depth_during_call = z3.Int(f"ldepth_{tag}")
-        scheduled_after_call = z3.Bool(f"sched_{tag}")
-        pending_after_drain = z3.Bool(f"pdrain_{tag}")
-
-        # Part 2: ProcessMemoryEnforcer marks pending_unload_reason under lock,
-        # releases lock, awaits abort_all_requests (which may raise), and recovers.
-        abort_raises = z3.Bool(f"aberr_{tag}")
-        unload_raises = z3.Bool(f"unerr_{tag}")
-
-        if recover_on_abort_error:
-            # On abort exception, enforcer logs and still attempts _unload_engine;
-            # on unload exception, finally clears pending_unload_reason.
-            unload_ran = z3.BoolVal(True)
-            unloaded_cleanly = z3.Not(unload_raises)
-            finally_cleared = unload_raises
-            entry_has_engine_after = unload_raises
-            entry_pending_after = z3.And(
-                entry_has_engine_after, z3.Not(finally_cleared)
-            )
-        else:
-            # Pre-fix defect: abort_raises exits before _unload_engine and leaves pending set.
-            unload_ran = z3.Not(abort_raises)
-            unloaded_cleanly = z3.And(unload_ran, z3.Not(unload_raises))
-            entry_has_engine_after = z3.Not(unloaded_cleanly)
-            entry_pending_after = z3.Or(abort_raises, z3.And(unload_ran, unload_raises))
+    def build_model(clear_invalidates: bool):
+        tag = "ok" if clear_invalidates else "bug"
+        # Checkpoint generation on disk (monotonically non-decreasing).
+        disk_gen = [z3.Int(f"dgen_{tag}_{t}") for t in range(steps + 1)]
+        # Cache state for mtp_resident=False and mtp_resident=True.
+        valid_f = [z3.Bool(f"vf_{tag}_{t}") for t in range(steps + 1)]
+        valid_t = [z3.Bool(f"vt_{tag}_{t}") for t in range(steps + 1)]
+        gen_f = [z3.Int(f"gf_{tag}_{t}") for t in range(steps + 1)]
+        gen_t = [z3.Int(f"gt_{tag}_{t}") for t in range(steps + 1)]
+        # Track whether a clear occurred since the last disk update.
+        cleared_since_update = [z3.Bool(f"clr_{tag}_{t}") for t in range(steps + 1)]
 
         premises = [
-            lock_depth_during_call == 1,
-            scheduled_after_call == can_claim,
-            pending_after_drain == z3.Not(scheduled_after_call),
+            disk_gen[0] == 0,
+            z3.Not(valid_f[0]),
+            z3.Not(valid_t[0]),
+            gen_f[0] == -1,
+            gen_t[0] == -1,
+            cleared_since_update[0],
         ]
 
-        # Violation if lock is re-entered (depth > 1), if a claimable pending entry
-        # fails to drain, or if an enforcer victim remains wedged with engine + pending.
-        violation = z3.Or(
-            lock_depth_during_call > 1,
-            z3.And(can_claim, pending_after_drain),
-            z3.And(entry_has_engine_after, entry_pending_after),
-        )
-        return premises, violation
+        bad = []
+        for t in range(steps):
+            # op: 0=lookup(mtp=False), 1=lookup(mtp=True), 2=update_disk+clear
+            op = z3.Int(f"op_{tag}_{t}")
+            premises.extend([op >= 0, op <= 2])
 
-    premises, violation = build_model(recover_on_abort_error=True)
-    mut_premises, mut_violation = build_model(recover_on_abort_error=False)
+            # On op==2, disk generation increments and clear_residency_cache() runs.
+            premises.append(
+                disk_gen[t + 1] == z3.If(op == 2, disk_gen[t] + 1, disk_gen[t])
+            )
+
+            # Lookup(mtp=False): hit reuses gen_f, miss populates from disk_gen.
+            # Lookup(mtp=True): hit reuses gen_t, miss populates from disk_gen.
+            # Clear: drops both slots if clear_invalidates else leaves them stale.
+            if clear_invalidates:
+                vf_after_clear = z3.BoolVal(False)
+                vt_after_clear = z3.BoolVal(False)
+            else:
+                vf_after_clear = valid_f[t]
+                vt_after_clear = valid_t[t]
+
+            premises.append(
+                valid_f[t + 1]
+                == z3.If(op == 0, True, z3.If(op == 2, vf_after_clear, valid_f[t]))
+            )
+            premises.append(
+                valid_t[t + 1]
+                == z3.If(op == 1, True, z3.If(op == 2, vt_after_clear, valid_t[t]))
+            )
+            premises.append(
+                gen_f[t + 1]
+                == z3.If(
+                    op == 0,
+                    z3.If(valid_f[t], gen_f[t], disk_gen[t]),
+                    gen_f[t],
+                )
+            )
+            premises.append(
+                gen_t[t + 1]
+                == z3.If(
+                    op == 1,
+                    z3.If(valid_t[t], gen_t[t], disk_gen[t]),
+                    gen_t[t],
+                )
+            )
+            premises.append(
+                cleared_since_update[t + 1]
+                == z3.If(op == 2, True, cleared_since_update[t])
+            )
+
+            # Invariants at step t+1:
+            # 1. Lookup on mtp=False never mutates mtp=True validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 0,
+                    z3.Or(valid_t[t + 1] != valid_t[t], gen_t[t + 1] != gen_t[t]),
+                )
+            )
+            # 2. Lookup on mtp=True never mutates mtp=False validity/value (isolation).
+            bad.append(
+                z3.And(
+                    op == 1,
+                    z3.Or(valid_f[t + 1] != valid_f[t], gen_f[t + 1] != gen_f[t]),
+                )
+            )
+            # 3. After clear_residency_cache(), any subsequent lookup must observe disk_gen.
+            bad.append(
+                z3.And(
+                    op == 0,
+                    cleared_since_update[t],
+                    gen_f[t + 1] != disk_gen[t],
+                )
+            )
+            bad.append(
+                z3.And(
+                    op == 1,
+                    cleared_since_update[t],
+                    gen_t[t + 1] != disk_gen[t],
+                )
+            )
+
+        return premises, z3.Or(*bad)
+
+    premises, violation = build_model(clear_invalidates=True)
+    mut_premises, mut_violation = build_model(clear_invalidates=False)
     assert_proven_invariant(
-        name="INV-ENG-07",
+        name="INV-ENG-09",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -4427,6 +4889,106 @@ def test_inv_qsa_02_verify_window_select_handoff_and_block_coverage():
     mut_premises, mut_violation = build_model(use_ceil_div=False)
     assert_proven_invariant(
         name="INV-QSA-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
+    """INV-QSA-03: QuantizedKVCache.state.setter restores offset from keys[0].shape[2] so subsequent updates never overwrite restored tokens."""
+
+    def build_model(*, restore_offset: bool):
+        tag = "fixed" if restore_offset else "mut"
+        has_keys = z3.Bool(f"has_keys_{tag}")
+        restored_len = z3.Int(f"restored_len_{tag}")
+        step = z3.Int(f"step_{tag}")
+
+        premises = [
+            z3.If(
+                has_keys,
+                z3.And(restored_len >= 1, restored_len <= 4096),
+                restored_len == 0,
+            ),
+            step >= 1,
+            step <= 64,
+        ]
+
+        expected_offset = z3.If(has_keys, restored_len, 0)
+        offset_after_set = expected_offset if restore_offset else z3.IntVal(0)
+        write_start = offset_after_set
+        offset_after_update = write_start + step
+
+        violation = z3.Or(
+            offset_after_set != expected_offset,
+            write_start < expected_offset,
+            offset_after_update != expected_offset + step,
+        )
+        return premises, violation
+
+    premises, violation = build_model(restore_offset=True)
+    mut_premises, mut_violation = build_model(restore_offset=False)
+    assert_proven_invariant(
+        name="INV-QSA-03",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds():
+    """INV-QSA-04: long_batch_attention rejects window < 1, pad < 0, and any out-of-bounds end across all window slots before Metal gather."""
+
+    def build_model(*, guard_window_and_all_ends: bool):
+        tag = "fixed" if guard_window_and_all_ends else "mut"
+        window = z3.Int(f"window_{tag}")
+        pad = z3.Int(f"pad_{tag}")
+        key_len = z3.Int(f"key_len_{tag}")
+        end_early = z3.Int(f"end_early_{tag}")
+        end_last = z3.Int(f"end_last_{tag}")
+
+        premises = [
+            window >= 0,
+            window <= 16,
+            pad >= -4,
+            pad <= 4096,
+            key_len >= 1,
+            key_len <= 8192,
+            end_early >= 1,
+            end_early <= 8192,
+            end_last >= 1,
+            end_last <= 8192,
+        ]
+
+        if guard_window_and_all_ends:
+            dispatches = z3.And(
+                window >= 1,
+                pad >= 0,
+                pad + end_last <= key_len,
+                z3.Implies(window >= 2, pad + end_early <= key_len),
+            )
+        else:
+            # Pre-fix guard: no window < 1 check and only checked ends[window - 1 :: window].
+            dispatches = z3.And(
+                pad >= 0,
+                pad + end_last <= key_len,
+            )
+
+        unsafe_dispatch = z3.Or(
+            window < 1,
+            pad < 0,
+            pad + end_last > key_len,
+            z3.And(window >= 2, pad + end_early > key_len),
+        )
+        violation = z3.And(dispatches, unsafe_dispatch)
+        return premises, violation
+
+    premises, violation = build_model(guard_window_and_all_ends=True)
+    mut_premises, mut_violation = build_model(guard_window_and_all_ends=False)
+    assert_proven_invariant(
+        name="INV-QSA-04",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,

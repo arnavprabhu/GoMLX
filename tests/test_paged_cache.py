@@ -6,6 +6,7 @@ This module tests the block-based paged KV cache management following vLLM's
 architecture, adapted for MLX on Apple Silicon.
 """
 
+import time
 from typing import List
 from unittest.mock import MagicMock, patch
 
@@ -540,8 +541,7 @@ class TestPagedCacheManager:
         manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
         block = manager.allocate_block()
         assert block is not None
-        block.token_count = 12
-        manager.stats.total_tokens_cached = 12
+        manager.set_block_token_count(block, 12)
 
         assert manager.evict_block_permanently(-1) is False
         assert manager.evict_block_permanently(-8) is False
@@ -1262,8 +1262,7 @@ class TestIdleBlockReclamation:
 
         for idx, blk in enumerate((b1, b2, b3), start=1):
             manager.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
-            blk.token_count = 4
-            manager.stats.total_tokens_cached += 4
+            manager.set_block_token_count(blk, 4)
         h1, h2, h3 = b1.block_hash, b2.block_hash, b3.block_hash
 
         # Tie on last_access between b2 and b3 breaks deterministically by block_id.
@@ -1317,3 +1316,212 @@ class TestIdleBlockReclamation:
         assert [blk.block_hash for blk in tail_blocks] == [h1, h2]
         assert manager.cached_block_hash_to_block.get_block(h1) is not None
         assert manager.cached_block_hash_to_block.get_block(h2) is not None
+
+    def test_idle_block_touch_reorders_eviction(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        b1 = manager.allocate_block()
+        b2 = manager.allocate_block()
+        b3 = manager.allocate_block()
+        assert b1 is not None and b2 is not None and b3 is not None
+
+        t1, t2, t3 = [1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]
+        manager.register_block_hash(b1, t1)
+        manager.register_block_hash(b2, t2)
+        manager.register_block_hash(b3, t3)
+
+        b1.last_access = 10.0
+        b2.last_access = 20.0
+        b3.last_access = 30.0
+        assert (
+            manager.release_for_eviction([b1.block_id, b2.block_id, b3.block_id]) == 3
+        )
+
+        # Touching b1 while idle advances last_access past b2 and b3 without
+        # changing ref_count; eviction must re-push b1 and evict b2, b3, b1.
+        found = manager.find_cached_block(t1)
+        assert found is b1
+        assert b1.ref_count == 0
+        assert b1.last_access > b3.last_access
+
+        r1 = manager.allocate_block()
+        r2 = manager.allocate_block()
+        r3 = manager.allocate_block()
+        assert r1 is not None and r1.block_id == b2.block_id
+        assert r2 is not None and r2.block_id == b3.block_id
+        assert r3 is not None and r3.block_id == b1.block_id
+
+    def test_repeated_acquire_release_compacts_evictable_heap(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=8, model_name="test-model", initial_blocks=8
+        )
+        blocks = [manager.allocate_block() for _ in range(4)]
+        assert all(b is not None for b in blocks)
+        block_ids = [b.block_id for b in blocks if b is not None]
+        assert manager.release_for_eviction(block_ids) == 4
+
+        cap = max(2 * manager.max_blocks, 1024)
+        for _ in range(300):
+            for bid in block_ids:
+                assert manager.increment_ref(bid)
+            assert manager.release_for_eviction(block_ids) == 4
+            assert len(manager._evictable_heap) <= cap
+
+        # Fill remaining free slots and verify compaction preserved evictability.
+        extra = [manager.allocate_block() for _ in range(3)]
+        assert all(b is not None for b in extra)
+        assert manager.free_block_queue.num_free_blocks == 0
+        reclaimed = manager.allocate_block()
+        assert reclaimed is not None
+        assert reclaimed.block_id in block_ids
+
+    def test_clear_resets_evictable_heap(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        blocks = [manager.allocate_block() for _ in range(3)]
+        assert all(b is not None for b in blocks)
+        assert (
+            manager.release_for_eviction([b.block_id for b in blocks if b is not None])
+            == 3
+        )
+        assert len(manager._evictable_heap) == 3
+
+        manager.clear()
+        assert manager._evictable_heap == []
+
+        fresh = [manager.allocate_block() for _ in range(3)]
+        assert all(b is not None for b in fresh)
+        assert manager.allocate_block() is None
+
+    def test_all_pinned_blocks_drain_stale_heap_and_return_none(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        blocks = [manager.allocate_block() for _ in range(3)]
+        assert all(b is not None for b in blocks)
+        block_ids = [b.block_id for b in blocks if b is not None]
+
+        assert manager.release_for_eviction(block_ids) == 3
+        assert len(manager._evictable_heap) == 3
+        for bid in block_ids:
+            assert manager.increment_ref(bid)
+
+        assert manager.allocate_block() is None
+        assert manager._evictable_heap == []
+
+    def test_lazy_tail_restore_block_is_evictable(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=3, model_name="test-model", initial_blocks=3
+        )
+        h_tail = compute_block_hash(None, [1, 2], model_name="test-model")
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h == h_tail)
+        manager.set_paged_ssd_cache_manager(mock_ssd)
+        manager.register_tail_block(None, h_tail, 2)
+
+        blocks, num_tokens = manager.get_computed_blocks([1, 2])
+        assert num_tokens == 2
+        assert len(blocks) == 1
+        tail_block = blocks[0]
+        assert tail_block.ref_count == 0
+
+        other = manager.allocate_block()
+        assert other is not None
+        assert manager.free_block_queue.num_free_blocks == 0
+
+        # Tail block has ref_count == 0 and must be reclaimed at capacity.
+        reclaimed = manager.allocate_block()
+        assert reclaimed is not None
+        assert reclaimed.block_id == tail_block.block_id
+
+    def test_allocate_block_at_capacity_is_sub_millisecond(self):
+        n = 10_000
+        manager = PagedCacheManager(
+            block_size=64, max_blocks=n, initial_blocks=n, model_name="test-model"
+        )
+        ids = []
+        for _ in range(n - 1):
+            blk = manager.allocate_block()
+            assert blk is not None
+            ids.append(blk.block_id)
+        assert manager.release_for_eviction(ids) == n - 1
+        assert manager.free_block_queue.num_free_blocks == 0
+
+        iters = 200
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            blk = manager.allocate_block()
+            assert blk is not None
+            assert manager.release_for_eviction([blk.block_id]) == 1
+        elapsed_ms_per_block = (time.perf_counter() - t0) * 1000.0 / iters
+        assert elapsed_ms_per_block < 1.0, (
+            f"Expected sub-millisecond allocate_block at N={n}, "
+            f"got {elapsed_ms_per_block:.3f} ms/block"
+        )
+
+
+class TestTokenCountAccounting:
+    """Verify centralized block token count accounting in PagedCacheManager."""
+
+    def test_set_block_token_count_edge_cases_and_delta_updates(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        block = manager.allocate_block()
+        assert block is not None
+
+        with pytest.raises(ValueError, match="non-negative"):
+            manager.set_block_token_count(block, -1)
+
+        # Null block and unallocated blocks are ignored.
+        free_block = manager.blocks[-1]
+        assert free_block.block_id not in manager.allocated_blocks
+        manager.set_block_token_count(manager.null_block, 4)
+        manager.set_block_token_count(free_block, 4)
+        assert manager.null_block.token_count == 0
+        assert free_block.token_count == 0
+        assert manager.stats.total_tokens_cached == 0
+
+        # Repeated updates on an allocated block apply signed deltas.
+        manager.set_block_token_count(block, 2)
+        assert block.token_count == 2
+        assert manager.stats.total_tokens_cached == 2
+
+        manager.set_block_token_count(block, 4)
+        assert block.token_count == 4
+        assert manager.stats.total_tokens_cached == 4
+
+        manager.set_block_token_count(block, 1)
+        assert block.token_count == 1
+        assert manager.stats.total_tokens_cached == 1
+
+    def test_store_lazy_restore_and_free_preserves_live_total_tokens_cached(self):
+        """Regression test: freeing a stored block must not zero out lazy-restored tokens."""
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=8, model_name="test-model", initial_blocks=8
+        )
+        h_restored = compute_block_hash(None, [10, 11, 12, 13], model_name="test-model")
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h == h_restored)
+        manager.set_paged_ssd_cache_manager(mock_ssd)
+
+        # 1. Store a block via allocate + set_block_token_count.
+        stored_block = manager.allocate_block()
+        assert stored_block is not None
+        manager.set_block_token_count(stored_block, 4)
+        manager.register_block_hash(stored_block, [1, 2, 3, 4])
+        assert manager.stats.total_tokens_cached == 4
+
+        # 2. Lazy-restore another block from SSD.
+        restored_blocks, num_tokens = manager.get_computed_blocks([10, 11, 12, 13])
+        assert num_tokens == 4
+        assert len(restored_blocks) == 1
+        assert manager.stats.total_tokens_cached == 8
+
+        # 3. Free the first block; live restored block tokens must remain accounted for.
+        assert manager.free_block(stored_block.block_id) is True
+        assert stored_block.token_count == 0
+        assert manager.stats.total_tokens_cached == 4
+        assert manager.get_memory_usage()["total_tokens_cached"] == 4

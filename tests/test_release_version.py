@@ -157,6 +157,7 @@ def test_release_workflows_enforce_version_parity_and_ghcr_guards() -> None:
     for name, job_name in (
         ("build-dmg.yml", "attach-dmg-to-release"),
         ("build-wheels.yml", "attach-to-release"),
+        ("release-cuda-helper.yml", "attach-digests-to-release"),
     ):
         lines = (workflows_dir / name).read_text(encoding="utf-8").splitlines()
         job_header = f"  {job_name}:"

@@ -1140,7 +1140,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
-            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchError'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchLoading'",
+            "ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
@@ -1988,6 +1990,7 @@ def test_modals_and_narrow_viewport_reflow_contracts():
     assert "min-width: 0;" in inline_edit.group(1)
     assert "max-width: 100%;" in inline_edit.group(1)
 
+
 def test_segmented_macros_fail_fast_without_accessible_group_name():
     env = Environment(
         loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
@@ -2531,7 +2534,9 @@ def test_no_orphaned_labels_in_remediated_templates():
 
     parser = _OrphanedLabelParser()
     parser.feed(CHAT)
-    assert not parser.orphaned, f"chat.html has orphaned <label> at lines {parser.orphaned}"
+    assert (
+        not parser.orphaned
+    ), f"chat.html has orphaned <label> at lines {parser.orphaned}"
 
 
 def test_scrollable_region_macro_enforces_accessible_name_and_supports_role_override():
@@ -3030,6 +3035,7 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
     assert "data-inline-confirm-cancel" in rendered_chat
     assert "data-clearable-search" in rendered_chat
 
+
 def test_dashboard_read_only_scrollable_regions_adopt_macro_and_inset_focus():
     # _cache_observability.html must render cleanly standalone via its own ui import.
     cache_block = _render_template("dashboard/blocks/_cache_observability.html")
@@ -3168,3 +3174,160 @@ def test_dashboard_overflow_auto_containers_require_scrollable_region_or_allowli
             f"Allowlist count mismatch for {entry_path} ({marker!r}): "
             f"expected {expected_count}, found {actual}"
         )
+
+
+def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts():
+    env = Environment(
+        loader=FileSystemLoader(str(ROOT / "omlx_web/templates")),
+        undefined=StrictUndefined,
+    )
+
+    # 1. ui.copy_button default and customized rendering contracts
+    default_copy = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{{ ui.copy_button("apiModelName(row.model_id)", "window.t(\'usage.copy_model_name_tooltip\')") }}'
+    ).render()
+    assert 'type="button"' in default_copy
+    assert 'x-data="{ copied: false }"' in default_copy
+    assert "min-w-6 min-h-6" in default_copy
+    assert "text-green-500" in default_copy
+    assert '@click="copyToClipboard(apiModelName(row.model_id));' in default_copy
+    assert ":title=\"window.t('usage.copy_model_name_tooltip')\"" in default_copy
+    assert ":aria-label=\"window.t('usage.copy_model_name_tooltip')\"" in default_copy
+    assert default_copy.count('aria-hidden="true" focusable="false"') == 2
+    assert 'x-show="model' not in default_copy
+
+    custom_copy = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{{ ui.copy_button("copyExpr", "window.t(\'models.queue.copy_model_name_tooltip\')", '
+        'cls="p-1.5 rounded-lg", idle_cls="text-neutral-400", icon_cls="w-4 h-4", '
+        "click_stop=True, show_expr=\"task.status === 'completed'\", cloak=True) }}"
+    ).render()
+    assert 'type="button"' in custom_copy
+    assert "min-w-6 min-h-6" in custom_copy
+    assert "text-green-500" in custom_copy
+    assert '@click.stop="copyToClipboard(copyExpr);' in custom_copy
+    assert "x-show=\"task.status === 'completed'\"" in custom_copy
+    assert " x-cloak" in custom_copy
+    assert custom_copy.count('class="w-4 h-4"') == 2
+
+    # 2. All five consolidated dashboard templates adopt ui.copy_button
+    expected_call_counts = {
+        "dashboard/_models.html": 2,
+        "dashboard/_usage.html": 1,
+        "dashboard/blocks/_active_models.html": 2,
+        "dashboard/blocks/_api_endpoints.html": 2,
+        "dashboard/blocks/_applications.html": 1,
+    }
+    for rel_path, expected_count in expected_call_counts.items():
+        source = (ROOT / "omlx_web/templates" / rel_path).read_text(encoding="utf-8")
+        assert (
+            source.count("ui.copy_button(") == expected_count
+        ), f"Expected {expected_count} ui.copy_button() call(s) in {rel_path}"
+
+    assert "{% macro copy_button(" not in APPLICATIONS
+    rendered_apps = _render_template("dashboard/blocks/_applications.html")
+    assert "text-green-500" in rendered_apps
+    assert "text-green-600" not in rendered_apps
+
+    rendered_usage = _render_template("dashboard/_usage.html")
+    assert 'type="button" x-data="{ copied: false }"' in rendered_usage
+
+    # 3. ui.inline_confirm preserves data-inline-confirm* attributes in both modes
+    inline_confirm_tpl = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{{ ui.inline_confirm("confirming", "confirming = true", "doDelete()", "confirming = false", '
+        'trigger_label="Delete", confirm_label="Yes", cancel_label="No", use_if=use_if) }}'
+    )
+    rendered_if = inline_confirm_tpl.render(use_if=True)
+    rendered_show = inline_confirm_tpl.render(use_if=False)
+
+    for mode_name, html in (
+        ("use_if=True", rendered_if),
+        ("use_if=False", rendered_show),
+    ):
+        for marker in (
+            "data-inline-confirm",
+            "data-inline-confirm-trigger",
+            "data-inline-confirm-yes",
+            "data-inline-confirm-cancel",
+            "window.omlxRestoreFocus?.",
+        ):
+            assert marker in html, f"Missing {marker} in inline_confirm ({mode_name})"
+
+    assert '<template x-if="!(confirming)">' in rendered_if
+    assert '<template x-if="confirming">' in rendered_if
+    assert "x-show=" not in rendered_if
+    assert "x-cloak" not in rendered_if
+
+    assert "<template x-if=" not in rendered_show
+    assert 'x-show="!(confirming)"' in rendered_show
+    assert 'x-show="confirming" x-cloak' in rendered_show
+
+    # inline_confirm defines its trigger and confirm buttons once in ui.html
+    inline_confirm_src = re.search(
+        r"\{% macro inline_confirm\(.*?\{%- endmacro %\}", UI_MACROS, re.DOTALL
+    )
+    assert inline_confirm_src is not None
+    macro_body = inline_confirm_src.group(0)
+    assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
+    assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
+    assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
+
+
+def test_chat_workflows_adopt_shared_focus_helpers():
+    """Verify chat recovery banners and dynamic workflows reuse ui.status_banner and omlxRestoreFocus."""
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    banner = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.status_banner('err', kind='alert', dismiss_expr=\"err = ''\", "
+        "dismiss_label='Dismiss', dismiss_focus_targets=\"['#picker', '#main-content']\") %}"
+        "Error{% endcall %}"
+    ).render()
+    assert (
+        "window.omlxRestoreFocus(['#picker', '#main-content'], { nextTick: $nextTick })"
+        in banner
+    )
+    assert (
+        "window.omlxCommon?.focusFirstAvailable(['#picker', '#main-content'])" in banner
+    )
+
+    # Recovery banners in chat.html use ui.status_banner with dismiss_focus_targets
+    for banner_expr in ("'chatLoadError'", "'legacyMigrationError'"):
+        match = re.search(
+            rf"\{{% call ui\.status_banner\({re.escape(banner_expr)},([^%]*?)%\}}",
+            CHAT,
+        )
+        assert match is not None, f"Missing ui.status_banner for {banner_expr}"
+        args = match.group(1)
+        assert "dismiss_expr=" in args
+        assert "dismiss_label=" in args
+        assert "dismiss_focus_targets=" in args
+
+    # Prompt profile rename uses $nextTick focus+select instead of HTML autofocus
+    profile_rename_block = re.search(
+        r'<template x-if="editingPromptProfileName && activePromptProfile === p\.name">.*?</template>',
+        CHAT,
+        re.DOTALL,
+    )
+    assert profile_rename_block is not None
+    assert "autofocus" not in profile_rename_block.group(0)
+    assert (
+        'x-init="$nextTick(() => { $el.focus(); $el.select(); })"'
+        in profile_rename_block.group(0)
+    )
+
+    # Required hooks and shared focus helper wrapper exist in chat.html
+    for marker in (
+        "_restoreChatFocus(candidates)",
+        ':data-message-edit-trigger="index"',
+        ":id=\"'chat-history-select-' + chat.id\"",
+        ':data-prompt-profile-name="p.name"',
+        'data-attachment-remove="image"',
+        'data-attachment-remove="document"',
+        'data-attachment-remove="audio"',
+        ':data-variant-tab="variant.id"',
+    ):
+        assert (
+            marker in CHAT
+        ), f"Missing focus restoration marker in chat.html: {marker}"

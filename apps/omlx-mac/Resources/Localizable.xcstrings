@@ -30398,6 +30398,42 @@
         }
       }
     },
+    "quant.source.subtitle.failed" : {
+      "comment" : "Subtitle for Source Model section when listing source models failed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle konnten nicht geladen werden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossibile caricare i modelli"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось загрузить модели"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载模型失败"
+          }
+        }
+      }
+    },
     "quant.source.subtitle.loading" : {
       "comment" : "Subtitle while the source model list is loading",
       "extractionState" : "manual",
@@ -66524,6 +66560,1266 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "将停用 %@ 并移除其集群部署配置。磁盘上的模型文件会被保留。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_title" : {
+      "comment" : "Confirmation dialog title before deleting the downloaded PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove PyTorch Runtime?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovere il runtime PyTorch?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 PyTorch 运行时？"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_button" : {
+      "comment" : "Destructive confirm button inside the remove PyTorch runtime dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove PyTorch Runtime"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi runtime PyTorch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除 PyTorch 运行时"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_message" : {
+      "comment" : "Body text inside the remove PyTorch runtime confirmation dialog when disk size is unknown",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird die heruntergeladene PyTorch-Laufzeit von der Festplatte gelöscht. Sie muss erneut heruntergeladen werden, um die Transformers-Engine zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded PyTorch runtime from disk. You will need to download it again to use the Transformers engine."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il runtime PyTorch scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usare il motore Transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 PyTorch 运行时。如需再次使用 Transformers 引擎，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.confirm_message_size" : {
+      "comment" : "Body text inside the remove PyTorch runtime confirmation dialog when disk size is known; placeholder is formatted size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird die heruntergeladene PyTorch-Laufzeit (%@) von der Festplatte gelöscht. Sie muss erneut heruntergeladen werden, um die Transformers-Engine zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded PyTorch runtime (%@) from disk. You will need to download it again to use the Transformers engine."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il runtime PyTorch scaricato (%@) verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usare il motore Transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 PyTorch 运行时（%@）。如需再次使用 Transformers 引擎，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_title" : {
+      "comment" : "Confirmation dialog title before deleting the downloaded Latest Transformers package",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neuestes Transformers entfernen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Latest Transformers?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovere l'ultimo Transformers?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除最新版 Transformers？"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_button" : {
+      "comment" : "Destructive confirm button inside the remove Latest Transformers dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neuestes Transformers entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove Latest Transformers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi ultimo Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除最新版 Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_message" : {
+      "comment" : "Body text inside the remove Latest Transformers confirmation dialog",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird das heruntergeladene Transformers-Paket von der Festplatte gelöscht. Es muss erneut heruntergeladen werden, um es anstelle der mitgelieferten Version zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete the downloaded Transformers package from disk. You will need to download it again to use it instead of the bundled version."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il pacchetto Transformers scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usarlo al posto della versione inclusa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 Transformers 包。如需替代内置版本使用，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.remove.confirm_message_version" : {
+      "comment" : "Body text inside the remove Latest Transformers confirmation dialog when version is known; placeholder is version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch wird das heruntergeladene Transformers %@ von der Festplatte gelöscht. Es muss erneut heruntergeladen werden, um es anstelle der mitgelieferten Version zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This will delete downloaded Transformers %@ from disk. You will need to download it again to use it instead of the bundled version."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformers %@ scaricato verrà eliminato dal disco. Dovrai scaricarlo di nuovo per usarlo al posto della versione inclusa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将从磁盘删除已下载的 Transformers %@。如需替代内置版本使用，需要重新下载。"
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart_timeout" : {
+      "comment" : "Error banner shown when polling the server after a Transformers restart times out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat nach dem Neustart 60 Sekunden lang nicht geantwortet. Prüfen Sie den Serverstatus oder die Protokolle."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server did not respond within 60 seconds after restarting. Check the server status or logs."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server non ha risposto entro 60 secondi dal riavvio. Controlla lo stato del server o i log."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器重启后 60 秒内未响应。请检查服务器状态或日志。"
+          }
+        }
+      }
+    },
+    "askai.history.deleted_notice" : {
+      "comment" : "Inline banner label in the Ask AI History popover after deleting a conversation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterhaltung gelöscht"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversation deleted"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conversazione eliminata"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话已删除"
+          }
+        }
+      }
+    },
+    "askai.history.undo" : {
+      "comment" : "Button in the Ask AI History popover inline banner that restores a deleted conversation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Widerrufen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Undo"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annulla"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "撤销"
+          }
+        }
+      }
+    },
+    "logs.offline.failed_notice" : {
+      "comment" : "Non-error status notice shown on the Logs screen when reading local disk logs after a server startup failure; placeholder is the failure message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server konnte nicht gestartet werden (%@). Lokale Protokolle von der Festplatte werden angezeigt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server failed to start (%@). Showing local logs from disk."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avvio del server non riuscito (%@). Visualizzazione dei log locali dal disco."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器启动失败（%@）。正在显示本地磁盘日志。"
+          }
+        }
+      }
+    },
+    "logs.offline.notice" : {
+      "comment" : "Non-error status notice shown on the Logs screen when reading local disk logs while the server is offline",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server ist offline. Lokale Protokolle von der Festplatte werden angezeigt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server is offline. Showing local logs from disk."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server è offline. Visualizzazione dei log locali dal disco."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器已离线。正在显示本地磁盘日志。"
+          }
+        }
+      }
+    },
+    "logs.reveal_in_finder" : {
+      "comment" : "Button label to reveal the active log file or logs folder in Finder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Finder zeigen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveal in Finder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mostra nel Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在访达中显示"
+          }
+        }
+      }
+    },
+    "menubar.item.view_logs" : {
+      "comment" : "Menubar item that opens the native Settings window directly to the Logs screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle anzeigen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View Logs"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mostra log"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看日志"
+          }
+        }
+      }
+    },
+    "askai.edit.prompt" : {
+      "comment" : "Tooltip and accessibility label on the button that edits an Ask AI user prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt bearbeiten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit prompt"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modifica prompt"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑提示词"
+          }
+        }
+      }
+    },
+    "askai.edit.truncate_warning.one" : {
+      "comment" : "Warning inside the inline prompt editor when saving discards one later turn",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beim Speichern wird 1 spätere Runde verworfen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saving will discard 1 later turn."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il salvataggio eliminerà 1 turno successivo."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存将丢弃后续 1 轮对话。"
+          }
+        }
+      }
+    },
+    "askai.edit.truncate_warning.many" : {
+      "comment" : "Warning inside the inline prompt editor when saving discards multiple later turns",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beim Speichern werden %lld spätere Runden verworfen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saving will discard %lld later turns."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il salvataggio eliminerà %lld turni successivi."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存将丢弃后续 %lld 轮对话。"
+          }
+        }
+      }
+    },
+    "askai.parameters.title" : {
+      "comment" : "Title and tooltip for the Ask AI sampling and structured output popover",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parameter"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parameters"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parametri"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "参数"
+          }
+        }
+      }
+    },
+    "askai.row.temperature" : {
+      "comment" : "Row label for the Ask AI temperature parameter",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Temperatur"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Temperature"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Temperatura"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "温度"
+          }
+        }
+      }
+    },
+    "askai.row.temperature.sub" : {
+      "comment" : "Sublabel for the Ask AI temperature input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Steuert die Zufälligkeit (0.0 bis 2.0). Leer lassen, um den Modellstandard zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controls randomness (0.0 to 2.0). Leave empty to use the model default."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controlla la casualità (0.0–2.0). Lascia vuoto per usare il valore predefinito del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "控制随机性（0.0 至 2.0）。留空则使用模型默认值。"
+          }
+        }
+      }
+    },
+    "askai.row.top_p" : {
+      "comment" : "Row label for the Ask AI top_p parameter",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        }
+      }
+    },
+    "askai.row.top_p.sub" : {
+      "comment" : "Sublabel for the Ask AI top_p input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nucleus-Sampling-Grenzwert (0.0 bis 1.0). Leer lassen, um den Modellstandard zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nucleus sampling cutoff (0.0 to 1.0). Leave empty to use the model default."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Soglia di campionamento nucleus (0.0–1.0). Lascia vuoto per usare il valore predefinito del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "核采样阈值（0.0 至 1.0）。留空则使用模型默认值。"
+          }
+        }
+      }
+    },
+    "askai.row.max_tokens" : {
+      "comment" : "Row label for the Ask AI max_tokens parameter",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max. Token"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Tokens"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token massimi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大 Token 数"
+          }
+        }
+      }
+    },
+    "askai.row.max_tokens.sub" : {
+      "comment" : "Sublabel for the Ask AI max_tokens input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximale Ausgabe-Token (1 oder mehr). Leer lassen, um den Modellstandard zu verwenden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum output tokens (1 or more). Leave empty to use the model default."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token di output massimi (1 o più). Lascia vuoto per usare il valore predefinito del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大输出 Token 数（1 或更多）。留空则使用模型默认值。"
+          }
+        }
+      }
+    },
+    "askai.row.response_format" : {
+      "comment" : "Row label for the Ask AI response format selector",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antwortformat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Response Format"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Formato risposta"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "响应格式"
+          }
+        }
+      }
+    },
+    "askai.row.response_format.sub" : {
+      "comment" : "Sublabel for the Ask AI response format selector",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Modell um Klartext, ein beliebiges JSON-Objekt oder schema-konformes JSON bitten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ask the model for plain text, any JSON object, or JSON matching a schema."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiedi al modello testo semplice, un oggetto JSON qualsiasi o JSON conforme a uno schema."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要求模型输出纯文本、任意 JSON 对象或符合架构的 JSON。"
+          }
+        }
+      }
+    },
+    "askai.response_format.text" : {
+      "comment" : "Response format option for standard plain text output",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Testo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文本"
+          }
+        }
+      }
+    },
+    "askai.response_format.json_object" : {
+      "comment" : "Response format option for generic JSON object output",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON-Objekt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON Object"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oggetto JSON"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 对象"
+          }
+        }
+      }
+    },
+    "askai.response_format.json_schema" : {
+      "comment" : "Response format option for schema-constrained JSON output",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON-Schema"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON Schema"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schema JSON"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 架构"
+          }
+        }
+      }
+    },
+    "askai.sampling.default_placeholder" : {
+      "comment" : "Placeholder for an unset Ask AI sampling parameter",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Predefinito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认"
+          }
+        }
+      }
+    },
+    "askai.sampling.clear" : {
+      "comment" : "Tooltip on the button that clears an Ask AI sampling parameter back to model default",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf Standard zurücksetzen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear to default"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina predefinito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除为默认值"
+          }
+        }
+      }
+    },
+    "askai.structured_output.schema" : {
+      "comment" : "Label above the JSON Schema text editor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON-Schema"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON Schema"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schema JSON"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 架构"
+          }
+        }
+      }
+    },
+    "askai.structured_output.schema_name" : {
+      "comment" : "Label for the JSON Schema name field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schema-Name"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schema Name"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nome schema"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "架构名称"
+          }
+        }
+      }
+    },
+    "askai.structured_output.strict" : {
+      "comment" : "Label for the JSON Schema strict mode switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streng"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Strict"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rigido"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "严格"
+          }
+        }
+      }
+    },
+    "askai.structured_output.templates" : {
+      "comment" : "Menu label for inserting a starter JSON Schema template",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vorlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starter Templates"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelli di partenza"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "入门模板"
+          }
+        }
+      }
+    },
+    "askai.structured_output.template.key_value" : {
+      "comment" : "Starter JSON Schema template label for key-value extraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüssel-Wert-Zusammenfassung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key-Value Summary"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riepilogo chiave-valore"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "键值摘要"
+          }
+        }
+      }
+    },
+    "askai.structured_output.template.classification" : {
+      "comment" : "Starter JSON Schema template label for classification",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klassifizierung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classification"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classificazione"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分类"
+          }
+        }
+      }
+    },
+    "askai.structured_output.template.entity_list" : {
+      "comment" : "Starter JSON Schema template label for entity list extraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entitätenliste"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entity List"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elenco entità"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实体列表"
+          }
+        }
+      }
+    },
+    "askai.structured_output.error.empty" : {
+      "comment" : "Validation error when JSON Schema mode has an empty schema",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein JSON-Schema-Objekt eingeben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a JSON Schema object."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inserisci un oggetto Schema JSON."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入 JSON 架构对象。"
+          }
+        }
+      }
+    },
+    "askai.structured_output.error.not_object" : {
+      "comment" : "Validation error when the root JSON Schema value is not an object",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das JSON-Schema muss ein JSON-Objekt sein (beginnt mit {)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON Schema must be a JSON object (starting with {)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo Schema JSON deve essere un oggetto JSON (inizia con {)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON 架构必须是 JSON 对象（以 { 开头）。"
+          }
+        }
+      }
+    },
+    "askai.structured_output.error.invalid_json" : {
+      "comment" : "Validation error when the JSON Schema text cannot be parsed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ungültiges JSON: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid JSON: %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "JSON non valido: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无效的 JSON：%@"
           }
         }
       }

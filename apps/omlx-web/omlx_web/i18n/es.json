@@ -796,6 +796,11 @@
   "modal.model_settings.tab.performance": "Performance",
   "modal.model_settings.tab.experimental": "Experimental",
   "modal.model_settings.status.dismiss": "Dismiss",
+  "modal.model_settings.status.unsaved_changes": "Cambios sin guardar",
+  "modal.model_settings.unsaved_dialog_title": "¿Descartar los cambios sin guardar?",
+  "modal.model_settings.unsaved_dialog_message": "Tienes cambios sin guardar en la configuración del modelo. Al cerrar se descartarán.",
+  "modal.model_settings.discard_changes": "Descartar cambios",
+  "modal.model_settings.keep_editing": "Seguir editando",
   "modal.model_settings.cancel": "Cancelar",
   "modal.model_settings.save": "Guardar",
   "modal.model_settings.saving": "Guardando...",
@@ -1473,5 +1478,10 @@
   "settings.search.status_many": "{count} ajustes coincidentes.",
   "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
   "settings.search.status_switched_tab": "Cambiado a {tab}.",
-  "settings.search.status_cleared": "Búsqueda borrada."
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "models.search.filter.capabilities_aria": "Filtrar por capacidad",
+  "models.capability.vision": "Visión",
+  "models.capability.tools": "Herramientas",
+  "models.capability.reasoning": "Razonamiento",
+  "models.capability.embedding": "Incrustación"
 }

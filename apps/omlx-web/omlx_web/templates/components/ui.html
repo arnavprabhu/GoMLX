@@ -46,6 +46,29 @@
 </button>
 {%- endmacro %}
 
+{#- Self-contained copy-to-clipboard icon button with 2s checkmark feedback. -#}
+{% macro copy_button(
+    value_expr,
+    tooltip_expr,
+    cls='p-1 rounded-md transition-all flex-shrink-0',
+    idle_cls='text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100',
+    copied_cls='text-green-500',
+    icon_cls='w-3.5 h-3.5',
+    click_stop=False,
+    show_expr='',
+    cloak=False
+) -%}
+<button type="button" x-data="{ copied: false }"{% if show_expr %} x-show="{{ show_expr }}"{% endif %}{% if cloak %} x-cloak{% endif %}
+        @click{% if click_stop %}.stop{% endif %}="copyToClipboard({{ value_expr }}); copied = true; setTimeout(() => copied = false, 2000)"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center{% if cls %} {{ cls }}{% endif %}"
+        :class="copied ? '{{ copied_cls }}' : '{{ idle_cls }}'"
+        :title="{{ tooltip_expr }}"
+        :aria-label="{{ tooltip_expr }}">
+    <svg aria-hidden="true" focusable="false" x-show="!copied" class="{{ icon_cls }}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+    <svg aria-hidden="true" focusable="false" x-show="copied" x-cloak class="{{ icon_cls }}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+</button>
+{%- endmacro %}
+
 {#- Accessible icon-only button. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
 {% macro icon_button(icon, click_expr, aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='', class_expr='', style_expr='') -%}
 {%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
@@ -226,39 +249,9 @@
 <{{ container_tag }} data-inline-confirm{% if container_cls %} class="{{ container_cls }}"{% endif %}>
     {%- if use_if %}
     <template x-if="{{ effective_trigger_show }}">
-        <button type="button" data-inline-confirm-trigger
-                {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ open_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-cancel]'), () => _ic?.querySelector('[data-inline-confirm-yes]')], { nextTick: $nextTick })"
-                {% if trigger_cls %}class="{{ trigger_cls }}"{% endif %}
-                {% if trigger_title %}title="{{ trigger_title }}"{% endif %}
-                {% if trigger_title_expr %}:title="{{ trigger_title_expr }}"{% endif %}
-                {% if trigger_aria_label %}aria-label="{{ trigger_aria_label }}"{% endif %}
-                {% if trigger_aria_label_expr %}:aria-label="{{ trigger_aria_label_expr }}"{% endif %}>
-            {%- if trigger_icon %}<i data-lucide="{{ trigger_icon }}" class="{{ trigger_icon_cls }}" aria-hidden="true"></i>{% endif %}
-            {%- if trigger_label %} {{ trigger_label }}{% endif %}
-        </button>
-    </template>
-    <template x-if="{{ is_open_expr }}">
-        <{{ confirm_group_tag }} class="{{ confirm_group_cls }}">
-            {%- if prompt_html %}{{ prompt_html | safe }}{% elif prompt_expr %}<span class="{{ prompt_cls }}" x-text="{{ prompt_expr }}"></span>{% elif prompt_text %}<span class="{{ prompt_cls }}">{{ prompt_text }}</span>{% endif %}
-            <button type="button" data-inline-confirm-yes
-                    {{ click_attr }}="{{ confirm_expr }}"
-                    {% if confirm_aria_label %}aria-label="{{ confirm_aria_label }}"{% endif %}
-                    {% if confirm_cls %}class="{{ confirm_cls }}"{% endif %}>
-                {%- if confirm_icon %}<i data-lucide="{{ confirm_icon }}" class="{{ confirm_icon_cls }}" aria-hidden="true"></i>{% endif %}
-                {%- if confirm_label %}{{ confirm_label }}{% endif %}
-            </button>
-            <button type="button" data-inline-confirm-cancel
-                    {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ cancel_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-trigger]'){{ (', ' ~ fallback_expr) if fallback_expr else '' }}, '#main-content'], { nextTick: $nextTick })"
-                    {% if cancel_aria_label %}aria-label="{{ cancel_aria_label }}"{% endif %}
-                    {% if cancel_cls %}class="{{ cancel_cls }}"{% endif %}>
-                {%- if cancel_icon %}<i data-lucide="{{ cancel_icon }}" class="{{ cancel_icon_cls }}" aria-hidden="true"></i>{% endif %}
-                {%- if cancel_label %}{{ cancel_label }}{% endif %}
-            </button>
-        </{{ confirm_group_tag }}>
-    </template>
-    {%- else %}
+    {%- endif %}
     <button type="button" data-inline-confirm-trigger
-            x-show="{{ effective_trigger_show }}"
+            {% if not use_if %}x-show="{{ effective_trigger_show }}"{% endif %}
             {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ open_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-cancel]'), () => _ic?.querySelector('[data-inline-confirm-yes]')], { nextTick: $nextTick })"
             {% if trigger_cls %}class="{{ trigger_cls }}"{% endif %}
             {% if trigger_title %}title="{{ trigger_title }}"{% endif %}
@@ -268,7 +261,11 @@
         {%- if trigger_icon %}<i data-lucide="{{ trigger_icon }}" class="{{ trigger_icon_cls }}" aria-hidden="true"></i>{% endif %}
         {%- if trigger_label %} {{ trigger_label }}{% endif %}
     </button>
-    <{{ confirm_group_tag }} x-show="{{ is_open_expr }}" x-cloak class="{{ confirm_group_cls }}">
+    {%- if use_if %}
+    </template>
+    <template x-if="{{ is_open_expr }}">
+    {%- endif %}
+    <{{ confirm_group_tag }}{% if not use_if %} x-show="{{ is_open_expr }}" x-cloak{% endif %} class="{{ confirm_group_cls }}">
         {%- if prompt_html %}{{ prompt_html | safe }}{% elif prompt_expr %}<span class="{{ prompt_cls }}" x-text="{{ prompt_expr }}"></span>{% elif prompt_text %}<span class="{{ prompt_cls }}">{{ prompt_text }}</span>{% endif %}
         <button type="button" data-inline-confirm-yes
                 {{ click_attr }}="{{ confirm_expr }}"
@@ -285,6 +282,8 @@
             {%- if cancel_label %}{{ cancel_label }}{% endif %}
         </button>
     </{{ confirm_group_tag }}>
+    {%- if use_if %}
+    </template>
     {%- endif %}
 </{{ container_tag }}>
 {%- endmacro %}
@@ -433,7 +432,7 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex items-center justify-between', title_wrap_cls='flex items-center gap-3', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
+{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex flex-wrap items-center justify-between gap-y-2 gap-x-3', title_wrap_cls='flex items-center gap-3 min-w-0', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
 {%- set inner_tag = 'span' if tag == 'summary' else 'div' -%}
 <{{ tag }} class="{% if layout_cls %}{{ layout_cls }} {% endif %}{{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <{{ inner_tag }} class="{{ title_wrap_cls }}">
@@ -523,7 +522,7 @@
     {%- set _focus_targets_expr = '' -%}
 {%- endif -%}
 <{{ tag }}{% if wrapper_cls %} class="{{ wrapper_cls }}"{% endif %}{% if wrapper_attrs %} {{ wrapper_attrs | safe }}{% endif %} role="{{ 'alert' if kind == 'alert' else 'status' }}" aria-live="{{ 'assertive' if kind == 'alert' else 'polite' }}" aria-atomic="true">
-    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}{% if dismiss_expr %}<button type="button" @click="{{ dismiss_expr }};{% if _focus_targets_expr %} $nextTick(() => window.omlxCommon?.focusFirstAvailable({{ _focus_targets_expr }}));{% endif %}" class="{{ dismiss_cls }}" {% if dismiss_label %}title="{{ dismiss_label }}" aria-label="{{ dismiss_label }}"{% else %}:title="window.t('chat.recovery.dismiss')" :aria-label="window.t('chat.recovery.dismiss')"{% endif %}><i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i></button>{% endif %}</{{ tag }}>
+    <{{ tag }}{% if id_attr %} id="{{ id_attr }}"{% elif id_expr %} :id="{{ id_expr }}"{% endif %} x-show="{{ show_expr }}" x-cloak{% if transitions %} x-transition:enter="transition ease-out duration-200" x-transition:leave="transition ease-in duration-150"{% endif %}{% if cls %} class="{{ cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>{{ caller() }}{% if dismiss_expr %}<button type="button" @click="{{ dismiss_expr }};{% if _focus_targets_expr %} (window.omlxRestoreFocus ? window.omlxRestoreFocus({{ _focus_targets_expr }}, { nextTick: $nextTick }) : $nextTick(() => window.omlxCommon?.focusFirstAvailable({{ _focus_targets_expr }})));{% endif %}" class="{{ dismiss_cls }}" {% if dismiss_label %}title="{{ dismiss_label }}" aria-label="{{ dismiss_label }}"{% else %}:title="window.t('chat.recovery.dismiss')" :aria-label="window.t('chat.recovery.dismiss')"{% endif %}><i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i></button>{% endif %}</{{ tag }}>
 </{{ tag }}>
 {%- endmacro %}
 
@@ -562,6 +561,7 @@
     {{ raise_template_error("credential_input autocomplete must be 'new-password', 'current-password' or 'off'") }}
 {%- endif -%}
 {%- set desc_error_expr = error_expr or invalid_expr -%}
+{%- set _cls = cls if 'min-w-0' in cls.split() else (('min-w-0 ' ~ cls) if cls else 'min-w-0') -%}
 <input
     {% if type_expr %}:type="{{ type_expr }}"{% else %}type="password"{% endif %}
     id="{{ id }}"
@@ -572,7 +572,7 @@
     {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}
     {% if invalid_expr %}:aria-invalid="{{ invalid_expr }} ? 'true' : 'false'"{% else %}aria-invalid="false"{% endif %}
     {% if hint_id and error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ hint_id }} {{ error_id }}' : '{{ hint_id }}'"{% elif error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ error_id }}' : null"{% elif hint_id %}aria-describedby="{{ hint_id }}"{% endif %}
-    {% if cls %}class="{{ cls }}"{% endif %}
+    class="{{ _cls }}"
     {% if style %}style="{{ style }}"{% endif %}
     {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
     {% if readonly_expr %}:readonly="{{ readonly_expr }}"{% endif %}

@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null || /usr/bin/open "$0"
             """
         let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.executableURL = URL(filePath: "/bin/sh", directoryHint: .notDirectory)
         helper.arguments = ["-c", script, Bundle.main.bundlePath]
         do {
             try helper.run()
@@ -309,6 +309,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             },
             openAppView: { [weak self] in self?.presentAppView() },
+            openLogs: { [weak self] in
+                guard let self else { return }
+                self.services.requestedSection = .logs
+                self.presentAppView()
+            },
             openAppearanceSettings: { [weak self] in
                 guard let self else { return }
                 self.services.requestedSection = .appearance
@@ -353,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 bindAddress: config.bindAddress,
                 tlsEnabled: config.tlsEnabled,
                 port: config.port,
-                basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
+                basePath: URL(filePath: config.basePath, directoryHint: .isDirectory)
             )
             self.server = server
             self.menubar = makeMenubar(server: server, config: config)

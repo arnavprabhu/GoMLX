@@ -177,3 +177,222 @@ enum LogParser {
         return (fields[0], fields[1], level, message)
     }
 }
+
+// MARK: - Local disk log reader
+
+/// Reads `server.log` and rotated `server.log.*` archives directly from disk
+/// when the local HTTP server is offline or unreachable. All methods are pure
+/// `nonisolated` file I/O intended to run off `@MainActor`.
+enum LocalLogReader {
+    static let minLines = 1
+    static let maxLines = 20_000
+    static let chunkSize = 64 * 1024
+    static let defaultMaxBytes: UInt64 = 16 * 1024 * 1024
+    static let maxTotalCountFileBytes: UInt64 = 32 * 1024 * 1024
+
+    static func clampLines(_ lines: Int) -> Int {
+        min(max(minLines, lines), maxLines)
+    }
+
+    static func isValidFilename(_ filename: String) -> Bool {
+        guard !filename.isEmpty,
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              !filename.contains(".."),
+              !filename.contains("\0")
+        else { return false }
+        return true
+    }
+
+    static func validateFilename(_ filename: String, in directory: URL) -> Bool {
+        guard isValidFilename(filename) else { return false }
+        let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = directory.appending(path: filename, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL
+        return candidate.deletingLastPathComponent().path == resolvedDir.path
+    }
+
+    /// Returns available server log filenames in `directory`, with the active
+    /// `server.log` first (when present) and rotated `server.log.*` archives
+    /// sorted newest-first.
+    static func listLogFiles(in directory: URL, activeFilename: String = "server.log") -> [String] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var matched: [(name: String, modified: Date)] = []
+        for url in entries {
+            let name = url.lastPathComponent
+            guard isValidFilename(name),
+                  name == activeFilename || name.hasPrefix(activeFilename + ".")
+                      || (name.hasPrefix("server") && (name.hasSuffix(".log") || name.contains(".log.")))
+            else { continue }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+            guard values?.isRegularFile == true else { continue }
+            matched.append((name: name, modified: values?.contentModificationDate ?? .distantPast))
+        }
+
+        matched.sort { lhs, rhs in
+            if lhs.name == activeFilename && rhs.name != activeFilename { return true }
+            if rhs.name == activeFilename && lhs.name != activeFilename { return false }
+            if lhs.modified != rhs.modified {
+                return lhs.modified > rhs.modified
+            }
+            return lhs.name > rhs.name
+        }
+        return matched.map(\.name)
+    }
+
+    /// Reads the last `lines` lines from `fileURL` using reverse-seek chunk reads
+    /// from EOF with a hard `maxBytes` memory bound.
+    static func tail(
+        fileURL: URL,
+        lines: Int,
+        maxBytes: UInt64 = defaultMaxBytes,
+        countTotal: Bool = true
+    ) throws -> (content: String, totalLines: Int) {
+        let capped = clampLines(lines)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else {
+            return ("", 0)
+        }
+
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+        guard fileSize > 0 else {
+            return ("", 0)
+        }
+
+        var pos = fileSize
+        var bytesRead: UInt64 = 0
+        var chunks: [Data] = []
+        var neededNewlines: Int?
+        var endedWithNewline = false
+        var newlinesFound = 0
+        var reachedBOF = true
+        var hitByteLimit = false
+
+        while pos > 0 {
+            let remainingBudget = maxBytes > bytesRead ? maxBytes - bytesRead : 0
+            if remainingBudget == 0 {
+                reachedBOF = false
+                hitByteLimit = true
+                break
+            }
+            let step = min(UInt64(chunkSize), min(pos, remainingBudget))
+            let readStart = pos - step
+            try handle.seek(toOffset: readStart)
+            guard let chunk = try handle.read(upToCount: Int(step)), !chunk.isEmpty else {
+                break
+            }
+            bytesRead += UInt64(chunk.count)
+
+            if neededNewlines == nil {
+                endedWithNewline = chunk.last == 0x0A
+                neededNewlines = endedWithNewline ? capped + 1 : capped
+            }
+
+            let chunkNewlines = countNewlines(in: chunk)
+            if let needed = neededNewlines, newlinesFound + chunkNewlines >= needed {
+                var remaining = needed - newlinesFound
+                var splitIndex = chunk.endIndex
+                var idx = chunk.endIndex
+                while idx > chunk.startIndex && remaining > 0 {
+                    idx = chunk.index(before: idx)
+                    if chunk[idx] == 0x0A {
+                        remaining -= 1
+                        if remaining == 0 {
+                            splitIndex = chunk.index(after: idx)
+                        }
+                    }
+                }
+                chunks.append(chunk[splitIndex...])
+                reachedBOF = false
+                break
+            }
+
+            chunks.append(chunk)
+            newlinesFound += chunkNewlines
+            pos = readStart
+        }
+
+        var combined = Data()
+        combined.reserveCapacity(chunks.reduce(0) { $0 + $1.count })
+        for chunk in chunks.reversed() {
+            combined.append(chunk)
+        }
+
+        if hitByteLimit, let firstNewline = combined.firstIndex(of: 0x0A) {
+            let after = combined.index(after: firstNewline)
+            if after < combined.endIndex {
+                combined = Data(combined[after...])
+            }
+        }
+
+        let content = String(decoding: combined, as: UTF8.self)
+        guard countTotal else {
+            return (content, 0)
+        }
+
+        if reachedBOF {
+            let total = newlinesFound + (endedWithNewline ? 0 : 1)
+            return (content, total)
+        }
+
+        if fileSize <= maxTotalCountFileBytes {
+            try handle.seek(toOffset: 0)
+            var totalNewlines = 0
+            while let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
+                totalNewlines += countNewlines(in: chunk)
+            }
+            let total = totalNewlines + (endedWithNewline ? 0 : 1)
+            return (content, total)
+        }
+
+        let tailNewlines = countNewlines(in: combined)
+        let tailLines = combined.isEmpty ? 0 : tailNewlines + (combined.last == 0x0A ? 0 : 1)
+        return (content, tailLines)
+    }
+
+    /// Loads `LogsDTO` directly from the local log directory.
+    static func loadLogs(logURL: URL, lines: Int, file: String? = nil) throws -> LogsDTO {
+        let logDir = logURL.deletingLastPathComponent()
+        let activeName = logURL.lastPathComponent
+        let available = listLogFiles(in: logDir, activeFilename: activeName)
+
+        let requested = file?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName: String
+        if let requested, !requested.isEmpty, validateFilename(requested, in: logDir) {
+            targetName = requested
+        } else if available.contains(activeName) {
+            targetName = activeName
+        } else if let first = available.first {
+            targetName = first
+        } else {
+            targetName = activeName
+        }
+
+        let targetURL = logDir.appending(path: targetName, directoryHint: .notDirectory)
+        let (content, totalLines) = try tail(fileURL: targetURL, lines: lines, countTotal: true)
+        return LogsDTO(
+            logs: content,
+            totalLines: totalLines,
+            logFile: targetName,
+            availableFiles: available
+        )
+    }
+
+    private static func countNewlines(in data: Data) -> Int {
+        var count = 0
+        for byte in data where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+}

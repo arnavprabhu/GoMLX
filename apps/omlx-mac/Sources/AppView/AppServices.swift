@@ -143,6 +143,10 @@ final class AppServices: NSObject {
 
     var hasServer: Bool { server != nil }
 
+    var serverLogURL: URL {
+        server?.serverLogURL ?? ServerProcess.defaultLogURL()
+    }
+
     var canSaveSettingsOffline: Bool {
         switch serverState {
         case .stopped, .failed: return true
@@ -263,7 +267,7 @@ final class AppServices: NSObject {
         }
 
         if let server {
-            let baseURL = URL(fileURLWithPath: config.basePath, isDirectory: true)
+            let baseURL = URL(filePath: config.basePath, directoryHint: .isDirectory)
             try server.reconfigure(bindAddress: host, port: port, basePath: baseURL)
             _ = try server.start()
         }
@@ -274,8 +278,8 @@ final class AppServices: NSObject {
     private func migrateBasePath(to newPath: String) throws {
         let fm = FileManager.default
         let oldPath = Self.normalize(config.basePath)
-        let oldURL = URL(fileURLWithPath: oldPath, isDirectory: true)
-        let newURL = URL(fileURLWithPath: newPath, isDirectory: true)
+        let oldURL = URL(filePath: oldPath, directoryHint: .isDirectory)
+        let newURL = URL(filePath: newPath, directoryHint: .isDirectory)
 
         // Ensure the destination's parent exists. If the destination itself
         // already exists we require it to be empty so we don't accidentally
@@ -357,8 +361,8 @@ final class AppServices: NSObject {
         let oldPrefix = oldRoot.hasSuffix("/") ? oldRoot : oldRoot + "/"
         if normalized.hasPrefix(oldPrefix) {
             let suffix = String(normalized.dropFirst(oldPrefix.count))
-            return URL(fileURLWithPath: newBase, isDirectory: true)
-                .appendingPathComponent(suffix).path
+            return URL(filePath: newBase, directoryHint: .isDirectory)
+                .appending(path: suffix, directoryHint: .inferFromPath).path
         }
         return path
     }

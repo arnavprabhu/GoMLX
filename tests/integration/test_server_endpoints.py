@@ -13,7 +13,7 @@ import threading
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -291,9 +291,10 @@ class RecordingResponsesEngine(MockBaseEngine):
 class MockDecisionEngineImpl(DecisionEngine):
     """Decision engine that records requests instead of running a model."""
 
-    def __init__(self, model_name: str = "test-clef-model"):
+    def __init__(self, model_name: str = "test-clef-model", kind: str | None = "clef"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = kind
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -1760,6 +1761,198 @@ class TestCompletionEndpoint:
         )
         assert stream_response.status_code == 400
 
+    def test_completion_multi_prompt_runs_concurrently(self, client, mock_llm_engine):
+        """Multi-prompt /v1/completions must dispatch preflight and generate concurrently."""
+        import asyncio
+
+        prompts = ["Prompt A", "Prompt B", "Prompt C"]
+        preflight_started = 0
+        preflight_gate: asyncio.Event | None = None
+
+        async def concurrent_preflight(prompt, **kwargs):
+            nonlocal preflight_started, preflight_gate
+            if preflight_gate is None:
+                preflight_gate = asyncio.Event()
+            preflight_started += 1
+            if preflight_started == len(prompts):
+                preflight_gate.set()
+            await asyncio.wait_for(preflight_gate.wait(), timeout=2.0)
+
+        gen_started = 0
+        gen_gate: asyncio.Event | None = None
+        seen_request_ids = []
+        finish_delays = {"Prompt A": 0.03, "Prompt B": 0.015, "Prompt C": 0.0}
+        token_specs = {
+            "Prompt A": (10, 4, 2, 100.5),
+            "Prompt B": (20, 6, 4, 100.1),
+            "Prompt C": (30, 8, 6, 100.3),
+        }
+
+        async def concurrent_generate(prompt, **kwargs):
+            nonlocal gen_started, gen_gate
+            if gen_gate is None:
+                gen_gate = asyncio.Event()
+            seen_request_ids.append(kwargs.get("_request_id"))
+            gen_started += 1
+            if gen_started == len(prompts):
+                gen_gate.set()
+            await asyncio.wait_for(gen_gate.wait(), timeout=2.0)
+            await asyncio.sleep(finish_delays[prompt])
+            p_tok, c_tok, cached_tok, first_tok = token_specs[prompt]
+            out = MockGenerationOutput(
+                text=f"out:{prompt}",
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                cached_tokens=cached_tok,
+                finish_reason="stop",
+            )
+            out.first_token_at = first_tok
+            return out
+
+        mock_llm_engine.preflight_completion = concurrent_preflight
+        mock_llm_engine.generate = concurrent_generate
+
+        response = client.post(
+            "/v1/completions",
+            json={"model": "test-model", "prompt": prompts},
+        )
+
+        assert response.status_code == 200
+        assert "x-omlx-request-id" not in response.headers
+        assert seen_request_ids == [None, None, None]
+
+        data = response.json()
+        assert [
+            (c["index"], c["text"], c["finish_reason"]) for c in data["choices"]
+        ] == [
+            (0, "out:Prompt A", "stop"),
+            (1, "out:Prompt B", "stop"),
+            (2, "out:Prompt C", "stop"),
+        ]
+        assert data["usage"]["prompt_tokens"] == 60
+        assert data["usage"]["completion_tokens"] == 18
+        assert data["usage"]["total_tokens"] == 78
+        assert data["usage"]["prompt_tokens_details"]["cached_tokens"] == 12
+
+    def test_completion_multi_prompt_streaming_runs_concurrently(
+        self, client, mock_llm_engine
+    ):
+        """Streaming multi-prompt /v1/completions must multiplex prompts concurrently."""
+        import asyncio
+
+        prompts = ["Stream 0", "Stream 1", "Stream 2"]
+        started = 0
+        gate: asyncio.Event | None = None
+        seen_request_ids = []
+
+        async def concurrent_stream_generate(prompt, **kwargs):
+            nonlocal started, gate
+            if gate is None:
+                gate = asyncio.Event()
+            seen_request_ids.append(kwargs.get("_request_id"))
+            started += 1
+            if started == len(prompts):
+                gate.set()
+            await asyncio.wait_for(gate.wait(), timeout=2.0)
+
+            idx = prompts.index(prompt)
+            yield MockGenerationOutput(
+                text=f"p{idx}-a",
+                new_text=f"p{idx}-a",
+                prompt_tokens=10 + idx,
+                completion_tokens=1,
+                cached_tokens=idx,
+                finished=False,
+            )
+            await asyncio.sleep(0.005 * (len(prompts) - idx))
+            yield MockGenerationOutput(
+                text=f"p{idx}-ab",
+                new_text="-b",
+                prompt_tokens=10 + idx,
+                completion_tokens=2,
+                cached_tokens=idx,
+                finished=True,
+                finish_reason="stop",
+            )
+
+        mock_llm_engine.stream_generate = concurrent_stream_generate
+
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": prompts,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+
+        assert response.status_code == 200
+        assert seen_request_ids == [None, None, None]
+
+        data_lines = [
+            line.removeprefix("data: ")
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert data_lines[-1] == "[DONE]"
+        events = [json.loads(line) for line in data_lines[:-1]]
+
+        text_by_index: dict[int, str] = {0: "", 1: "", 2: ""}
+        finish_by_index: dict[int, str | None] = {}
+        for ev in events:
+            for choice in ev.get("choices", []):
+                idx = choice["index"]
+                text_by_index[idx] += choice["text"]
+                if choice["finish_reason"] is not None:
+                    finish_by_index[idx] = choice["finish_reason"]
+
+        assert text_by_index == {0: "p0-a-b", 1: "p1-a-b", 2: "p2-a-b"}
+        assert finish_by_index == {0: "stop", 1: "stop", 2: "stop"}
+
+        usage_events = [ev for ev in events if ev.get("usage")]
+        assert len(usage_events) == 1
+        assert usage_events[0]["usage"]["prompt_tokens"] == 33
+        assert usage_events[0]["usage"]["completion_tokens"] == 6
+        assert usage_events[0]["usage"]["total_tokens"] == 39
+
+    def test_completion_multi_prompt_cancels_siblings_on_failure(
+        self, client, mock_llm_engine
+    ):
+        """If one prompt fails in non-streaming batch generation, sibling tasks are cancelled."""
+        import asyncio
+
+        cancelled_prompts: list[str] = []
+        started = 0
+        gate: asyncio.Event | None = None
+
+        async def failing_generate(prompt, **kwargs):
+            nonlocal started, gate
+            if gate is None:
+                gate = asyncio.Event()
+            started += 1
+            if started == 3:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), timeout=2.0)
+            if prompt == "bad":
+                raise RuntimeError("boom")
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled_prompts.append(prompt)
+                raise
+            return MockGenerationOutput(text="unreachable")
+
+        mock_llm_engine.generate = failing_generate
+
+        with pytest.raises(RuntimeError, match="boom"):
+            client.post(
+                "/v1/completions",
+                json={"model": "test-model", "prompt": ["good-1", "bad", "good-2"]},
+            )
+
+        assert sorted(cancelled_prompts) == ["good-1", "good-2"]
+
 
 class TestChatCompletionEndpoint:
     """Tests for the /v1/chat/completions endpoint."""
@@ -2969,6 +3162,26 @@ class TestSystemOneEndpoint:
             "tech": None,
         }
 
+    def test_systemone_records_reused_prefix_tokens(
+        self, client, mock_decision_engine, monkeypatch
+    ):
+        metrics = SimpleNamespace(record_request_complete=MagicMock())
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        mock_decision_engine.systemone = AsyncMock(
+            return_value={
+                "answers": {"urgent": {"type": "noul", "noul": 0.5}},
+                "input_tokens": 42,
+                "cached_tokens": 30,
+            }
+        )
+
+        response = client.post("/v1/systemone", json=self._BODY)
+
+        assert response.status_code == 200
+        assert response.json()["usage"] == {"input_tokens": 42, "output_tokens": 0}
+        kwargs = metrics.record_request_complete.call_args.kwargs
+        assert (kwargs["prompt_tokens"], kwargs["cached_tokens"]) == (42, 30)
+
     def test_systemone_leases_model_before_encode(
         self, client, mock_engine_pool, mock_decision_engine
     ):
@@ -3016,6 +3229,44 @@ class TestSystemOneEndpoint:
         assert answers["urgent"] == {"type": "noul", "noul": 0.7311}
         assert answers["team"]["probabilities"] == {"billing": 0.7311, "tech": 0.2689}
         assert mock_engine_pool.release_calls == ["test-model"]
+
+    @pytest.mark.parametrize(
+        "model,expected_leases,expected_releases",
+        [
+            ("test-clef-model", [True], ["test-clef-model"]),
+            ("test-model", [], []),
+        ],
+    )
+    def test_systemone_text_question_rejected_on_non_d1_models(
+        self,
+        client,
+        mock_engine_pool,
+        mock_decision_engine,
+        model,
+        expected_leases,
+        expected_releases,
+    ):
+        response = client.post(
+            "/v1/systemone",
+            json={
+                "model": model,
+                "state": "Order #1234 failed",
+                "questions": {
+                    "order_id": {
+                        "type": "text",
+                        "instructions": "Extract the order ID",
+                    }
+                },
+            },
+        )
+
+        assert response.status_code == 400
+        assert "Text questions require a d1 model." in response.text
+        assert [
+            call["_lease"] for call in mock_engine_pool.get_engine_calls
+        ] == expected_leases
+        assert mock_engine_pool.release_calls == expected_releases
+        assert mock_decision_engine.encoded == []
 
     @pytest.mark.parametrize(
         "change",

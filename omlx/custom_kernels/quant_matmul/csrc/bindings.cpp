@@ -111,7 +111,7 @@ NB_MODULE(_ext, m) {
       "block_count"_a,
       "group_size"_a,
       "bits"_a,
-      "variant"_a = 0,
+      "variant"_a = 1,
       "stream"_a = nb::none());
   m.def(
       "affine_gather_qmm_pair_concat_blocks",
@@ -127,7 +127,7 @@ NB_MODULE(_ext, m) {
       "block_count"_a,
       "group_size"_a,
       "bits"_a,
-      "variant"_a = 0,
+      "variant"_a = 1,
       "stream"_a = nb::none());
   m.def(
       "is_nax_available",

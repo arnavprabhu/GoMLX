@@ -3335,6 +3335,125 @@ class TestQuantizeChunked:
         assert mx.array_equal(out[0], ref[0])
         assert mx.array_equal(out[1], ref[1])
 
+    def test_lsq_refit_clamps_float16_scale_and_bias_overflow(self):
+        from omlx.oq import _weighted_affine_quantize
+
+        gs = 32
+        imp_1d = mx.array([0.1 + 0.3 * i for i in range(gs)], dtype=mx.float32)
+        imp = imp_1d.reshape(1, 1, gs)
+
+        # (1) Large-span float32 group [-200000.0, 200000.0] quantized to float16 at 2 bits
+        big_vals = [-200000.0] * (gs // 2) + [200000.0] * (gs // 2)
+        big_grouped = mx.array([[big_vals]], dtype=mx.float32)
+        s0, b0 = _affine_minmax_params(big_grouped, 2)
+        ref_s, ref_b = _weighted_lsq_refit(big_grouped, imp, s0, b0, 2, mx.float16)
+        n_bins = mx.array(3.0, mx.float32)
+        s0_clamped = (
+            mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        b0_clamped = (
+            mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        c0 = mx.clip(mx.round((big_grouped - b0_clamped) / s0_clamped), 0, n_bins)
+        err0 = mx.sum(
+            imp * (big_grouped - (c0 * s0_clamped + b0_clamped)) ** 2, axis=-1
+        )
+        c1 = mx.clip(mx.round((big_grouped - ref_b) / ref_s), 0, n_bins)
+        res1 = big_grouped - (c1 * ref_s + ref_b)
+        err1 = mx.sum(imp * res1**2, axis=-1)
+        mx.eval(ref_s, ref_b, res1, err0, err1)
+
+        assert bool(mx.all(mx.isfinite(ref_s)).item())
+        assert bool(mx.all(mx.isfinite(ref_b)).item())
+        assert bool(mx.all(mx.isfinite(res1)).item())
+        assert bool(mx.all(mx.isfinite(err1)).item())
+        assert float(mx.min(mx.abs(ref_s)).item()) > 0.0
+        assert float(mx.max(mx.abs(ref_s)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(ref_b)).item()) <= 65504.0
+        assert mx.array_equal(ref_s.astype(mx.float16).astype(mx.float32), ref_s)
+        assert mx.array_equal(ref_b.astype(mx.float16).astype(mx.float32), ref_b)
+        assert bool(mx.all(err1 <= err0).item())
+
+        # (2) Extreme finite float16 group [-65504.0, 65472.0] with negative overflowing scale
+        ext_vals = [-65504.0] * (gs // 2) + [65472.0] * (gs // 2)
+        ext_grouped = mx.array([[ext_vals]], dtype=mx.float16).astype(mx.float32)
+        neg_s0 = mx.full((1, 1, 1), -81840.0, dtype=mx.float32)
+        pos_b0 = mx.full((1, 1, 1), 65472.0, dtype=mx.float32)
+        ext_s, ext_b = _weighted_lsq_refit(
+            ext_grouped, imp, neg_s0, pos_b0, 2, mx.float16
+        )
+        c_ext = mx.clip(mx.round((ext_grouped - ext_b) / ext_s), 0, n_bins)
+        res_ext = ext_grouped - (c_ext * ext_s + ext_b)
+        err_ext = mx.sum(imp * res_ext**2, axis=-1)
+        mx.eval(ext_s, ext_b, res_ext, err_ext)
+
+        assert bool(mx.all(mx.isfinite(ext_s)).item())
+        assert bool(mx.all(mx.isfinite(ext_b)).item())
+        assert bool(mx.all(mx.isfinite(res_ext)).item())
+        assert bool(mx.all(mx.isfinite(err_ext)).item())
+        assert float(mx.min(mx.abs(ext_s)).item()) > 0.0
+        assert float(mx.max(mx.abs(ext_s)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(ext_b)).item()) <= 65504.0
+
+        # Negative overflow sign preservation when negative scale is strictly optimal
+        neg_only_grouped = mx.array(
+            [[[65472.0] * (gs // 2) + [-65504.0] * (gs // 2)]], dtype=mx.float32
+        )
+        # Constant-bias negative-scale degenerate check: constant group keeps signed clamped s0
+        const_grouped = mx.full((1, 1, gs), 65472.0, dtype=mx.float32)
+        sign_s, sign_b = _weighted_lsq_refit(
+            const_grouped, imp, neg_s0, pos_b0, 2, mx.float16
+        )
+        mx.eval(sign_s, sign_b)
+        assert float(sign_s.item()) == -65504.0
+        assert float(sign_b.item()) == 65472.0
+
+        # (3) End-to-end _weighted_affine_quantize on [-65504.0, 65472.0] for all bit widths
+        w_ext = neg_only_grouped.reshape(1, gs).astype(mx.float16)
+        for bits in (2, 3, 4, 5, 6, 8):
+            packed, q_scales, q_biases = _weighted_affine_quantize(
+                w_ext, gs, bits, imp_1d
+            )
+            mx.eval(packed, q_scales, q_biases)
+            assert bool(mx.all(mx.isfinite(q_scales)).item())
+            assert bool(mx.all(mx.isfinite(q_biases)).item())
+            assert float(mx.min(mx.abs(q_scales)).item()) > 0.0
+            assert float(mx.max(mx.abs(q_scales)).item()) <= 65504.0
+            assert float(mx.max(mx.abs(q_biases)).item()) <= 65504.0
+
+        # (4) bfloat16 and float32 refit must not clamp at 65504.0
+        for high_dtype in (mx.bfloat16, mx.float32):
+            hi_s, hi_b = _weighted_lsq_refit(big_grouped, imp, s0, b0, 2, high_dtype)
+            mx.eval(hi_s, hi_b)
+            assert bool(mx.all(mx.isfinite(hi_s)).item())
+            assert bool(mx.all(mx.isfinite(hi_b)).item())
+            assert float(mx.max(mx.abs(hi_s)).item()) > 65504.0
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_metal_lsq_refit_overflow_fp16_matches_reference(self):
+        gs = 32
+        imp = mx.array([[[0.1 + 0.3 * i for i in range(gs)]]], dtype=mx.float32)
+        imp_2 = mx.broadcast_to(imp, (2, 1, gs))
+        big_vals = [-200000.0] * (gs // 2) + [200000.0] * (gs // 2)
+        ext_vals = [-65504.0] * (gs // 2) + [65472.0] * (gs // 2)
+        grouped = mx.array([[big_vals], [ext_vals]], dtype=mx.float32)
+        scales = mx.array([[[-133333.33]], [[-81840.0]]], dtype=mx.float32)
+        biases = mx.array([[[200000.0]], [[65472.0]]], dtype=mx.float32)
+
+        ref = _weighted_lsq_refit(grouped, imp_2, scales, biases, 2, mx.float16)
+        out = _weighted_lsq_refit_metal(grouped, imp_2, scales, biases, 2, mx.float16)
+        mx.eval(*ref, *out)
+        for value in out:
+            assert bool(mx.all(mx.isfinite(value)).item())
+            assert mx.array_equal(value.astype(mx.float16).astype(mx.float32), value)
+        assert float(mx.min(mx.abs(out[0])).item()) > 0.0
+        assert float(mx.max(mx.abs(out[0])).item()) <= 65504.0
+        assert float(mx.max(mx.abs(out[1])).item()) <= 65504.0
+        assert mx.array_equal(out[0], ref[0])
+        assert mx.array_equal(out[1], ref[1])
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
@@ -5918,6 +6037,60 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             quantize_oq_streaming(
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
+
+    def test_nemotron_sets_noncausal_attention_and_copies_sidecars(
+        self, tmp_path, monkeypatch
+    ):
+        src = tmp_path / "nemotron_src"
+        src.mkdir()
+        hidden = 64
+        np_save(
+            {
+                "model.layers.0.input_layernorm.weight": np.ones(
+                    hidden, dtype=np.float32
+                ),
+                "model.layers.0.self_attn.q_proj.weight": np.ones(
+                    (hidden, hidden), dtype=np.float32
+                ),
+            },
+            str(src / "model.safetensors"),
+        )
+        (src / "decision.json").write_text(
+            json.dumps({"readout_token_id": 100, "noul_options": ["false", "true"]})
+        )
+        (src / "decision_template.jinja").write_text("{{ decision_content }}")
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["NemotronForDecision"],
+                    "model_type": "ministral3",
+                    "num_hidden_layers": 1,
+                    "hidden_size": hidden,
+                    "vocab_size": 256,
+                    "is_causal": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (src / "oq_sensitivity_map.json").write_text(
+            json.dumps({"0": 0.1}), encoding="utf-8"
+        )
+        seen = []
+        orig = oq._normalize_sensitivity_map_override
+
+        def _capture(config, override):
+            seen.append(config.get("_oq_noncausal_attention"))
+            return orig(config, override)
+
+        monkeypatch.setattr(oq, "_normalize_sensitivity_map_override", _capture)
+        out = tmp_path / "nemotron_out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert seen == [True]
+        for name in ("decision.json", "decision_template.jinja"):
+            assert (out / name).read_bytes() == (src / name).read_bytes()
+        config = json.loads((out / "config.json").read_text())
+        assert "_oq_noncausal_attention" not in config
 
     def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
         src = tmp_path / "src"

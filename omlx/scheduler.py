@@ -2995,6 +2995,7 @@ class Scheduler:
         tokenizer: Any,
         config: SchedulerConfig | None = None,
         stream: Any | None = None,
+        defer_ssd_cache_init: bool = False,
     ):
         """
         Initialize the scheduler.
@@ -3420,6 +3421,9 @@ class Scheduler:
         else:
             self.memory_monitor: MemoryMonitor | None = None
 
+        self._ssd_cache_initialized: bool = False
+        self._ssd_cache_max_blocks: int = 0
+
         # Initialize paged SSD cache if paged_ssd_cache_dir is specified
         if self.config.paged_ssd_cache_dir:
             # Calculate max_blocks automatically if not specified
@@ -3427,6 +3431,7 @@ class Scheduler:
                 max_blocks = self.config.max_cache_blocks
             else:
                 max_blocks = self._calculate_max_blocks()
+            self._ssd_cache_max_blocks = max_blocks
 
             # Initialize paged cache manager for block metadata
             self.paged_cache_manager = PagedCacheManager(
@@ -3441,42 +3446,8 @@ class Scheduler:
                 gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
             )
 
-            # Initialize paged SSD cache. If the backing directory is not
-            # usable (for example, an external cache drive is disconnected),
-            # continue with cache disabled instead of leaving partial state.
-            cache_initialized = self._init_tiered_cache()
-
-            if cache_initialized and self.paged_ssd_cache_manager is not None:
-                if self.config.hot_cache_only:
-                    logger.info(
-                        f"hot-cache-only mode enabled: "
-                        f"block_size={self.config.paged_cache_block_size}, "
-                        f"max_blocks={max_blocks}"
-                    )
-                else:
-                    logger.info(
-                        f"paged SSD cache enabled: {self.config.paged_ssd_cache_dir}, "
-                        f"block_size={self.config.paged_cache_block_size}, "
-                        f"max_blocks={max_blocks}"
-                    )
-
-                # Async store_cache executor: single worker so submissions are
-                # serialized (matches the original synchronous order) and we
-                # never have two stores racing on the same paged_ssd index.
-                self._store_cache_executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix="omlx-store-cache",
-                )
-                # Gate caps the post-completion store-cache pipeline so a burst
-                # of finishes cannot pile up unbounded KV caches in memory while
-                # the single writer drains. Cap starts at max_concurrent_requests
-                # and is shrunk by ProcessMemoryEnforcer under pressure (#1383).
-                self._store_cache_gate = _StoreCacheGate(cap=self.config.max_num_seqs)
-            else:
-                self._disable_paged_cache_components()
-                logger.info(
-                    "oMLX cache disabled after paged SSD cache initialization failed"
-                )
+            if not defer_ssd_cache_init:
+                self.init_ssd_cache()
         else:
             logger.info(
                 "oMLX cache disabled (mlx-lm BatchGenerator manages KV internally)"
@@ -9617,7 +9588,10 @@ class Scheduler:
                 if (sampling_params.thinking_budget != 0 or start_in_thinking) and (
                     start_in_thinking or think_start_ids
                 ):
-                    from .api.thinking import ThinkingBudgetProcessor
+                    from .api.thinking import (
+                        ThinkingBudgetProcessor,
+                        leading_thinking_only,
+                    )
 
                     leading_ids, trailing_ids = self._resolve_think_close_pattern(
                         self._get_output_parser_thinking_end_text()
@@ -9642,6 +9616,9 @@ class Scheduler:
                         trailing_token_ids=trailing_ids,
                         token_to_piece=self._thinking_budget_token_to_piece,
                         start_in_thinking=start_in_thinking,
+                        leading_only=leading_thinking_only(
+                            getattr(self, "tokenizer", None)
+                        ),
                     )
                     logits_processors.append(processor)
 
@@ -18385,6 +18362,56 @@ class Scheduler:
             return None
 
         return layer_cache_types
+
+    def init_ssd_cache(self) -> bool:
+        """Initialize the paged SSD cache manager and store executor.
+
+        Safe to run on a dedicated I/O executor thread outside
+        ``get_mlx_executor()`` because ``_init_tiered_cache()`` performs only
+        filesystem and SQLite operations without touching MLX/Metal.
+        Idempotent when called multiple times.
+        """
+        if self._ssd_cache_initialized or not self.config.paged_ssd_cache_dir:
+            return self.paged_ssd_cache_manager is not None
+        self._ssd_cache_initialized = True
+
+        max_blocks = self._ssd_cache_max_blocks
+        # Initialize paged SSD cache. If the backing directory is not
+        # usable (for example, an external cache drive is disconnected),
+        # continue with cache disabled instead of leaving partial state.
+        cache_initialized = self._init_tiered_cache()
+
+        if cache_initialized and self.paged_ssd_cache_manager is not None:
+            if self.config.hot_cache_only:
+                logger.info(
+                    f"hot-cache-only mode enabled: "
+                    f"block_size={self.config.paged_cache_block_size}, "
+                    f"max_blocks={max_blocks}"
+                )
+            else:
+                logger.info(
+                    f"paged SSD cache enabled: {self.config.paged_ssd_cache_dir}, "
+                    f"block_size={self.config.paged_cache_block_size}, "
+                    f"max_blocks={max_blocks}"
+                )
+
+            # Async store_cache executor: single worker so submissions are
+            # serialized (matches the original synchronous order) and we
+            # never have two stores racing on the same paged_ssd index.
+            self._store_cache_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="omlx-store-cache",
+            )
+            # Gate caps the post-completion store-cache pipeline so a burst
+            # of finishes cannot pile up unbounded KV caches in memory while
+            # the single writer drains. Cap starts at max_concurrent_requests
+            # and is shrunk by ProcessMemoryEnforcer under pressure (#1383).
+            self._store_cache_gate = _StoreCacheGate(cap=self.config.max_num_seqs)
+            return True
+
+        self._disable_paged_cache_components()
+        logger.info("oMLX cache disabled after paged SSD cache initialization failed")
+        return False
 
     def _init_tiered_cache(self) -> bool:
         """Initialize paged SSD cache components if configured.
