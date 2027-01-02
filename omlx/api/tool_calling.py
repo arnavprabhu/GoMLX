@@ -5670,3 +5670,206 @@ def build_json_system_prompt(
         return prompt
 
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolChoicePolicy:
+    """Canonical internal representation of ``tool_choice`` across all text APIs."""
+
+    mode: str = "auto"
+    allowed_names: tuple[str, ...] | None = None
+
+    @property
+    def is_forced(self) -> bool:
+        return self.mode == "required"
+
+    @property
+    def tools_disabled(self) -> bool:
+        return self.mode == "none"
+
+
+def _resolve_tool_choice_name(
+    name: object,
+    *,
+    namespace: object = None,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidRequestError(
+            "tool_choice function name must be a non-empty string.",
+            field="tool_choice",
+        )
+    if isinstance(namespace, str) and namespace.strip() and namespace_aliases:
+        for wire_name, (ns, member_name) in namespace_aliases.items():
+            if ns == namespace and member_name == name:
+                return wire_name
+    return name
+
+
+def _extract_named_function_choice(
+    item: object,
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    if not isinstance(item, Mapping):
+        raise InvalidRequestError(
+            "tool_choice tool entry must be an object.",
+            field="tool_choice",
+        )
+    entry_type = item.get("type")
+    if entry_type != "function":
+        raise InvalidRequestError(
+            f"Unsupported tool_choice tool type: {entry_type!r}.",
+            field="tool_choice",
+        )
+    func = item.get("function")
+    if isinstance(func, Mapping):
+        return _resolve_tool_choice_name(
+            func.get("name"),
+            namespace=func.get("namespace") or item.get("namespace"),
+            namespace_aliases=namespace_aliases,
+        )
+    if api == "responses" or "name" in item:
+        return _resolve_tool_choice_name(
+            item.get("name"),
+            namespace=item.get("namespace"),
+            namespace_aliases=namespace_aliases,
+        )
+    raise InvalidRequestError(
+        "tool_choice function object must include 'function.name'.",
+        field="tool_choice",
+    )
+
+
+def _parse_allowed_tools_choice(
+    obj: Mapping[str, Any],
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> ToolChoicePolicy:
+    nested = obj.get("allowed_tools")
+    spec: Mapping[str, Any] = nested if isinstance(nested, Mapping) else obj
+    mode = spec.get("mode")
+    if mode not in ("auto", "required"):
+        raise InvalidRequestError(
+            "tool_choice allowed_tools 'mode' must be 'auto' or 'required'.",
+            field="tool_choice",
+        )
+    raw_tools = spec.get("tools")
+    if not isinstance(raw_tools, list) or not raw_tools:
+        raise InvalidRequestError(
+            "tool_choice allowed_tools 'tools' must be a non-empty list.",
+            field="tool_choice",
+        )
+    names = tuple(
+        dict.fromkeys(
+            _extract_named_function_choice(
+                entry, api=api, namespace_aliases=namespace_aliases
+            )
+            for entry in raw_tools
+        )
+    )
+    return ToolChoicePolicy(mode=mode, allowed_names=names)
+
+
+def parse_tool_choice(
+    tool_choice: object,
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> ToolChoicePolicy:
+    """Parse and normalize ``tool_choice`` into a canonical :class:`ToolChoicePolicy`."""
+    if tool_choice is None:
+        return ToolChoicePolicy(mode="auto")
+
+    if api == "anthropic":
+        if isinstance(tool_choice, Mapping):
+            tc_type = tool_choice.get("type")
+            tc_name = tool_choice.get("name")
+        elif hasattr(tool_choice, "type"):
+            tc_type = getattr(tool_choice, "type", None)
+            tc_name = getattr(tool_choice, "name", None)
+        else:
+            raise InvalidRequestError(
+                "Invalid tool_choice format for Anthropic Messages API.",
+                field="tool_choice",
+            )
+        if tc_type == "auto":
+            return ToolChoicePolicy(mode="auto")
+        if tc_type == "none":
+            return ToolChoicePolicy(mode="none")
+        if tc_type == "any":
+            return ToolChoicePolicy(mode="required")
+        if tc_type == "tool":
+            name = _resolve_tool_choice_name(tc_name)
+            return ToolChoicePolicy(mode="required", allowed_names=(name,))
+        raise InvalidRequestError(
+            f"Unsupported Anthropic tool_choice type: {tc_type!r}.",
+            field="tool_choice",
+        )
+
+    if isinstance(tool_choice, str):
+        if tool_choice == "auto":
+            return ToolChoicePolicy(mode="auto")
+        if tool_choice == "none":
+            return ToolChoicePolicy(mode="none")
+        if tool_choice == "required":
+            return ToolChoicePolicy(mode="required")
+        raise InvalidRequestError(
+            f"Unsupported tool_choice value: {tool_choice!r}. "
+            "Expected 'auto', 'none', 'required', or a tool choice object.",
+            field="tool_choice",
+        )
+
+    if isinstance(tool_choice, Mapping):
+        tc_type = tool_choice.get("type")
+        if tc_type == "function":
+            name = _extract_named_function_choice(
+                tool_choice, api=api, namespace_aliases=namespace_aliases
+            )
+            return ToolChoicePolicy(mode="required", allowed_names=(name,))
+        if tc_type == "allowed_tools":
+            return _parse_allowed_tools_choice(
+                tool_choice, api=api, namespace_aliases=namespace_aliases
+            )
+        raise InvalidRequestError(
+            f"Unsupported tool_choice object type: {tc_type!r}.",
+            field="tool_choice",
+        )
+
+    raise InvalidRequestError(
+        "Invalid tool_choice value.",
+        field="tool_choice",
+    )
+
+
+def build_forced_tool_choice_prompt(
+    policy: ToolChoicePolicy,
+    tools: list[dict] | None = None,
+) -> str:
+    """Build a fallback system prompt directive when grammar enforcement is unavailable."""
+    names: list[str] = []
+    if policy.allowed_names:
+        names = list(policy.allowed_names)
+    elif tools:
+        for tool in tools:
+            if isinstance(tool, Mapping):
+                fn = tool.get("function")
+                if isinstance(fn, Mapping) and isinstance(fn.get("name"), str):
+                    names.append(fn["name"])
+    if len(names) == 1:
+        return (
+            f"You must call the tool '{names[0]}' in your response. "
+            "Do not respond with plain text instead of calling this tool."
+        )
+    if names:
+        joined = ", ".join(f"'{name}'" for name in names)
+        return (
+            f"You must call one of the following tools in your response: {joined}. "
+            "Do not respond with plain text instead of calling a tool."
+        )
+    return (
+        "You must call an available tool in your response. "
+        "Do not respond with plain text instead of calling a tool."
+    )

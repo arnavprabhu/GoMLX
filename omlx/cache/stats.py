@@ -3,7 +3,7 @@
 Unified cache statistics for oMLX.
 
 This module provides base classes and utilities for tracking cache performance
-metrics across different cache implementations (prefix, paged, VLM, paged SSD).
+metrics across different cache implementations (prefix, paged, paged SSD).
 """
 
 from dataclasses import dataclass, asdict, field
@@ -40,18 +40,6 @@ class BaseCacheStats:
         if total == 0:
             return 0.0
         return self.hits / total
-
-    def record_hit(self) -> None:
-        """Record a cache hit."""
-        self.hits += 1
-
-    def record_miss(self) -> None:
-        """Record a cache miss."""
-        self.misses += 1
-
-    def record_eviction(self) -> None:
-        """Record a cache eviction."""
-        self.evictions += 1
 
     def reset(self) -> None:
         """Reset all statistics to zero."""
@@ -172,28 +160,6 @@ class PagedCacheStats(BaseCacheStats):
 
 
 @dataclass
-class VLMCacheStats(BaseCacheStats):
-    """
-    Statistics for VLM (Vision Language Model) cache performance.
-
-    Extends base stats with VLM-specific metrics.
-    """
-
-    tokens_saved: int = 0
-    image_cache_hits: int = 0
-
-    def record_image_hit(self) -> None:
-        """Record an image cache hit."""
-        self.image_cache_hits += 1
-
-    def reset(self) -> None:
-        """Reset all statistics to zero."""
-        super().reset()
-        self.tokens_saved = 0
-        self.image_cache_hits = 0
-
-
-@dataclass
 class PagedSSDCacheStats(BaseCacheStats):
     """
     Statistics for paged SSD cache performance.
@@ -239,19 +205,6 @@ class PagedSSDCacheStats(BaseCacheStats):
         if total == 0:
             return 0.0
         return self.saves / total
-
-    def record_save(self) -> None:
-        """Record a successful save operation."""
-        self.saves += 1
-
-    def record_load(self) -> None:
-        """Record a successful load operation."""
-        self.loads += 1
-        self.hits += 1
-
-    def record_error(self) -> None:
-        """Record an error."""
-        self.errors += 1
 
     def reset(self) -> None:
         """Reset runtime statistics."""
