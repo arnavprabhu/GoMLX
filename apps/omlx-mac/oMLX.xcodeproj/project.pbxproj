@@ -152,6 +152,7 @@
 		DBB000000000000000000118 /* MemoryFitEvaluatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000118 /* MemoryFitEvaluatorTests.swift */; };
 		DBB000000000000000000125 /* ClusterDTODecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000125 /* ClusterDTODecodeTests.swift */; };
 		DBB000000000000000000128 /* ClusterScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000128 /* ClusterScreenVMTests.swift */; };
+		DBB000000000000000000129 /* DownloadsScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000129 /* DownloadsScreenVMTests.swift */; };
 		DBB000000000000000000126 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000126 /* ClipboardTests.swift */; };
 		DBB000000000000000000127 /* SecurityScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000127 /* SecurityScreenVMTests.swift */; };
 		DBB000000000000000000119 /* QuantizationScreenVMTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000119 /* QuantizationScreenVMTests.swift */; };
@@ -340,6 +341,7 @@
 		DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsScreenVMTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000125 /* ClusterDTODecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClusterDTODecodeTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000128 /* ClusterScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClusterScreenVMTests.swift; sourceTree = "<group>"; };
+		DCC000000000000000000129 /* DownloadsScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsScreenVMTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000126 /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000127 /* SecurityScreenVMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityScreenVMTests.swift; sourceTree = "<group>"; };
 		2CC00000000000000000000F /* MemoryFitBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryFitBadge.swift; sourceTree = "<group>"; };
@@ -454,6 +456,7 @@
 				FAC00000000000000000000C /* AskAITests.swift */,
 				DCC000000000000000000125 /* ClusterDTODecodeTests.swift */,
 				DCC000000000000000000128 /* ClusterScreenVMTests.swift */,
+				DCC000000000000000000129 /* DownloadsScreenVMTests.swift */,
 				DCC000000000000000000126 /* ClipboardTests.swift */,
 			);
 			path = oMLXTests;
@@ -1013,6 +1016,7 @@
 				FAB00000000000000000000C /* AskAITests.swift in Sources */,
 				DBB000000000000000000125 /* ClusterDTODecodeTests.swift in Sources */,
 				DBB000000000000000000128 /* ClusterScreenVMTests.swift in Sources */,
+				DBB000000000000000000129 /* DownloadsScreenVMTests.swift in Sources */,
 				DBB000000000000000000126 /* ClipboardTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
