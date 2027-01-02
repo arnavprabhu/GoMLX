@@ -5,6 +5,7 @@
 import AppKit
 @preconcurrency import AVFoundation
 import Carbon.HIToolbox
+import Observation
 import XCTest
 @testable import oMLX
 
@@ -2166,6 +2167,457 @@ final class AskAITests: XCTestCase {
         XCTAssertNil(historyStore.pendingDeletion)
     }
 
+    func testStreamingMarkdownBlockSplittingConstructs() {
+        // 1. Paragraphs, ATX headings, Setext headings, and consecutive blank lines.
+        var basic = AskAIMarkdownBlockStream()
+        basic.append("\n\n# Heading 1\n\nFirst paragraph.\nStill first.\n\n\nSetext Heading\n---\n\nTrailing tail")
+        XCTAssertEqual(basic.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "# Heading 1"),
+            AskAIMarkdownBlock(id: 1, markdown: "First paragraph.\nStill first."),
+            AskAIMarkdownBlock(id: 2, markdown: "Setext Heading\n---"),
+        ])
+        XCTAssertEqual(basic.activeTail, "Trailing tail")
+
+        // 2. Fenced code blocks (backticks and tildes) with nested blank lines and nested fences.
+        var fenced = AskAIMarkdownBlockStream()
+        fenced.append("""
+        Intro with ```inline``` code.
+
+        ```swift
+        func compute() -> Int {
+            let a = 1
+
+            let b = 2
+            return a + b
+        }
+        ```
+
+        ~~~~markdown
+        ```swift
+        let nested = true
+        ```
+
+        still inside tilde fence
+        ~~~~
+
+        After fences
+        """)
+        XCTAssertEqual(fenced.completedBlocks.count, 3)
+        XCTAssertEqual(fenced.completedBlocks[0].markdown, "Intro with ```inline``` code.")
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.hasPrefix("```swift\n"))
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.contains("let a = 1\n\n    let b = 2"))
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.hasSuffix("```"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.hasPrefix("~~~~markdown\n"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.contains("still inside tilde fence"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.hasSuffix("~~~~"))
+        XCTAssertEqual(fenced.activeTail, "After fences")
+
+        // 3. Unclosed fence with nested blank lines stays in activeTail.
+        var unclosed = AskAIMarkdownBlockStream()
+        unclosed.append("Before\n\n```python\ndef f():\n\n    return 1\n\n    # still open")
+        XCTAssertEqual(unclosed.completedBlocks, [AskAIMarkdownBlock(id: 0, markdown: "Before")])
+        XCTAssertEqual(unclosed.activeTail, "```python\ndef f():\n\n    return 1\n\n    # still open")
+
+        // 4. Tables stay in activeTail until closed by a blank line.
+        var table = AskAIMarkdownBlockStream()
+        table.append("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |")
+        XCTAssertTrue(table.completedBlocks.isEmpty)
+        XCTAssertEqual(table.activeTail, "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |")
+        table.append("\n| 3 | 4 |\n\nSummary")
+        XCTAssertEqual(table.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |"),
+        ])
+        XCTAssertEqual(table.activeTail, "Summary")
+
+        // 5. Blockquotes with internal `>` blank-quote lines stay intact until a truly blank line.
+        var quote = AskAIMarkdownBlockStream()
+        quote.append("> First line\n>\n> Second line\n\nNext paragraph")
+        XCTAssertEqual(quote.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "> First line\n>\n> Second line"),
+        ])
+        XCTAssertEqual(quote.activeTail, "Next paragraph")
+
+        // 6. Tight lists stay in one block; loose lists split at blank lines until canonical finalization.
+        var list = AskAIMarkdownBlockStream()
+        list.append("- one\n- two\n- three\n\n1. first\n\n2. second")
+        XCTAssertEqual(list.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "- one\n- two\n- three"),
+            AskAIMarkdownBlock(id: 1, markdown: "1. first"),
+        ])
+        XCTAssertEqual(list.activeTail, "2. second")
+
+        // 7. CRLF line endings split across chunks.
+        var crlf = AskAIMarkdownBlockStream()
+        crlf.append("Line one\r")
+        crlf.append("\n\r")
+        crlf.append("\nLine two")
+        XCTAssertEqual(crlf.completedBlocks, [AskAIMarkdownBlock(id: 0, markdown: "Line one")])
+        XCTAssertEqual(crlf.activeTail, "Line two")
+    }
+
+    func testStreamingMarkdownAppendOnlyMutatesActiveTailAndKeepsCompletedBlocksImmutable() {
+        let document = """
+        # Overview
+
+        First paragraph with **bold** and `inline`.
+
+        ```swift
+        struct Point {
+            let x: Int
+
+            let y: Int
+        }
+        ```
+
+        | Key | Value |
+        | --- | --- |
+        | Latency | 12ms |
+
+        > Quoted note
+        >
+        > Second quoted paragraph
+
+        Final paragraph.
+        """
+
+        var stream = AskAIMarkdownBlockStream()
+        var previousCompleted: [AskAIMarkdownBlock] = []
+        var cursor = document.startIndex
+        let chunkSizes = [5, 7, 3, 11, 4, 9]
+        var step = 0
+
+        while cursor < document.endIndex {
+            let size = chunkSizes[step % chunkSizes.count]
+            let next = document.index(cursor, offsetBy: size, limitedBy: document.endIndex) ?? document.endIndex
+            let chunk = String(document[cursor..<next])
+            let result = stream.append(chunk)
+
+            // Previously finalized blocks must never change ID or content.
+            XCTAssertGreaterThanOrEqual(stream.completedBlocks.count, previousCompleted.count)
+            XCTAssertEqual(Array(stream.completedBlocks.prefix(previousCompleted.count)), previousCompleted)
+            XCTAssertEqual(
+                Array(stream.completedBlocks.dropFirst(previousCompleted.count)),
+                result.newCompletedBlocks
+            )
+            for (offset, block) in stream.completedBlocks.enumerated() {
+                XCTAssertEqual(block.id, offset)
+            }
+            previousCompleted = stream.completedBlocks
+            cursor = next
+            step += 1
+        }
+
+        XCTAssertEqual(stream.completedBlocks.count, 5)
+        XCTAssertEqual(stream.activeTail, "Final paragraph.")
+
+        stream.finalize(fullText: document)
+        XCTAssertEqual(stream.canonicalDocument, document)
+        XCTAssertTrue(stream.completedBlocks.isEmpty)
+        XCTAssertTrue(stream.activeTail.isEmpty)
+    }
+
+    @MainActor
+    func testStreamingObservationIsolatesHistoricalTurnsAndCompletedBlocks() async throws {
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        // Complete turn 0 so it becomes a historical turn.
+        let initialChat = ScriptedChat([[.content("Historical answer.")]])
+        XCTAssertTrue(conversation.send("First question", using: initialChat))
+        try await waitUntilDone(conversation)
+        let historicalRow = try XCTUnwrap(conversation.turnRows.first)
+
+        // Start turn 1 with a controllable stream so we can inspect live streaming mutations.
+        let streamControl = ControlledChat()
+        XCTAssertTrue(conversation.send("Second question", using: streamControl))
+        XCTAssertEqual(conversation.turnRows.count, 2)
+        let activeRow = try XCTUnwrap(conversation.turnRows.last)
+
+        let turnRowsChanged = ObservationFlag()
+        let isStreamingChanged = ObservationFlag()
+        let historicalChanged = ObservationFlag()
+        let completedBlocksChanged = ObservationFlag()
+        let activeTailChanged = ObservationFlag()
+
+        withObservationTracking {
+            _ = conversation.turnRows.count
+        } onChange: {
+            turnRowsChanged.mark()
+        }
+        withObservationTracking {
+            _ = conversation.isStreaming
+        } onChange: {
+            isStreamingChanged.mark()
+        }
+        withObservationTracking {
+            _ = historicalRow.answer
+            _ = historicalRow.canonicalMarkdown
+        } onChange: {
+            historicalChanged.mark()
+        }
+        withObservationTracking {
+            _ = activeRow.completedMarkdownBlocks.count
+        } onChange: {
+            completedBlocksChanged.mark()
+        }
+        withObservationTracking {
+            _ = activeRow.activeMarkdownTail
+        } onChange: {
+            activeTailChanged.mark()
+        }
+
+        // Append a non-boundary delta directly via TurnRow (same path as 50 ms flush).
+        activeRow.appendAnswer("Streaming paragraph without blank line")
+        XCTAssertTrue(activeTailChanged.isMarked)
+        XCTAssertFalse(completedBlocksChanged.isMarked)
+        XCTAssertFalse(historicalChanged.isMarked)
+        XCTAssertFalse(turnRowsChanged.isMarked)
+        XCTAssertFalse(isStreamingChanged.isMarked)
+
+        // Crossing a blank-line boundary invalidates completedMarkdownBlocks on the active turn only.
+        activeRow.appendAnswer("\n\nNext block")
+        XCTAssertTrue(completedBlocksChanged.isMarked)
+        XCTAssertFalse(historicalChanged.isMarked)
+        XCTAssertFalse(turnRowsChanged.isMarked)
+        XCTAssertFalse(isStreamingChanged.isMarked)
+        XCTAssertEqual(activeRow.completedMarkdownBlocks.count, 1)
+        XCTAssertEqual(activeRow.activeMarkdownTail, "Next block")
+
+        streamControl.finish()
+        try await waitUntilDone(conversation)
+    }
+
+    @MainActor
+    func testConversationFinishAndStopPreserveAnswerReplyAndSnapshots() async throws {
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let crossBlockAnswer = """
+        See [GoMLX][ref] for details.
+
+        1. First item
+
+        2. Second item
+
+        [ref]: https://example.com/gomlx
+        """
+
+        // 1. Normal completion finalizes canonical Markdown and preserves answer/reply/snapshot.
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+        let chat = ScriptedChat([[.content(crossBlockAnswer)]])
+        XCTAssertTrue(conversation.send("Links?", using: chat))
+        try await waitUntilDone(conversation)
+
+        let finishedRow = try XCTUnwrap(conversation.turnRows.first)
+        let finishedTurn = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(finishedTurn.answer, crossBlockAnswer)
+        XCTAssertEqual(finishedTurn.reply, crossBlockAnswer)
+        XCTAssertEqual(finishedRow.canonicalMarkdown, crossBlockAnswer)
+        XCTAssertTrue(finishedRow.completedMarkdownBlocks.isEmpty)
+        XCTAssertTrue(finishedRow.activeMarkdownTail.isEmpty)
+        let snapshot = try XCTUnwrap(conversation.snapshot())
+        XCTAssertEqual(snapshot.turns.first?.answer, crossBlockAnswer)
+        XCTAssertEqual(snapshot.turns.first?.replyStart, 0)
+
+        // 2. Stopping mid-stream finalizes the partial answer cleanly and preserves snapshot parity.
+        let controlled = ControlledChat()
+        let expectedPartial = "First block\n\n```swift\nlet partial = 1\nlet more = 2"
+        XCTAssertTrue(conversation.send("Partial?", using: controlled))
+        controlled.yield(.content("First block\n\n```swift\nlet partial = 1"))
+        try await Task.sleep(for: .milliseconds(60))
+        controlled.yield(.content("\nlet more = 2"))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while conversation.turnRows.last?.answer != expectedPartial, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        conversation.stop()
+
+        let stoppedRow = try XCTUnwrap(conversation.turnRows.last)
+        let stoppedTurn = try XCTUnwrap(conversation.turns.last)
+        XCTAssertFalse(conversation.isStreaming)
+        XCTAssertFalse(stoppedTurn.isStreaming)
+        XCTAssertTrue(stoppedTurn.wasStopped)
+        XCTAssertEqual(stoppedTurn.answer, expectedPartial)
+        XCTAssertEqual(stoppedTurn.reply, stoppedTurn.answer)
+        XCTAssertEqual(stoppedRow.canonicalMarkdown, stoppedTurn.answer)
+        XCTAssertTrue(stoppedRow.completedMarkdownBlocks.isEmpty)
+        XCTAssertTrue(stoppedRow.activeMarkdownTail.isEmpty)
+        XCTAssertEqual(conversation.snapshot()?.turns.last?.answer, stoppedTurn.answer)
+        XCTAssertEqual(conversation.snapshot()?.turns.last?.wasStopped, true)
+    }
+
+    func testLazyTranscriptSizingClampsWithoutCollapseOrFlicker() {
+        // Empty transcript collapses to 0.
+        XCTAssertEqual(AskAITranscriptSizing.frameHeight(trackedHeight: 0, maxHeight: 480, isEmpty: true), 0)
+        // Non-empty transcript starts with a non-zero floor so LazyVStack materializes content.
+        XCTAssertEqual(
+            AskAITranscriptSizing.frameHeight(trackedHeight: 0, maxHeight: 480, isEmpty: false),
+            AskAITranscriptSizing.minimumViewportHeight
+        )
+        // During streaming, transient downward LazyVStack measurements are ignored.
+        let grown = AskAITranscriptSizing.nextHeight(
+            current: 260,
+            measured: 180,
+            maxHeight: 480,
+            isStreaming: true,
+            turnCount: 1
+        )
+        XCTAssertEqual(grown, 260)
+        let capped = AskAITranscriptSizing.nextHeight(
+            current: 260,
+            measured: 620,
+            maxHeight: 480,
+            isStreaming: true,
+            turnCount: 1
+        )
+        XCTAssertEqual(capped, 480)
+        // Multi-turn transcript stays steady at maxHeight when off-screen rows virtualize.
+        let steady = AskAITranscriptSizing.nextHeight(
+            current: 480,
+            measured: 390,
+            maxHeight: 480,
+            isStreaming: false,
+            turnCount: 10
+        )
+        XCTAssertEqual(steady, 480)
+        // Single-turn non-streaming transcript can shrink cleanly.
+        let shrunk = AskAITranscriptSizing.nextHeight(
+            current: 300,
+            measured: 140,
+            maxHeight: 480,
+            isStreaming: false,
+            turnCount: 1
+        )
+        XCTAssertEqual(shrunk, 140)
+    }
+
+    @MainActor
+    func testStreamingMarkdownPerformanceBenchmark() {
+        func makeMarkdownDocument(targetBytes: Int) -> String {
+            let section = """
+            ## Section Header
+
+            Streaming performance matters when local MLX inference runs alongside UI updates on macOS.
+
+            ```swift
+            func benchmarkStep(index: Int) -> Int {
+                let value = index * 2
+
+                return value + 1
+            }
+            ```
+
+            | Metric | Value |
+            | --- | --- |
+            | Tokens/s | 84.2 |
+            | Latency | 11.8ms |
+
+            > Blockquote note with multiple lines
+            >
+            > Preserved until closed by a blank line.
+
+            """
+            var out = ""
+            out.reserveCapacity(targetBytes + section.utf8.count)
+            while out.utf8.count < targetBytes {
+                out += section
+            }
+            return out
+        }
+
+        func chunked(_ text: String, chunkSize: Int) -> [String] {
+            var chunks: [String] = []
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                let next = text.index(cursor, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+                chunks.append(String(text[cursor..<next]))
+                cursor = next
+            }
+            return chunks
+        }
+
+        let sizes = [2_048, 10_240, 30_720]
+        let transcriptTurnCounts = [1, 10]
+        let clock = ContinuousClock()
+
+        for turnCount in transcriptTurnCounts {
+            for targetBytes in sizes {
+                let doc = makeMarkdownDocument(targetBytes: targetBytes)
+                let chunks = chunked(doc, chunkSize: 64)
+
+                // Legacy path: full-document MarkdownUI parse on every flush.
+                var legacyCharsParsed = 0
+                var legacyAccumulated = ""
+                let legacyDuration = clock.measure {
+                    for chunk in chunks {
+                        legacyAccumulated += chunk
+                        legacyCharsParsed += legacyAccumulated.utf8.count
+                        _ = AskAIMarkdownParser.renderPlainTextByteCount(legacyAccumulated)
+                    }
+                }
+
+                // New path: incremental block split + parse completed blocks once + active tail + 1 canonical pass.
+                var historicalRows = (0..<max(0, turnCount - 1)).map { idx in
+                    AskAIConversation.TurnRow(
+                        question: "Q\(idx)",
+                        answer: "Completed turn \(idx)",
+                        isStreaming: false
+                    )
+                }
+                let activeRow = AskAIConversation.TurnRow(question: "Active Q", isStreaming: true)
+                historicalRows.append(activeRow)
+
+                var incrementalCharsParsed = 0
+                var lastCompletedCount = 0
+                let incrementalDuration = clock.measure {
+                    for chunk in chunks {
+                        activeRow.appendAnswer(chunk)
+                        let completed = activeRow.completedMarkdownBlocks
+                        if completed.count > lastCompletedCount {
+                            for block in completed[lastCompletedCount...] {
+                                incrementalCharsParsed += block.markdown.utf8.count
+                                _ = AskAIMarkdownParser.renderPlainTextByteCount(block.markdown)
+                            }
+                            lastCompletedCount = completed.count
+                        }
+                        if !activeRow.activeMarkdownTail.isEmpty {
+                            incrementalCharsParsed += activeRow.activeMarkdownTail.utf8.count
+                            _ = AskAIMarkdownParser.renderPlainTextByteCount(activeRow.activeMarkdownTail)
+                        }
+                    }
+                    activeRow.finalizeMarkdown()
+                    if let canonical = activeRow.canonicalMarkdown {
+                        incrementalCharsParsed += canonical.utf8.count
+                        _ = AskAIMarkdownParser.renderPlainTextByteCount(canonical)
+                    }
+                }
+
+                XCTAssertEqual(historicalRows.count, turnCount)
+                XCTAssertEqual(activeRow.answer, doc)
+                XCTAssertEqual(
+                    AskAIMarkdownParser.renderPlainTextByteCount(activeRow.canonicalMarkdown ?? ""),
+                    AskAIMarkdownParser.renderPlainTextByteCount(doc)
+                )
+
+                // Verify asymptotic O(N^2) -> O(N) reduction in parsed Markdown volume.
+                if targetBytes >= 10_240 {
+                    XCTAssertLessThan(
+                        Double(incrementalCharsParsed),
+                        Double(legacyCharsParsed) * 0.25,
+                        "Expected >=4x reduction in parsed bytes at \(targetBytes)B (\(turnCount)-turn)"
+                    )
+                }
+                if targetBytes >= 30_720 {
+                    XCTAssertLessThan(
+                        incrementalDuration,
+                        legacyDuration,
+                        "Expected incremental streaming to beat legacy full-document reparse at 30 KB (\(turnCount)-turn)"
+                    )
+                }
+            }
+        }
+    }
+
     func testPrivacySettingsURLs() {
         XCTAssertEqual(
             PrivacySettings.url(pane: nil)?.absoluteString,
@@ -2249,6 +2701,60 @@ private final class ScriptedChat: ChatStreaming, @unchecked Sendable {
             events.forEach { continuation.yield($0) }
             continuation.finish()
         }
+    }
+}
+
+private final class ObservationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var marked = false
+
+    var isMarked: Bool { lock.withLock { marked } }
+
+    func mark() {
+        lock.withLock { marked = true }
+    }
+}
+
+private final class ControlledChat: ChatStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation?
+    private var pendingEvents: [ChatStreamEvent] = []
+    private var finished = false
+
+    func stream(_ body: ChatCompletionBody) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let (buffered, alreadyFinished) = self.lock.withLock {
+                self.continuation = continuation
+                let events = self.pendingEvents
+                self.pendingEvents = []
+                return (events, self.finished)
+            }
+            for event in buffered {
+                continuation.yield(event)
+            }
+            if alreadyFinished {
+                continuation.finish()
+            }
+        }
+    }
+
+    func yield(_ event: ChatStreamEvent) {
+        let cont = lock.withLock { () -> AsyncThrowingStream<ChatStreamEvent, Error>.Continuation? in
+            if let continuation {
+                return continuation
+            }
+            pendingEvents.append(event)
+            return nil
+        }
+        cont?.yield(event)
+    }
+
+    func finish() {
+        let cont = lock.withLock { () -> AsyncThrowingStream<ChatStreamEvent, Error>.Continuation? in
+            finished = true
+            return continuation
+        }
+        cont?.finish()
     }
 }
 
