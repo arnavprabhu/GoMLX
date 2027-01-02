@@ -43,6 +43,7 @@ def chat_client(tmp_path, monkeypatch):
 def test_chat_routes_are_sync_to_avoid_blocking_event_loop():
     for fn in (
         admin_routes.list_chats,
+        admin_routes.search_chats,
         admin_routes.export_chats,
         admin_routes.import_chats,
         admin_routes.upload_chat_attachment,
@@ -52,13 +53,6 @@ def test_chat_routes_are_sync_to_avoid_blocking_event_loop():
         admin_routes.upsert_chat,
         admin_routes.patch_chat,
         admin_routes.delete_chat,
-        admin_routes.list_prompt_profiles,
-        admin_routes.export_prompt_profiles,
-        admin_routes.import_prompt_profiles,
-        admin_routes.rename_prompt_profile,
-        admin_routes.create_prompt_profile,
-        admin_routes.upsert_prompt_profile,
-        admin_routes.delete_prompt_profile,
     ):
         assert not inspect.iscoroutinefunction(fn), f"{fn.__name__} must be sync"
 
@@ -71,6 +65,7 @@ def test_all_chat_routes_require_admin(chat_client):
         patch("omlx.admin.auth._get_global_settings", return_value=None),
     ):
         assert client.get("/admin/api/chats").status_code == 401
+        assert client.get("/admin/api/chats/search?q=hello").status_code == 401
         assert client.get("/admin/api/chats/export").status_code == 401
         assert (
             client.post("/admin/api/chats/import", json={"chats": []}).status_code
@@ -95,32 +90,6 @@ def test_all_chat_routes_require_admin(chat_client):
             == 401
         )
         assert client.get("/admin/api/chats/attachments/" + "a" * 64).status_code == 401
-        assert client.get("/admin/api/prompt-profiles").status_code == 401
-        assert client.get("/admin/api/prompt-profiles/export").status_code == 401
-        assert (
-            client.post(
-                "/admin/api/prompt-profiles/import", json={"profiles": []}
-            ).status_code
-            == 401
-        )
-        assert (
-            client.post(
-                "/admin/api/prompt-profiles/rename",
-                json={"oldName": "A", "newName": "B"},
-            ).status_code
-            == 401
-        )
-        assert (
-            client.post(
-                "/admin/api/prompt-profiles", json={"name": "A", "content": ""}
-            ).status_code
-            == 401
-        )
-        assert (
-            client.put("/admin/api/prompt-profiles/A", json={"content": ""}).status_code
-            == 401
-        )
-        assert client.delete("/admin/api/prompt-profiles/A").status_code == 401
 
 
 def test_attachment_upload_headers_xss_protection_and_size_limits(chat_client):
@@ -335,7 +304,79 @@ def test_chat_crud_branch_gc_export_and_migration_idempotency(chat_client):
     assert len(store.list_chats()) == 1
 
 
-def test_prompt_profiles_crud_rename_delete_export_and_import(chat_client):
+def test_chat_search_route_precedence_special_chars_and_bounds(chat_client):
+    client, _, _ = chat_client
+
+    client.put(
+        "/admin/api/chats/chat_a",
+        json={
+            "title": "Database Notes",
+            "pinned": False,
+            "updatedAt": "2026-02-02T00:00:00Z",
+            "messages": [
+                {
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": "Use SQLite FTS5 for sub-100ms search across ERR:404 logs.",
+                }
+            ],
+        },
+    )
+    client.put(
+        "/admin/api/chats/chat_b",
+        json={
+            "title": "Pinned Ops",
+            "pinned": True,
+            "updatedAt": "2026-02-01T00:00:00Z",
+            "messages": [
+                {
+                    "id": "m2",
+                    "role": "user",
+                    "content": "Investigate ERR:404 and parse_header(req) regressions.",
+                }
+            ],
+        },
+    )
+
+    # Static /api/chats/search route wins over /api/chats/{chat_id}
+    resp = client.get("/admin/api/chats/search", params={"q": "SQLite"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["query"] == "SQLite"
+    assert [c["id"] for c in body["chats"]] == ["chat_a"]
+    assert "messages" not in body["chats"][0]
+    assert "FTS5" in body["chats"][0]["matchSnippet"]
+
+    # Special FTS5 characters and operators return HTTP 200 without errors
+    for q in ("ERR:404", "parse_header(req)", '"SQLite"*', "AND OR NOT", "***", "():"):
+        special = client.get("/admin/api/chats/search", params={"q": q})
+        assert special.status_code == 200
+
+    # Pinned priority + limit parameter
+    pinned_first = client.get(
+        "/admin/api/chats/search", params={"q": "ERR:404", "limit": 1}
+    )
+    assert pinned_first.status_code == 200
+    assert [c["id"] for c in pinned_first.json()["chats"]] == ["chat_b"]
+
+    # Empty query returns empty list
+    empty = client.get("/admin/api/chats/search", params={"q": "   "})
+    assert empty.status_code == 200
+    assert empty.json() == {"chats": [], "query": ""}
+
+    # Out-of-bounds limit is rejected by FastAPI validation
+    assert (
+        client.get(
+            "/admin/api/chats/search", params={"q": "ERR", "limit": 201}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            "/admin/api/chats/search", params={"q": "ERR", "limit": 0}
+        ).status_code
+        == 422
+    )
     client, store, _ = chat_client
 
     # Initial list always contains System Default

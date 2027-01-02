@@ -23,25 +23,16 @@ def connect_sqlite_store(
     migrations: Mapping[int, Callable[[sqlite3.Connection], None]] | None = None,
 ) -> sqlite3.Connection:
     """Open a local SQLite store, apply WAL pragmas, and initialize/migrate schema."""
-    if (
-        not isinstance(schema_version, int)
-        or isinstance(schema_version, bool)
-        or schema_version < 1
-    ):
-        raise ValueError("schema_version must be a positive integer")
-    migration_map = migrations or {}
     db_path.parent.mkdir(parents=True, exist_ok=True)
     connection = connect_fn(db_path, timeout=timeout)
     try:
         if row_factory is not None:
             connection.row_factory = row_factory
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        can_migrate = (
-            isinstance(version, int)
-            and 0 < version < schema_version
-            and all(step in migration_map for step in range(version, schema_version))
-        )
-        if version not in (0, schema_version) and not can_migrate:
+        supported_versions = {0, schema_version}
+        if migrations:
+            supported_versions.update(migrations.keys())
+        if version not in supported_versions:
             raise ValueError(unsupported_version_error)
         if version == 0:
             connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -49,17 +40,23 @@ def connect_sqlite_store(
         connection.execute("PRAGMA synchronous=NORMAL")
         if foreign_keys:
             connection.execute("PRAGMA foreign_keys=ON")
-        if version == 0:
+        if version < schema_version:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                create_schema(connection)
-                connection.execute(f"PRAGMA user_version={schema_version}")
-        elif can_migrate:
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                for step in range(version, schema_version):
-                    migration_map[step](connection)
-                connection.execute(f"PRAGMA user_version={schema_version}")
+                current_version = connection.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if current_version == 0:
+                    create_schema(connection)
+                    connection.execute(f"PRAGMA user_version={int(schema_version)}")
+                elif current_version < schema_version:
+                    while current_version < schema_version:
+                        migrate_fn = (migrations or {}).get(current_version)
+                        if migrate_fn is None:
+                            raise ValueError(unsupported_version_error)
+                        migrate_fn(connection)
+                        current_version += 1
+                        connection.execute(f"PRAGMA user_version={current_version}")
         return connection
     except Exception:
         connection.close()
