@@ -18,19 +18,29 @@ final class OMLXClientTests: XCTestCase {
         defer { session.invalidateAndCancel() }
 
         let payload = try JSONSerialization.data(withJSONObject: [
-            "host": "127.0.0.1",
-            "port": 18177,
-            "aliases": ["omlx.local"],
+            "configured": false,
+            "expose_tools": false,
+            "connected_count": 0,
+            "total_count": 0,
+            "tools_count": 0,
+            "servers": [],
+            "tools": [],
         ])
         server.enqueue(status: 200, data: payload)
 
-        let info = try await client.getServerInfo()
-        XCTAssertEqual(info, ServerInfoDTO(host: "127.0.0.1", port: 18177, aliases: ["omlx.local"]))
+        let status = try await client.getMCPStatus()
+        XCTAssertFalse(status.configured)
+        XCTAssertFalse(status.exposeTools)
+        XCTAssertEqual(status.connectedCount, 0)
+        XCTAssertEqual(status.totalCount, 0)
+        XCTAssertEqual(status.toolsCount, 0)
+        XCTAssertEqual(status.servers, [])
+        XCTAssertEqual(status.tools, [])
 
         let requests = server.recordedRequests()
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests[0].method, "GET")
-        XCTAssertEqual(requests[0].path, "/admin/api/server-info")
+        XCTAssertEqual(requests[0].path, "/admin/api/mcp/status")
         XCTAssertEqual(requests[0].accept, "application/json")
         XCTAssertNil(requests[0].contentType)
         XCTAssertNil(requests[0].body)
@@ -156,7 +166,7 @@ final class OMLXClientTests: XCTestCase {
             server.enqueue(status: 401, data: Data("unauthorized".utf8))
 
             do {
-                _ = try await client.getServerInfo()
+                _ = try await client.getMCPStatus()
                 XCTFail("Expected OMLXClientError.unauthenticated for apiKey=\(String(describing: apiKey))")
             } catch OMLXClientError.unauthenticated {
                 // Expected
@@ -164,7 +174,7 @@ final class OMLXClientTests: XCTestCase {
                 XCTFail("Unexpected error: \(error)")
             }
 
-            XCTAssertEqual(server.recordedRequests().map(\.path), ["/admin/api/server-info"])
+            XCTAssertEqual(server.recordedRequests().map(\.path), ["/admin/api/mcp/status"])
         }
     }
 
@@ -177,7 +187,7 @@ final class OMLXClientTests: XCTestCase {
         server.enqueue(status: 401, data: Data("still unauthorized".utf8))
 
         do {
-            _ = try await client.getServerInfo()
+            _ = try await client.getMCPStatus()
             XCTFail("Expected OMLXClientError.http(status: 401, ...)")
         } catch let OMLXClientError.http(status, body) {
             XCTAssertEqual(status, 401)
@@ -188,7 +198,7 @@ final class OMLXClientTests: XCTestCase {
 
         XCTAssertEqual(
             server.recordedRequests().map(\.path),
-            ["/admin/api/server-info", "/admin/api/login", "/admin/api/server-info"]
+            ["/admin/api/mcp/status", "/admin/api/login", "/admin/api/mcp/status"]
         )
     }
 
@@ -200,7 +210,7 @@ final class OMLXClientTests: XCTestCase {
         server.enqueue(status: 401, data: Data("bad api key".utf8))
 
         do {
-            _ = try await client.getServerInfo()
+            _ = try await client.getMCPStatus()
             XCTFail("Expected OMLXClientError.http(status: 401, ...)")
         } catch let OMLXClientError.http(status, body) {
             XCTAssertEqual(status, 401)
@@ -211,7 +221,7 @@ final class OMLXClientTests: XCTestCase {
 
         XCTAssertEqual(
             server.recordedRequests().map(\.path),
-            ["/admin/api/server-info", "/admin/api/login"]
+            ["/admin/api/mcp/status", "/admin/api/login"]
         )
     }
 
@@ -221,7 +231,7 @@ final class OMLXClientTests: XCTestCase {
 
         server.enqueue(status: 500, data: Data("internal error".utf8))
         do {
-            _ = try await client.getServerInfo()
+            _ = try await client.getMCPStatus()
             XCTFail("Expected OMLXClientError.http(status: 500, ...)")
         } catch let OMLXClientError.http(status, body) {
             XCTAssertEqual(status, 500)
