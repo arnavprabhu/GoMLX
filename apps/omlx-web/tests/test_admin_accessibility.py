@@ -3404,3 +3404,56 @@ def test_chat_workflows_adopt_shared_focus_helpers():
         assert (
             marker in CHAT
         ), f"Missing focus restoration marker in chat.html: {marker}"
+
+
+def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    modal_ms = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Global Settings Model Directories: native disabled + focus handoff markers
+    assert 'type="button" data-model-dir-add' in settings
+    assert "data-model-dir-list" in settings
+    assert "data-model-dir-row" in settings
+    assert 'data-model-dir-remove @click="removeModelDir(index, $el)"' in settings
+    assert ':disabled="globalSettings.model.model_dirs.length <= 1"' in settings
+    assert "globalSettings.model.model_dirs.splice(" not in settings
+
+    # 2. Model Settings modal Chat Template Kwargs: focus handoff markers + dialog fallback
+    assert 'id="mms-add-kwarg-trigger"' in modal_ms
+    assert "data-ct-kwarg-row" in modal_ms
+    assert 'data-ct-kwarg-remove @click="removeCtKwargEntry(idx, $el)"' in modal_ms
+    assert "modelSettings.ctKwargEntries.splice(" not in modal_ms
+
+    # 3. Dashboard JS helpers wire both removals through window.omlxRestoreFocus
+    remove_dir_match = re.search(
+        r"\n([ \t]*)removeModelDir\(index,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
+        dashboard_js,
+        re.DOTALL,
+    )
+    assert remove_dir_match is not None
+    remove_dir_body = remove_dir_match.group(0)
+    assert "window.omlxRestoreFocus?." in remove_dir_body
+    assert "[data-model-dir-remove]" in remove_dir_body
+    assert "[data-model-dir-add]" in remove_dir_body
+    assert "#main-content" in remove_dir_body
+    assert "loadGlobalSettings" not in remove_dir_body
+
+    remove_kwarg_match = re.search(
+        r"\n([ \t]*)removeCtKwargEntry\(idx,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
+        dashboard_js,
+        re.DOTALL,
+    )
+    assert remove_kwarg_match is not None
+    remove_kwarg_body = remove_kwarg_match.group(0)
+    assert "window.omlxRestoreFocus?." in remove_kwarg_body
+    assert "[data-ct-kwarg-remove]" in remove_kwarg_body
+    assert "#mms-add-kwarg-trigger" in remove_kwarg_body
+    assert "#main-content" not in remove_kwarg_body
+    assert "buildModelSettingsState" not in remove_kwarg_body

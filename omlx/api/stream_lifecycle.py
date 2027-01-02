@@ -11,7 +11,9 @@ from enum import StrEnum
 import anyio
 from fastapi import HTTPException
 
+from .._distribution import PRODUCT_NAME
 from ..exceptions import (
+    DecodeMemoryExceededError,
     InvalidRequestError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
@@ -29,6 +31,7 @@ class StreamProtocol(StrEnum):
     OPENAI_COMPLETION = "openai_completion"
     ANTHROPIC = "anthropic"
     OPENAI_RESPONSES = "openai_responses"
+    OLLAMA_NDJSON = "ollama_ndjson"
 
 
 STREAM_PROTOCOLS: dict[str, StreamProtocol] = {
@@ -46,6 +49,8 @@ def protocol_for_path(path: str | None) -> StreamProtocol:
         return StreamProtocol.OPENAI_RESPONSES
     if path.startswith("/v1/completions"):
         return StreamProtocol.OPENAI_COMPLETION
+    if path in ("/api/chat", "/api/generate"):
+        return StreamProtocol.OLLAMA_NDJSON
     return StreamProtocol.OPENAI_CHAT
 
 
@@ -236,6 +241,11 @@ def anthropic_error_body(
     }
 
 
+def ollama_error_body(message) -> dict:
+    """Build an Ollama-native JSON error envelope."""
+    return {"error": str(message)}
+
+
 def error_body_for_protocol(
     protocol: str | StreamProtocol,
     message,
@@ -248,6 +258,8 @@ def error_body_for_protocol(
     resolved = resolve_stream_protocol(protocol)
     if resolved is StreamProtocol.ANTHROPIC:
         return anthropic_error_body(message, status_code)
+    if resolved is StreamProtocol.OLLAMA_NDJSON:
+        return ollama_error_body(message)
     return openai_error_body(message, status_code, param=param, code=code)
 
 
@@ -272,10 +284,40 @@ def prefill_memory_error_body(
     return content
 
 
+def decode_memory_error_detail(exc: DecodeMemoryExceededError) -> str:
+    """Return the user-facing error detail for a decode Metal allocation refusal."""
+    return (
+        f"{PRODUCT_NAME} failed this request because Metal refused an allocation "
+        f"during decode: {exc} "
+        "Retry shortly; if it recurs, free system memory or reduce "
+        "concurrent requests / context length."
+    )
+
+
+def decode_memory_error_body(
+    exc: DecodeMemoryExceededError,
+    *,
+    anthropic: bool = False,
+) -> dict:
+    """Build the structured JSON error body for a decode Metal allocation refusal."""
+    content = openai_error_body(
+        decode_memory_error_detail(exc),
+        503,
+        code="decode_memory_exceeded",
+    )
+    content["type"] = "error"
+    content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
+    return content
+
+
 def format_openai_sse_error_body(exc: Exception) -> dict:
     """Format an exception as an OpenAI SSE error payload."""
     if isinstance(exc, PrefillMemoryExceededError):
         return prefill_memory_error_body(exc)
+    if isinstance(exc, DecodeMemoryExceededError):
+        return decode_memory_error_body(exc)
     if isinstance(exc, InvalidRequestError):
         return openai_error_body(str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
@@ -296,7 +338,13 @@ def format_json_error_body(
     """Format an exception as a protocol-native JSON error body."""
     resolved = resolve_stream_protocol(protocol)
     if isinstance(exc, PrefillMemoryExceededError):
+        if resolved is StreamProtocol.OLLAMA_NDJSON:
+            return ollama_error_body(prefill_memory_error_detail(exc))
         return prefill_memory_error_body(exc)
+    if isinstance(exc, DecodeMemoryExceededError):
+        return decode_memory_error_body(
+            exc, anthropic=(resolved is StreamProtocol.ANTHROPIC)
+        )
     if isinstance(exc, InvalidRequestError):
         return error_body_for_protocol(resolved, str(exc), 400, param=exc.field)
     if isinstance(exc, RequestAbortedError):
@@ -335,6 +383,9 @@ def format_sse_error_frames(
         if isinstance(exc, PrefillMemoryExceededError):
             error_type = "invalid_request_error"
             message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, DecodeMemoryExceededError):
+            error_type = "api_error"
+            message = decode_memory_error_detail(exc)
         elif isinstance(exc, InvalidRequestError):
             error_type = status_to_anthropic_error_type(400)
             message = str(exc)
@@ -366,6 +417,11 @@ def format_sse_error_frames(
                 "code": prefill_memory_error_code(exc),
                 "message": prefill_memory_error_detail(exc),
             }
+        elif isinstance(exc, DecodeMemoryExceededError):
+            failure_error = {
+                "code": "decode_memory_exceeded",
+                "message": decode_memory_error_detail(exc),
+            }
         elif isinstance(exc, InvalidRequestError):
             failure_error = {
                 "code": "invalid_request_error",
@@ -391,6 +447,15 @@ def format_sse_error_frames(
             failure_error = {"code": "server_error", "message": str(exc)}
         state = responses_state if responses_state is not None else ResponsesStreamState()
         return (state.failed_event(failure_error),)
+
+    if resolved is StreamProtocol.OLLAMA_NDJSON:
+        if isinstance(exc, PrefillMemoryExceededError):
+            message = prefill_memory_error_detail(exc)
+        elif isinstance(exc, HTTPException):
+            message = str(exc.detail)
+        else:
+            message = str(exc)
+        return (f"{json.dumps(ollama_error_body(message))}\n",)
 
     # OpenAI chat and text completions SSE format.
     error_data = format_openai_sse_error_body(exc)
