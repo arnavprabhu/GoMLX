@@ -10183,6 +10183,79 @@ def test_live_inv_adm_02_model_alias_normalization_and_lookup_determinism(
         assert mgr.get_model_id_for_alias(alias) == "org/model-a"
 
 
+def test_live_inv_ml5_04_open_think_respects_turn_boundary() -> None:
+    """Live conformance for INV-ML5-04: prompt_opens_thinking respects Mistral 5 turn boundaries."""
+    from omlx.api.thinking import final_turn_start, prompt_opens_thinking
+
+    class _Tok:
+        think_start_id = 35
+        think_end_id = 36
+        _vocab = {"[THINK]": 35, "[/THINK]": 36, "[/INST]": 4, "[/TOOL_RESULTS]": 9}
+
+        def convert_tokens_to_ids(self, token: str) -> int | None:
+            return self._vocab.get(token)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [self._vocab.get(w, 100) for w in text.split()]
+
+    tok = _Tok()
+    prior_only = "[THINK] stale [/INST] hello"
+    prior_ids = tok.encode(prior_only)
+    assert final_turn_start(tok, prior_ids) is not None
+    assert prompt_opens_thinking(tok, prior_only, prior_ids)[0] is False
+
+    current_open = "hi [/INST] [THINK] active"
+    current_ids = tok.encode(current_open)
+    assert prompt_opens_thinking(tok, current_open, current_ids)[0] is True
+
+
+def test_live_inv_ml5_05_kv_affine8_row_width_alignment_and_compression() -> None:
+    """Live conformance for INV-ML5-05: kv_affine8.row_width strictly compresses BF16 rows."""
+    from omlx.patches.mistral_large5.kv_affine8 import GROUP, pack, row_width
+
+    assert GROUP == 64
+    for head_dim in (64, 128, 256, 512):
+        packed = row_width(head_dim)
+        assert packed == head_dim + 4 * (head_dim // GROUP)
+        assert packed < 2 * head_dim
+    sample = mx.zeros((1, 2, 64), dtype=mx.bfloat16)
+    assert pack(sample).shape[-1] == row_width(64)
+
+
+def test_live_inv_ml5_06_compact_restore_workspace_gating() -> None:
+    """Live conformance for INV-ML5-06: compact.RESTORE_MIN_TOKENS gates restore workspace."""
+    from omlx.patches.mistral_large5.compact import RESTORE_MIN_TOKENS, _use_qmv
+
+    assert RESTORE_MIN_TOKENS == 29960
+    assert _use_qmv(1, 16) is True
+    assert _use_qmv(RESTORE_MIN_TOKENS, 16) is False
+
+
+def test_live_inv_ml5_07_mtp_verify_window_and_copy_budget_bound() -> None:
+    """Live conformance for INV-ML5-07: _max_verify_rows and _draft_candidates_kwargs read target caps."""
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _draft_candidates_kwargs,
+        _max_verify_rows,
+    )
+
+    class _FakeLM:
+        _omlx_mtp_max_verify_rows = 256
+        _omlx_mtp_wide_after_one_window = 1
+
+        def mtp_forward(self) -> None:
+            return None
+
+    def _mark(fn) -> None:
+        fn._omlx_draft_candidates = True
+
+    _mark(_FakeLM.mtp_forward)
+    wrapper = SimpleNamespace(language_model=_FakeLM())
+    assert _max_verify_rows(wrapper) == 256
+    assert _max_verify_rows(wrapper, "_omlx_mtp_wide_after_one_window") == 1
+    assert _draft_candidates_kwargs(wrapper) == {"candidates": True}
+
+
 # ---------------------------------------------------------------------------
 # Qwen4 Phased Port Invariants (INV-Q4-01 .. INV-Q4-08)
 # ---------------------------------------------------------------------------
@@ -11223,7 +11296,7 @@ def test_live_inv_q56_mistral_large5_quant_override_rules():
 
 
 def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
-    """INV-Q57 live: calibration_bytes handles empty per_block and computes trunk + max block."""
+    """INV-Q57 live: calibration_bytes handles empty per_block and peaks at trunk + max(embed, block)."""
     from omlx.patches.mistral_large5.oq import calibration_bytes
 
     cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
@@ -11250,7 +11323,8 @@ def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety()
         }
     )
     # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
-    assert calibration_bytes(mixed_idx, cfg) == 500 + 1200
+    # The embedding table and the largest block are peak-resident, not summed.
+    assert calibration_bytes(mixed_idx, cfg) == max(500, 1200)
 
 
 def test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():

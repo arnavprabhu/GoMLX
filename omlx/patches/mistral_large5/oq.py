@@ -160,6 +160,32 @@ def _vision(key, value, heads, head_dim):
     return f"vision_tower.transformer.layers.{layer}.{_VISION_BLOCK[part]}", value
 
 
+def snap_to_fp8(weight, scale):
+    """The FP8 E4M3 values a BF16 ``weight`` is served as under its block ``scale``."""
+    rows, cols = weight.shape
+    m, n = scale.shape
+    if scale.dtype == mx.uint8:
+        scale = (scale.astype(mx.uint32) << 23).view(mx.float32)
+    scale = scale.reshape(m, 1, n, 1)
+    scaled = weight.astype(mx.float32).reshape(m, rows // m, n, cols // n) / scale
+    exponent = mx.maximum((scaled.view(mx.uint32) >> 23) & 0xFF, 121)
+    step = ((exponent - 3) << 23).view(mx.float32)
+    snapped = mx.clip(mx.round(scaled / step) * step, -448, 448) * scale
+    return snapped.reshape(rows, cols).astype(mx.bfloat16)
+
+
+def _snap(weight, scale):
+    if isinstance(weight, oq._TrackedTensor):
+        return oq._TrackedTensor(
+            weight.shape,
+            weight.dtype,
+            sources=[*weight.sources, *scale.sources],
+            transform="expr",
+            expr=("snap_to_fp8", weight.as_expr(), scale.as_expr()),
+        )
+    return snap_to_fp8(weight, scale)
+
+
 def sanitizer(config, *, text_only):
     """oQ's replayable sanitize: release keys to the runtime model's parameters."""
     text = config["text_config"]
@@ -176,6 +202,9 @@ def sanitizer(config, *, text_only):
         for key, value in weights.items():
             if key.endswith(".qscale_weight"):
                 continue
+            scale = weights.get(key.removesuffix("weight") + "qscale_weight")
+            if scale is not None:
+                value = _snap(value, scale)
             if key.startswith(_VISION_PREFIXES):
                 if not text_only:
                     name, value = _vision(
@@ -228,16 +257,18 @@ def write_sidecars(source, output, config):
 
 
 def calibration_bytes(index, config) -> int:
-    """Release bytes resident while calibration runs the largest decoder block."""
+    """Release bytes resident while calibration embeds or runs the largest block."""
     blocks = blocks_of_sublayers(config["text_config"]["hybrid_layer_pattern"])
     per_block: Counter[int] = Counter()
-    trunk = 0
+    trunk, embed = 0, 0
     for key, (_, _, start, end, _, _) in index._index.items():
         if match := _SUBLAYER.fullmatch(key):
             per_block[blocks[int(match[1])]] += end - start
-        elif key in _TOP and not _TOP[key].startswith("mtp."):
+        elif key == "tok_embeddings.weight":
+            embed = end - start
+        elif key in _TOP and not _TOP[key].startswith(("mtp.", "lm_head.")):
             trunk += end - start
-    return trunk + max(per_block.values(), default=0)
+    return trunk + max((embed, *per_block.values()), default=0)
 
 
 def _load(module, plan, prefix, keys):
@@ -276,8 +307,11 @@ def _load_language(source, config):
         oq._discover_sanitize_plan(sanitizer(config, text_only=True), index), index
     )
     blocks, language.model.layers = language.model.layers, []
-    trunk = [k for k in plan if not k.startswith((_DRAFT_PREFIX, _BLOCKS))]
-    _load(language, plan, _PREFIX, trunk)
+    trunk_prefix = f"{_PREFIX}model."
+    trunk = [
+        k for k in plan if k.startswith(trunk_prefix) and not k.startswith(_BLOCKS)
+    ]
+    _load(language.model, plan, trunk_prefix, trunk)
     language.model.layers = blocks
     return language, _blocks(language, plan)
 
@@ -308,6 +342,9 @@ def _embedded(language, tokens):
         states.append(
             (mx.broadcast_to(h[:, :, None], (*h.shape[:2], width, h.shape[-1])), None)
         )
+    mx.eval(*(streams for streams, _ in states))
+    _release_weights(language.model.embed_tokens)
+    mx.clear_cache()
     return states
 
 

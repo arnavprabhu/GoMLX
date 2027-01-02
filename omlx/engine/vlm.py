@@ -2579,6 +2579,18 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
+        packs_own_kv = (
+            self.model_type == "mistral_large5"
+            and getattr(self._model_settings, "turboquant_kv_enabled", False)
+            and self._model_settings.turboquant_kv_scheme == "affine8"
+        )
+        if packs_own_kv:
+            self._vlm_model.language_model.configure_kv_affine8(True)
+            logger.info(
+                "KV cache compression enabled for Mistral Large 5: "
+                "sparse-attention K/V cached as 8-bit rows"
+            )
+
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
@@ -2628,6 +2640,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             offload_rest,
             tq_warn_glm5=True,
             tq_log_label="KV cache compression enabled for VLM",
+            packs_own_kv=packs_own_kv,
         )
         # DeepSeek V4.1 keeps its expert banks outside ExpertCache; give them
         # the same sized release/restore hooks so a long prefill can borrow
@@ -2720,6 +2733,15 @@ class VLMBatchedEngine(_BatchedEngineBase):
             )
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
+        elif a8_on and self.model_type == "mistral_large5":
+            from ..patches.mistral_large5 import a8 as mistral_large5_a8
+
+            tagged = mistral_large5_a8.tag(
+                self._vlm_model,
+                int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),
+            )
+            if tagged:
+                logger.info("Mistral Large 5 A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type != "deepseek_v41":
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
@@ -3517,6 +3539,24 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        if (
+            model_type == "mistral_large5"
+            and model is not None
+            and self._vision_cache is not None
+        ):
+            image_sizes = extra_model_inputs["image_sizes"]
+            features = list(cached_per_image)
+            for i, cached in enumerate(cached_per_image):
+                if cached is None:
+                    [features[i]] = model.encode_images(
+                        pixel_values[i : i + 1], image_sizes[i : i + 1]
+                    )
+                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+            combined = mx.concatenate(features, axis=0)
+            if self._vision_features_match_image_tokens(combined, image_token_count):
+                return combined
+            return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
             model_type not in _PER_IMAGE_VISION_MODELS

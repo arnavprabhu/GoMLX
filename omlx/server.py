@@ -125,6 +125,7 @@ from .api.embedding_utils import (
     truncate_embedding,
 )
 from .api.grammar import (
+    compile_mistral5_grammar,
     compile_qwen4_grammar,
     forced_tool_call_format,
     with_tool_call_alternative,
@@ -7832,6 +7833,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "mistral_large5":
+        return "mistral_large5"
     if reasoning_parser is None and engine.model_type == "qwen4_exp":
         return "qwen_3_5"
     if reasoning_parser is None and engine.model_type in _MUSE_GLIMMER_MODEL_TYPES:
@@ -7878,6 +7881,10 @@ def _compile_with_structural_tag(
             ct_kwargs,
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
             tools=tools,
+        )
+    if reasoning_parser == "mistral_large5":
+        return compile_mistral5_grammar(
+            compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
     if reasoning_parser == "muse_glimmer":
         from .adapter.muse_glimmer import compile_muse_glimmer_grammar

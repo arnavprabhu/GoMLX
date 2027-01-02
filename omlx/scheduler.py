@@ -723,6 +723,7 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+_MISTRAL5_WIDE_PREFILL_STEP = 8192
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -3067,6 +3068,19 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
+        self._mistral_offload_step = 0
+        if (
+            self.config.moe_offload_active
+            and getattr(model, "model_type", None) == "mistral_large5"
+        ):
+            from . import settings as _settings
+            from .custom_kernels import nax as _nax
+
+            if (
+                _settings.get_system_memory() >= 64 * 1024**3
+                and _nax.is_nax_available()
+            ):
+                self._mistral_offload_step = 8192
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -4063,8 +4077,13 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
-            arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
+            arrays_floor=max(
+                self._qwen35_prefill_floor,
+                self._qwen4_wide_prefill_step,
+                self._mistral_offload_step if self.config.prefill_speed_priority else 0,
+            ),
         )
+        self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(
                 "Paged cache block_size=%s set to %s for the model's cache layers",
@@ -4167,6 +4186,11 @@ class Scheduler:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
+            if model_type == "mistral_large5":
+                from .custom_kernels.nax import is_nax_available
+
+                wide = is_nax_available() and not self.config.moe_offload_active
+                return _MISTRAL5_WIDE_PREFILL_STEP if wide else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
@@ -5371,8 +5395,9 @@ class Scheduler:
                         model_kwargs["vlm_extra_kwargs"] = _slice_vlm_extra(
                             extra_kwargs, n_to_process
                         )
-                if self._supports_skip_lm_head():
-                    model_kwargs["skip_lm_head"] = True
+                model_kwargs.update(
+                    Scheduler._prefill_forward_kwargs(self, n_to_process)
+                )
                 # Tell gather-ahead models which tokens come next. PLE starts
                 # the next chunk's rows; Engram starts its first table read,
                 # including on the final chunk so it can activate the carry.
@@ -7243,6 +7268,19 @@ class Scheduler:
             self._prefill_transient_tracker.samples_for(gathered_core),
         )
 
+    def _prefill_forward_kwargs(self, n: int, *, keep_last_logit: bool = False) -> dict:
+        kwargs: dict[str, Any] = {}
+        if keep_last_logit:
+            kwargs["logits_to_keep"] = 1
+        elif self._supports_skip_lm_head():
+            kwargs["skip_lm_head"] = True
+        if (
+            getattr(self, "_mistral_offload_step", 0)
+            and n > self.config.prefill_step_size
+        ):
+            kwargs["expert_batch_step"] = self.config.prefill_step_size
+        return kwargs
+
     def _supports_skip_lm_head(self) -> bool:
         """Whether prefill can omit the vocabulary projection.
 
@@ -7694,6 +7732,11 @@ class Scheduler:
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
+            if (
+                getattr(self, "_mistral_offload_step", 0)
+                and self._prefill_speed_priority
+            ):
+                size = max(size, self._mistral_offload_step)
             wide = getattr(self, "_qwen4_wide_prefill_step", 0)
             if wide and (
                 processed_tokens > 0 or getattr(self, "_qwen4_wide_first_chunk", False)
@@ -8436,9 +8479,7 @@ class Scheduler:
             )
         state.request.text_positions_proven = True
         prefill_model = getattr(self.model, "_omlx_prefill", self.model)
-        chunk_kwargs = {}
-        if self._supports_skip_lm_head():
-            chunk_kwargs["skip_lm_head"] = True
+        chunk_kwargs = Scheduler._prefill_forward_kwargs(self, n)
         if _takes_next_prefill_tokens(prefill_model):
             chunk_kwargs["next_prefill_tokens"] = (
                 Scheduler._next_prefill_chunk_len(self, state, n)

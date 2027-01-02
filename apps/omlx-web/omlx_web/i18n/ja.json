@@ -729,7 +729,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "品質低下の可能性",
-  "modal.model_settings.qwen_oq_a8_hint": "対応する Qwen・DeepSeek V4.1・MiniMax M3 モデルで、INT8 アクティベーションを使って prefill を実行します。M5 以降とネイティブカーネルが必要です。出力品質が変わる場合があり、ANE prefill とは併用できません。モデルの再読み込み後に適用されます。",
+  "modal.model_settings.qwen_oq_a8_hint": "対応する Qwen・DeepSeek V4.1・MiniMax M3・Mistral Large 5 モデルで、INT8 アクティベーションを使って prefill を実行します。M5 以降とネイティブカーネルが必要です。出力品質が変わる場合があり、ANE prefill とは併用できません。モデルの再読み込み後に適用されます。",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "Lightning MTP と併用できます：ドラフトヘッドは常駐し、バックボーンのエキスパートはSSDからストリーム読み込みされます。VLM MTP や DFlash との併用はできません。",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",
   "modal.model_settings.lightning_mtp": "Lightning MTP",
