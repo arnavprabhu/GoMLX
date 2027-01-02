@@ -23,6 +23,7 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
+from ..model_discovery import JINA_OMNI_MODEL_TYPES
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
     apply_mlx_vlm_embedding_gemma2_compat_patch,
 )
@@ -31,10 +32,12 @@ from ..utils.video import _decode_video_frames
 from ._encoder_common import BaseMLXEncoderModel
 from .base_model import (
     ENCODER_BATCH_TOKEN_BUDGET,
+    check_media_input_length,
     last_token_pool,
     mean_pooling,
     normalize_embeddings,
     token_budget_batches,
+    uses_compiled_forward,
 )
 from .mlx_embeddings_compat import patch_siglip_single_tower_forward
 
@@ -80,6 +83,8 @@ class _ChatTemplateEmbeddingInputs:
         self, processor, max_length: int, audio_max_seconds: Optional[float] = None
     ):
         self._processor = processor
+        self.tokenizer = processor.tokenizer
+        self.video_processor = processor.video_processor
         self._max_length = max_length
         feature_extractor = getattr(processor, "feature_extractor", None)
         self._sampling_rate = getattr(feature_extractor, "sampling_rate", 16000)
@@ -121,13 +126,7 @@ class _ChatTemplateEmbeddingInputs:
             ),
             **({"videos_kwargs": {"do_sample_frames": False}} if has_video else {}),
         )
-        # Truncation can cut media placeholders, so reject long inputs instead.
-        length = batch["input_ids"].shape[1]
-        if length > self._max_length:
-            raise ValueError(
-                f"Embedding input is {length} tokens, which exceeds the "
-                f"{self._max_length}-token limit for media inputs"
-            )
+        check_media_input_length(batch["input_ids"], self._max_length)
         return batch
 
 
@@ -254,7 +253,7 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
         self._dense = nn.Sequential()
-        self._media_processor = None
+        self._media_processor: Any = None
         self._supports_audio = False
         self._video_processor = None
 
@@ -498,8 +497,8 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
                 model_type = json.load(fh).get("model_type")
         except (OSError, ValueError):
             return False
-        context_length = _MLX_VLM_EMBEDDING_CONTEXT.get(model_type)
-        if context_length is None:
+        is_jina_omni = model_type in JINA_OMNI_MODEL_TYPES
+        if not is_jina_omni and model_type not in _MLX_VLM_EMBEDDING_CONTEXT:
             return False
 
         logger.info(f"Loading embedding model via mlx-vlm: {self.model_name}")
@@ -508,21 +507,32 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
         # only when the model's embedding_audio_enabled setting asks for it.
         if not self.audio_enabled:
             config["audio_config"] = None
-        model = load_embedding_model(model_path, config=config)
-        apply_mlx_vlm_embedding_gemma2_compat_patch()
-        processor = load_processor(model_path, add_detokenizer=False)
-        model.max_input_length = context_length
+        if is_jina_omni:
+            from .jina_omni_embedding import JinaOmniInputs, JinaOmniModel
+
+            model = JinaOmniModel.from_pretrained(model_path, config)
+            model.max_input_length = model.config.max_position_embeddings
+            media: Any = JinaOmniInputs(
+                model_path, config, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.hidden_size
+        else:
+            model = load_embedding_model(model_path, config=config)
+            apply_mlx_vlm_embedding_gemma2_compat_patch()
+            processor = load_processor(model_path, add_detokenizer=False)
+            model.max_input_length = _MLX_VLM_EMBEDDING_CONTEXT[model_type]
+            media = _ChatTemplateEmbeddingInputs(
+                processor, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.text_config.embedding_dim
 
         self.model = model
         # Text requests use the tokenizer path. The processor's own __call__
         # takes images as its first positional argument.
-        self.processor = processor.tokenizer
-        self._media_processor = _ChatTemplateEmbeddingInputs(
-            processor, context_length, self.audio_max_seconds
-        )
-        self._video_processor = processor.video_processor
+        self.processor = media.tokenizer
+        self._media_processor = media
+        self._video_processor = media.video_processor
         self._supports_audio = getattr(model, "audio_tower", None) is not None
-        self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False
         self._detect_input_key_remapping()
         self._is_compiled = self._try_compile()
@@ -856,6 +866,11 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
             adapted_inputs["inputs"] = adapted_inputs.pop("input_ids")
         return adapted_inputs
 
+    def _embed_forward(self, inputs: dict[str, Any]) -> mx.array:
+        assert self.model is not None
+        outputs = self.model(**self._adapt_model_inputs_for_call(inputs))
+        return self._extract_embeddings_array(outputs, inputs.get("attention_mask"))
+
     def _try_compile(self) -> bool:
         """
         Compile a primitive-output embedding forward function.
@@ -865,15 +880,8 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
           for some embedding/reranker models, causing eval() runtime errors.
         - We compile a narrower function that returns only the final embedding array.
         """
-        base_model = self.model
-
-        def _compiled_embed(inputs: dict[str, Any]) -> Any:
-            outputs = base_model(**self._adapt_model_inputs_for_call(inputs))
-            # The mask travels with the request; mask-aware pooling needs it.
-            return self._extract_embeddings_array(outputs, inputs.get("attention_mask"))
-
         return self._compile_forward(
-            _compiled_embed, path_label="primitive embedding path"
+            self._embed_forward, path_label="primitive embedding path"
         )
 
     def _log_close(self) -> None:
@@ -918,6 +926,17 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
 
         max_length = self.effective_max_length(max_length)
         normalized_inputs = self._normalize_embedding_inputs(inputs)
+        media_rows = [
+            row for row, item in enumerate(normalized_inputs) if item.keys() - {"text"}
+        ]
+        if (
+            getattr(self._media_processor, "embed_media_separately", False)
+            and media_rows
+            and len(normalized_inputs) > 1
+        ):
+            return self._embed_media_separately(
+                normalized_inputs, media_rows, max_length, padding, truncation
+            )
         for item in normalized_inputs:
             image_ref = item.get("image")
             if isinstance(image_ref, str):
@@ -1023,6 +1042,33 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
             dimensions=dimensions,
         )
 
+    def _embed_media_separately(
+        self,
+        items: list[dict[str, Any]],
+        media_rows: list[int],
+        max_length: int,
+        padding: bool,
+        truncation: bool,
+    ) -> EmbeddingOutput:
+        groups = [[row] for row in media_rows]
+        text_rows = [row for row in range(len(items)) if row not in media_rows]
+        if text_rows:
+            groups.append(text_rows)
+        outputs = [
+            self.embed([items[row] for row in rows], max_length, padding, truncation)
+            for rows in groups
+        ]
+        vectors = {
+            row: vector
+            for rows, output in zip(groups, outputs)
+            for row, vector in zip(rows, output.embeddings)
+        }
+        return EmbeddingOutput(
+            embeddings=[vectors[row] for row in range(len(items))],
+            total_tokens=sum(output.total_tokens for output in outputs),
+            dimensions=outputs[0].dimensions,
+        )
+
     def _text_token_lengths(
         self, processor, texts: list[str], max_length: int, truncation: bool
     ) -> list[int]:
@@ -1088,7 +1134,6 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
                 {"attention_mask": attention_mask, "input_ids": input_ids}
             )
         else:
-
             def _compiled() -> tuple[Any, int | None]:
                 inputs = self._prepare_embedding_inputs(
                     processor,
@@ -1099,7 +1144,12 @@ class MLXEmbeddingModel(BaseMLXEncoderModel):
                 )
                 if not isinstance(inputs, dict):
                     inputs = dict(inputs)
-                return self._compiled_fn(inputs), self._count_prepared_tokens(inputs)
+                forward = (
+                    self._compiled_fn
+                    if uses_compiled_forward(inputs["input_ids"])
+                    else self._embed_forward
+                )
+                return forward(inputs), self._count_prepared_tokens(inputs)
 
             def _eager() -> tuple[Any, int | None]:
                 # Both eager paths must carry the prepared mask the compiled
