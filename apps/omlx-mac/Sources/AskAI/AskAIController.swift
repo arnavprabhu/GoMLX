@@ -1061,11 +1061,6 @@ final class AskAIController {
         return true
     }
 
-    /// Backwards-compatible wrapper for callers that only referenced image pasting.
-    func attachImages(from pasteboard: NSPasteboard) -> Bool {
-        attach(from: pasteboard)
-    }
-
     /// Opens a file picker for images, PDFs, Office documents, Markdown, and source code.
     func pickAttachments() {
         guard !isPickingFiles else { return }

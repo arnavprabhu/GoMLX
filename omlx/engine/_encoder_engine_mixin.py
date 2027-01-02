@@ -1,39 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Non-lifecycle dispatch mixin shared by RerankerEngine and EmbeddingEngine.
+Encoder engine dispatch base shared by RerankerEngine and EmbeddingEngine.
 
-Provides executor selection, processor access, model info delegation, and
-shared executor model loading inside start() without touching
-BaseNonStreamingEngine lifecycle methods (model_name, stop, get_stats, __repr__).
+Inherits dual-backend executor selection, processor access, model info
+delegation, and non-streaming lifecycle behavior from
+``_DualBackendNonStreamingEngineBase``, and adds shared ``start()`` model
+loading.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from concurrent.futures import Executor
 from typing import Any
 
-from ..engine_core import get_mlx_executor, get_torch_executor
+from .base import _DualBackendNonStreamingEngineBase
 
 logger = logging.getLogger(__name__)
 
 
-class EncoderEngineDispatchMixin:
-    """Shared non-lifecycle dispatch helpers for encoder-backed engines."""
+class EncoderEngineDispatchMixin(_DualBackendNonStreamingEngineBase):
+    """Shared encoder model loading for RerankerEngine and EmbeddingEngine."""
 
     _engine_label: str = "encoder"
-    _model_name: str
-    _transformers: bool
-    _model: Any
-
-    def _executor(self) -> Executor:
-        return get_torch_executor() if self._transformers else get_mlx_executor()
-
-    @property
-    def processor(self) -> Any:
-        """Get the processor/tokenizer."""
-        return self._model.processor if self._model else None
 
     def _create_model(self) -> Any:
         """Instantiate the underlying model wrapper for start()."""
@@ -55,10 +44,3 @@ class EncoderEngineDispatchMixin:
         logger.info(
             f"{self._engine_label.capitalize()} engine started: {self._model_name}"
         )
-
-    def get_model_info(self) -> dict[str, Any]:
-        """Get information about the loaded model."""
-        if self._model is None:
-            return {"loaded": False, "model_name": self._model_name}
-        info: dict[str, Any] = self._model.get_model_info()
-        return info
