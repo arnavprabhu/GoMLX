@@ -3317,3 +3317,61 @@ def test_cluster_ane_and_cache_observability_status_banners_render_persistent_li
     assert (
         '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
     ) in rendered_cache
+
+
+def test_chat_workflows_adopt_shared_focus_helpers():
+    """Verify chat recovery banners and dynamic workflows reuse ui.status_banner and omlxRestoreFocus."""
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    banner = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.status_banner('err', kind='alert', dismiss_expr=\"err = ''\", "
+        "dismiss_label='Dismiss', dismiss_focus_targets=\"['#picker', '#main-content']\") %}"
+        "Error{% endcall %}"
+    ).render()
+    assert (
+        "window.omlxRestoreFocus(['#picker', '#main-content'], { nextTick: $nextTick })"
+        in banner
+    )
+    assert (
+        "window.omlxCommon?.focusFirstAvailable(['#picker', '#main-content'])" in banner
+    )
+
+    # Recovery banners in chat.html use ui.status_banner with dismiss_focus_targets
+    for banner_expr in ("'chatLoadError'", "'legacyMigrationError'"):
+        match = re.search(
+            rf"\{{% call ui\.status_banner\({re.escape(banner_expr)},([^%]*?)%\}}",
+            CHAT,
+        )
+        assert match is not None, f"Missing ui.status_banner for {banner_expr}"
+        args = match.group(1)
+        assert "dismiss_expr=" in args
+        assert "dismiss_label=" in args
+        assert "dismiss_focus_targets=" in args
+
+    # Prompt profile rename uses $nextTick focus+select instead of HTML autofocus
+    profile_rename_block = re.search(
+        r'<template x-if="editingPromptProfileName && activePromptProfile === p\.name">.*?</template>',
+        CHAT,
+        re.DOTALL,
+    )
+    assert profile_rename_block is not None
+    assert "autofocus" not in profile_rename_block.group(0)
+    assert (
+        'x-init="$nextTick(() => { $el.focus(); $el.select(); })"'
+        in profile_rename_block.group(0)
+    )
+
+    # Required hooks and shared focus helper wrapper exist in chat.html
+    for marker in (
+        "_restoreChatFocus(candidates)",
+        ':data-message-edit-trigger="index"',
+        ":id=\"'chat-history-select-' + chat.id\"",
+        ':data-prompt-profile-name="p.name"',
+        'data-attachment-remove="image"',
+        'data-attachment-remove="document"',
+        'data-attachment-remove="audio"',
+        ':data-variant-tab="variant.id"',
+    ):
+        assert (
+            marker in CHAT
+        ), f"Missing focus restoration marker in chat.html: {marker}"
