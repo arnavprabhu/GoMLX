@@ -111,7 +111,7 @@ def get_total_memory_bytes() -> int:
 
     Fallback chain:
     1. sysctl hw.memsize (most reliable)
-    2. mlx.metal.device_info()["memory_size"]
+    2. mx.device_info()["memory_size"]
     3. DEFAULT_MEMORY_BYTES (8GB)
 
     Returns:
@@ -167,7 +167,7 @@ def get_max_working_set_bytes() -> int:
     Get max_recommended_working_set_size from MLX Metal.
 
     Fallback chain:
-    1. mlx.metal.device_info()["max_recommended_working_set_size"]
+    1. mx.device_info()["max_recommended_working_set_size"]
     2. total system memory * 0.75
     3. DEFAULT_MEMORY_BYTES (8GB)
 

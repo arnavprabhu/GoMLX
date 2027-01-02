@@ -1456,19 +1456,11 @@ def test_cancel_request_epoch_advances_past_an_existing_clock_jump(tmp_path):
     assert payload["epoch"] == 10_000_000_000_000
 
 
-def _fake_mlx_core(calls: list[str], *, with_metal: bool = True) -> SimpleNamespace:
-    metal = (
-        SimpleNamespace(clear_cache=lambda: calls.append("metal.clear_cache"))
-        if with_metal
-        else None
-    )
-    fake = SimpleNamespace(
+def _fake_mlx_core(calls: list[str]) -> SimpleNamespace:
+    return SimpleNamespace(
         set_wired_limit=lambda limit: calls.append(f"set_wired_limit({limit})"),
         clear_cache=lambda: calls.append("clear_cache"),
     )
-    if with_metal:
-        fake.metal = metal
-    return fake
 
 
 def _install_fake_mlx_core(monkeypatch, fake_core: SimpleNamespace) -> None:
@@ -1490,19 +1482,6 @@ def test_release_metal_memory_unwires_before_clearing(monkeypatch):
 
     # Unwiring is the load-bearing call — the cache flush alone leaves the
     # wired model weights stranded when os._exit skips every cleanup handler.
-    assert calls == [
-        "set_wired_limit(0)",
-        "clear_cache",
-        "metal.clear_cache",
-    ]
-
-
-def test_release_metal_memory_tolerates_a_missing_metal_module(monkeypatch):
-    calls: list[str] = []
-    _install_fake_mlx_core(monkeypatch, _fake_mlx_core(calls, with_metal=False))
-
-    inference_worker._release_metal_memory("test")
-
     assert calls == ["set_wired_limit(0)", "clear_cache"]
 
 
@@ -1513,7 +1492,6 @@ def test_release_metal_memory_survives_failures(monkeypatch):
     fake = SimpleNamespace(
         set_wired_limit=fail,
         clear_cache=fail,
-        metal=SimpleNamespace(clear_cache=fail),
     )
     _install_fake_mlx_core(monkeypatch, fake)
 

@@ -10,26 +10,29 @@ Provides:
 
 import base64
 import math
-import struct
 from typing import Any, Dict, List, Optional, Sequence, Union
+
+import numpy as np
 
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
 
 
-def encode_embedding_base64(embedding: List[float]) -> str:
+def encode_embedding_base64(embedding: Sequence[float]) -> str:
     """
     Encode embedding vector as base64 string.
 
     OpenAI uses little-endian single-precision floats (float32).
 
     Args:
-        embedding: List of float values
+        embedding: Sequence of float values
 
     Returns:
         Base64-encoded string of little-endian floats
     """
-    packed = struct.pack(f"<{len(embedding)}f", *embedding)
+    if len(embedding) == 0:
+        return ""
+    packed = np.asarray(embedding, dtype="<f4").tobytes()
     return base64.b64encode(packed).decode("ascii")
 
 
@@ -48,8 +51,26 @@ def find_non_finite_embeddings(embeddings: Sequence[Sequence[float]]) -> List[in
     Returns:
         Indices of the items whose vector is not entirely finite.
     """
+    if isinstance(embeddings, np.ndarray):
+        if embeddings.size == 0:
+            return []
+        if embeddings.ndim == 2 and np.issubdtype(embeddings.dtype, np.number):
+            finite = np.isfinite(embeddings)
+            if finite.all():
+                return []
+            return [int(i) for i in np.flatnonzero(~finite.all(axis=1))]
+
     bad: List[int] = []
     for index, embedding in enumerate(embeddings):
+        try:
+            arr = np.asarray(embedding, dtype=np.float64)
+            if arr.ndim == 1:
+                if not np.isfinite(arr).all():
+                    bad.append(index)
+                continue
+        except (TypeError, ValueError):
+            pass
+
         try:
             if not all(math.isfinite(float(value)) for value in embedding):
                 bad.append(index)
@@ -76,13 +97,15 @@ def truncate_embedding(embedding: List[float], dimensions: int) -> List[float]:
         return embedding
 
     truncated = embedding[:dimensions]
+    arr = np.asarray(truncated, dtype=np.float64)
 
     # Calculate L2 norm
-    norm = math.sqrt(sum(x * x for x in truncated))
+    norm = float(np.linalg.norm(arr))
 
     # Renormalize to unit length
-    if norm > 0:
-        return [x / norm for x in truncated]
+    if norm > 0.0:
+        normalized: list[float] = (arr / norm).tolist()
+        return normalized
     return truncated
 
 

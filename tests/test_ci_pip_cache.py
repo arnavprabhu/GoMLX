@@ -17,7 +17,7 @@ CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 LINUX_PIP_JOBS = ("governance", "web-ui", "web-ui-browser", "lint", "formal")
-MACOS_PIP_JOBS = ("test", "custom-kernels")
+MACOS_PIP_JOBS = ("test", "custom-kernels-run")
 SETUP_PYTHON_PREFIX = "actions/setup-python@"
 CACHE_ACTION_PREFIX = "actions/cache@"
 EXPECTED_CACHE_ACTION = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"

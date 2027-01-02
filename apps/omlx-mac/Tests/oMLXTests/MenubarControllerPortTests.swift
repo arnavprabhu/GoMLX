@@ -253,7 +253,7 @@ final class MenubarControllerPortTests: XCTestCase {
     /// read `.port` / `.host` after `reconfigure`.
     private func makeRuntime() -> PythonRuntime {
         PythonRuntime(
-            executable: URL(fileURLWithPath: "/usr/bin/true"),
+            executable: URL(filePath: "/usr/bin/true", directoryHint: .notDirectory),
             homebrewPaths: [],
             pythonPath: [],
             pythonHome: nil,

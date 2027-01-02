@@ -9,22 +9,20 @@ or chat completion.
 """
 
 import asyncio
-import gc
 import logging
 from typing import Any, Dict
 
 import mlx.core as mx
 
-from ..engine_core import get_mlx_executor
 from ..models.reranker import MLXRerankerModel, RerankOutput
 from ._encoder_engine_mixin import EncoderEngineDispatchMixin
-from .base import BaseNonStreamingEngine
+from .base import _DualBackendNonStreamingEngineBase
 from .transformers_engine import TorchRerankerModel
 
 logger = logging.getLogger(__name__)
 
 
-class RerankerEngine(EncoderEngineDispatchMixin, BaseNonStreamingEngine):
+class RerankerEngine(EncoderEngineDispatchMixin, _DualBackendNonStreamingEngineBase):
     """
     Engine for document reranking.
 
@@ -58,11 +56,6 @@ class RerankerEngine(EncoderEngineDispatchMixin, BaseNonStreamingEngine):
         self._model: MLXRerankerModel | None = None
 
     @property
-    def model_name(self) -> str:
-        """Get the model name."""
-        return self._model_name
-
-    @property
     def num_labels(self) -> int | None:
         """Get the number of classification labels."""
         return self._model.num_labels if self._model else None
@@ -71,24 +64,12 @@ class RerankerEngine(EncoderEngineDispatchMixin, BaseNonStreamingEngine):
         model_class = TorchRerankerModel if self._transformers else MLXRerankerModel
         return model_class(self._model_name, trust_remote_code=self._trust_remote_code)
 
-    async def stop(self) -> None:
-        """Stop the engine and cleanup resources."""
-        if self._model is None:
-            return
-
-        logger.info(f"Stopping reranker engine: {self._model_name}")
-        model = self._model
-        loop = asyncio.get_running_loop()
+    async def _before_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
         close = getattr(model, "close", None)
         if callable(close):
             await loop.run_in_executor(self._executor(), close)
-        self._model = None
-
-        gc.collect()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"Reranker engine stopped: {self._model_name}")
 
     async def rerank(
         self,
@@ -161,11 +142,6 @@ class RerankerEngine(EncoderEngineDispatchMixin, BaseNonStreamingEngine):
     def get_stats(self) -> Dict[str, Any]:
         """Get engine statistics."""
         return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
+            **super().get_stats(),
             "num_labels": self.num_labels,
         }
-
-    def __repr__(self) -> str:
-        status = "running" if self._model is not None else "stopped"
-        return f"<RerankerEngine model={self._model_name} status={status}>"
