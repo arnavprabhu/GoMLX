@@ -323,6 +323,7 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     group_size=st.sampled_from((32, 64)),
     degenerate_last_row=st.booleans(),
     subnormal_fp16_row=st.booleans(),
+    large_span_fp16_row=st.booleans(),
     seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
@@ -330,6 +331,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     group_size: int,
     degenerate_last_row: bool,
     subnormal_fp16_row: bool,
+    large_span_fp16_row: bool,
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
@@ -343,6 +345,13 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
         w_np[0, group_size:] = rng.integers(-16, 17, size=(group_size,)).astype(
             np.float32
         ) * (2.0**-24)
+    if large_span_fp16_row:
+        half_gs = group_size // 2
+        w_np[1, :half_gs] = -65504.0
+        w_np[1, half_gs:group_size] = 65472.0
+        w_np[1, group_size:] = rng.uniform(
+            -65504.0, 65472.0, size=(group_size,)
+        ).astype(np.float32)
     if degenerate_last_row:
         w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
     w = mx.array(w_np, dtype=mx.float16)
@@ -360,21 +369,61 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     n_bins = mx.array((1 << bits) - 1, mx.float32)
     s0, b0 = oq._affine_minmax_params(grouped, bits)
-    s0_st = s0.astype(mx.float16).astype(mx.float32)
-    b0_st = b0.astype(mx.float16).astype(mx.float32)
+    s0_st = mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    b0_st = mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
     c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
     err0 = mx.sum(imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True)
 
     s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
     c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
-    err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
-    mx.eval(s1, b1, err0, err1)
+    res1 = grouped - (c1 * s1 + b1)
+    err1 = mx.sum(imp * res1**2, axis=-1, keepdims=True)
+    mx.eval(s1, b1, res1, err0, err1)
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
+    assert bool(mx.all(mx.isfinite(res1)).item())
     assert bool(mx.all(mx.isfinite(err1)).item())
     assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
+    assert float(np.asarray(mx.max(mx.abs(s1)).item()).item()) <= 65504.0
+    assert float(np.asarray(mx.max(mx.abs(b1)).item()).item()) <= 65504.0
     assert bool(mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item())
+
+    if large_span_fp16_row:
+        half_gs = group_size // 2
+        big_np = np.empty((1, 1, group_size), dtype=np.float32)
+        big_np[0, 0, :half_gs] = -200000.0
+        big_np[0, 0, half_gs:] = 200000.0
+        big_grouped = mx.array(big_np, dtype=mx.float32)
+        big_imp = imp[:1, :1, :]
+        big_s0, big_b0 = oq._affine_minmax_params(big_grouped, bits)
+        big_s0_st = (
+            mx.clip(big_s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        big_b0_st = (
+            mx.clip(big_b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        big_c0 = mx.clip(mx.round((big_grouped - big_b0_st) / big_s0_st), 0, n_bins)
+        big_err0 = mx.sum(
+            big_imp * (big_grouped - (big_c0 * big_s0_st + big_b0_st)) ** 2,
+            axis=-1,
+            keepdims=True,
+        )
+        big_s1, big_b1 = oq._weighted_lsq_refit(
+            big_grouped, big_imp, big_s0, big_b0, bits, mx.float16
+        )
+        big_c1 = mx.clip(mx.round((big_grouped - big_b1) / big_s1), 0, n_bins)
+        big_res1 = big_grouped - (big_c1 * big_s1 + big_b1)
+        big_err1 = mx.sum(big_imp * big_res1**2, axis=-1, keepdims=True)
+        mx.eval(big_s1, big_b1, big_res1, big_err0, big_err1)
+        assert bool(mx.all(mx.isfinite(big_s1)).item())
+        assert bool(mx.all(mx.isfinite(big_b1)).item())
+        assert bool(mx.all(mx.isfinite(big_res1)).item())
+        assert bool(mx.all(mx.isfinite(big_err1)).item())
+        assert float(np.asarray(mx.min(mx.abs(big_s1)).item()).item()) > 0.0
+        assert float(np.asarray(mx.max(mx.abs(big_s1)).item()).item()) <= 65504.0
+        assert float(np.asarray(mx.max(mx.abs(big_b1)).item()).item()) <= 65504.0
+        assert bool(mx.all(big_err1 <= big_err0 + 1e-6).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
     mx.eval(packed, scales, biases)
@@ -384,6 +433,8 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
     assert float(np.asarray(mx.min(mx.abs(scales)).item()).item()) > 0.0
+    assert float(np.asarray(mx.max(mx.abs(scales)).item()).item()) <= 65504.0
+    assert float(np.asarray(mx.max(mx.abs(biases)).item()).item()) <= 65504.0
 
 
 @profile_settings(ci_max_examples=12, deadline=None)
