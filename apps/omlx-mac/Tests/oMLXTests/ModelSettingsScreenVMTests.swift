@@ -1195,9 +1195,9 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/clear/settings":
                 let stream = try XCTUnwrap(request.httpBodyStream)
                 stream.open()
@@ -1263,9 +1263,9 @@ private final class PerModelSettingsURLProtocol: URLProtocol, @unchecked Sendabl
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/m/settings":
                 let patchBody = readBodyData(from: request)
                 Self.state.lock.withLock {
