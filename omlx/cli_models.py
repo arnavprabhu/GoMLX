@@ -169,7 +169,15 @@ def _extract_error_detail(resp: requests.Response) -> str:
         if isinstance(detail, str) and detail:
             return detail
         if isinstance(detail, list) and detail:
-            return str(detail[0])
+            first = detail[0]
+            if isinstance(first, dict) and first.get("msg"):
+                loc = first.get("loc")
+                if isinstance(loc, list) and loc:
+                    loc_str = ".".join(str(part) for part in loc if part != "body")
+                    if loc_str:
+                        return f"{loc_str}: {first['msg']}"
+                return str(first["msg"])
+            return str(first)
         err = payload.get("error")
         if isinstance(err, dict) and err.get("message"):
             return str(err["message"])
@@ -210,10 +218,14 @@ def _raise_for_http_error(
         else:
             hint = "Pass --api-key or set OMLX_API_KEY."
         raise CLIError(f"Authentication failed (HTTP 401): {detail}. {hint}")
+    if code == 400:
+        raise CLIError(f"Bad request (HTTP 400): {detail}")
     if code == 404:
         raise CLIError(f"Not found (HTTP 404): {detail}")
     if code == 409:
         raise CLIError(f"Conflict (HTTP 409): {detail}")
+    if code == 422:
+        raise CLIError(f"Validation error (HTTP 422): {detail}")
     if code == 507:
         raise CLIError(f"Insufficient memory (HTTP 507): {detail}")
     raise CLIError(f"Server error (HTTP {code}): {detail}")
@@ -1598,6 +1610,32 @@ def import_command(args) -> int:
 
 
 def _load_impl(args) -> int:
+    profile = getattr(args, "profile", None)
+    template = getattr(args, "template", None)
+    alias_raw = getattr(args, "alias", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if profile is not None and template is not None:
+        raise CLIError(
+            "--profile and --template cannot be combined in the same load command.",
+            exit_code=2,
+        )
+    if profile is not None or template is not None:
+        from .model_profiles import InvalidProfileNameError, validate_profile_name
+
+        target_name = profile if profile is not None else template
+        assert target_name is not None
+        try:
+            validate_profile_name(target_name)
+        except InvalidProfileNameError as exc:
+            raise CLIError(str(exc), exit_code=2) from exc
+
+    alias: str | None = None
+    if alias_raw is not None:
+        alias = alias_raw.strip()
+        if not alias:
+            raise CLIError("--alias cannot be empty.", exit_code=2)
+
     body: dict[str, object] = {}
     context_length = getattr(args, "context_length", None)
     if context_length is not None:
@@ -1623,13 +1661,49 @@ def _load_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
     encoded = quote(args.model_id, safe="")
+
+    if profile is not None:
+        encoded_profile = quote(profile, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profiles/{encoded_profile}/apply",
+        )
+    elif template is not None:
+        encoded_template = quote(template, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profile-templates/{encoded_template}/apply",
+        )
+
+    if alias is not None:
+        client.request_json(
+            "PUT",
+            f"/admin/api/models/{encoded}/settings",
+            json_body={"model_alias": alias},
+        )
+
     _, data = client.request_json(
         "POST",
         f"/admin/api/models/{encoded}/load",
         json_body=body or None,
         timeout=_LOAD_TIMEOUT,
     )
-    print(data.get("message") or f"Loaded {args.model_id}")
+    if as_json:
+        output = dict(data)
+        if profile is not None:
+            output["profile"] = profile
+        if template is not None:
+            output["template"] = template
+        if alias is not None:
+            output["alias"] = alias
+        print(json.dumps(output, indent=2))
+        return 0
+
+    message = data.get("message") or f"Loaded {args.model_id}"
+    if alias is not None:
+        print(f"{message} (alias: {alias})")
+    else:
+        print(message)
     return 0
 
 
