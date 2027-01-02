@@ -58,7 +58,8 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
-          export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          export CMAKE_ARGS
           apps/omlx-mac/Scripts/build.sh release --with-custom-kernel
 
       - name: Verify staged oMLX.app bundle
@@ -66,8 +67,8 @@ jobs:
           APP_PATH="apps/omlx-mac/build/Stage/oMLX.app"
           test -d "$APP_PATH"
           test -f "$APP_PATH/Contents/Resources/omlx_web/templates/dashboard.html"
-          find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.so" | grep -q . || { echo "No custom kernel .so files in app bundle" >&2; exit 1; }
-          find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.metallib" | grep -q . || { echo "No custom kernel .metallib files in app bundle" >&2; exit 1; }
+          grep -q . < <(find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.so") || { echo "No custom kernel .so files in app bundle" >&2; exit 1; }
+          grep -q . < <(find "$APP_PATH/Contents/Resources/omlx/custom_kernels" -name "*.metallib") || { echo "No custom kernel .metallib files in app bundle" >&2; exit 1; }
           python packaging/build.py --verify-bundle "$APP_PATH"
           python scripts/check_release_version.py --info-plist "$APP_PATH/Contents/Info.plist"
           codesign --verify --strict "$APP_PATH"
@@ -106,7 +107,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
           while IFS= read -r -d '' bin_path; do
-            if file -b "$bin_path" | grep -q "Mach-O"; then
+            if grep -q "Mach-O" < <(file -b "$bin_path"); then
               codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin_path"
             fi
           done < <(
