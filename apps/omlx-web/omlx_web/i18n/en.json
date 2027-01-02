@@ -2265,6 +2265,8 @@
   "chat.search_chats_placeholder": "Search chats…",
   "chat.clear_search": "Clear search",
   "chat.no_chats_match": "No chats match",
+  "chat.searching_chats": "Searching chats…",
+  "chat.search_fallback_notice": "Server search unavailable; showing local matches.",
   "chat.pin_chat": "Pin chat",
   "chat.unpin_chat": "Unpin chat",
   "chat.regenerate_creative": "Regenerate (creative)",
