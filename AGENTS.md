@@ -12,6 +12,20 @@ GoMLX is a performance-focused fork of `jundot/omlx` for faster, smaller local A
 - You **MUST** state clearly in the pull request that it was **written by Claude**.
 - Double-check all changes, edge cases, and validation claims before opening the PR.
 
+## Local Verification
+
+Run the relevant checks locally before committing or opening a PR:
+
+```bash
+make lint && make format-check && make typecheck && make check-guardrails
+make pre-commit
+python -m pytest tests/test_<area>.py  # Affected tests
+python -m pytest tests/formal/         # Z3 SMT proofs and live conformance
+python -m pytest tests/property/       # Hypothesis property tests
+```
+
+See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
+
 ## Local Secret Scanning (Gitleaks)
 
 Before committing or opening a PR, run the SHA-pinned Gitleaks pre-commit hook locally to catch accidental API keys, certificates, or credentials:
