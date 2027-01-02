@@ -404,6 +404,11 @@
   "models.search.filter.min_size": "Min. velikost",
   "models.search.filter.max_size": "Max. velikost",
   "models.search.filter.clear": "Zrušit filtry",
+  "models.search.filter.capabilities_aria": "Filtrovat podle schopnosti",
+  "models.capability.vision": "Vidění",
+  "models.capability.tools": "Nástroje",
+  "models.capability.reasoning": "Uvažování",
+  "models.capability.embedding": "Vnoření",
   "models.search.button": "Hledat",
   "models.table.name": "Název",
   "models.table.size": "Velikost",
@@ -1217,6 +1222,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "Uložit nastavení",
+  "settings.save.retry": "Zkusit uložit znovu",
   "settings.save.saving": "Ukládání…",
   "settings.save.saves_immediately": "Ukládá se ihned",
   "settings.search.placeholder": "Filtrovat nastavení...",
@@ -2522,8 +2528,5 @@
   "live_updates.refresh": "Obnovit",
   "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
   "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
-  "live_updates.announced.refreshed": "Telemetrie obnovena.",
-  "settings.mcp.reconnect_server_label": "Znovu připojit {server}",
-  "settings.mcp.reconnecting_server_label": "Znovu připojuji {server}…",
-  "settings.mcp.tools_toggle_label": "{count} nástrojů pro {server}"
+  "live_updates.announced.refreshed": "Telemetrie obnovena."
 }

@@ -411,6 +411,11 @@
   "models.search.filter.min_size": "最小体积",
   "models.search.filter.max_size": "最大体积",
   "models.search.filter.clear": "清除筛选",
+  "models.search.filter.capabilities_aria": "按能力筛选",
+  "models.capability.vision": "视觉",
+  "models.capability.tools": "工具",
+  "models.capability.reasoning": "推理",
+  "models.capability.embedding": "嵌入",
   "models.search.button": "搜索",
   "models.table.name": "名称",
   "models.table.size": "大小",
@@ -1291,6 +1296,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "保存设置",
+  "settings.save.retry": "重试保存",
   "settings.save.saving": "保存中…",
   "settings.models.table.pin": "固定",
   "settings.models.table.pin_on_tooltip": "已固定：预加载，不自动卸载；注意 OOM",
@@ -2694,8 +2700,5 @@
   "settings.search.status_many": "找到 {count} 项匹配设置。",
   "settings.search.status_empty": "没有匹配“{query}”的设置。",
   "settings.search.status_switched_tab": "已切换到{tab}。",
-  "settings.search.status_cleared": "已清除搜索。",
-  "settings.mcp.reconnect_server_label": "重新连接 {server}",
-  "settings.mcp.reconnecting_server_label": "正在重连 {server}…",
-  "settings.mcp.tools_toggle_label": "{server} 的 {count} 个工具"
+  "settings.search.status_cleared": "已清除搜索。"
 }

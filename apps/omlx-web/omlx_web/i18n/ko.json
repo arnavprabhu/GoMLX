@@ -350,6 +350,11 @@
   "models.search.filter.min_size": "최소 크기",
   "models.search.filter.max_size": "최대 크기",
   "models.search.filter.clear": "필터 초기화",
+  "models.search.filter.capabilities_aria": "기능별 필터",
+  "models.capability.vision": "비전",
+  "models.capability.tools": "도구",
+  "models.capability.reasoning": "추론",
+  "models.capability.embedding": "임베딩",
   "models.search.button": "검색",
   "models.table.name": "이름",
   "models.table.size": "크기",
@@ -1702,8 +1707,5 @@
   "settings.search.status_many": "일치하는 설정 {count}개.",
   "settings.search.status_empty": "\"{query}\"와 일치하는 설정이 없습니다.",
   "settings.search.status_switched_tab": "{tab} 탭으로 전환되었습니다.",
-  "settings.search.status_cleared": "검색어가 지워졌습니다.",
-  "settings.mcp.reconnect_server_label": "{server} 다시 연결",
-  "settings.mcp.reconnecting_server_label": "{server} 다시 연결 중…",
-  "settings.mcp.tools_toggle_label": "{server}의 도구 {count}개"
+  "settings.search.status_cleared": "검색어가 지워졌습니다."
 }

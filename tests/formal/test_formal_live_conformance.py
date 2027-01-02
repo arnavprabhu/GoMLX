@@ -1135,8 +1135,28 @@ def test_live_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
 
         async with pool._lock:
             assert pool._mark_pending_unload_locked(
-                "unloading-model", "memory pressure eviction"
+                "unloading-model",
+                "memory pressure eviction",
+                abort_requested=True,
             )
+            # Lower-priority residency mark cannot clobber eviction or abort_requested.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                pool._REQUEST_UNLOAD_REASON,
+                abort_requested=False,
+                allow_pinned=False,
+            )
+            assert entry.pending_unload_reason == "memory pressure eviction"
+            assert entry.abort_requested is True
+            # Escalating to admin unload raises priority and allow_pinned monotonically.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                "manual admin unload",
+                abort_requested=True,
+                allow_pinned=True,
+            )
+            assert entry.pending_unload_reason == "manual admin unload"
+            assert entry.pending_unload_allow_pinned is True
             assert pool._find_pending_unload_ready_locked() is None
             assert pool._claim_pending_unload_locked("unloading-model") is False
             assert await pool._unload_pending_if_idle_locked("unloading-model") is False
@@ -5398,6 +5418,11 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     n_rows, n_groups, gs = 8, 2, 32
     in_dim = n_groups * gs
     w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Include an extreme-span float16 row spanning [-65504.0, 65472.0]
+    w_np[-4, : gs // 2] = -65504.0
+    w_np[-4, gs // 2 : gs] = 65472.0
+    w_np[-4, gs : gs + gs // 2] = 65472.0
+    w_np[-4, gs + gs // 2 :] = -65504.0
     # Include a float16 subnormal row that produces -2^-25 candidate scales
     w_np[-3, : gs // 2] = -(2.0**-24)
     w_np[-3, gs // 2 : gs] = -8.0 * (2.0**-24)
@@ -5419,8 +5444,8 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     for bits in (2, 3, 4, 5, 6, 8):
         n_bins = mx.array((1 << bits) - 1, mx.float32)
         s0, b0 = oq._affine_minmax_params(grouped, bits)
-        s0_st = s0.astype(mx.float16).astype(mx.float32)
-        b0_st = b0.astype(mx.float16).astype(mx.float32)
+        s0_st = mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        b0_st = mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
         c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
         err0 = mx.sum(
             imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True
@@ -5428,16 +5453,32 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
         s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
         c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
-        err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
-        mx.eval(s1, b1, err0, err1)
+        res1 = grouped - (c1 * s1 + b1)
+        err1 = mx.sum(imp * res1**2, axis=-1, keepdims=True)
+        mx.eval(s1, b1, res1, err0, err1)
 
         assert bool(mx.all(mx.isfinite(s1)).item())
         assert bool(mx.all(mx.isfinite(b1)).item())
+        assert bool(mx.all(mx.isfinite(res1)).item())
         assert bool(mx.all(mx.isfinite(err1)).item())
         assert float(mx.min(mx.abs(s1)).item()) > 0.0
+        assert float(mx.max(mx.abs(s1)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(b1)).item()) <= 65504.0
         assert bool(
             mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item()
         )
+
+        # End-to-end _weighted_affine_quantize with non-uniform importance
+        packed, scales, biases = oq._weighted_affine_quantize(w, gs, bits, imp_1d)
+        mx.eval(packed, scales, biases)
+        assert tuple(packed.shape) == (n_rows, (in_dim * bits) // 32)
+        assert tuple(scales.shape) == (n_rows, n_groups)
+        assert tuple(biases.shape) == (n_rows, n_groups)
+        assert bool(mx.all(mx.isfinite(scales)).item())
+        assert bool(mx.all(mx.isfinite(biases)).item())
+        assert float(mx.min(mx.abs(scales)).item()) > 0.0
+        assert float(mx.max(mx.abs(scales)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(biases)).item()) <= 65504.0
 
     # Direct underflowing initial scale (-2^-25) must stay finite and non-zero
     sub_grouped = grouped[-3:-2]
@@ -5452,15 +5493,40 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     assert bool(mx.all(mx.isfinite(sub_b1)).item())
     assert float(mx.min(mx.abs(sub_s1)).item()) > 0.0
 
-    # End-to-end _weighted_affine_quantize with non-uniform importance
-    packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
-    mx.eval(packed, scales, biases)
-    assert tuple(packed.shape) == (n_rows, (in_dim * 4) // 32)
-    assert tuple(scales.shape) == (n_rows, n_groups)
-    assert tuple(biases.shape) == (n_rows, n_groups)
-    assert bool(mx.all(mx.isfinite(scales)).item())
-    assert bool(mx.all(mx.isfinite(biases)).item())
-    assert float(mx.min(mx.abs(scales)).item()) > 0.0
+    # Direct overflowing 2-bit float32 group [-200000.0, 200000.0] quantized to float16
+    big_np = np.empty((1, n_groups, gs), dtype=np.float32)
+    big_np[0, 0, : gs // 2] = -200000.0
+    big_np[0, 0, gs // 2 :] = 200000.0
+    big_np[0, 1, : gs // 2] = 200000.0
+    big_np[0, 1, gs // 2 :] = -200000.0
+    big_grouped = mx.array(big_np, dtype=mx.float32)
+    big_imp = imp[:1]
+    big_s0 = mx.array([[[133333.33], [-133333.33]]], dtype=mx.float32)
+    big_b0 = mx.array([[[-200000.0], [200000.0]]], dtype=mx.float32)
+    big_s1, big_b1 = oq._weighted_lsq_refit(
+        big_grouped, big_imp, big_s0, big_b0, 2, mx.float16
+    )
+    n_bins_2 = mx.array(3.0, mx.float32)
+    big_s0_st = mx.clip(big_s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    big_b0_st = mx.clip(big_b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    big_c0 = mx.clip(mx.round((big_grouped - big_b0_st) / big_s0_st), 0, n_bins_2)
+    big_err0 = mx.sum(
+        big_imp * (big_grouped - (big_c0 * big_s0_st + big_b0_st)) ** 2,
+        axis=-1,
+        keepdims=True,
+    )
+    big_c1 = mx.clip(mx.round((big_grouped - big_b1) / big_s1), 0, n_bins_2)
+    big_res1 = big_grouped - (big_c1 * big_s1 + big_b1)
+    big_err1 = mx.sum(big_imp * big_res1**2, axis=-1, keepdims=True)
+    mx.eval(big_s1, big_b1, big_res1, big_err0, big_err1)
+    assert bool(mx.all(mx.isfinite(big_s1)).item())
+    assert bool(mx.all(mx.isfinite(big_b1)).item())
+    assert bool(mx.all(mx.isfinite(big_res1)).item())
+    assert bool(mx.all(mx.isfinite(big_err1)).item())
+    assert float(mx.min(mx.abs(big_s1)).item()) > 0.0
+    assert float(mx.max(mx.abs(big_s1)).item()) <= 65504.0
+    assert float(mx.max(mx.abs(big_b1)).item()) <= 65504.0
+    assert bool(mx.all(big_err1 <= big_err0 + 1e-6).item())
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
@@ -9908,143 +9974,6 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
                 assert s_sub.offset == expected_offset == r_sub.offset
 
 
-def test_live_inv_q51_wls_scale_search_initial_baseline_and_finite_monotonicity():
-    """INV-Q51 live: _search_wls_scales scores init_scales first and rejects non-finite updates."""
-    from omlx.sym_block_int import _search_wls_scales
-
-    s = z3.Solver()
-    e_init, e_cand = z3.Reals("e_init_live e_cand_live")
-    s.add(e_init == 0, e_cand > e_init)
-    assert_sat_counterexample(s, "INV-Q51-live-synth")
-
-    # 1. Exact init_scales (zero error) must not be overwritten by worse or non-finite candidates.
-    wf = mx.array([[1.0, 2.0, -1.0, -2.0], [3.0, -3.0, 1.5, -1.5]], dtype=mx.float32)
-    init_scales = mx.array([1.0, 1.5], dtype=mx.float32)
-    worse = mx.array([2.0, 3.0], dtype=mx.float32)
-    nan_cand = mx.array([float("nan"), float("nan")], dtype=mx.float32)
-    inf_cand = mx.array([float("inf"), float("inf")], dtype=mx.float32)
-
-    def _qfn(x: mx.array) -> mx.array:
-        return mx.clip(mx.round(x), -7.0, 7.0)
-
-    out_s = _search_wls_scales(
-        wf,
-        init_scales,
-        [worse, nan_cand, inf_cand],
-        mx.float32,
-        _qfn,
-        refit_iters=2,
-    )
-    mx.eval(out_s)
-    assert mx.allclose(
-        out_s, init_scales, atol=1e-6
-    ).item(), f"INV-Q51 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
-
-    # 2. Suboptimal init_scales must still accept strictly better finite candidate.
-    subopt = mx.array([4.0, 6.0], dtype=mx.float32)
-    better = mx.array([1.0, 1.5], dtype=mx.float32)
-    out_better = _search_wls_scales(wf, subopt, [better], mx.float32, _qfn)
-    mx.eval(out_better)
-    assert mx.allclose(out_better, better, atol=1e-6).item()
-
-
-def test_live_inv_q52_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
-    """INV-Q52 live: _validate_cd_sweep_step and _run_gpu_cd_refinement decode rounded LUT indices."""
-    from omlx.sym_block_int import _run_gpu_cd_refinement, _validate_cd_sweep_step
-
-    s = z3.Solver()
-    k = z3.Int("k_live_q52")
-    frac = z3.Real("frac_live_q52")
-    s.add(k == 0, frac == z3.RealVal("0.75"))
-    m = assert_sat_counterexample(s, "INV-Q52-live-synth")
-    cand_scalar = float(eval_int(m, k)) + 0.75
-
-    # LUT = [-1.0, 0.0, 1.0, 2.0]; cand=0.75 -> trunc=0 (-1.0), round=1 (0.0).
-    lut = mx.array([-1.0, 0.0, 1.0, 2.0], dtype=mx.float32)
-    w = mx.full((1, 1, 128), -1.0, dtype=mx.float32)
-    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
-    cand = mx.full((1, 1, 128), cand_scalar, dtype=mx.float32)
-
-    # Residual consistent with rounded index (err = 0.0 - (-1.0) = 1.0), H = I.
-    r_round = s_full * lut[mx.round(cand).astype(mx.int32)] - w
-    accepted, should_stop, updated_last = _validate_cd_sweep_step(
-        cand, s_full, w, r_round, last=1.0, base_scale=1.0, lut=lut
-    )
-    assert not accepted and should_stop and updated_last == 1.0, (
-        f"INV-Q52 violated: fractional LUT candidate accepted via truncation: "
-        f"{(accepted, should_stop, updated_last)}"
-    )
-
-    # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
-    # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
-    init_codes = mx.zeros(
-        (1, 1, 128), dtype=mx.float32
-    )  # exact match: lut[0] = -1.0 -> obj = 0
-    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
-    h_b = mx.eye(128, dtype=mx.float32)[None]
-
-    def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
-        new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
-        dw = (
-            lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]
-        ) * s_g[:, None]
-        return (new_c, dw)
-
-    out_codes, out_s, _, _ = _run_gpu_cd_refinement(
-        w,
-        init_codes,
-        cur_s,
-        h_b,
-        rounds=1,
-        sweeps_for_round=1,
-        eval_every=1,
-        group_step=_fractional_step,
-        lut=lut,
-    )
-    mx.eval(out_codes, out_s)
-    assert mx.allclose(
-        out_codes, init_codes, atol=1e-6
-    ).item(), "INV-Q52 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
-
-
-def test_live_inv_q53_cpu_cd_nonfinite_d_obj_rejection():
-    """INV-Q53 live: _hessian_refine_codes rejects float32 -inf d_obj overflow and preserves q."""
-    from omlx.sym_block_int import _hessian_refine_codes
-
-    s = z3.Solver()
-    d_neg_inf = z3.Bool("d_neg_inf_live_q53")
-    s.add(d_neg_inf)
-    assert_sat_counterexample(s, "INV-Q53-live-synth")
-
-    # Construct inputs where g_j = 1e37 and denom = 1e36 are finite, raw_step = +1,
-    # dw = 1e18, and d_obj = dw * (hd_j * dw - 2 * g_j) overflows float32 to -inf.
-    wf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
-    scales_f = mx.array([[1e18]], dtype=mx.float32)
-    q_init = mx.zeros((1, 1, 4), dtype=mx.int32)
-    hessian = mx.eye(4, dtype=mx.float32)[None] * 1e18
-
-    q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
-    mx.eval(q_out)
-    assert mx.array_equal(
-        q_out, q_init
-    ).item(), f"INV-Q53 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
-
-    # On well-conditioned finite inputs, quadratic objective must not increase.
-    wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
-    scales_ok = mx.array([[0.5]], dtype=mx.float32)
-    q_ok_init = mx.array([[[0, 0, 0, 0]]], dtype=mx.int32)
-    h_ok = mx.eye(4, dtype=mx.float32)[None]
-    q_ok_out = _hessian_refine_codes(
-        wf_ok, scales_ok, q_ok_init, h_ok, qmax=7.0, sweeps=2
-    )
-    mx.eval(q_ok_out)
-    err0 = wf_ok - q_ok_init.astype(mx.float32) * scales_ok[..., None]
-    err1 = wf_ok - q_ok_out.astype(mx.float32) * scales_ok[..., None]
-    obj0 = float(mx.sum(err0 * err0).item())
-    obj1 = float(mx.sum(err1 * err1).item())
-    assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
-
-
 # ---------------------------------------------------------------------------
 # SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
 # ---------------------------------------------------------------------------
@@ -10296,3 +10225,297 @@ def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
             minimum_experts=8, containers=((bytes_next, 64),)
         ).admission_bytes(full_val, 0.25)
         assert val_after != val_f1
+
+
+def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
+    """INV-Q51 live: _add_normalized preserves finite math and isolates NaN/+Inf/-Inf tokens."""
+    from omlx.oq_sensitivity import _add_normalized
+
+    # Valid finite inputs: exact match with reference formula.
+    l0 = mx.array([[1.0, 3.0]], dtype=mx.float32)
+    l1 = mx.array([[3.0, 1.0]], dtype=mx.float32)
+    scores_finite: dict[str, dict[int, float]] = {"dense": {0: 0.0, 1: 0.0}}
+    _add_normalized(scores_finite, {"dense": {0: l0, 1: l1}})
+    # total = sqrt([4.0, 4.0]) = [2.0, 2.0]; each layer sums to (1+3)/2 = 2.0.
+    assert math.isclose(scores_finite["dense"][0], 2.0, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(scores_finite["dense"][1], 2.0, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Non-finite token (NaN, +Inf, -Inf) in layer 0 must not poison layer 1.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        poisoned = mx.array([[bad, 3.0]], dtype=mx.float32)
+        healthy = mx.array([[4.0, 1.0]], dtype=mx.float32)
+        scores_bad: dict[str, dict[int, float]] = {"dense": {0: 0.0, 1: 0.0}}
+        _add_normalized(scores_bad, {"dense": {0: poisoned, 1: healthy}})
+        assert math.isfinite(scores_bad["dense"][0])
+        assert math.isfinite(scores_bad["dense"][1])
+        # Token 0: poisoned->0, healthy=4, total=2 -> 0/2=0, 4/2=2.
+        # Token 1: poisoned=3, healthy=1, total=2 -> 3/2=1.5, 1/2=0.5.
+        assert math.isclose(scores_bad["dense"][0], 1.5, rel_tol=1e-6, abs_tol=1e-6)
+        assert math.isclose(scores_bad["dense"][1], 2.5, rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_live_inv_q52_oq_sensitivity_empty_input_safety():
+    """INV-Q52 live: _add_normalized and streamed_layer_fisher handle empty inputs without raising."""
+    from omlx.oq_sensitivity import _add_normalized, streamed_layer_fisher
+
+    scores: dict[str, dict[int, float]] = {"dense": {0: 1.25}}
+    _add_normalized(scores, {"dense": {}, "routed": {}})
+    assert scores == {"dense": {0: 1.25}}
+
+    head_called = False
+
+    def _make_head():
+        nonlocal head_called
+        head_called = True
+        return nn.Linear(4, 4)
+
+    empty_scores = streamed_layer_fisher([], iter(()), _make_head, iter(()))
+    assert empty_scores == {}
+    assert not head_called
+
+
+def test_live_inv_q53_mistral_large5_check_level_domain_and_finiteness():
+    """INV-Q53 live: check_level rejects NaN/Inf/-Inf and out-of-range levels for mistral_large5."""
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, check_level
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    for valid in (3, 3.0, 3.5, 4, 4.0):
+        check_level(ml5_cfg, valid)
+
+    for invalid in (float("nan"), float("inf"), float("-inf"), 2.9, 4.1, 0, -1, 8):
+        with pytest.raises(ValueError):
+            check_level(ml5_cfg, invalid)
+
+    # Non-mistral_large5 configs pass through unchanged.
+    for level in (2, 3.5, 6, float("nan"), float("inf")):
+        check_level(other_cfg, level)
+
+
+def test_live_inv_q54_mistral_large5_plan_level_mapping():
+    """INV-Q54 live: plan_level maps (mistral_large5, 3.5) -> (3, True) and preserves other levels."""
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, plan_level
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    assert plan_level(ml5_cfg, 3.5) == (3, True)
+    assert plan_level(ml5_cfg, 3) == (3, False)
+    assert plan_level(ml5_cfg, 4) == (4, False)
+    assert plan_level(other_cfg, 3.5) == (3.5, False)
+    assert plan_level(other_cfg, 4) == (4, False)
+
+
+def test_live_inv_q55_mistral_large5_routed_up_formats_selection():
+    """INV-Q55 live: routed_up_formats selects only switch_mlp.w1 with MXFP4 format."""
+    from omlx.patches.mistral_large5.oq import routed_up_formats
+
+    paths = [
+        "language_model.model.layers.0.mlp.switch_mlp.w1",
+        "language_model.model.layers.12.mlp.switch_mlp.w1",
+        "language_model.model.layers.0.mlp.switch_mlp.w2",
+        "language_model.model.layers.0.mlp.switch_mlp.w1.weight",
+        "model.layers.0.mlp.switch_mlp.w1",
+        "language_model.model.layers.0.self_attn.qkv_proj",
+    ]
+    got = routed_up_formats(paths)
+    expected_fmt = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert got == {
+        "language_model.model.layers.0.mlp.switch_mlp.w1": expected_fmt,
+        "language_model.model.layers.12.mlp.switch_mlp.w1": expected_fmt,
+    }
+
+
+def test_live_inv_q56_mistral_large5_quant_override_rules():
+    """INV-Q56 live: quant_override enforces float modules, Q8 indexer wq_b, and model_type scoping."""
+    from omlx import oq
+    from omlx.patches.mistral_large5.oq import MODEL_TYPE, quant_override
+
+    ml5_cfg = {"model_type": MODEL_TYPE}
+    other_cfg = {"model_type": "qwen3"}
+
+    for suffix in (
+        ".self_attn.w_decay_beta",
+        ".self_attn.conv1d",
+        ".indexer.wk",
+        ".indexer.weights_proj",
+    ):
+        path = f"language_model.model.layers.0{suffix}"
+        assert quant_override(path, ml5_cfg) is False
+        assert quant_override(path, other_cfg) is None
+
+    wqb_path = "language_model.model.layers.1.self_attn.indexer.wq_b"
+    assert quant_override(wqb_path, ml5_cfg) == dict(oq._GLM_INDEXER_Q8)
+    assert quant_override(wqb_path, other_cfg) is None
+
+    regular_path = "language_model.model.layers.0.self_attn.o_proj"
+    assert quant_override(regular_path, ml5_cfg) is None
+
+
+def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
+    """INV-Q57 live: calibration_bytes handles empty per_block and computes trunk + max block."""
+    from omlx.patches.mistral_large5.oq import calibration_bytes
+
+    cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
+
+    empty_idx = SimpleNamespace(_index={})
+    assert calibration_bytes(empty_idx, cfg) == 0
+
+    trunk_only_idx = SimpleNamespace(
+        _index={
+            "tok_embeddings.weight": ("f", "BF16", 0, 1024, (16, 32), None),
+            "norm.weight": ("f", "BF16", 1024, 1088, (32,), None),
+            "mtp_norm.weight": ("f", "BF16", 1088, 2000, (32,), None),
+        }
+    )
+    assert calibration_bytes(trunk_only_idx, cfg) == 1088
+
+    mixed_idx = SimpleNamespace(
+        _index={
+            "tok_embeddings.weight": ("f", "BF16", 0, 500, (10, 25), None),
+            "layers.0.attention.wq.weight": ("f", "BF16", 500, 900, (10, 20), None),
+            "layers.1.ffn.ffn.w1.weight": ("f", "BF16", 900, 1700, (20, 20), None),
+            "layers.2.attention.wq.weight": ("f", "BF16", 1700, 2000, (15, 10), None),
+            "mtp_linear.weight": ("f", "BF16", 2000, 9000, (50, 70), None),
+        }
+    )
+    # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
+    assert calibration_bytes(mixed_idx, cfg) == 500 + 1200
+
+
+def test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():
+    """INV-Q58 live: _search_wls_scales scores init_scales first and rejects non-finite updates."""
+    from omlx.sym_block_int import _search_wls_scales
+
+    s = z3.Solver()
+    e_init, e_cand = z3.Reals("e_init_live e_cand_live")
+    s.add(e_init == 0, e_cand > e_init)
+    assert_sat_counterexample(s, "INV-Q58-live-synth")
+
+    # 1. Exact init_scales (zero error) must not be overwritten by worse or non-finite candidates.
+    wf = mx.array([[1.0, 2.0, -1.0, -2.0], [3.0, -3.0, 1.5, -1.5]], dtype=mx.float32)
+    init_scales = mx.array([1.0, 1.5], dtype=mx.float32)
+    worse = mx.array([2.0, 3.0], dtype=mx.float32)
+    nan_cand = mx.array([float("nan"), float("nan")], dtype=mx.float32)
+    inf_cand = mx.array([float("inf"), float("inf")], dtype=mx.float32)
+
+    def _qfn(x: mx.array) -> mx.array:
+        return mx.clip(mx.round(x), -7.0, 7.0)
+
+    out_s = _search_wls_scales(
+        wf,
+        init_scales,
+        [worse, nan_cand, inf_cand],
+        mx.float32,
+        _qfn,
+        refit_iters=2,
+    )
+    mx.eval(out_s)
+    assert mx.allclose(
+        out_s, init_scales, atol=1e-6
+    ).item(), f"INV-Q58 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
+
+    # 2. Suboptimal init_scales must still accept strictly better finite candidate.
+    subopt = mx.array([4.0, 6.0], dtype=mx.float32)
+    better = mx.array([1.0, 1.5], dtype=mx.float32)
+    out_better = _search_wls_scales(wf, subopt, [better], mx.float32, _qfn)
+    mx.eval(out_better)
+    assert mx.allclose(out_better, better, atol=1e-6).item()
+
+
+def test_live_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
+    """INV-Q59 live: _validate_cd_sweep_step and _run_gpu_cd_refinement decode rounded LUT indices."""
+    from omlx.sym_block_int import _run_gpu_cd_refinement, _validate_cd_sweep_step
+
+    s = z3.Solver()
+    k = z3.Int("k_live_q59")
+    frac = z3.Real("frac_live_q59")
+    s.add(k == 0, frac == z3.RealVal("0.75"))
+    m = assert_sat_counterexample(s, "INV-Q59-live-synth")
+    cand_scalar = float(eval_int(m, k)) + 0.75
+
+    # LUT = [-1.0, 0.0, 1.0, 2.0]; cand=0.75 -> trunc=0 (-1.0), round=1 (0.0).
+    lut = mx.array([-1.0, 0.0, 1.0, 2.0], dtype=mx.float32)
+    w = mx.full((1, 1, 128), -1.0, dtype=mx.float32)
+    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
+    cand = mx.full((1, 1, 128), cand_scalar, dtype=mx.float32)
+
+    # Residual consistent with rounded index (err = 0.0 - (-1.0) = 1.0), H = I.
+    r_round = s_full * lut[mx.round(cand).astype(mx.int32)] - w
+    accepted, should_stop, updated_last = _validate_cd_sweep_step(
+        cand, s_full, w, r_round, last=1.0, base_scale=1.0, lut=lut
+    )
+    assert not accepted and should_stop and updated_last == 1.0, (
+        f"INV-Q59 violated: fractional LUT candidate accepted via truncation: "
+        f"{(accepted, should_stop, updated_last)}"
+    )
+
+    # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
+    # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
+    init_codes = mx.zeros(
+        (1, 1, 128), dtype=mx.float32
+    )  # exact match: lut[0] = -1.0 -> obj = 0
+    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
+    h_b = mx.eye(128, dtype=mx.float32)[None]
+
+    def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
+        new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
+        dw = (
+            lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]
+        ) * s_g[:, None]
+        return (new_c, dw)
+
+    out_codes, out_s, _, _ = _run_gpu_cd_refinement(
+        w,
+        init_codes,
+        cur_s,
+        h_b,
+        rounds=1,
+        sweeps_for_round=1,
+        eval_every=1,
+        group_step=_fractional_step,
+        lut=lut,
+    )
+    mx.eval(out_codes, out_s)
+    assert mx.allclose(
+        out_codes, init_codes, atol=1e-6
+    ).item(), "INV-Q59 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
+
+
+def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
+    """INV-Q60 live: _hessian_refine_codes rejects float32 -inf d_obj overflow and preserves q."""
+    from omlx.sym_block_int import _hessian_refine_codes
+
+    s = z3.Solver()
+    d_neg_inf = z3.Bool("d_neg_inf_live_q60")
+    s.add(d_neg_inf)
+    assert_sat_counterexample(s, "INV-Q60-live-synth")
+
+    # Construct inputs where g_j = 1e37 and denom = 1e36 are finite, raw_step = +1,
+    # dw = 1e18, and d_obj = dw * (hd_j * dw - 2 * g_j) overflows float32 to -inf.
+    wf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
+    scales_f = mx.array([[1e18]], dtype=mx.float32)
+    q_init = mx.zeros((1, 1, 4), dtype=mx.int32)
+    hessian = mx.eye(4, dtype=mx.float32)[None] * 1e18
+
+    q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
+    mx.eval(q_out)
+    assert mx.array_equal(
+        q_out, q_init
+    ).item(), f"INV-Q60 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
+
+    # On well-conditioned finite inputs, quadratic objective must not increase.
+    wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
+    scales_ok = mx.array([[0.5]], dtype=mx.float32)
+    q_ok_init = mx.array([[[0, 0, 0, 0]]], dtype=mx.int32)
+    h_ok = mx.eye(4, dtype=mx.float32)[None]
+    q_ok_out = _hessian_refine_codes(
+        wf_ok, scales_ok, q_ok_init, h_ok, qmax=7.0, sweeps=2
+    )
+    mx.eval(q_ok_out)
+    err0 = wf_ok - q_ok_init.astype(mx.float32) * scales_ok[..., None]
+    err1 = wf_ok - q_ok_out.astype(mx.float32) * scales_ok[..., None]
+    obj0 = float(mx.sum(err0 * err0).item())
+    obj1 = float(mx.sum(err1 * err1).item())
+    assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6

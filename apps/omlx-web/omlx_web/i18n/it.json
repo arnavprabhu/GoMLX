@@ -408,6 +408,11 @@
   "models.search.filter.min_size": "Dimensione min",
   "models.search.filter.max_size": "Dimensione max",
   "models.search.filter.clear": "Cancella filtri",
+  "models.search.filter.capabilities_aria": "Filtra per capacità",
+  "models.capability.vision": "Visione",
+  "models.capability.tools": "Strumenti",
+  "models.capability.reasoning": "Ragionamento",
+  "models.capability.embedding": "Incorporamento",
   "models.search.button": "Cerca",
   "models.table.name": "Nome",
   "models.table.size": "Dimensione",
@@ -1282,6 +1287,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "Salva impostazioni",
+  "settings.save.retry": "Riprova salvataggio",
   "settings.save.saving": "Salvataggio...",
   "settings.models.table.pin": "Fissa",
   "settings.models.table.pin_on_tooltip": "Fissato: precaricato, mai rilasciato automaticamente; rischio OOM",
@@ -2668,8 +2674,5 @@
   "settings.search.status_many": "{count} impostazioni corrispondenti.",
   "settings.search.status_empty": "Nessuna impostazione corrispondente per \"{query}\".",
   "settings.search.status_switched_tab": "Passato a {tab}.",
-  "settings.search.status_cleared": "Ricerca azzerata.",
-  "settings.mcp.reconnect_server_label": "Riconnetti {server}",
-  "settings.mcp.reconnecting_server_label": "Riconnessione di {server}…",
-  "settings.mcp.tools_toggle_label": "{count} strumenti per {server}"
+  "settings.search.status_cleared": "Ricerca azzerata."
 }

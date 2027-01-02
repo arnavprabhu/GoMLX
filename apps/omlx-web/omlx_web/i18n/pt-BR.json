@@ -264,6 +264,11 @@
   "models.search.filter.min_size": "Tamanho Mín.",
   "models.search.filter.max_size": "Tamanho Máx.",
   "models.search.filter.clear": "Limpar filtros",
+  "models.search.filter.capabilities_aria": "Filtrar por capacidade",
+  "models.capability.vision": "Visão",
+  "models.capability.tools": "Ferramentas",
+  "models.capability.reasoning": "Raciocínio",
+  "models.capability.embedding": "Incorporação",
   "models.search.button": "Buscar",
   "models.table.name": "Nome",
   "models.table.size": "Tamanho",
@@ -1556,8 +1561,5 @@
   "settings.search.status_many": "{count} configurações correspondentes.",
   "settings.search.status_empty": "Nenhuma configuração corresponde a \"{query}\".",
   "settings.search.status_switched_tab": "Alternado para {tab}.",
-  "settings.search.status_cleared": "Pesquisa limpa.",
-  "settings.mcp.reconnect_server_label": "Reconectar {server}",
-  "settings.mcp.reconnecting_server_label": "Reconectando {server}…",
-  "settings.mcp.tools_toggle_label": "{count} ferramentas para {server}"
+  "settings.search.status_cleared": "Pesquisa limpa."
 }

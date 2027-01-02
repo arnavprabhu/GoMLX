@@ -317,6 +317,7 @@ def test_oq_pack_unpack_affine_codes_roundtrip_all_widths(
     group_size=st.sampled_from((32, 64)),
     degenerate_last_row=st.booleans(),
     subnormal_fp16_row=st.booleans(),
+    large_span_fp16_row=st.booleans(),
     seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
@@ -324,6 +325,7 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     group_size: int,
     degenerate_last_row: bool,
     subnormal_fp16_row: bool,
+    large_span_fp16_row: bool,
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
@@ -337,6 +339,13 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
         w_np[0, group_size:] = rng.integers(-16, 17, size=(group_size,)).astype(
             np.float32
         ) * (2.0**-24)
+    if large_span_fp16_row:
+        half_gs = group_size // 2
+        w_np[1, :half_gs] = -65504.0
+        w_np[1, half_gs:group_size] = 65472.0
+        w_np[1, group_size:] = rng.uniform(
+            -65504.0, 65472.0, size=(group_size,)
+        ).astype(np.float32)
     if degenerate_last_row:
         w_np[-1, :] = float(rng.uniform(-0.5, 0.5))
     w = mx.array(w_np, dtype=mx.float16)
@@ -354,21 +363,61 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
 
     n_bins = mx.array((1 << bits) - 1, mx.float32)
     s0, b0 = oq._affine_minmax_params(grouped, bits)
-    s0_st = s0.astype(mx.float16).astype(mx.float32)
-    b0_st = b0.astype(mx.float16).astype(mx.float32)
+    s0_st = mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    b0_st = mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
     c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
     err0 = mx.sum(imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True)
 
     s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
     c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
-    err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
-    mx.eval(s1, b1, err0, err1)
+    res1 = grouped - (c1 * s1 + b1)
+    err1 = mx.sum(imp * res1**2, axis=-1, keepdims=True)
+    mx.eval(s1, b1, res1, err0, err1)
 
     assert bool(mx.all(mx.isfinite(s1)).item())
     assert bool(mx.all(mx.isfinite(b1)).item())
+    assert bool(mx.all(mx.isfinite(res1)).item())
     assert bool(mx.all(mx.isfinite(err1)).item())
     assert float(np.asarray(mx.min(mx.abs(s1)).item()).item()) > 0.0
+    assert float(np.asarray(mx.max(mx.abs(s1)).item()).item()) <= 65504.0
+    assert float(np.asarray(mx.max(mx.abs(b1)).item()).item()) <= 65504.0
     assert bool(mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item())
+
+    if large_span_fp16_row:
+        half_gs = group_size // 2
+        big_np = np.empty((1, 1, group_size), dtype=np.float32)
+        big_np[0, 0, :half_gs] = -200000.0
+        big_np[0, 0, half_gs:] = 200000.0
+        big_grouped = mx.array(big_np, dtype=mx.float32)
+        big_imp = imp[:1, :1, :]
+        big_s0, big_b0 = oq._affine_minmax_params(big_grouped, bits)
+        big_s0_st = (
+            mx.clip(big_s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        big_b0_st = (
+            mx.clip(big_b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        big_c0 = mx.clip(mx.round((big_grouped - big_b0_st) / big_s0_st), 0, n_bins)
+        big_err0 = mx.sum(
+            big_imp * (big_grouped - (big_c0 * big_s0_st + big_b0_st)) ** 2,
+            axis=-1,
+            keepdims=True,
+        )
+        big_s1, big_b1 = oq._weighted_lsq_refit(
+            big_grouped, big_imp, big_s0, big_b0, bits, mx.float16
+        )
+        big_c1 = mx.clip(mx.round((big_grouped - big_b1) / big_s1), 0, n_bins)
+        big_res1 = big_grouped - (big_c1 * big_s1 + big_b1)
+        big_err1 = mx.sum(big_imp * big_res1**2, axis=-1, keepdims=True)
+        mx.eval(big_s1, big_b1, big_res1, big_err0, big_err1)
+        assert bool(mx.all(mx.isfinite(big_s1)).item())
+        assert bool(mx.all(mx.isfinite(big_b1)).item())
+        assert bool(mx.all(mx.isfinite(big_res1)).item())
+        assert bool(mx.all(mx.isfinite(big_err1)).item())
+        assert float(np.asarray(mx.min(mx.abs(big_s1)).item()).item()) > 0.0
+        assert float(np.asarray(mx.max(mx.abs(big_s1)).item()).item()) <= 65504.0
+        assert float(np.asarray(mx.max(mx.abs(big_b1)).item()).item()) <= 65504.0
+        assert bool(mx.all(big_err1 <= big_err0 + 1e-6).item())
 
     packed, scales, biases = oq._weighted_affine_quantize(w, group_size, bits, imp_1d)
     mx.eval(packed, scales, biases)
@@ -378,6 +427,8 @@ def test_oq_weighted_lsq_refit_and_weighted_affine_quantize_invariants(
     assert bool(mx.all(mx.isfinite(scales)).item())
     assert bool(mx.all(mx.isfinite(biases)).item())
     assert float(np.asarray(mx.min(mx.abs(scales)).item()).item()) > 0.0
+    assert float(np.asarray(mx.max(mx.abs(scales)).item()).item()) <= 65504.0
+    assert float(np.asarray(mx.max(mx.abs(biases)).item()).item()) <= 65504.0
 
 
 @profile_settings(ci_max_examples=12, deadline=None)
@@ -4180,6 +4231,173 @@ def test_prop_sym_block_sensitivity_monotonicity_and_default_yaqa(
             scored["model.layers.1.mlp.switch_mlp.down_proj"]
             >= scored["model.layers.0.mlp.switch_mlp.down_proj"]
         )
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    oq_level=st.one_of(
+        st.floats(
+            min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False
+        ),
+        st.sampled_from(
+            [3, 3.0, 3.5, 4, 4.0, float("nan"), float("inf"), float("-inf")]
+        ),
+    ),
+    is_ml5=st.booleans(),
+    layer_idx=st.integers(min_value=0, max_value=31),
+    trunk_bytes=st.lists(
+        st.integers(min_value=0, max_value=10_000), min_size=0, max_size=3
+    ),
+    block_bytes=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=2),
+            st.integers(min_value=0, max_value=10_000),
+        ),
+        min_size=0,
+        max_size=6,
+    ),
+)
+def test_prop_mistral_large5_oq_level_plan_override_and_calibration_bytes(
+    oq_level: float,
+    is_ml5: bool,
+    layer_idx: int,
+    trunk_bytes: list[int],
+    block_bytes: list[tuple[int, int]],
+) -> None:
+    """Mistral Large 5 oQ check_level, plan_level, routed_up_formats, quant_override, and calibration_bytes invariants."""
+    from omlx.patches.mistral_large5 import oq as ml5_oq
+
+    config = {"model_type": ml5_oq.MODEL_TYPE if is_ml5 else "qwen3"}
+
+    # check_level: non-finite or out-of-range levels must raise ValueError for mistral_large5.
+    if is_ml5 and (not math.isfinite(oq_level) or oq_level < 3 or oq_level > 4):
+        with pytest.raises(ValueError):
+            ml5_oq.check_level(config, oq_level)
+    else:
+        ml5_oq.check_level(config, oq_level)
+
+    # plan_level: only (mistral_large5, 3.5) maps to (3, True).
+    planned, keep_routed_up = ml5_oq.plan_level(config, oq_level)
+    if is_ml5 and oq_level == 3.5:
+        assert planned == 3
+        assert keep_routed_up is True
+    else:
+        if math.isnan(oq_level):
+            assert math.isnan(planned)
+        else:
+            assert planned == oq_level
+        assert keep_routed_up is False
+
+    # routed_up_formats: matches switch_mlp.w1 and excludes switch_mlp.w2.
+    w1_path = f"language_model.model.layers.{layer_idx}.mlp.switch_mlp.w1"
+    w2_path = f"language_model.model.layers.{layer_idx}.mlp.switch_mlp.w2"
+    formats = ml5_oq.routed_up_formats([w1_path, w2_path])
+    assert formats == {w1_path: {"bits": 4, "group_size": 32, "mode": "mxfp4"}}
+
+    # quant_override: fixed float passthrough and Q8 indexer rules scoped to mistral_large5.
+    float_path = f"language_model.model.layers.{layer_idx}.self_attn.conv1d"
+    wqb_path = f"language_model.model.layers.{layer_idx}.self_attn.indexer.wq_b"
+    plain_path = f"language_model.model.layers.{layer_idx}.self_attn.o_proj"
+    if is_ml5:
+        assert ml5_oq.quant_override(float_path, config) is False
+        assert ml5_oq.quant_override(wqb_path, config) == dict(oq._GLM_INDEXER_Q8)
+        assert ml5_oq.quant_override(plain_path, config) is None
+    else:
+        assert ml5_oq.quant_override(float_path, config) is None
+        assert ml5_oq.quant_override(wqb_path, config) is None
+        assert ml5_oq.quant_override(plain_path, config) is None
+
+    # calibration_bytes: empty per_block returns trunk, and MTP keys never count toward trunk.
+    top_keys = ("tok_embeddings.weight", "norm.weight", "output.weight")
+    entries: dict[str, tuple] = {}
+    offset = 0
+    expected_trunk = 0
+    for key, size in zip(top_keys, trunk_bytes):
+        entries[key] = ("f", "BF16", offset, offset + size, (1,), None)
+        offset += size
+        expected_trunk += size
+    entries["mtp_norm.weight"] = ("f", "BF16", offset, offset + 512, (1,), None)
+    offset += 512
+
+    # Pattern "M-M*E" has 3 sublayers: sublayers 0, 1 -> block 0; sublayer 2 -> block 1.
+    per_block_expected: dict[int, int] = {}
+    for idx_i, (sublayer, size) in enumerate(block_bytes):
+        key = f"layers.{sublayer}.attention.wq_{idx_i}.weight"
+        entries[key] = ("f", "BF16", offset, offset + size, (1,), None)
+        offset += size
+        block_id = 0 if sublayer < 2 else 1
+        per_block_expected[block_id] = per_block_expected.get(block_id, 0) + size
+
+    cal_cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
+    got_bytes = ml5_oq.calibration_bytes(SimpleNamespace(_index=entries), cal_cfg)
+    expected_bytes = expected_trunk + max(per_block_expected.values(), default=0)
+    assert got_bytes == expected_bytes
+    assert got_bytes >= expected_trunk >= 0
+
+
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    n_layers=st.integers(min_value=0, max_value=4),
+    seq_len=st.integers(min_value=1, max_value=6),
+    values=st.lists(
+        st.floats(
+            min_value=0.0,
+            max_value=1e4,
+            allow_nan=False,
+            allow_infinity=False,
+            width=32,
+        ),
+        min_size=24,
+        max_size=24,
+    ),
+    bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+    inject_bad=st.booleans(),
+)
+def test_prop_oq_sensitivity_fisher_normalization_and_empty_inputs(
+    n_layers: int,
+    seq_len: int,
+    values: list[float],
+    bad_val: float,
+    inject_bad: bool,
+) -> None:
+    """_add_normalized and streamed_layer_fisher preserve finite math, isolate NaN/Inf, and guard empty inputs."""
+    from omlx.oq_sensitivity import _add_normalized, streamed_layer_fisher
+
+    # streamed_layer_fisher with empty inputs always returns {} without raising IndexError.
+    assert streamed_layer_fisher([], iter(()), lambda: nn.Linear(4, 4), iter(())) == {}
+
+    scores: dict[str, dict[int, float]] = {"dense": {i: 0.0 for i in range(n_layers)}}
+    if n_layers == 0:
+        _add_normalized(scores, {"dense": {}})
+        assert scores == {"dense": {}}
+        return
+
+    by_layer: dict[int, mx.array] = {}
+    clean_rows: list[list[float]] = []
+    for layer in range(n_layers):
+        row = list(values[layer * seq_len : (layer + 1) * seq_len])
+        if inject_bad and layer == 0:
+            bad_row = list(row)
+            bad_row[0] = bad_val
+            by_layer[layer] = mx.array([bad_row], dtype=mx.float32)
+            row[0] = 0.0
+        else:
+            by_layer[layer] = mx.array([row], dtype=mx.float32)
+        clean_rows.append(row)
+
+    _add_normalized(scores, {"dense": by_layer})
+
+    # Reference computation on sanitized finite values.
+    stacked_ref = mx.array([[r] for r in clean_rows], dtype=mx.float32)
+    total_ref = mx.sqrt(mx.maximum(stacked_ref.sum(axis=0), 1e-30))
+    expected = (stacked_ref / total_ref).sum(axis=(1, 2)).tolist()
+    assert isinstance(expected, list)
+
+    for layer in range(n_layers):
+        val = scores["dense"][layer]
+        assert math.isfinite(val)
+        assert val >= 0.0
+        assert math.isclose(val, float(expected[layer]), rel_tol=1e-5, abs_tol=1e-6)
 
 
 @profile_settings(ci_max_examples=20, deadline=None)
