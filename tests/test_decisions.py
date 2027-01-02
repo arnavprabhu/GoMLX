@@ -597,3 +597,35 @@ def test_systemone_large_questions_compose_multiple_rounds(kind):
     assert result["input_tokens"] == sum(
         len(call["messages"][0]["content"]) for call in engine.calls
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_decide_supports_sync_and_async_prepare_callbacks(is_async):
+    engine = _FakeChatEngine(lambda text, letters: [2.0, 0.0])
+    request = _request(
+        questions=[
+            {"type": "predicate", "name": "ok", "instructions": "Is checkout down?"}
+        ]
+    )
+    seen_messages = []
+
+    def sync_prepare(messages):
+        seen_messages.append(messages)
+        return {"_prepared_prompt": ("prompt", [1, 2, 3])}
+
+    async def async_prepare(messages):
+        await asyncio.sleep(0)
+        seen_messages.append(messages)
+        return {"_prepared_prompt": ("prompt", [1, 2, 3])}
+
+    result = await decisions.decide(
+        engine,
+        request,
+        False,
+        prepare=async_prepare if is_async else sync_prepare,
+    )
+
+    assert len(result["answers"]) == 1
+    assert len(seen_messages) == 1
+    assert engine.calls[0]["_prepared_prompt"] == ("prompt", [1, 2, 3])
