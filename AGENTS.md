@@ -24,7 +24,7 @@ python -m pytest tests/formal/         # Z3 SMT proofs and live conformance
 python -m pytest tests/property/       # Hypothesis property tests
 ```
 
-See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
+For Swift changes under `apps/omlx-mac/`, also run `make lint-swift && make format-check-swift` (uses `scripts/check_swift.py` with `.swiftlint.yml` and `.swift-format` matching macOS CI). See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
 
 ## Local Secret Scanning (Gitleaks)
 
@@ -37,6 +37,22 @@ pre-commit run gitleaks --all-files  # Scan all tracked files across the reposit
 
 - Do **not** skip `gitleaks` (`SKIP=gitleaks`) to bypass a finding.
 - For synthetic test keys or benign placeholders, either add a narrowly scoped `condition = "AND"` entry (matching both file path and regex) in `.gitleaks.toml` or append an inline `# gitleaks:allow` comment on the specific line.
+
+## Web UI Browser Tests
+
+To run the Playwright browser integration suite locally (matching the `web-ui-browser` CI job):
+
+```bash
+# One-time setup
+python3 -m pip install --group web-ui
+python3 -m playwright install chromium
+
+# Run browser tests
+make test-web-browser
+
+# Optional: save full-page failure screenshots and Playwright trace zips locally
+OMLX_PW_ARTIFACT_DIR=/tmp/web-ui-browser-artifacts make test-web-browser
+```
 
 ## Templates & Guidelines
 
