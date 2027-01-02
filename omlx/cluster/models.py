@@ -180,8 +180,8 @@ def atomic_write_json(
                 stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        os.chmod(path, 0o600)
+        Path(temporary).replace(path)
+        Path(path).chmod(0o600)
     finally:
         with suppress(FileNotFoundError):
-            os.unlink(temporary)
+            Path(temporary).unlink()

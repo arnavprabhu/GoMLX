@@ -1618,7 +1618,7 @@ def _import_impl(args) -> int:
     raw_path = str(getattr(args, "path", "") or "").strip()
     if not raw_path:
         raise CLIError("Source path is required.", exit_code=2)
-    abs_path = os.path.abspath(os.path.expanduser(raw_path))
+    abs_path = os.path.normpath(Path(raw_path).expanduser().absolute())
 
     mode = getattr(args, "mode", None) or "symbolic-link"
     user_repo = getattr(args, "user_repo", None)
@@ -2039,13 +2039,13 @@ def _unquote_cli_path(raw: str) -> str:
     value = raw.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         return value[1:-1]
-    if "\\ " in value and not os.path.exists(os.path.expanduser(value)):
+    if "\\ " in value and not Path(value).expanduser().exists():
         return value.replace("\\ ", " ")
     return value
 
 
 def _validate_local_file(raw_path: str, *, max_bytes: int, label: str) -> Path:
-    path = Path(os.path.expanduser(raw_path))
+    path = Path(raw_path).expanduser()
     if not path.exists():
         raise CLIError(f"{label} not found: {raw_path}")
     if path.is_dir():
@@ -2066,7 +2066,7 @@ def _validate_local_file(raw_path: str, *, max_bytes: int, label: str) -> Path:
 
 
 def _load_image_attachment(raw_path: str) -> _Attachment:
-    suffix = Path(os.path.expanduser(raw_path)).suffix.lower()
+    suffix = Path(raw_path).expanduser().suffix.lower()
     mime_type = _IMAGE_MIME_TYPES.get(suffix)
     if mime_type is None:
         supported = ", ".join(sorted(_IMAGE_MIME_TYPES))
@@ -2091,7 +2091,7 @@ def _load_image_attachment(raw_path: str) -> _Attachment:
 
 
 def _load_file_attachment(raw_path: str) -> _Attachment:
-    expanded = Path(os.path.expanduser(raw_path))
+    expanded = Path(raw_path).expanduser()
     suffix = expanded.suffix.lower()
     basename = expanded.name.lower()
     if suffix in _IMAGE_MIME_TYPES:
@@ -2155,7 +2155,7 @@ def _load_file_attachment(raw_path: str) -> _Attachment:
 
 def _load_any_attachment(raw_path: str) -> _Attachment:
     cleaned = _unquote_cli_path(raw_path)
-    suffix = Path(os.path.expanduser(cleaned)).suffix.lower()
+    suffix = Path(cleaned).expanduser().suffix.lower()
     if suffix in _IMAGE_MIME_TYPES:
         return _load_image_attachment(cleaned)
     return _load_file_attachment(cleaned)
@@ -2176,7 +2176,7 @@ def _parse_schema_spec(spec: str) -> tuple[dict[str, object], str]:
             raise CLIError(f"Invalid JSON schema: {exc}") from exc
     else:
         path_str = _unquote_cli_path(raw)
-        path = Path(os.path.expanduser(path_str))
+        path = Path(path_str).expanduser()
         if path.is_dir():
             raise CLIError(f"Schema path is a directory, not a file: {spec}")
         if path.exists():
@@ -2260,9 +2260,9 @@ def _extract_inline_image_paths(text: str) -> tuple[str, list[str]]:
                 continue
             if Path(candidate).suffix.lower() not in _IMAGE_MIME_TYPES:
                 continue
-            expanded = os.path.expanduser(candidate)
-            if os.path.isfile(expanded):
-                found_path = expanded
+            expanded = Path(candidate).expanduser()
+            if expanded.is_file():
+                found_path = str(expanded)
                 break
 
         if found_path is not None:
@@ -2455,17 +2455,17 @@ def _repl_history() -> Iterator[None]:
         yield
         return
 
-    history_path = os.path.expanduser("~/.omlx/run_history")
+    history_path = Path("~/.omlx/run_history").expanduser()
     with contextlib.suppress(OSError):
         readline.set_history_length(1000)
-        if os.path.exists(history_path):
-            readline.read_history_file(history_path)
+        if history_path.exists():
+            readline.read_history_file(str(history_path))
     try:
         yield
     finally:
         with contextlib.suppress(OSError):
-            os.makedirs(os.path.dirname(history_path), exist_ok=True)
-            readline.write_history_file(history_path)
+            history_path.parent.mkdir(parents=True, exist_ok=True)
+            readline.write_history_file(str(history_path))
 
 
 def _read_repl_input() -> str:
@@ -2652,7 +2652,7 @@ def _parse_stop_input(raw: str) -> list[str]:
 
 
 def _sessions_dir() -> Path:
-    return Path(os.path.expanduser("~/.omlx/sessions"))
+    return Path("~/.omlx/sessions").expanduser()
 
 
 def _is_explicit_session_path(spec: str) -> bool:
@@ -2669,7 +2669,7 @@ def _resolve_session_path(spec: str) -> Path:
     if not cleaned:
         raise CLIError("Session name or path cannot be empty.")
     if _is_explicit_session_path(cleaned):
-        path = Path(os.path.expanduser(cleaned))
+        path = Path(cleaned).expanduser()
         if path.exists() and path.is_dir():
             raise CLIError(f"Session path is a directory: {path}")
         return path
@@ -2737,14 +2737,14 @@ def _save_session_file(
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        Path(tmp_path).replace(path)
         tmp_path = None
     except OSError as exc:
         raise CLIError(f"Failed to save session to '{path}': {exc}") from exc
     finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+                Path(tmp_path).unlink()
     return path
 
 

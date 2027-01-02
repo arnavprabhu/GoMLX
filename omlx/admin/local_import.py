@@ -419,7 +419,7 @@ def _remove_existing_destination(dest: Path) -> None:
 def _link_or_copy_file(src: Path, dst: Path, mode: ImportMode) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if mode == "symbolic-link":
-        os.symlink(src, dst)
+        dst.symlink_to(src)
     elif mode == "hard-link":
         try:
             os.link(src, dst)
@@ -455,7 +455,7 @@ def execute_local_import(plan: ImportPlan) -> None:
 
     try:
         if plan.is_directory_symlink:
-            os.symlink(plan.source_path, dest, target_is_directory=True)
+            dest.symlink_to(plan.source_path, target_is_directory=True)
             return
 
         if plan.format == "mlx" and plan.mode == "copy":

@@ -111,7 +111,7 @@ def _write_json(path: Path, data: dict) -> None:
         json.dump(data, out)
         out.flush()
         os.fsync(out.fileno())
-    os.replace(pending, path)
+    pending.replace(path)
 
 
 def _folder_size(path: Path) -> int:

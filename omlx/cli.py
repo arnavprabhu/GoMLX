@@ -157,7 +157,7 @@ def _migrate_saved_network_auth(settings, args) -> None:
             json.dump(data, output, indent=2)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, path)
+        temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -176,7 +176,7 @@ def _post_startup_notice(message: str) -> None:
     temporary = notice.with_suffix(".tmp")
     try:
         temporary.write_text(earlier + message, encoding="utf-8")
-        os.replace(temporary, notice)
+        temporary.replace(notice)
     finally:
         temporary.unlink(missing_ok=True)
 

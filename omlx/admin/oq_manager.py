@@ -265,7 +265,7 @@ class OQManager:
         on_complete: Optional[Callable] = None,
     ):
         self._model_dirs = [Path(d) for d in model_dirs]
-        self._output_dir = self._model_dirs[0] if self._model_dirs else Path(".")
+        self._output_dir = self._model_dirs[0] if self._model_dirs else Path()
         self._tasks: dict[str, QuantTask] = {}
         self._active_tasks: dict[str, asyncio.Task] = {}
         self._progress_tasks: dict[str, asyncio.Task] = {}

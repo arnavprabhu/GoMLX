@@ -18,6 +18,7 @@ import subprocess
 import threading
 import unicodedata
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -951,13 +952,16 @@ class STTEngine(_NonStreamingEngineBase):
         if self._model is None:
             raise RuntimeError("Engine not started. Call start() first.")
 
-        import os
         import time
 
-        file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+        audio_file = Path(audio_path)
+        file_size = audio_file.stat().st_size if audio_file.exists() else 0
         logger.info(
             "STT transcribe: model=%s, file=%s (%d bytes), language=%s",
-            self._model_name, os.path.basename(audio_path), file_size, language,
+            self._model_name,
+            audio_file.name,
+            file_size,
+            language,
         )
 
         model = self._model
@@ -1149,13 +1153,16 @@ class STTEngine(_NonStreamingEngineBase):
             }
             return
 
-        import os
         import time
 
-        file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+        audio_file = Path(audio_path)
+        file_size = audio_file.stat().st_size if audio_file.exists() else 0
         logger.info(
             "STT stream transcribe: model=%s, file=%s (%d bytes), language=%s",
-            self._model_name, os.path.basename(audio_path), file_size, language,
+            self._model_name,
+            audio_file.name,
+            file_size,
+            language,
         )
 
         model = self._model
@@ -1235,17 +1242,20 @@ class STTEngine(_NonStreamingEngineBase):
         explicit ``language``, each segment auto-detects — code-switched
         audio comes out per-segment in its own language.
         """
-        import os
         import time
 
         model = self._model
         loop = asyncio.get_running_loop()
 
-        file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+        audio_file = Path(audio_path)
+        file_size = audio_file.stat().st_size if audio_file.exists() else 0
         logger.info(
             "STT segmented stream transcribe: model=%s, file=%s (%d bytes), "
             "language=%s",
-            self._model_name, os.path.basename(audio_path), file_size, language,
+            self._model_name,
+            audio_file.name,
+            file_size,
+            language,
         )
         t0 = time.monotonic()
 
@@ -1318,7 +1328,6 @@ class STTEngine(_NonStreamingEngineBase):
         pending-token fallback for tokenizers without decoder metadata) and
         resolves the ``language {name}<asr_text>`` prefix once per chunk.
         """
-        import os
         import time
 
         from mlx_audio.stt.models.qwen3_asr.qwen3_asr import (
@@ -1331,11 +1340,14 @@ class STTEngine(_NonStreamingEngineBase):
         tokenizer = model._tokenizer
         loop = asyncio.get_running_loop()
 
-        file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+        audio_file = Path(audio_path)
+        file_size = audio_file.stat().st_size if audio_file.exists() else 0
         logger.info(
-            "STT token stream transcribe: model=%s, file=%s (%d bytes), "
-            "language=%s",
-            self._model_name, os.path.basename(audio_path), file_size, language,
+            "STT token stream transcribe: model=%s, file=%s (%d bytes), " "language=%s",
+            self._model_name,
+            audio_file.name,
+            file_size,
+            language,
         )
         t0 = time.monotonic()
 

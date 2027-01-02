@@ -12,7 +12,6 @@ from __future__ import annotations
 import errno
 import ipaddress
 import json
-import os
 import secrets
 import socket
 import time
@@ -517,7 +516,7 @@ def launch(
             sock,
             {
                 "op": "start",
-                "model": os.path.basename(model_dir),
+                "model": Path(model_dir).name,
                 "model_type": model_type,
                 "layers": layers,
                 "warm_tokens": warm_tokens,

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
 from ..quant_preflight import (
@@ -49,7 +48,7 @@ def same_volume(path_a: Path | str, path_b: Path | str) -> bool:
     try:
         existing_a = _nearest_existing_path(path_a)
         existing_b = _nearest_existing_path(path_b)
-        return os.stat(existing_a).st_dev == os.stat(existing_b).st_dev
+        return Path(existing_a).stat().st_dev == Path(existing_b).stat().st_dev
     except OSError:
         try:
             return (

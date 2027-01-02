@@ -104,7 +104,8 @@ def read_rate(model_path: str | Path) -> float:
             nocache = getattr(fcntl, "F_NOCACHE", None)
             if nocache is not None:
                 fcntl.fcntl(file, nocache, 1)
-            for offset in range(0, os.path.getsize(path) - len(target), len(target)):
+            file_size = path.stat().st_size
+            for offset in range(0, file_size - len(target), len(target)):
                 for future in _read(file.fileno(), offset, target):
                     future.result()
                 done += len(target)

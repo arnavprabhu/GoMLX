@@ -276,7 +276,7 @@ def write_codex_model_catalog(
     temporary.write_text(
         json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    os.replace(temporary, catalog_path)
+    temporary.replace(catalog_path)
     return catalog_path
 
 

@@ -318,7 +318,7 @@ def _set_serve_release(
         )
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(encoded)
-        os.replace(temporary, local_path)
+        Path(temporary).replace(local_path)
 
     if local_only:
         return

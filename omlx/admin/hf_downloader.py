@@ -808,7 +808,7 @@ def _stale_bytes(stale: dict[str, tuple[int, int]], files: dict) -> int:
             del stale[path]
             continue
         try:
-            if os.stat(path).st_ino != inode:
+            if Path(path).stat().st_ino != inode:
                 del stale[path]
                 continue
         except OSError:

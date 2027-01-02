@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -113,7 +112,7 @@ def model_modified_at(model_path: str | None) -> str:
     """Return the RFC3339 modification time for a model path, falling back to now."""
     if model_path:
         try:
-            mtime = os.path.getmtime(model_path)
+            mtime = Path(model_path).stat().st_mtime
             return utc_rfc3339_from_timestamp(mtime)
         except OSError:
             pass

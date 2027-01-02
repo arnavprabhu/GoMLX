@@ -623,17 +623,18 @@ class SSDPromptSnapshotStore:
         descriptor, temporary = tempfile.mkstemp(
             prefix=".index.", suffix=".json", dir=self.directory
         )
+        temporary_path = Path(temporary)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self._manifest_path)
+            temporary_path.replace(self._manifest_path)
         except OSError as error:
             with suppress(OSError):
                 os.close(descriptor)
             with suppress(OSError):
-                os.unlink(temporary)
+                temporary_path.unlink()
             logger.warning("could not persist prompt snapshot manifest: %s", error)
 
     def _chain_keys(self, model: Any, tokens: tuple[int, ...]) -> list[str]:
@@ -681,28 +682,29 @@ class SSDPromptSnapshotStore:
                 return True
             clear_generation = self._clear_generation
         target = self._path(key)
-        temporary = None
+        temporary: Path | None = None
         try:
             # A ``.safetensors`` suffix matters: ``mx.save_safetensors`` appends
             # it otherwise, and the atomic rename below would miss the real file.
-            descriptor, temporary = tempfile.mkstemp(
+            descriptor, temp_name = tempfile.mkstemp(
                 prefix=f".{key}.", suffix=".safetensors", dir=self.directory
             )
+            temporary = Path(temp_name)
             os.close(descriptor)
-            _save_prompt_snapshot(temporary, wrapped)
-            size = os.path.getsize(temporary)
+            _save_prompt_snapshot(str(temporary), wrapped)
+            size = temporary.stat().st_size
         except OSError:
             # A transient disk problem: drop this snapshot, keep the store live.
             if temporary is not None:
                 with suppress(OSError):
-                    os.unlink(temporary)
+                    temporary.unlink()
             return False
         except Exception as error:
             # The cache type itself cannot be serialised. Stop trying for this
             # model so a boundary is not paid for on every request.
             if temporary is not None:
                 with suppress(OSError):
-                    os.unlink(temporary)
+                    temporary.unlink()
             self._serialisable = False
             logger.warning(
                 "prompt snapshot store disabled: %s: %s",
@@ -712,18 +714,18 @@ class SSDPromptSnapshotStore:
             return False
         if self.max_bytes is not None and size > self.max_bytes:
             with suppress(OSError):
-                os.unlink(temporary)
+                temporary.unlink()
             return False
         with self._lock:
             if self._clear_generation != clear_generation:
                 with suppress(OSError):
-                    os.unlink(temporary)
+                    temporary.unlink()
                 return False
             try:
-                os.replace(temporary, target)
+                temporary.replace(target)
             except OSError:
                 with suppress(OSError):
-                    os.unlink(temporary)
+                    temporary.unlink()
                 return False
             previous = self._index.pop(key, None)
             if previous is not None:

@@ -697,7 +697,7 @@ class VisionFeatureSSDCache:
                                 del self._pending_write_entries[key]
                                 self._pending_write_keys.discard(key)
                     else:
-                        os.rename(str(temp_path), str(file_path))
+                        temp_path.rename(file_path)
 
                         with self._ssd_lock:
                             current = self._ssd_index.get(key)

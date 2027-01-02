@@ -30,7 +30,7 @@ def _write(path: Path, data: dict[str, Any]) -> None:
         json.dump(data, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp.replace(path)
 
 
 class State:

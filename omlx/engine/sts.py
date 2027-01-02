@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import tempfile
+from pathlib import Path
 from typing import Any, Dict
 
 import mlx.core as mx
@@ -66,8 +67,8 @@ def _detect_sts_family(model_name: str, config_model_type: str = "") -> str:
             return family
 
     # 2) Try to read architectures from config.json on disk
-    config_path = os.path.join(model_name, "config.json")
-    if os.path.isfile(config_path):
+    config_path = Path(model_name) / "config.json"
+    if config_path.is_file():
         try:
             import json
             with open(config_path) as f:
@@ -155,8 +156,9 @@ def _process_deepfilternet(model, audio_path: str, **kwargs) -> bytes:
         with open(out_path, "rb") as f:
             return f.read()
     finally:
-        if os.path.exists(out_path):
-            os.unlink(out_path)
+        out_file = Path(out_path)
+        if out_file.exists():
+            out_file.unlink()
 
 
 def _process_mossformer2(model, audio_path: str, **kwargs) -> bytes:
@@ -346,11 +348,14 @@ class STSEngine(_NonStreamingEngineBase):
 
         import time
 
-        file_size = os.path.getsize(audio_path) if os.path.exists(audio_path) else 0
+        audio_file = Path(audio_path)
+        file_size = audio_file.stat().st_size if audio_file.exists() else 0
         logger.info(
             "STS process: model=%s, family=%s, file=%s (%d bytes)",
-            self._model_name, self._family,
-            os.path.basename(audio_path), file_size,
+            self._model_name,
+            self._family,
+            audio_file.name,
+            file_size,
         )
 
         family = self._family

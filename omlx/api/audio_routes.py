@@ -15,7 +15,6 @@ import io
 import json
 import logging
 import math
-import os
 import re
 import tempfile
 import uuid
@@ -257,11 +256,11 @@ def _write_ref_audio_tempfile(audio_bytes: Optional[bytes]) -> Optional[str]:
 
 
 def _cleanup_tempfile(path: Optional[str]) -> None:
-    if path and os.path.exists(path):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    if path:
+        tmp_path = Path(path)
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
 
 
 async def _cleanup_tempfile_async(path: str | None) -> None:
@@ -314,7 +313,7 @@ class _StagedUpload:
 async def _staged_audio_upload(file: UploadFile) -> AsyncIterator[_StagedUpload]:
     # Remap video container extensions to .m4a so mlx-audio routes them
     # through ffmpeg instead of miniaudio (which cannot decode containers).
-    suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
+    suffix = Path(file.filename or "audio.wav").suffix or ".wav"
     if suffix.lower() in _VIDEO_CONTAINERS:
         suffix = ".m4a"
     limit = _max_audio_upload_bytes()

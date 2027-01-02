@@ -102,7 +102,7 @@ def generate_ssh_key_pair(
 
     # Ensure SSH directory exists
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(key_path.parent, 0o700)
+    key_path.parent.chmod(0o700)
     pubkey_path = Path(str(key_path) + ".pub")
 
     # ssh-keygen prompts before overwriting an existing path, which a server
@@ -150,18 +150,18 @@ def generate_ssh_key_pair(
             if public_key_existed:
                 shutil.copy2(pubkey_path, backup_public_path)
             try:
-                os.replace(generated_public_path, pubkey_path)
-                os.replace(generation_path, key_path)
+                generated_public_path.replace(pubkey_path)
+                generation_path.replace(key_path)
             except Exception:
                 if public_key_existed:
-                    os.replace(backup_public_path, pubkey_path)
+                    backup_public_path.replace(pubkey_path)
                 else:
                     with suppress(FileNotFoundError):
                         pubkey_path.unlink()
                 raise
 
-        os.chmod(key_path, 0o600)
-        os.chmod(pubkey_path, 0o644)
+        key_path.chmod(0o600)
+        pubkey_path.chmod(0o644)
     finally:
         if rotation_dir is not None:
             rotation_dir.cleanup()
@@ -194,7 +194,7 @@ def install_authorized_key(
 
     # Ensure SSH directory exists
     authorized_keys_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(authorized_keys_path.parent, 0o700)
+    authorized_keys_path.parent.chmod(0o700)
 
     # Read existing keys
     existing_keys: set[str] = set()
@@ -213,7 +213,7 @@ def install_authorized_key(
     with authorized_keys_path.open("a") as f:
         f.write(public_key.strip() + "\n")
 
-    os.chmod(authorized_keys_path, 0o600)
+    authorized_keys_path.chmod(0o600)
     return True
 
 
@@ -269,10 +269,8 @@ def pin_enrolled_host_key(
         )
 
     known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(known_hosts_path.parent, 0o700)
+    known_hosts_path.parent.chmod(0o700)
     with known_hosts_path.open("a", encoding="utf-8") as stream:
         stream.write(f"{hostname} {normalized_key}\n")
-    os.chmod(known_hosts_path, 0o600)
+    known_hosts_path.chmod(0o600)
     return True
-
-

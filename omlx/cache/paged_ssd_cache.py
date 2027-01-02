@@ -1160,7 +1160,7 @@ def _fsync_parent_dir(path: str | Path) -> None:
     of already-cached directory metadata, no data to flush), so applied
     at every writer that promotes a temp file into place.
     """
-    dir_path = os.path.dirname(str(path)) or "."
+    dir_path = Path(path).parent
     try:
         dir_fd = os.open(dir_path, os.O_RDONLY)
     except OSError:
@@ -2297,7 +2297,7 @@ class _SSDCatalog:
                 continue
             dst = Path(f"{self._db_path}.corrupt.{stamp}{suffix}")
             try:
-                os.replace(src, dst)
+                src.replace(dst)
             except OSError:
                 with contextlib.suppress(OSError):
                     src.unlink()
@@ -4003,7 +4003,7 @@ class PagedSSDCacheManager:
                         effective_max=effective_max,
                     ):
                         raise OSError(errno.ENOSPC, "no room beside its own chain")
-                    os.replace(staged_path, final_path)
+                    staged_path.replace(final_path)
                     _fsync_parent_dir(final_path)
                     committed_at = time.time()
                     # os.replace preserves the staging file's timestamps. Stamp
@@ -4684,7 +4684,7 @@ class PagedSSDCacheManager:
                     if self._pending_write_buffer_get(block_hash) is not entry:
                         temp_path.unlink(missing_ok=True)
                         return True
-                    os.rename(str(temp_path), str(file_path))
+                    temp_path.rename(file_path)
                     accessed = entry["block_metadata"].last_access
                     with contextlib.suppress(OSError):
                         os.utime(file_path, (accessed, accessed))
@@ -4703,7 +4703,7 @@ class PagedSSDCacheManager:
                         evicted_during_write = True
                     else:
                         try:
-                            file_stat = os.stat(file_path)
+                            file_stat = file_path.stat()
                             mtime_ns = file_stat.st_mtime_ns
                             ctime_ns = file_stat.st_ctime_ns
                         except OSError:
@@ -6000,7 +6000,7 @@ class PagedSSDCacheManager:
             touched_mtime_ns: int | None = None
             with contextlib.suppress(OSError):
                 os.utime(file_path, None)
-                touched_mtime_ns = os.stat(file_path).st_mtime_ns
+                touched_mtime_ns = file_path.stat().st_mtime_ns
                 block_metadata.mtime_ns = touched_mtime_ns
             if self._catalog is not None:
                 self._catalog.enqueue_block_touch(
@@ -7164,7 +7164,7 @@ class PagedSSDCacheManager:
         reusing the global cache totals.
         """
         normalized_name = model_name.rstrip("/")
-        basename = os.path.basename(normalized_name) if normalized_name else ""
+        basename = Path(normalized_name).name if normalized_name else ""
 
         def _matches(candidate: str) -> bool:
             candidate = candidate.rstrip("/")
@@ -7172,9 +7172,7 @@ class PagedSSDCacheManager:
                 return False
             if candidate == normalized_name:
                 return True
-            if basename and os.path.basename(candidate) == basename:
-                return True
-            return False
+            return bool(basename and Path(candidate).name == basename)
 
         effective_max = self._get_effective_max_size()
         with self._lock:

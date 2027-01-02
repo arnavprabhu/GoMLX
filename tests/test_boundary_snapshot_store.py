@@ -407,8 +407,6 @@ class TestBoundarySnapshotSSDStore:
         import threading
         from unittest.mock import patch
 
-        from omlx.cache import boundary_snapshot_store as mod
-
         request_id = "req-promote"
         token_count = 1024
         staged_path = self.store._file_path(request_id, token_count)
@@ -421,11 +419,11 @@ class TestBoundarySnapshotSSDStore:
 
         moved = threading.Event()
         release_take = threading.Event()
-        original_replace = mod.os.replace
+        original_replace = Path.replace
         result: list[Path | None] = []
 
-        def pause_after_move(source, destination):
-            replaced = original_replace(source, destination)
+        def pause_after_move(self, target):
+            replaced = original_replace(self, target)
             moved.set()
             assert release_take.wait(timeout=5.0)
             return replaced
@@ -435,7 +433,7 @@ class TestBoundarySnapshotSSDStore:
                 self.store.take_staged_file(request_id, token_count)
             )
 
-        with patch.object(mod.os, "replace", side_effect=pause_after_move):
+        with patch.object(Path, "replace", autospec=True, side_effect=pause_after_move):
             thread = threading.Thread(target=take_file)
             thread.start()
             assert moved.wait(timeout=5.0)

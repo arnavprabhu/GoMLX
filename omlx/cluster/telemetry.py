@@ -744,7 +744,7 @@ class RuntimeTelemetry:
             )
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, sort_keys=True)
-            os.replace(temporary, ack)
+            temporary.replace(ack)
         except OSError:
             # The ack is advisory; the marker's active_requests count is the
             # authoritative drain evidence.

@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -589,11 +590,12 @@ class StageServer:
 def _listen(spec: str) -> tuple[socket.socket, int]:
     kind, _, rest = spec.partition(":")
     if kind == "unix":
-        if os.path.exists(rest):
-            os.unlink(rest)
+        sock_path = Path(rest)
+        if sock_path.exists():
+            sock_path.unlink()
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(rest)
-        os.chmod(rest, 0o600)
+        sock_path.chmod(0o600)
         listener.listen(1)
         return listener, 0
     host, _, port = rest.rpartition(":")

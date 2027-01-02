@@ -1205,7 +1205,7 @@ raise SystemExit(2)
             )
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, sort_keys=True)
-            os.replace(temporary, path)
+            temporary.replace(path)
         except OSError as exc:
             logger.warning("Could not write the rank cancel request: %s", exc)
             return None

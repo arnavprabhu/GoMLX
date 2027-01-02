@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 import psutil
 
@@ -166,10 +167,8 @@ def run_sandboxed_python(
     except Exception as e:
         return "", False, str(e)[:500]
     finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            Path(tmp_path).unlink()
 
 
 def limited_python_command(

@@ -947,7 +947,7 @@ def scp_copy(
                 route_options=route_options,
             )
             if result.returncode == 0:
-                os.replace(temporary, destination / filename)
+                temporary.replace(destination / filename)
         finally:
             if temporary.exists():
                 temporary.unlink()

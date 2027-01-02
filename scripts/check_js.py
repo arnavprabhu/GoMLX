@@ -179,7 +179,7 @@ def ensure_biome_binary(allow_download: bool = True) -> Path:
                 f"expected {expected_sha256}, got {actual_sha256}"
             )
         tmp_path.chmod(0o755)
-        os.replace(tmp_path, binary_path)
+        tmp_path.replace(binary_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

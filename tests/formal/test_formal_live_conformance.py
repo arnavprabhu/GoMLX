@@ -2775,9 +2775,7 @@ def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
         # 3. Replacement write failure rolls back and restores the prior committed sidecar.
         staged_replace = tmp_path / "staged_replace.safetensors"
         staged_replace.write_bytes(b"gdn-checkpoint-v2-failed")
-        with patch(
-            "omlx.cache.paged_ssd_cache.os.replace", side_effect=OSError("disk full")
-        ):
+        with patch("pathlib.Path.replace", side_effect=OSError("disk full")):
             res_replace = mgr.commit_gdn_checkpoint_file(
                 h1,
                 staged_replace,
@@ -2794,9 +2792,7 @@ def test_live_inv_cac_05_split_gdn_sidecar_atomicity_and_rollback(tmp_path):
         # 4. Fresh sidecar write failure leaves zero orphan entries in index or on disk.
         staged_fresh = tmp_path / "staged_fresh.safetensors"
         staged_fresh.write_bytes(b"gdn-checkpoint-fresh-failed")
-        with patch(
-            "omlx.cache.paged_ssd_cache.os.replace", side_effect=OSError("disk full")
-        ):
+        with patch("pathlib.Path.replace", side_effect=OSError("disk full")):
             res_fresh = mgr.commit_gdn_checkpoint_file(
                 h2,
                 staged_fresh,
