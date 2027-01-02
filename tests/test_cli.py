@@ -1599,7 +1599,10 @@ class TestLaunchCommandFunction:
             launch_command(args)
 
         assert exc.value.code == 1
-        assert "No models available. Load a model first." in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "No models installed." in out
+        assert "omlx recommended" in out
+        assert "omlx pull" in out
 
     @pytest.mark.parametrize(
         ("cli_host", "env_host", "expected_base_url", "expected_host", "expected_port"),
@@ -4072,6 +4075,7 @@ class TestCLIModelCommandsEndToEnd:
                 "tags": ["mlx", "modelscope"],
             },
             "hf_tokens_seen": [],
+            "ms_tokens_seen": [],
             "health_loading": False,
         }
 
@@ -4191,6 +4195,7 @@ class TestCLIModelCommandsEndToEnd:
                     self._send_json(200, state["hf_model_info"])
                     return
                 if self.path.startswith("/admin/api/ms/model-info"):
+                    state["ms_tokens_seen"].append(self.headers.get("x-ms-token"))
                     self._send_json(200, state["ms_model_info"])
                     return
                 self._send_json(404, {"detail": "Not found"})
@@ -4329,6 +4334,44 @@ class TestCLIModelCommandsEndToEnd:
         assert ps_command(args_json) == 0
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["active_models"]["total_active_requests"] == 2
+
+    def test_ls_and_ps_empty_states_and_json(self, mock_server, capsys):
+        from omlx.cli_models import ls_command, ps_command
+
+        port, state = mock_server
+        state["models"] = []
+        state["activity_models"] = []
+
+        ls_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ls_command(ls_args) == 0
+        ls_out = capsys.readouterr().out
+        assert "No models found." in ls_out
+        assert "omlx recommended" in ls_out
+        assert "omlx pull <repo_id>" in ls_out
+
+        ls_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ls_command(ls_json_args) == 0
+        assert json.loads(capsys.readouterr().out) == {"models": []}
+
+        ps_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ps_command(ps_args) == 0
+        ps_out = capsys.readouterr().out
+        assert "No models currently loaded." in ps_out
+        assert "omlx ls" in ps_out
+        assert "omlx run <model_id>" in ps_out
+
+        ps_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ps_command(ps_json_args) == 0
+        ps_parsed = json.loads(capsys.readouterr().out)
+        assert ps_parsed["active_models"]["models"] == []
 
     def test_load_unload_url_encoding_and_error_codes(self, mock_server, capsys):
         from omlx.cli_models import load_command, unload_command
@@ -4659,16 +4702,56 @@ class TestCLIModelCommandsEndToEnd:
         from omlx.cli_models import rm_command
 
         port, state = mock_server
-        # Declined confirmation does not delete
-        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=False)
-        with patch("builtins.input", return_value="n"):
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=False,
+        )
+
+        # Non-TTY stdin without --yes fails fast with exit code 1 and --yes hint on stderr
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            assert rm_command(args) == 1
+        assert state["deleted_models"] == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "omlx rm Qwen3-8B-4bit --yes" in captured.err
+
+        # Interactive TTY declined confirmation does not delete and returns 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="n"),
+        ):
             assert rm_command(args) == 0
         assert state["deleted_models"] == []
         assert "Aborted" in capsys.readouterr().out
 
-        # --yes bypasses prompt and deletes
-        args_yes = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=True)
-        assert rm_command(args_yes) == 0
+        # Interactive TTY Ctrl+C cancels cleanly with exit code 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+        ):
+            assert rm_command(args) == 0
+        assert state["deleted_models"] == []
+        assert "Aborted" in capsys.readouterr().out
+
+        # --yes bypasses prompt (even on non-TTY) and deletes
+        args_yes = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=True,
+        )
+        with patch("omlx.cli_models.sys.stdin.isatty", return_value=False):
+            assert rm_command(args_yes) == 0
         assert state["deleted_models"] == ["Qwen3-8B-4bit"]
 
     def test_run_one_shot_and_interactive_repl(self, mock_server, capsys):
@@ -5225,20 +5308,50 @@ class TestCLIModelCommandsEndToEnd:
         assert fits_by_id["mlx-community/Qwen3-72B-4bit"] == "too large"
         assert fits_by_id["someone/Qwen3-GGUF"] == "unknown"
 
-        # ModelScope search hits /admin/api/ms/search
-        ms_args = SimpleNamespace(**{**vars(args), "source": "ms", "format": "all"})
+        # ModelScope search hits /admin/api/ms/search with model_format
+        ms_args = SimpleNamespace(
+            **{**vars(args), "source": "ms", "format": "gguf", "sort": "smallest"}
+        )
+        state["ms_search_models"] = [
+            {
+                "repo_id": "unsloth/Qwen3-8B-GGUF",
+                "name": "Qwen3-8B-GGUF",
+                "model_format": "gguf",
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+            },
+            {
+                "repo_id": "Qwen/Qwen3-8B",
+                "name": "Qwen3-8B",
+                "model_format": None,
+                "params": 8_000_000_000,
+                "params_formatted": "8B",
+                "size": 4_500_000_000,
+                "size_formatted": "4.19GB",
+            },
+        ]
         assert search_command(ms_args) == 0
         ms_out = capsys.readouterr().out
-        assert "Qwen/Qwen3-8B-MLX" in ms_out
+        assert "unsloth/Qwen3-8B-GGUF" in ms_out
         assert any(
-            method == "GET" and path.startswith("/admin/api/ms/search?")
+            method == "GET"
+            and path.startswith("/admin/api/ms/search?")
+            and "model_format=gguf" in path
+            and "sort=smallest" in path
             for method, path, _ in state["requests"]
         )
+        # Unknown repo must display "-" rather than being mislabeled as "gguf"
+        unknown_line = next(
+            line for line in ms_out.splitlines() if "Qwen/Qwen3-8B" in line
+        )
+        assert unknown_line.split()[1] == "-"
 
     def test_recommended_hf_and_ms_and_json(self, mock_server, capsys):
         from omlx.cli_models import recommended_command
 
-        port, _ = mock_server
+        port, state = mock_server
         hf_args = SimpleNamespace(
             host="127.0.0.1",
             port=port,
@@ -5261,13 +5374,75 @@ class TestCLIModelCommandsEndToEnd:
         assert parsed["disk"]["free_bytes"] == 120 * 1024**3
         assert len(parsed["sections"]["best"]) == 1
 
+        state["ms_recommended"]["disk"] = {
+            "model_dir": "/tmp/ms-models",
+            "free_bytes": 80 * 1024**3,
+        }
         ms_args = SimpleNamespace(**{**vars(hf_args), "source": "ms"})
         assert recommended_command(ms_args) == 0
         ms_out = capsys.readouterr().out
+        assert "Free disk: 80.00GB (/tmp/ms-models)" in ms_out
         assert "Trending:" in ms_out
         assert "Popular:" in ms_out
+        assert "FIT" in ms_out
+        assert "fits" in ms_out
         assert "Qwen/Qwen3-8B-MLX" in ms_out
         assert "Qwen/Qwen2.5-7B-MLX" in ms_out
+
+        ms_json = SimpleNamespace(**{**vars(ms_args), "json": True})
+        assert recommended_command(ms_json) == 0
+        ms_parsed = json.loads(capsys.readouterr().out)
+        assert ms_parsed["disk"]["free_bytes"] == 80 * 1024**3
+        assert "trending" in ms_parsed and "popular" in ms_parsed
+
+    def test_show_ms_token_params_and_gguf_table(self, mock_server, capsys):
+        from omlx.cli_models import show_command
+
+        port, state = mock_server
+        state["ms_model_info"] = {
+            "repo_id": "unsloth/Qwen3-8B-GGUF",
+            "name": "Qwen3-8B-GGUF",
+            "layout": "gguf",
+            "params": 8_000_000_000,
+            "params_formatted": "8B",
+            "size": 5_100_000_000,
+            "size_formatted": "4.75GB",
+            "disk_free": 100 * 1024**3,
+            "pipeline_tag": "text-generation",
+            "tags": ["gguf", "qwen3"],
+            "files": [
+                {
+                    "name": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 4_500_000_000,
+                    "kind": "gguf",
+                    "group": None,
+                    "mmproj": "mmproj-BF16.gguf",
+                },
+                {
+                    "name": "mmproj-BF16.gguf",
+                    "size": 600_000_000,
+                    "kind": "mmproj",
+                    "group": None,
+                    "mmproj": None,
+                },
+            ],
+        }
+        ms_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="unsloth/Qwen3-8B-GGUF",
+            source="ms",
+            token="ms_secret_456",
+            json=False,
+        )
+        assert show_command(ms_args) == 0
+        out = capsys.readouterr().out
+        assert "ms_secret_456" in state["ms_tokens_seen"]
+        assert "ModelScope" in out
+        assert "8B" in out
+        assert "GGUF quantizations:" in out
+        assert "Qwen3-8B-Q4_K_M.gguf" in out
 
     def test_show_local_and_remote_and_json(self, mock_server, capsys):
         from omlx.cli_models import show_command
@@ -9131,6 +9306,97 @@ class TestCLIStatusAndLogs:
             )
             assert rc == 1
             assert "HTTP 404" in capsys.readouterr().err
+
+    def test_logs_empty_states_and_json(self, capsys):
+        from omlx.cli_models import logs_command
+
+        def _base_args(**overrides):
+            defaults = {
+                "host": "127.0.0.1",
+                "port": 8000,
+                "api_key": "",
+                "lines": 100,
+                "file": None,
+                "list_files": False,
+                "filter": None,
+                "json": False,
+                "follow": False,
+                "interval": 1.0,
+            }
+            defaults.update(overrides)
+            return SimpleNamespace(**defaults)
+
+        # 1. Empty --list-files: notice on stderr, clean stdout; --json unchanged
+        resp_no_files = MagicMock(status_code=200, headers={"ETag": '"e0"'})
+        resp_no_files.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": [],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_files):
+            assert logs_command(_base_args(list_files=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+            assert "omlx serve" in captured.err
+
+            assert logs_command(_base_args(list_files=True, json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {"available_files": []}
+
+            # 2. Missing log files (total_lines == 0, available_files == [])
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+
+            # --json stays untouched
+            assert logs_command(_base_args(json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {
+                "logs": "",
+                "total_lines": 0,
+                "log_file": "server.log",
+                "available_files": [],
+            }
+
+        # 3. Empty log file (total_lines == 0, available_files non-empty)
+        resp_empty_file = MagicMock(status_code=200, headers={"ETag": '"e1"'})
+        resp_empty_file.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_empty_file):
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "Log file 'server.log' is empty." in captured.err
+            assert "omlx logs --list-files" in captured.err
+
+        # 4. Zero -q filter matches (total_lines > 0, empty logs)
+        resp_no_match = MagicMock(status_code=200, headers={"ETag": '"e2"'})
+        resp_no_match.json.return_value = {
+            "logs": "",
+            "total_lines": 42,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_match):
+            assert logs_command(_base_args(filter="needle")) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log lines matching 'needle' in server.log." in captured.err
+            assert "omlx logs" in captured.err
+
+            assert logs_command(_base_args(filter="needle", json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out)["total_lines"] == 42
 
     def test_logs_follow_etag_304_growth_rotation_and_interrupt(self, capsys):
         from omlx.cli_models import logs_command

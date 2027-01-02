@@ -440,6 +440,9 @@ jobs:
       - name: Test static check runner
         run: python -m pytest -o addopts="" --noconftest -v tests/test_check_static.py
 
+      - name: Test Swift static check runner
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_check_swift.py
+
       - name: Check packaging pin parity
         run: python scripts/check_packaging_parity.py
 
@@ -475,7 +478,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
+          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-swift-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
@@ -699,7 +702,7 @@ jobs:
             [ -z "$path" ] && continue
             if [ "$mac_app_matched" = "false" ]; then
               case "$path" in
-                apps/omlx-mac/*|.github/workflows/ci.yml)
+                apps/omlx-mac/*|scripts/check_swift.py|.swiftlint.yml|.swift-format|.github/workflows/ci.yml)
                   mac_app_matched=true
                   echo "Matched macOS app-relevant path: $path"
                   ;;
@@ -752,6 +755,29 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Cache SwiftLint CLI
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/omlx/swiftlint
+          key: ${{ runner.os }}-swiftlint-${{ hashFiles('scripts/check_swift.py') }}
+
+      - name: Check Swift lint and format (diff-scoped)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          else
+            BASE_SHA="HEAD~1"
+          fi
+          python3 scripts/check_swift.py --check all --base "$BASE_SHA" --head HEAD
 
       - name: Cache SwiftPM packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
