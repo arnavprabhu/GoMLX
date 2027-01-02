@@ -1497,6 +1497,189 @@ class TestTTSVoiceCloneEndpoint:
             call_kwargs = synthesize.call_args.kwargs
             assert call_kwargs.get("ref_audio") is None
 
+    @pytest.mark.asyncio
+    async def test_ref_audio_decode_write_and_cleanup_do_not_block_event_loop(self):
+        """create_speech offloads base64 decode, tempfile write, and unlink off the loop."""
+        import os
+        import time
+
+        from omlx.api.audio_models import AudioSpeechRequest
+        from omlx.api.audio_routes import (
+            _cleanup_tempfile,
+            _decode_ref_audio_base64,
+            _write_ref_audio_tempfile,
+            create_speech,
+        )
+
+        main_tid = threading.get_ident()
+        tids: dict[str, int] = {}
+        created_paths: list[str] = []
+
+        def slow_decode(req: AudioSpeechRequest) -> bytes | None:
+            tids["decode"] = threading.get_ident()
+            time.sleep(0.05)
+            return _decode_ref_audio_base64(req)
+
+        def slow_write(audio_bytes: bytes | None) -> str | None:
+            tids["write"] = threading.get_ident()
+            time.sleep(0.05)
+            path = _write_ref_audio_tempfile(audio_bytes)
+            if path:
+                created_paths.append(path)
+            return path
+
+        def slow_cleanup(path: str | None) -> None:
+            tids["cleanup"] = threading.get_ident()
+            time.sleep(0.05)
+            _cleanup_tempfile(path)
+
+        mock_pool = _make_mock_pool()
+        wav_b64 = base64.b64encode(_make_wav_bytes(0.1)).decode()
+        request = AudioSpeechRequest(
+            model="qwen3-tts",
+            input="Offload test",
+            ref_audio=wav_b64,
+            ref_text="Reference",
+        )
+
+        ticks = 0
+        stop = False
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop:
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        with (
+            patch("omlx.api.audio_routes._get_engine_pool", return_value=mock_pool),
+            patch(
+                "omlx.api.audio_routes._decode_ref_audio_base64",
+                side_effect=slow_decode,
+            ),
+            patch(
+                "omlx.api.audio_routes._write_ref_audio_tempfile",
+                side_effect=slow_write,
+            ),
+            patch(
+                "omlx.api.audio_routes._cleanup_tempfile",
+                side_effect=slow_cleanup,
+            ),
+        ):
+            ticker_task = asyncio.create_task(ticker())
+            response = await create_speech(request)
+            stop = True
+            await ticker_task
+
+        assert response.status_code == 200
+        assert set(tids.keys()) == {"decode", "write", "cleanup"}
+        assert all(tid != main_tid for tid in tids.values())
+        assert (
+            ticks >= 5
+        ), f"Expected event-loop ticker to advance during I/O, got {ticks}"
+        assert len(created_paths) == 1
+        assert not os.path.exists(created_paths[0])
+
+    @pytest.mark.asyncio
+    async def test_streaming_tts_client_disconnect_cleans_up_ref_audio_tempfile(
+        self, tmp_path
+    ):
+        """Cancelling _stream_speech_response mid-stream still deletes ref_audio_path."""
+        import os
+        import time
+
+        from omlx.api.audio_models import AudioSpeechRequest
+        from omlx.api.audio_routes import _cleanup_tempfile, _stream_speech_response
+
+        ref_file = tmp_path / "ref.wav"
+        ref_file.write_bytes(DUMMY_WAV)
+        yielded_first = asyncio.Event()
+
+        class HangingTTSEngine:
+            def supports_native_tts_streaming(self) -> bool:
+                return True
+
+            async def stream_synthesize_pcm(self, text: str, **kwargs):
+                assert kwargs.get("ref_audio") == str(ref_file)
+                assert os.path.exists(ref_file)
+                yield (22050, 1, 2, b"\x00\x00" * 100)
+                yielded_first.set()
+                await asyncio.Event().wait()
+
+        def slow_cleanup(path: str | None) -> None:
+            time.sleep(0.03)
+            _cleanup_tempfile(path)
+
+        request = AudioSpeechRequest(
+            model="qwen3-tts",
+            input="Hello world",
+            stream=True,
+            ref_text="Reference",
+        )
+
+        async def consume() -> None:
+            stream = _stream_speech_response(
+                HangingTTSEngine(), request, str(ref_file), 0.2, "qwen3-tts"
+            )
+            try:
+                async for _ in stream:
+                    pass
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+
+        with patch("omlx.api.audio_routes._cleanup_tempfile", side_effect=slow_cleanup):
+            task = asyncio.create_task(consume())
+            await yielded_first.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert not ref_file.exists()
+
+    def test_invalid_ref_audio_fails_before_loading_engine(self, clone_client):
+        """400/413 ref_audio validation still runs before _load_http_audio_engine."""
+        client, mock_pool = clone_client
+        response = client.post(
+            "/v1/audio/speech",
+            json={
+                "model": "qwen3-tts",
+                "input": "Bad audio",
+                "ref_audio": "not-valid-base64!!!",
+                "ref_text": "Hello",
+            },
+        )
+        assert response.status_code == 400
+        mock_pool.get_engine.assert_not_awaited()
+
+    def test_chunked_large_base64_decode_matches_stdlib_and_rejects_bad_padding(self):
+        """Large base64 payloads decode identically to stdlib and reject mid-stream '='."""
+        from fastapi import HTTPException
+
+        from omlx.api.audio_models import AudioSpeechRequest
+        from omlx.api.audio_routes import (
+            _BASE64_DECODE_CHUNK_CHARS,
+            _decode_ref_audio_base64,
+        )
+
+        raw = bytes(range(256)) * ((_BASE64_DECODE_CHUNK_CHARS // 256) + 17)
+        encoded = base64.b64encode(raw).decode("ascii")
+        assert len(encoded) > _BASE64_DECODE_CHUNK_CHARS
+
+        req = AudioSpeechRequest(
+            model="qwen3-tts", input="Hi", ref_audio=encoded, ref_text="Ref"
+        )
+        assert _decode_ref_audio_base64(req) == raw
+
+        bad_padded = "AA==" + ("AAAA" * (_BASE64_DECODE_CHUNK_CHARS // 4))
+        bad_req = AudioSpeechRequest(
+            model="qwen3-tts", input="Hi", ref_audio=bad_padded, ref_text="Ref"
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            _decode_ref_audio_base64(bad_req)
+        assert exc_info.value.status_code == 400
+
 
 # ---------------------------------------------------------------------------
 # TestTTSGenerationParams — generation param passthrough to standard path

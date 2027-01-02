@@ -1140,7 +1140,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
-            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchError'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchLoading'",
+            "ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
@@ -2938,10 +2940,10 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
     )
     assert "function omlxRestoreFocus(" in dialog_focus
     assert "global.omlxRestoreFocus = omlxRestoreFocus;" in dialog_focus
-    assert "module.exports = {" in dialog_focus
-    exports_block = dialog_focus.split("module.exports = {", 1)[1].split("};", 1)[0]
-    for exported_name in ("syncModalDialog", "trapDialogFocus", "omlxRestoreFocus"):
-        assert exported_name in exports_block
+    assert (
+        "module.exports = { syncModalDialog, trapDialogFocus, omlxRestoreFocus };"
+        in dialog_focus
+    )
 
     # Shared macros in components/ui.html
     assert "{% macro inline_confirm(" in UI_MACROS
@@ -2998,10 +3000,7 @@ def test_shared_focus_helpers_and_macros_cover_all_11_self_hiding_surfaces():
         encoding="utf-8"
     )
     assert "dismiss_expr='dismissDashboardStatusBanner()'" in dashboard_tpl
-    assert (
-        "dismiss_focus_targets=\"['#main-content']\"" in dashboard_tpl
-        or "dismiss_focus_fallback=\"'#main-content'\"" in dashboard_tpl
-    )
+    assert "dismiss_focus_fallback=\"'#main-content'\"" in dashboard_tpl
 
     # 9. Status tab dismissible banners (kernel warning + onboarding first & ready)
     status_tpl = (ROOT / "omlx_web/templates/dashboard/_status.html").read_text(
@@ -3274,3 +3273,61 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
+
+
+def test_chat_workflows_adopt_shared_focus_helpers():
+    """Verify chat recovery banners and dynamic workflows reuse ui.status_banner and omlxRestoreFocus."""
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    banner = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.status_banner('err', kind='alert', dismiss_expr=\"err = ''\", "
+        "dismiss_label='Dismiss', dismiss_focus_targets=\"['#picker', '#main-content']\") %}"
+        "Error{% endcall %}"
+    ).render()
+    assert (
+        "window.omlxRestoreFocus(['#picker', '#main-content'], { nextTick: $nextTick })"
+        in banner
+    )
+    assert (
+        "window.omlxCommon?.focusFirstAvailable(['#picker', '#main-content'])" in banner
+    )
+
+    # Recovery banners in chat.html use ui.status_banner with dismiss_focus_targets
+    for banner_expr in ("'chatLoadError'", "'legacyMigrationError'"):
+        match = re.search(
+            rf"\{{% call ui\.status_banner\({re.escape(banner_expr)},([^%]*?)%\}}",
+            CHAT,
+        )
+        assert match is not None, f"Missing ui.status_banner for {banner_expr}"
+        args = match.group(1)
+        assert "dismiss_expr=" in args
+        assert "dismiss_label=" in args
+        assert "dismiss_focus_targets=" in args
+
+    # Prompt profile rename uses $nextTick focus+select instead of HTML autofocus
+    profile_rename_block = re.search(
+        r'<template x-if="editingPromptProfileName && activePromptProfile === p\.name">.*?</template>',
+        CHAT,
+        re.DOTALL,
+    )
+    assert profile_rename_block is not None
+    assert "autofocus" not in profile_rename_block.group(0)
+    assert (
+        'x-init="$nextTick(() => { $el.focus(); $el.select(); })"'
+        in profile_rename_block.group(0)
+    )
+
+    # Required hooks and shared focus helper wrapper exist in chat.html
+    for marker in (
+        "_restoreChatFocus(candidates)",
+        ':data-message-edit-trigger="index"',
+        ":id=\"'chat-history-select-' + chat.id\"",
+        ':data-prompt-profile-name="p.name"',
+        'data-attachment-remove="image"',
+        'data-attachment-remove="document"',
+        'data-attachment-remove="audio"',
+        ':data-variant-tab="variant.id"',
+    ):
+        assert (
+            marker in CHAT
+        ), f"Missing focus restoration marker in chat.html: {marker}"
