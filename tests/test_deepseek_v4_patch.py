@@ -2652,3 +2652,14 @@ def test_mxfp4_block_builder_reuses_template_across_route_counts(monkeypatch):
     names = set(templates[0])
     assert names == {"NUM_EXPERTS", "BM"}
     assert not ({"M", "MAX_BLOCKS"} & names)
+
+
+def test_split_softmax_takes_unequal_widths_after_equal_ones(applied_patch):
+    mx = pytest.importorskip("mlx.core")
+    split_softmax = sys.modules["mlx_lm.models.deepseek_v4"]._split_softmax
+    normalizer = mx.zeros((1, 2, 3, 1))
+    for left, right in [(4, 4), (1, 4), (3, 4)]:
+        weights = split_softmax(
+            normalizer, mx.ones((1, 2, 3, left)), mx.ones((1, 2, 3, right))
+        )
+        assert [w.shape[-1] for w in weights] == [left, right]

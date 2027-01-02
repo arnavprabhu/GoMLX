@@ -3939,6 +3939,7 @@ def test_all_twelve_hybrid_entrypoints_share_validation_helpers(ane_mm):
     assert "scales.ndim() == 2" in q4_valid
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
 def test_cpu_fp16_affine_qmm_rejects_bad_scale_rank_and_non_divisible_k():
     if not mx.metal.is_available():
@@ -3973,6 +3974,7 @@ def test_cpu_fp16_affine_qmm_rejects_bad_scale_rank_and_non_divisible_k():
         )
 
 
+@pytest.mark.native_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
 def test_ane_cpu_hybrid_entrypoints_reject_bad_scale_rank():
     if not mx.metal.is_available() or not fast.ane_available():

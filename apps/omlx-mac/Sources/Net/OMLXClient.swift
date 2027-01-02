@@ -41,6 +41,8 @@ final class OMLXClient {
     private(set) var port: Int
     private(set) var apiKey: String?
 
+    private static let modelLoadTimeout: TimeInterval = 600
+
     private let session: URLSession
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -195,7 +197,7 @@ final class OMLXClient {
 
     @discardableResult
     func loadModel(id: String) async throws -> SimpleStatusResponse {
-        try await postEmpty(AdminAPI.loadModel(id))
+        try await postEmpty(AdminAPI.loadModel(id), timeout: Self.modelLoadTimeout)
     }
 
     @discardableResult
@@ -205,7 +207,7 @@ final class OMLXClient {
 
     @discardableResult
     func reloadModels() async throws -> SimpleStatusResponse {
-        try await postEmpty(AdminAPI.reloadModels)
+        try await postEmpty(AdminAPI.reloadModels, timeout: Self.modelLoadTimeout)
     }
 
     @discardableResult

@@ -18,6 +18,7 @@ longer crash ``GenerationBatch._step``. oMLX still pins:
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import mlx.core as mx
 import numpy as np
@@ -27,6 +28,7 @@ from mlx_lm.generate import GenerationBatch, StopSequences
 import omlx.scheduler as scheduler
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.exceptions import CACHE_CORRUPTION_PATTERNS, is_cache_corruption_error
+from omlx.request import SamplingParams
 
 
 class TestLogitsProcessorsCallShape:
@@ -1223,3 +1225,20 @@ class TestInertThinkingBudgetDeferral:
             assert proc._done
         finally:
             scheduler._unregister_uid_row(model, 1)
+
+
+def test_presence_penalty_covers_every_generated_token_but_not_the_prompt():
+    prompt, output = [5, 6], [1, 1, 2] + [3] * 300
+    built = scheduler.Scheduler(MagicMock(), MagicMock(), scheduler.SchedulerConfig())
+    _, processors = built._build_sampler_and_processors(
+        SamplingParams(presence_penalty=0.5), SimpleNamespace(prompt_token_ids=prompt)
+    )
+
+    def lowered(history):
+        logits = mx.full((1, 8), 20.0, dtype=mx.bfloat16)
+        for processor in processors:
+            logits = processor(mx.array(history), logits)
+        return (20.0 - logits.astype(mx.float32)).tolist()
+
+    assert lowered(prompt) == [[0.0] * 8]
+    assert lowered(prompt + output) == [[0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]]
