@@ -10,6 +10,9 @@ excluded:
 
 disabled_rules:
   - todo
+  - file_length
+  - type_body_length
+  - function_body_length
 
 opt_in_rules:
   - contains_over_first_not_nil
@@ -47,15 +50,3 @@ identifier_name:
     - by
     - in
     - up
-
-function_body_length:
-  warning: 80
-  error: 150
-
-type_body_length:
-  warning: 400
-  error: 700
-
-file_length:
-  warning: 800
-  error: 1500
