@@ -1059,9 +1059,10 @@ def _has_xtc_sampler(gen_batch: Any) -> bool:
 
 def _resolve_sampler(gen_batch: Any):
     """Match ``GenerationBatch._step``'s per-sequence sampler resolution (batch=1)."""
-    if gen_batch.samplers and gen_batch.samplers[0] is not None:
-        return gen_batch.samplers[0]
-    return gen_batch.fallback_sampler
+    samplers = getattr(gen_batch, "samplers", None)
+    if samplers and samplers[0] is not None:
+        return samplers[0]
+    return getattr(gen_batch, "fallback_sampler", None)
 
 
 def _is_greedy(gen_batch):
@@ -1072,8 +1073,13 @@ def _is_greedy(gen_batch):
 
 
 def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
-    if gen_batch.logits_processors and gen_batch.logits_processors[0]:
-        return gen_batch.logits_processors[0]
+    processors = getattr(gen_batch, "logits_processors", None)
+    if processors and processors[0]:
+        first = processors[0]
+        if isinstance(first, list):
+            return first
+        if isinstance(first, tuple):
+            return list(first)
     return None
 
 
@@ -4819,10 +4825,11 @@ def _wide_copy_rows(model):
 
 def _widest_copy(gen_batch, state, committed_ids):
     rows = _wide_copy_rows(gen_batch.model)
-    if rows is None or (state.batch_rows == 1 and _is_greedy(gen_batch)):
+    batch_rows = getattr(state, "batch_rows", 1)
+    if rows is None or (batch_rows == 1 and _is_greedy(gen_batch)):
         return _context_copy.MAX_COPY
-    if state.batch_rows > 1:
-        rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)
+    if batch_rows > 1:
+        rows = min(_SHARED_COPY_ROWS, rows // batch_rows)
     align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
     if align > 0:
         committed = len(gen_batch.tokens[0]) + len(committed_ids)

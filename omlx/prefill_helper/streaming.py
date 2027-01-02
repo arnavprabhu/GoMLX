@@ -20,14 +20,16 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import cycle, islice
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import mlx.core as mx
 import numpy as np
 from mlx.utils import tree_flatten
 
-from ..patches.moe_expert_offload import CheckpointExpertStore
 from .adapter import layer_tensors
+
+if TYPE_CHECKING:
+    from ..patches.moe_expert_offload import CheckpointExpertStore
 
 BUFFERS = 3
 HAND_BACK_ABOVE = 0.95
@@ -152,6 +154,8 @@ class LayerStream:
     """The shared buffers and the layers that take turns in them."""
 
     def __init__(self, adapter: Any, model_path: str | Path, resident: int):
+        from ..patches.moe_expert_offload import CheckpointExpertStore
+
         self._resident = resident
         self._store = CheckpointExpertStore(model_path)
         self._names = layer_tensors(adapter, self._store.names())

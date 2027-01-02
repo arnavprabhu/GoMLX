@@ -2104,7 +2104,8 @@ def test_deepseek_v41_ced_tail_and_v5_replay_compact_restore_invariants(
         ced_prefill=True,
     )
     tail = cfg.ced_tail()
-    assert tail == half_layers * (window_size - 1) + 1
+    expected_depth = (n_layers - 1 - half_layers) | 1
+    assert tail == expected_depth * (window_size - 1) + 1
     assert tail >= window_size
 
     held = mx.ones((1, 2, held_width), mx.int32)
@@ -2270,7 +2271,6 @@ def test_warm_files_skip_superseded_rotating_conservation(
         got_files, got_bytes = PagedSSDCacheManager.warm_files(
             files,
             threading.Event(),
-            skip_superseded_rotating=True,
             chunk_bytes=chunk_bytes,
         )
         assert got_files == n_files

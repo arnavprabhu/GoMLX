@@ -52,7 +52,6 @@ from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
-from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES
 from .prefill.packed import (
     PackedRow,
     _is_vlm_adapter,
@@ -151,6 +150,7 @@ def _cache_keys(request: object) -> _CacheKeys:
 # batching use or when those modules are imported externally).
 _mlx_lm_lock = threading.RLock()
 _mlx_lm_loaded = False
+_vlm_batch_capacity_loaded = False
 _vlm_cache_loaded = False
 _tq_loaded = False
 _vlm_cache_mod: Any = None
@@ -596,6 +596,7 @@ class PrefillEvictionRequest:
     predicted_transient_bytes: int
     reason: str
     stale_usage: bool = False
+    requested_tokens: int | None = None
 
 
 class _PrefillEvictionNeeded(Exception):
@@ -1199,10 +1200,14 @@ def _eval_cache_layer(layer: Any, finished: tuple | list = ()) -> None:
     mx.eval(finished, () if state is None else state)
     cache_ns = _ensure_cache_imports_loaded()
     limit = cache_ns["_RESTORE_POOL_FLUSH_BYTES"]
-    if _is_turboquant_kv_cache(layer) and layer.nbytes >= _EARLY_GROWTH_MIN_BYTES:
-        # Metal: donor buffers can reach the pool only after the command buffer completes.
-        mx.synchronize()
-        limit = min(limit, layer.nbytes)
+    if _is_turboquant_kv_cache(layer):
+        early_growth_min_bytes = importlib.import_module(
+            "omlx.patches.vlm_batch_kv_capacity"
+        )._EARLY_GROWTH_MIN_BYTES
+        if layer.nbytes >= early_growth_min_bytes:
+            # Metal: donor buffers can reach the pool only after the command buffer completes.
+            mx.synchronize()
+            limit = min(limit, layer.nbytes)
     cache_ns["BlockAwarePrefixCache"]._flush_restore_pool_if_over(limit)
 
 
@@ -1478,7 +1483,6 @@ def _ensure_mlx_lm_loaded() -> dict[str, Any]:
                 )
 
         mtp_bg_mod = importlib.import_module("omlx.patches.mlx_lm_mtp.batch_generator")
-        vlm_cap_mod = importlib.import_module("omlx.patches.vlm_batch_kv_capacity")
 
         g = globals()
         g.setdefault("BatchGenerator", gen.BatchGenerator)
@@ -1496,11 +1500,6 @@ def _ensure_mlx_lm_loaded() -> dict[str, Any]:
         g.setdefault("_live_processors", mtp_bg_mod._live_processors)
         g.setdefault("_advance_processors", mtp_bg_mod._advance_processors)
         g.setdefault("interrupt_batch_timing", mtp_bg_mod.interrupt_batch_timing)
-        g.setdefault("allow_early_kv_growth", vlm_cap_mod.allow_early_kv_growth)
-        g.setdefault("take_early_kv_growth", vlm_cap_mod.take_early_kv_growth)
-        g.setdefault(
-            "apply_batch_kv_capacity_patch", vlm_cap_mod.apply_batch_kv_capacity_patch
-        )
 
         ra_stop, ra_matcher = _define_reasoning_aware_stop_classes(gen.StopSequences)
         g.setdefault("_ReasoningAwareStopSequences", ra_stop)
@@ -1513,7 +1512,6 @@ def _ensure_mlx_lm_loaded() -> dict[str, Any]:
         _mlx_lm_generate_module = gen
         _original_merge_caches = gen._merge_caches
         _original_ppb_split = gen.PromptProcessingBatch.split
-        vlm_cap_mod.apply_batch_kv_capacity_patch()
 
         _REGULAR_SINGLETON_CACHE_TYPES = (
             cache_mod.KVCache,
@@ -1544,6 +1542,24 @@ def _ensure_mlx_lm_loaded() -> dict[str, Any]:
         gen.PromptProcessingBatch._omlx_prompt_wrapper = _patched_ppb_prompt
         gen.PromptProcessingBatch.prompt = _patched_ppb_prompt
         return g
+
+
+def _ensure_vlm_batch_capacity_loaded() -> Any:
+    global _vlm_batch_capacity_loaded
+    g = globals()
+    if _vlm_batch_capacity_loaded or "apply_batch_kv_capacity_patch" in g:
+        return g
+    with _mlx_lm_lock:
+        if not _vlm_batch_capacity_loaded and "apply_batch_kv_capacity_patch" not in g:
+            mod = importlib.import_module("omlx.patches.vlm_batch_kv_capacity")
+            g.setdefault("allow_early_kv_growth", mod.allow_early_kv_growth)
+            g.setdefault("take_early_kv_growth", mod.take_early_kv_growth)
+            g.setdefault(
+                "apply_batch_kv_capacity_patch", mod.apply_batch_kv_capacity_patch
+            )
+            mod.apply_batch_kv_capacity_patch()
+            _vlm_batch_capacity_loaded = True
+    return g
 
 
 def _ensure_vlm_cache_loaded() -> Any:
@@ -3179,6 +3195,7 @@ class Scheduler:
         _ensure_tiered_cache_loaded()
         _ensure_cache_type_handlers_loaded()
         _ensure_mlx_lm_loaded()
+        _ensure_vlm_batch_capacity_loaded()
         _ensure_cache_imports_loaded()
         self.model = model
         # Deep-copy the tokenizer so the scheduler owns an independent Rust

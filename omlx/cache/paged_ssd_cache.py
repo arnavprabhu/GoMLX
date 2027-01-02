@@ -39,7 +39,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -1050,7 +1050,7 @@ def _extract_tensor_bytes(
     shape = list(arr.shape)
     buf_arr = arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
     mx.eval(buf_arr)
-    source = memoryview(buf_arr)
+    source = memoryview(cast(Any, buf_arr))
     if destination is None:
         return bytes(source), dtype_str, shape
     if source.nbytes and source.c_contiguous:

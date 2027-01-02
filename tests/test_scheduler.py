@@ -8731,11 +8731,12 @@ class TestStopStringOutputBuffer:
         merged_prefer_new = collector._merge_outputs(first, third)
         assert merged_prefer_new.matched_stop_sequence == "SECOND"
 
+        engine = SimpleNamespace(_tokenizer=None)
         non_stream_out = _BatchedEngineBase._to_generation_output(
-            merged_prefer_new, streaming=False
+            engine, merged_prefer_new, streaming=False
         )
         stream_out = _BatchedEngineBase._to_generation_output(
-            merged_prefer_new, streaming=True
+            engine, merged_prefer_new, streaming=True
         )
         assert non_stream_out.matched_stop_sequence == "SECOND"
         assert stream_out.matched_stop_sequence == "SECOND"

@@ -952,6 +952,7 @@ def test_ssd_deferral_discards_pending_lookup_and_promoted_reuses_lookup(
     try:
         _run_through_scheduler(scheduler, document, len(document) - 1, "store")
         assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        scheduler._kept_turn_cache = None
 
         paged = scheduler.paged_cache_manager
         paged.stats.hits = 0

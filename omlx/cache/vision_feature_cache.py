@@ -168,6 +168,11 @@ class VisionFeatureSSDCache:
         )
         self._writer_thread.start()
 
+    @property
+    def _ssd_total_size(self) -> int:
+        with self._ssd_lock:
+            return sum(entry.file_size for entry in self._ssd_index.values())
+
     def get(self, image_hash: str, model_name: str) -> Optional[Any]:
         """Look up cached vision features.
 
