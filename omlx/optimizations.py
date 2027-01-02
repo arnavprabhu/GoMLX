@@ -51,9 +51,6 @@ def get_optimization_status() -> dict:
     """
     hw = detect_hardware()
     device_info = mx.device_info()
-    flash_available = hasattr(mx, "fast") and hasattr(
-        mx.fast, "scaled_dot_product_attention"
-    )
 
     return {
         "hardware": {
@@ -67,7 +64,7 @@ def get_optimization_status() -> dict:
             "peak_bytes": mx.get_peak_memory(),
         },
         "mlx_lm_features": {
-            "flash_attention": "built-in" if flash_available else "not available",
+            "flash_attention": "built-in",
             "metal_kernels": "optimized for Apple Silicon",
             "kv_cache": "managed by mlx-lm",
             "quantization": "4-bit and 8-bit supported",

@@ -350,7 +350,7 @@ class TestAudioUploadLimitSettings:
         assert MAX_AUDIO_UPLOAD_BYTES == 100 * 1024 * 1024
 
     def test_reads_limit_from_initialized_settings(self, tmp_path):
-        """init_settings() with a CLI override is what _read_upload enforces."""
+        """init_settings() with a CLI override is what _staged_audio_upload enforces."""
         from argparse import Namespace
 
         from omlx.api.audio_routes import _max_audio_upload_bytes
@@ -1757,6 +1757,235 @@ class TestQwen3ASRAudioQuantization:
             assert mx.allclose(projection(inputs), expected).item()
         finally:
             await engine.stop()
+
+
+class TestStagedAudioUploadStreamingAndCleanup:
+    """Regression tests for streaming upload staging and shielded async cleanup."""
+
+    @pytest.mark.asyncio
+    async def test_oversized_upload_413_closes_and_deletes_partial_tempfile(self):
+        """Exceeding the upload cap raises 413 after closing and deleting the partial file."""
+        import os
+        import tempfile
+        from typing import Any
+
+        from fastapi import HTTPException
+
+        from omlx.api.audio_routes import _staged_audio_upload
+
+        created: list[Any] = []
+        real_ntf = tempfile.NamedTemporaryFile
+
+        def tracking_ntf(*args: Any, **kwargs: Any) -> Any:
+            fh = real_ntf(*args, **kwargs)
+            created.append(fh)
+            return fh
+
+        class MultiChunkUpload:
+            filename = "oversized.wav"
+
+            def __init__(self) -> None:
+                self._chunks = [b"a" * 1000, b"b" * 1000, b"c" * 1000]
+
+            async def read(self, size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        with (
+            patch("omlx.api.audio_routes._max_audio_upload_bytes", return_value=1500),
+            patch(
+                "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+                side_effect=tracking_ntf,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            upload: Any = MultiChunkUpload()
+            async with _staged_audio_upload(upload):
+                pytest.fail("Oversized upload should not yield")
+
+        assert exc_info.value.status_code == 413
+        assert len(created) == 1
+        assert created[0].closed
+        assert not os.path.exists(created[0].name)
+
+    @pytest.mark.asyncio
+    async def test_client_disconnect_during_upload_cleans_up_partial_tempfile(self):
+        """Cancelling an upload mid-stream closes and deletes the partial temp file."""
+        import asyncio
+        import os
+        import tempfile
+        from typing import Any
+
+        from omlx.api.audio_routes import _staged_audio_upload
+
+        created: list[Any] = []
+        real_ntf = tempfile.NamedTemporaryFile
+        first_chunk_written = asyncio.Event()
+
+        def tracking_ntf(*args: Any, **kwargs: Any) -> Any:
+            fh = real_ntf(*args, **kwargs)
+            created.append(fh)
+            return fh
+
+        class HangingUpload:
+            filename = "disconnect.mp4"
+
+            def __init__(self) -> None:
+                self._sent_first = False
+
+            async def read(self, size: int = -1) -> bytes:
+                if not self._sent_first:
+                    self._sent_first = True
+                    return b"\x00" * 512
+                first_chunk_written.set()
+                await asyncio.Event().wait()
+                return b""
+
+        async def run_stage() -> None:
+            upload: Any = HangingUpload()
+            async with _staged_audio_upload(upload):
+                pass
+
+        with patch(
+            "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+            side_effect=tracking_ntf,
+        ):
+            task = asyncio.create_task(run_stage())
+            await first_chunk_written.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert len(created) == 1
+        assert created[0].name.endswith(".m4a")
+        assert created[0].closed
+        assert not os.path.exists(created[0].name)
+
+    @pytest.mark.asyncio
+    async def test_client_disconnect_during_sse_stream_cleans_up_tempfile(
+        self, tmp_path
+    ):
+        """Cancelling an active transcription SSE stream still unlinks the temp file."""
+        import asyncio
+        import os
+        import time
+
+        from omlx.api.audio_routes import (
+            _cleanup_tempfile,
+            _stream_transcription_events,
+        )
+
+        audio_file = tmp_path / "stream.wav"
+        audio_file.write_bytes(TINY_WAV)
+        yielded_first = asyncio.Event()
+
+        class HangingEngine:
+            async def transcribe_stream(self, path: str, **kwargs):
+                assert os.path.exists(path)
+                yield {"text": "hello "}
+                yielded_first.set()
+                await asyncio.Event().wait()
+
+        def slow_cleanup(path: str | None) -> None:
+            time.sleep(0.03)
+            _cleanup_tempfile(path)
+
+        async def consume() -> None:
+            stream = _stream_transcription_events(
+                HangingEngine(), str(audio_file), "whisper-tiny", {}
+            )
+            try:
+                async for _ in stream:
+                    pass
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+
+        with patch("omlx.api.audio_routes._cleanup_tempfile", side_effect=slow_cleanup):
+            task = asyncio.create_task(consume())
+            await yielded_first.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert not audio_file.exists()
+
+    @pytest.mark.asyncio
+    async def test_staged_upload_and_cleanup_do_not_block_event_loop(self):
+        """Chunk writes and tempfile deletion run off the event loop so tickers advance."""
+        import asyncio
+        import tempfile
+        import threading
+        import time
+        from typing import Any
+
+        from omlx.api.audio_routes import _cleanup_tempfile, _staged_audio_upload
+
+        main_tid = threading.get_ident()
+        io_tids: list[int] = []
+        real_ntf = tempfile.NamedTemporaryFile
+
+        class SlowTempFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.name = inner.name
+
+            def write(self, data: bytes) -> int:
+                io_tids.append(threading.get_ident())
+                time.sleep(0.05)
+                return int(self._inner.write(data))
+
+            def close(self) -> None:
+                self._inner.close()
+
+        def slow_ntf(*args: Any, **kwargs: Any) -> SlowTempFile:
+            io_tids.append(threading.get_ident())
+            return SlowTempFile(real_ntf(*args, **kwargs))
+
+        def slow_cleanup(path: str | None) -> None:
+            io_tids.append(threading.get_ident())
+            time.sleep(0.05)
+            _cleanup_tempfile(path)
+
+        class TwoChunkUpload:
+            filename = "clip.wav"
+
+            def __init__(self) -> None:
+                self._chunks = [b"x" * 1024, b"y" * 1024]
+
+            async def read(self, size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        ticks = 0
+        stop = False
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop:
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        with (
+            patch(
+                "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+                side_effect=slow_ntf,
+            ),
+            patch(
+                "omlx.api.audio_routes._cleanup_tempfile",
+                side_effect=slow_cleanup,
+            ),
+        ):
+            ticker_task = asyncio.create_task(ticker())
+            fake_upload: Any = TwoChunkUpload()
+            async with _staged_audio_upload(fake_upload) as upload:
+                assert upload.path.endswith(".wav")
+            stop = True
+            await ticker_task
+
+        assert (
+            ticks >= 5
+        ), f"Expected event-loop ticker to advance during I/O, got {ticks}"
+        assert io_tids and all(tid != main_tid for tid in io_tids)
 
 
 # ---------------------------------------------------------------------------

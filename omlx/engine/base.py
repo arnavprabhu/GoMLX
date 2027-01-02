@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import hashlib
 import logging
 import threading
@@ -15,6 +16,7 @@ import typing
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -262,6 +264,11 @@ class BaseEngine(ABC):
         """
 
         return False
+
+    @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        """Sampling fields the API rejects because the engine cannot apply them."""
+        return ()
 
     @property
     def supports_logprobs(self) -> bool:
@@ -804,7 +811,7 @@ class ActivityTrackingMixin:
 
 
 class BaseNonStreamingEngine(ActivityTrackingMixin, ABC):
-    """Base class for non-streaming engines (embedding, reranker).
+    """Base class for non-streaming engines (decision, embedding, reranker, STS, STT, TTS).
 
     These engines compute outputs in a single forward pass and don't
     support streaming or chat completion interfaces.
@@ -837,6 +844,89 @@ class BaseNonStreamingEngine(ActivityTrackingMixin, ABC):
             Dictionary containing engine statistics.
         """
         pass
+
+
+class _NonStreamingEngineBase(BaseNonStreamingEngine):
+    """Shared lifecycle, statistics, and formatting base for non-streaming engines."""
+
+    _engine_label: str = "non-streaming"
+    _clear_mlx_cache_on_stop: bool = True
+    _model_name: str
+    _model: Any
+
+    @property
+    def model_name(self) -> str:
+        """Get the model name."""
+        return self._model_name
+
+    async def _before_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Hook called during stop() before ``self._model`` is cleared."""
+
+    async def _after_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Hook called during stop() after ``self._model`` is cleared."""
+
+    async def stop(self) -> None:
+        """Stop the engine and cleanup resources."""
+        if self._model is None:
+            return
+
+        label = self._engine_label
+        logger.info(f"Stopping {label} engine: {self._model_name}")
+        model = self._model
+        loop = asyncio.get_running_loop()
+        await self._before_model_clear(model, loop)
+        self._model = None
+        await self._after_model_clear(model, loop)
+        del model
+        gc.collect()
+        if self._clear_mlx_cache_on_stop:
+            from ..engine_core import get_mlx_executor
+
+            def _clear_mlx_cache() -> None:
+                mx.synchronize()
+                mx.clear_cache()
+
+            await loop.run_in_executor(get_mlx_executor(), _clear_mlx_cache)
+        capitalized = f"{label[:1].upper()}{label[1:]}"
+        logger.info(f"{capitalized} engine stopped: {self._model_name}")
+
+    def get_stats(self) -> dict[str, Any]:
+        """Get engine statistics."""
+        return {
+            "model_name": self._model_name,
+            "loaded": self._model is not None,
+        }
+
+    def __repr__(self) -> str:
+        status = "running" if self._model is not None else "stopped"
+        return f"<{type(self).__name__} model={self._model_name} status={status}>"
+
+
+class _DualBackendNonStreamingEngineBase(_NonStreamingEngineBase):
+    """Shared dual-backend (MLX / PyTorch) base for EmbeddingEngine and RerankerEngine."""
+
+    _transformers: bool
+
+    def _executor(self) -> Executor:
+        from ..engine_core import get_mlx_executor, get_torch_executor
+
+        return get_torch_executor() if self._transformers else get_mlx_executor()
+
+    @property
+    def processor(self) -> Any:
+        """Get the processor/tokenizer."""
+        return self._model.processor if self._model else None
+
+    def get_model_info(self) -> dict[str, Any]:
+        """Get information about the loaded model."""
+        if self._model is None:
+            return {"loaded": False, "model_name": self._model_name}
+        info: dict[str, Any] = self._model.get_model_info()
+        return info
 
 
 class _BatchedEngineBase(BaseEngine):
@@ -1229,13 +1319,14 @@ class _BatchedEngineBase(BaseEngine):
             sp_kwargs["stop_token_ids"] = stop_token_ids
         return SamplingParams(**sp_kwargs)
 
-    @staticmethod
     def _to_generation_output(
-        output: Any, *, streaming: bool = False
+        self, output: Any, *, streaming: bool = False
     ) -> GenerationOutput:
         from ..api.utils import clean_special_tokens
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(
+            output.output_text, getattr(self, "_tokenizer", None)
+        )
         if not streaming:
             return GenerationOutput(
                 text=text,

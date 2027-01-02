@@ -292,7 +292,7 @@ enum OfflineDiagnosticBundleBuilder {
                     truncated = true
                     break
                 }
-                let fileURL = logDir.appendingPathComponent(fname)
+                let fileURL = logDir.appending(path: fname, directoryHint: .notDirectory)
                 let (rawContent, _) = (try? LocalLogReader.tail(
                     fileURL: fileURL, lines: cappedLines, countTotal: false
                 )) ?? ("", 0)
@@ -440,16 +440,16 @@ enum OfflineDiagnosticBundleBuilder {
 
     private static func packageZip(entries: [(String, Data)]) throws -> Data {
         let fm = FileManager.default
-        let tempRoot = fm.temporaryDirectory.appendingPathComponent(
-            "omlx-offline-diag-\(UUID().uuidString)", isDirectory: true
+        let tempRoot = fm.temporaryDirectory.appending(
+            path: "omlx-offline-diag-\(UUID().uuidString)", directoryHint: .isDirectory
         )
-        let stagingDir = tempRoot.appendingPathComponent("bundle", isDirectory: true)
-        let zipURL = tempRoot.appendingPathComponent("diagnostics.zip")
+        let stagingDir = tempRoot.appending(path: "bundle", directoryHint: .isDirectory)
+        let zipURL = tempRoot.appending(path: "diagnostics.zip", directoryHint: .notDirectory)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempRoot) }
 
         for (relativePath, data) in entries {
-            let destURL = stagingDir.appendingPathComponent(relativePath)
+            let destURL = stagingDir.appending(path: relativePath, directoryHint: .notDirectory)
             try fm.createDirectory(
                 at: destURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -604,12 +604,33 @@ final class LogsScreenVM {
     private(set) var rawText: String = ""
     private(set) var rows: [LogRow] = []
     var availableFiles: [String] = []
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
     private(set) var isOfflineMode: Bool = false
     private(set) var isLoading: Bool = false
     private(set) var isExportingDiagnostics: Bool = false
     private(set) var totalLines: Int = 0
     private(set) var refreshKey: Int = 0
+
+    @ObservationIgnored
+    var diagnosticsExporter: @MainActor (OMLXClient, ServerProcess.State, AppConfig, URL) async throws -> Bool = {
+        client, serverState, config, logURL in
+        try await DiagnosticBundleExporter.export(
+            client: client,
+            serverState: serverState,
+            config: config,
+            logURL: logURL
+        )
+    }
 
     @ObservationIgnored
     private var records: [LogRecord] = []
@@ -694,7 +715,7 @@ final class LogsScreenVM {
         let logDir = logURL.deletingLastPathComponent()
         let trimmed = selectedFile.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, LocalLogReader.isValidFilename(trimmed) {
-            return logDir.appendingPathComponent(trimmed)
+            return logDir.appending(path: trimmed, directoryHint: .notDirectory)
         }
         return logURL
     }
@@ -795,20 +816,20 @@ final class LogsScreenVM {
         isExportingDiagnostics = true
         defer { isExportingDiagnostics = false }
         do {
-            _ = try await DiagnosticBundleExporter.export(
-                client: client,
-                serverState: serverState,
-                config: config,
-                logURL: logURL
-            )
-            self.lastError = nil
+            _ = try await diagnosticsExporter(client, serverState, config, logURL)
+            bannerError.clearActionError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                await self?.exportDiagnostics()
+            }
         }
     }
 
     func apply(logs: String, totalLines: Int) {
-        guard logs != logText || totalLines != self.totalLines else { return }
+        guard logs != logText
+            || totalLines != self.totalLines
+            || (recordsDataGeneration != dataGeneration && parseTask == nil)
+        else { return }
         logText = logs
         self.totalLines = totalLines
         dataGeneration &+= 1
@@ -1107,15 +1128,17 @@ final class LogsScreenVM {
                 self.selectedFile = dto.logFile
             }
             self.isOfflineMode = true
-            self.lastError = nil
+            bannerError.clearPollError()
             await parseTask?.value
         } catch {
             self.isOfflineMode = true
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self] in
+                await self?.reload()
+            }
         }
     }
 
-    private func tick() async {
+    func tick() async {
         guard let client else { return }
         isLoading = true
         defer { isLoading = false }
@@ -1130,7 +1153,7 @@ final class LogsScreenVM {
                     self.selectedFile = dto.logFile
                 }
                 self.isOfflineMode = false
-                self.lastError = nil
+                bannerError.clearPollError()
                 await parseTask?.value
                 return
             } catch {

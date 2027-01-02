@@ -397,8 +397,8 @@ private final class IntegrationsSettingsServer: @unchecked Sendable {
     var latestRemoveRequests: Int { lock.withLock { recordedLatestRemoveRequests } }
 
     func reset() throws {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/global-settings.json")
+        let url = URL(filePath: #filePath, directoryHint: .notDirectory).deletingLastPathComponent()
+            .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory)
         let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
         lock.withLock {
             settings = fixture

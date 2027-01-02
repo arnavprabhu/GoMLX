@@ -359,9 +359,9 @@ actor AskAIHistoryPersistence {
             self.legacyURL = legacyURL.appendingPathExtension("json")
             self.directoryURL = legacyURL
         }
-        self.indexURL = self.directoryURL.appendingPathComponent("index.json")
-        self.threadsDirectoryURL = self.directoryURL.appendingPathComponent("threads", isDirectory: true)
-        self.blobsDirectoryURL = self.directoryURL.appendingPathComponent("blobs", isDirectory: true)
+        self.indexURL = self.directoryURL.appending(path: "index.json", directoryHint: .notDirectory)
+        self.threadsDirectoryURL = self.directoryURL.appending(path: "threads", directoryHint: .isDirectory)
+        self.blobsDirectoryURL = self.directoryURL.appending(path: "blobs", directoryHint: .isDirectory)
         self.maxThreads = maxThreads
     }
 
@@ -677,15 +677,15 @@ actor AskAIHistoryPersistence {
     }
 
     private func threadURL(for id: UUID) -> URL {
-        threadsDirectoryURL.appendingPathComponent("\(id.uuidString).json")
+        threadsDirectoryURL.appending(path: "\(id.uuidString).json", directoryHint: .notDirectory)
     }
 
     private func imageBlobURL(for id: UUID) -> URL {
-        blobsDirectoryURL.appendingPathComponent("\(id.uuidString).jpg")
+        blobsDirectoryURL.appending(path: "\(id.uuidString).jpg", directoryHint: .notDirectory)
     }
 
     private func fileBlobURL(for id: UUID) -> URL {
-        blobsDirectoryURL.appendingPathComponent("\(id.uuidString).bin")
+        blobsDirectoryURL.appending(path: "\(id.uuidString).bin", directoryHint: .notDirectory)
     }
 
     private func makeEncoder() -> JSONEncoder {
@@ -757,7 +757,7 @@ final class AskAIHistoryStore {
     @ObservationIgnored private var inFlightWriteCount = 0
 
     init(
-        url: URL = AppConfig.appSupportURL().appendingPathComponent("ask-ai-history.json"),
+        url: URL = AppConfig.appSupportURL().appending(path: "ask-ai-history.json", directoryHint: .notDirectory),
         undoGraceDuration: Duration = AskAIHistoryStore.defaultUndoGraceDuration
     ) {
         self.url = url

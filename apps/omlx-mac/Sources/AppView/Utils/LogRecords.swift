@@ -263,7 +263,7 @@ enum LocalLogReader {
     static func validateFilename(_ filename: String, in directory: URL) -> Bool {
         guard isValidFilename(filename) else { return false }
         let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL
-        let candidate = directory.appendingPathComponent(filename).resolvingSymlinksInPath().standardizedFileURL
+        let candidate = directory.appending(path: filename, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL
         return candidate.deletingLastPathComponent().path == resolvedDir.path
     }
 
@@ -434,7 +434,7 @@ enum LocalLogReader {
             targetName = activeName
         }
 
-        let targetURL = logDir.appendingPathComponent(targetName)
+        let targetURL = logDir.appending(path: targetName, directoryHint: .notDirectory)
         let (content, totalLines) = try tail(fileURL: targetURL, lines: lines, countTotal: true)
         return LogsDTO(
             logs: content,
