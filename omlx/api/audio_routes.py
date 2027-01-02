@@ -50,6 +50,7 @@ from ..engine.tts import MING3_VOICES, is_ming3_config
 from ..exceptions import InvalidRequestError, ModelNotFoundError
 from ..server_metrics import get_server_metrics
 from ..utils import gpu_power, macos_say
+from ..utils.image import flatten_transparency
 from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -1208,8 +1209,10 @@ def _realtime_images(item: dict) -> list:
         if len(payload) > MAX_REALTIME_IMAGE_BYTES:
             raise RealtimeVoiceError("invalid_value", "the image is too large")
         try:
-            image = Image.open(io.BytesIO(base64.b64decode(payload, validate=True)))
-            image = image.convert("RGB")
+            image: Image.Image = Image.open(
+                io.BytesIO(base64.b64decode(payload, validate=True))
+            )
+            image = flatten_transparency(image).convert("RGB")
         except Exception as exc:
             raise RealtimeVoiceError(
                 "invalid_value", "the image could not be decoded"

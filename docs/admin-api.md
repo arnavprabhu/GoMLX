@@ -71,6 +71,8 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 
 A discovery still succeeds when its initial model settings cannot be saved: the model stays registered, the response keeps `status: "ok"`, and `settings_pending` lists the affected model IDs. `settings_error` is `null` when nothing is pending.
 
+In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.
+
 ### Downloads and uploads
 
 | Endpoint | Description |

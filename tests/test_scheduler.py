@@ -33,6 +33,7 @@ from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokeni
 
 import omlx.scheduler as scheduler_module
 from omlx.adapter import gemma4 as gemma4_module
+from omlx.adapter import muse_glimmer
 from omlx.adapter import output_parser as output_parser_module
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
@@ -2999,6 +3000,43 @@ class TestSchedulerSuppressTokens:
 
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
+
+    @pytest.mark.parametrize("verifies_rows", [False, True])
+    def test_vlm_adapter_masks_suppressed_tokens_without_a_processor(
+        self, mock_tokenizer, tmp_path, verifies_rows
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"suppress_tokens": [2, 0]}), encoding="utf-8"
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        language_model = MagicMock(spec=["mtp_verify_rows"] if verifies_rows else [])
+        language_model.side_effect = lambda *args, **kwargs: SimpleNamespace(
+            logits=mx.array([[[5.0, 4.0, 9.0, 2.0]]]), hidden_states=[]
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+
+        scheduler = Scheduler(model=adapter, tokenizer=mock_tokenizer)
+        _, processors = scheduler._build_sampler_and_processors(SamplingParams())
+        step = adapter(mx.array([[1]]))
+        verify = adapter(mx.array([[1]]), return_hidden=True).logits
+
+        masked = [-mx.inf, 4.0, -mx.inf, 2.0]
+        expected = [5.0, 4.0, 9.0, 2.0] if verifies_rows else masked
+        assert len(processors) == int(verifies_rows)
+        assert step.tolist() == verify.tolist() == [[expected]]
+
+    def test_vlm_adapter_masks_the_logits_of_a_logits_and_hidden_pair(self):
+        language_model = MagicMock(spec=[])
+        language_model.side_effect = lambda *args, **kwargs: (
+            mx.array([[[5.0, 4.0, 9.0, 2.0]]]),
+            mx.zeros((1, 1, 2)),
+        )
+        adapter = VLMModelAdapter(SimpleNamespace(language_model=language_model))
+        adapter.suppress_token_ids = (0, 2)
+
+        logits, _ = adapter(mx.array([[1]]), return_hidden=True)
+
+        assert logits.tolist() == [[[-mx.inf, 4.0, -mx.inf, 2.0]]]
 
     def test_vlm_mtp_first_bonus_uses_suppressing_sampler(
         self, mock_model, mock_tokenizer
@@ -7555,12 +7593,12 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {"gemma-req"}
         assert outputs[-1].finished is True
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         full_stream = "".join(output.new_text for output in outputs)
         assert "<|channel>" not in full_stream
         assert "<channel|>" not in full_stream
-        assert full_stream == "<think>\nreasoning</think>\nanswer"
+        assert full_stream == "<think>reasoning</think>answer"
 
     def test_gemma4_session_reports_one_logprob_per_token(self, mock_model):
         mock_model.config.model_type = "gemma4"
@@ -7651,9 +7689,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>reasoning</think>\nanswer"
+            "<think>reasoning</think>answer"
         )
-        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>answer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
@@ -8686,6 +8724,45 @@ class TestStopStringOutputBuffer:
 
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
+
+    @pytest.mark.parametrize(
+        ("last_piece", "finish_reason"),
+        [
+            ('<atem:parameter name="content">x = 1\ny =', "length"),
+            ("</atem:invoke><|eot|>", "tool_calls"),
+        ],
+    )
+    def test_muse_glimmer_call_finish_at_max_tokens(
+        self, mock_model, monkeypatch, last_piece, finish_reason
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: ' to=write<|message|><atem:invoke name="write">\n',
+            101: '<atem:parameter name="path">a.py</atem:parameter>\n',
+            102: last_piece,
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            muse_glimmer,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = muse_glimmer.MuseGlimmerOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        outputs, _ = scheduler._process_batch_responses(
+            [
+                self._response(100),
+                self._response(101),
+                self._response(102, finish_reason="length"),
+            ]
+        )
+
+        assert outputs[-1].finish_reason == finish_reason
 
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)

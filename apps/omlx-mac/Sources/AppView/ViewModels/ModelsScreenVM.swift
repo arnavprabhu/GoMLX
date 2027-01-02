@@ -7,6 +7,9 @@ final class ModelsScreenVM {
     var librarySearch = ""
     /// Top-level error for list fetches and non-load/unload library actions.
     var pollError: String?
+    /// Error from the last Reload models action, preserved across 2 s polls.
+    private(set) var reloadError: String?
+    var lastError: String? { pollError ?? reloadError }
     /// Per-model action errors (load, unload, favorite, remove) keyed by model ID, preserved across 2 s polls.
     private(set) var actionErrors: [String: ModelActionError] = [:]
     /// Library row the user just clicked "trash" on; non-nil drives the
@@ -22,6 +25,7 @@ final class ModelsScreenVM {
     /// Files tab of the model card opened from an update badge.
     var updateTarget: ModelCardTarget?
     private(set) var isCheckingUpdates = false
+    private(set) var isReloading = false
     private(set) var updateStatus: String?
     /// Results of the last update check, keyed by lowercased repo id.
     private var updates: [String: HFModelUpdateDTO] = [:]
@@ -44,6 +48,25 @@ final class ModelsScreenVM {
     func showUpdate(for id: String) {
         guard let repo = repoByModel[id] else { return }
         updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+    }
+
+    func reload(client: OMLXClient) async {
+        guard !isReloading else { return }
+        reloadError = nil
+        isReloading = true
+        self.client = client
+        defer { isReloading = false }
+        do {
+            _ = try await client.reloadModels()
+            await refresh(client: client)
+        } catch {
+            reloadError = error.omlxDescription
+        }
+    }
+
+    func dismissLastError() {
+        pollError = nil
+        reloadError = nil
     }
 
     func checkForUpdates(client: OMLXClient) async {

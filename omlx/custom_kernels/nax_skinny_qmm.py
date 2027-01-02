@@ -17,6 +17,9 @@ Inside a 64-wide group, K is permuted (identically for x and w) so a lane's 16 c
 weight row are one contiguous ``2 * bits``-byte load. Dequantization matches stock MLX:
 fp32 ``scale * q + bias``, rounded once to the activation dtype; float32 accumulation.
 The K split depends only on the shape, so a row gets the same bits at every row count.
+
+A few output columns make few such threadgroups. ``row_frags`` then tiles the rows too, and
+``parts`` splits K further, so the launch still fills the GPU.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ import functools
 import logging
 
 import mlx.core as mx
+
+from omlx.patches._shared_metal import get_or_compile_kernel
 
 from ..utils.hardware import get_gpu_core_count
 from .nax_tiles import NAX_TILE_HEADER
@@ -46,6 +51,7 @@ _SOURCE = """
     const int fn = coord.x;
     const int q4 = fn >> 2;
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
+    const int m0 = int(threadgroup_position_in_grid.y) * 16 * RF;
 
     // The lane's weight rows: columns n0 + 16 f + fm + 8 i.
     const device uchar* wrow[2][2];
@@ -74,7 +80,7 @@ _SOURCE = """
     for (int t = 0; t < RF; ++t) {
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
+            xrow[t][i] = x + ulong(min(m0 + 16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
         }
     }
 
@@ -196,14 +202,15 @@ _SOURCE = """
         if (sg == 0) {
             OMLX_NAX_UNROLL
             for (int i = 0; i < 2; ++i) {
-                const int r = 16 * t + fm + 8 * i;
+                const int r = m0 + 16 * t + fm + 8 * i;
                 if (r < M) {
                     device T* yp = y + ulong(r) * N + n0 + fn;
                     OMLX_NAX_UNROLL
                     for (int f = 0; f < 2; ++f) {
                         OMLX_NAX_UNROLL
                         for (int c = 0; c < 4; ++c) {
-                            yp[16 * f + c] = static_cast<T>(acc[t][f][4 * i + c]);
+                            const T v = static_cast<T>(acc[t][f][4 * i + c]);
+                            yp[16 * f + c] = FINISH;
                         }
                     }
                 }
@@ -221,14 +228,18 @@ _SIMDGROUPS_PER_CORE = 16
 _WIDE_N = 65536
 
 
+_KERNEL_CACHE: dict[str, object] = {}
+
+
 @functools.cache
-def _kernel():
-    return mx.fast.metal_kernel(
-        name="omlx_nax_skinny_qmm",
+def _kernel(name: str = "omlx_nax_skinny_qmm", finish: str = "v"):
+    return get_or_compile_kernel(
+        _KERNEL_CACHE,
+        name=name,
         input_names=["x", "w", "sc", "bi"],
         output_names=["y"],
         header=NAX_TILE_HEADER,
-        source=_SOURCE,
+        source=_SOURCE.replace("FINISH", finish),
     )
 
 
@@ -272,11 +283,18 @@ def skinny_qmm(
     bits: int,
     packed: bool = False,
     tile_n: int = 128,
+    parts: int | None = None,
+    row_frags: int | None = None,
+    finish: tuple[str, str] | tuple[()] = (),
 ) -> mx.array:
-    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype."""
+    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype.
+
+    ``finish`` names a kernel that stores its Metal expression of the output ``v``.
+    """
     M = int(x2.shape[0])
-    s = split(N)
-    (y,) = _kernel()(
+    s = parts or split(N)
+    frags = row_frags or -(-M // 16)
+    (y,) = _kernel(*finish)(
         inputs=[mx.contiguous(x2), w, scales, biases],
         template=[
             ("T", x2.dtype),
@@ -285,10 +303,10 @@ def skinny_qmm(
             ("BITS", bits),
             ("PACKED", int(packed)),
             ("TILE_N", tile_n),
-            ("RF", -(-M // 16)),
+            ("RF", frags),
             ("S", s),
         ],
-        grid=(32 * s * (N // 32), 1, 1),
+        grid=(32 * s * (N // 32), -(-M // (16 * frags)), 1),
         threadgroup=(32 * s, 1, 1),
         output_shapes=[(M, N)],
         output_dtypes=[x2.dtype],

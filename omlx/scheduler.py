@@ -53,6 +53,7 @@ from .patches.inkling2.kernels import (
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .prefill.packed import (
     PackedRow,
+    _is_vlm_adapter,
     install_packed_prefill,
     packed_contended_finish_only,
     packed_min_row_tokens,
@@ -96,6 +97,7 @@ from .utils.proc_memory import (
 )
 from .utils.sampling import (
     make_no_repeat_ngram_processor,
+    make_presence_penalty_processor,
     seed_request_stream,
     select_logprobs,
 )
@@ -234,6 +236,13 @@ def _make_suppress_logits_processor(
     _suppress_logits._omlx_suppress_processor = True  # type: ignore[attr-defined]
 
     return _suppress_logits
+
+
+def _masks_suppress_tokens(model: Any) -> bool:
+    if not _is_vlm_adapter(model):
+        return False
+    verifies_without_adapter = hasattr(model._language_model, "mtp_verify_rows")
+    return not verifies_without_adapter
 
 
 def _make_suppressing_sampler(
@@ -1202,11 +1211,17 @@ _original_generation_batch_filter: Any = None
 def _patched_generation_batch_filter(self, keep):
     if len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
-    self.prompt_cache = _EvalEachLayer(self.prompt_cache)
+    layers = self.prompt_cache
+    self.prompt_cache = _EvalEachLayer(layers)
     try:
-        return _original_generation_batch_filter(self, keep)
+        _original_generation_batch_filter(self, keep)
     finally:
-        self.prompt_cache = list(self.prompt_cache)
+        self.prompt_cache = layers
+    if len(keep) == 1:
+        for i in range(len(layers)):
+            if hasattr(layers[i], "to_singleton"):
+                layers[i] = layers[i].to_singleton()
+                _eval_cache_layer(layers[i])
 
 
 def _patch_chunked_kv_cache(ckv_cache_cls: Any) -> list[str]:
@@ -3043,6 +3058,8 @@ class Scheduler:
         # Load generation_config.suppress_tokens once and apply them on every
         # sampling path. Gemma 4 uses this to suppress multimodal close markers.
         self._model_suppress_tokens: set[int] = self._load_model_suppress_tokens()
+        if _masks_suppress_tokens(self.model):
+            self.model.suppress_token_ids = tuple(sorted(self._model_suppress_tokens))
 
         # Compute model-specific prefill geometry before aligning paged-cache
         # boundaries. ArraysCache snapshots materialize recurrent GDN state at
@@ -4445,11 +4462,6 @@ class Scheduler:
                 if sampling_params.repetition_penalty != 1.0
                 else None
             ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
-                else None
-            ),
             frequency_penalty=(
                 sampling_params.frequency_penalty
                 if sampling_params.frequency_penalty != 0.0
@@ -4464,7 +4476,7 @@ class Scheduler:
         suppress_processor = _make_suppress_logits_processor(
             self._model_suppress_tokens
         )
-        if suppress_processor is not None:
+        if suppress_processor is not None and not _masks_suppress_tokens(self.model):
             logits_processors.append(suppress_processor)
         return logits_processors
 
@@ -6999,6 +7011,7 @@ class Scheduler:
 
     # Matches ProcessMemoryEnforcer._POOL_RECLAIM_FLOOR.
     _PRE_STORE_POOL_CLEAR_FLOOR_BYTES = 2 * 1024**3
+    _SHORT_PROMPT_POOL_BYTES = 2 * 1024**3
 
     def _clear_pool_before_store(self) -> None:
         """Clear a large pool under pressure before a cache store starts.
@@ -7627,6 +7640,16 @@ class Scheduler:
         if self._memory_limit_bytes <= 0:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
+
+    def _should_clear_prompt_pool(self, prompt_tokens: int) -> bool:
+        limit = self._memory_limit_bytes
+        if (
+            prompt_tokens <= self.config.prefill_step_size
+            and mx.get_cache_memory() <= self._SHORT_PROMPT_POOL_BYTES
+            and (limit <= 0 or self._current_usage_bytes() < limit)
+        ):
+            return False
+        return self._should_clear_after_chunk()
 
     def _prefill_step_size_for_progress(
         self, processed_tokens: int, remaining_tokens: int
@@ -8298,7 +8321,7 @@ class Scheduler:
             loop_label="chunked_step" if len(plans) == 1 else "packed_step",
         )
 
-        if self._should_clear_after_chunk():
+        if self._should_clear_prompt_pool(total_tokens):
             Scheduler._clear_cache(self)
         chunk_dt = time.perf_counter() - head.started
         for plan, before in zip(plans, processed_before):
@@ -9522,6 +9545,13 @@ class Scheduler:
         logits_processors = Scheduler._make_penalties_and_suppress_processors(
             self, sampling_params
         )
+        if sampling_params.presence_penalty:
+            logits_processors.append(
+                make_presence_penalty_processor(
+                    sampling_params.presence_penalty,
+                    len(getattr(request, "prompt_token_ids", None) or ()),
+                )
+            )
         if sampling_params.no_repeat_ngram_size:
             logits_processors.append(
                 make_no_repeat_ngram_processor(
@@ -9589,6 +9619,7 @@ class Scheduler:
                     start_in_thinking or think_start_ids
                 ):
                     from .api.thinking import (
+                        BudgetTokenPieces,
                         ThinkingBudgetProcessor,
                         leading_thinking_only,
                     )
@@ -9614,7 +9645,7 @@ class Scheduler:
                         think_start_token_ids=think_start_ids,
                         leading_token_ids=leading_ids,
                         trailing_token_ids=trailing_ids,
-                        token_to_piece=self._thinking_budget_token_to_piece,
+                        token_to_piece=BudgetTokenPieces(self.tokenizer),
                         start_in_thinking=start_in_thinking,
                         leading_only=leading_thinking_only(
                             getattr(self, "tokenizer", None)
@@ -9704,46 +9735,6 @@ class Scheduler:
 
         if ids:
             return list(ids)
-        return None
-
-    def _thinking_budget_token_to_piece(self, token_id: int) -> str | bytes | None:
-        """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-        try:
-            token = self.tokenizer.convert_ids_to_tokens(token_id)
-            if token is not None:
-                byte_piece = self._token_piece_to_bytes(token)
-                return byte_piece if byte_piece is not None else token
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
-
-        try:
-            return self.tokenizer.decode([token_id], skip_special_tokens=False)
-        except TypeError:
-            try:
-                return self.tokenizer.decode([token_id])
-            except Exception:
-                return None
-        except Exception:
-            return None
-
-    def _token_piece_to_bytes(self, token: str) -> bytes | None:
-        """Convert byte-fallback tokenizer pieces to raw bytes when possible."""
-        import re
-
-        byte_fallback = re.fullmatch(r"(?:<0x[0-9A-Fa-f]{2}>)+", token)
-        if byte_fallback is not None:
-            return bytes(
-                int(match.group(1), 16)
-                for match in re.finditer(r"<0x([0-9A-Fa-f]{2})>", token)
-            )
-
-        byte_decoder = getattr(self.tokenizer, "byte_decoder", None)
-        if isinstance(byte_decoder, dict) and token:
-            try:
-                return bytes(byte_decoder[ch] for ch in token)
-            except (KeyError, TypeError, ValueError):
-                pass
-
         return None
 
     def _resolve_output_parser_thinking_trailing_ids(self) -> list[int] | None:
@@ -15612,7 +15603,7 @@ class Scheduler:
                 ignore_parser_stop = (
                     parser_result.is_stop and request.sampling_params.ignore_eos
                 )
-                if parser_result.is_stop and not is_finished and not ignore_parser_stop:
+                if parser_result.is_stop and not ignore_parser_stop:
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15873,7 +15864,7 @@ class Scheduler:
                             )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
-                    if final_result.finish_reason:
+                    if final_result.finish_reason and output.finish_reason != "length":
                         output.finish_reason = final_result.finish_reason
                     elif (
                         final_result.tool_call_failed

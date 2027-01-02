@@ -265,7 +265,9 @@ def advance(batch, batch_state):
             per_forward = max(1, limit // (width + 1))
             for start in range(0, len(members), per_forward):
                 chunk = members[start : start + per_forward]
-                if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
+                if len(chunk) > 1 and _verify_rows_together(
+                    batch, batch_state, host, chunk, replacements
+                ):
                     together.update(chunk)
     for index, uid in enumerate(batch.uids):
         state = batch_state.states[uid]
@@ -309,7 +311,12 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     each request's own acceptance, rollback and next draft. False leaves them to the
     per-request path."""
     rows = [
-        (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
+        (
+            index,
+            bg._make_row_batch(
+                batch, index, state=batch_state.states[batch.uids[index]]
+            ),
+        )
         for index in indices
     ]
     states = [batch_state.states[batch.uids[index]] for index in indices]
@@ -331,7 +338,12 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
             row,
             state,
             # A verify-only cluster rank gets no hidden: it never drafts.
-            verify_result=(logits[i : i + 1], None if hidden is None else hidden[i : i + 1], None, None),
+            verify_result=(
+                logits[i : i + 1],
+                None if hidden is None else hidden[i : i + 1],
+                None,
+                None,
+            ),
             verify_ms=verify_ms,
             draft_jobs=jobs,
         )
@@ -349,6 +361,23 @@ def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:
         for index, (_, row, state) in enumerate(rows)
     ]
     return bool(drafter.predraft_batch(items))
+
+
+def _copies_if_every_row_copies(drafter, jobs):
+    copies = []
+    for row, state, _, committed, _ in jobs:
+        if (
+            not getattr(drafter, "context_copy", False)
+            or bg._wide_copy_rows(row.model) is None
+        ):
+            return []
+        copied = bg._context_copy_drafts(
+            row, state, committed.tolist(), block=drafter.depth
+        )
+        if not copied:
+            return []
+        copies.append(copied)
+    return copies
 
 
 def _advance_group(batch, depth, rows, replacements, *, cache=None):
@@ -549,8 +578,17 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         if whole_batch:
             batch.prompt_cache = cache
     if draft_jobs:
-        if drafter is not None:
-            results = greedy_results if greedy_results is not None else stochastic_results
+        copies = _copies_if_every_row_copies(drafter, draft_jobs)
+        if copies:
+            if batch_predrafted:
+                drafter.discard_predraft()
+            for (row, state, captured_rows, _, _), copied in zip(draft_jobs, copies):
+                drafter.extend_context(state, captured_rows)
+                bg._draft_from_copy(row, state, copied, logits.shape[-1])
+        elif drafter is not None:
+            results = (
+                greedy_results if greedy_results is not None else stochastic_results
+            )
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]
             if (
                 batch_predrafted
