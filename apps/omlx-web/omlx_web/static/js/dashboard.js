@@ -869,6 +869,8 @@
             hfTokenInvalid: false,
             _hfRefreshTimer: null,
             hfDeleteConfirm: null,
+            deletingModels: {},
+            _timedErrorTimers: {},
             // Lowercased repo ID -> {files, size} from the last update check.
             hfUpdates: {},
             hfUpdatesChecking: false,
@@ -900,13 +902,14 @@
             hfSearchMaxParams: '',
             hfSearchMaxSize: '',
             hfSearchMinSize: '',
+            hfSearchCapabilities: [],
             // Table sort state for Browse Models
             hfTableSort: 'downloads',
             hfTableSortDir: 'desc',
 
             // Computed: check if any filters are active
             get hfSearchFiltersActive() {
-                return this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize;
+                return Boolean(this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize || this.hfSearchCapabilities.length > 0);
             },
 
             // Search history
@@ -970,6 +973,7 @@
             msSearchResults: [],
             msSearchLoading: false,
             msSearchLoaded: false,
+            msSearchCapabilities: [],
             msSearchHistory: JSON.parse(localStorage.getItem('msSearchHistory') || '[]'),
             msSearchHistoryOpen: false,
             msSearchDebounceTimer: null,
@@ -3331,6 +3335,9 @@
                 this.clearModelActionError(modelId);
                 if (err && err.action === 'unload') {
                     return this.unloadModel(modelId);
+                }
+                if (err && err.action === 'delete') {
+                    return this.deleteHFModel(modelId);
                 }
                 return this.loadModel(modelId);
             },
@@ -7061,9 +7068,10 @@
             async _clearCache(url, confirmField, errKey, sourceEl = null) {
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
-                    method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
+                    method: 'POST', redirectOn401: true, fallbackErrorKey: errKey, alertError: true,
                 });
                 this[confirmField] = false;
+                if (res.redirected) return;
                 if (res.ok) await this.loadStats();
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
@@ -7074,11 +7082,11 @@
             },
 
             async clearStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', 'js.error.clear_stats_failed', sourceEl);
             },
 
             async clearAlltimeStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', 'js.error.clear_alltime_stats_failed', sourceEl);
             },
 
             async clearSsdCache(sourceEl = null) {
@@ -7086,7 +7094,7 @@
             },
 
             async clearHotCache(sourceEl = null) {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', 'js.error.clear_hot_cache_failed', sourceEl);
             },
 
             isTelemetryPaused() {
@@ -10583,6 +10591,7 @@
             },
 
             async deleteHFModel(modelName, sourceEl = null) {
+                if (!modelName || this.deletingModels[modelName]) return;
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const row = sourceEl?.closest?.('[data-model-row]') || null;
                 const listEl = row?.closest?.('[data-model-list]')
@@ -10592,27 +10601,41 @@
                 const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
                 const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
                 const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
-                this.hfDeleteConfirm = null;
+                this.clearModelActionError(modelName);
+                if (this.hfDeleteConfirm === modelName) {
+                    this.hfDeleteConfirm = null;
+                }
+                this.deletingModels = { ...this.deletingModels, [modelName]: true };
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     '#main-content',
                 ], { nextTick });
+                let redirected = false;
                 try {
-                    const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
+                    const res = await this._apiJson(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
+                        redirectOn401: true,
+                        fallbackErrorKey: 'js.error.delete_model_failed',
                     });
-                    if (response.ok) {
+                    if (res.redirected) {
+                        redirected = true;
+                        return;
+                    }
+                    if (res.ok) {
                         await this.refreshManagerModels({ silent: true });
                     } else {
-                        const data = await response.json();
-                        this.hfError = data.detail || window.t('js.error.delete_model_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        this.setModelActionError(
+                            modelName,
+                            'delete',
+                            res.errorMessage || window.t('js.error.delete_model_failed'),
+                        );
                     }
-                } catch (err) {
-                    console.error('Failed to delete model:', err);
-                    this.hfError = window.t('js.error.delete_model_connection');
-                    setTimeout(() => { this.hfError = ''; }, 5000);
+                } finally {
+                    const next = { ...this.deletingModels };
+                    delete next[modelName];
+                    this.deletingModels = next;
                 }
+                if (redirected) return;
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     () => {
@@ -11327,8 +11350,18 @@
             // =================================================================
 
             setTimedError(field, message) {
+                if (!this._timedErrorTimers) this._timedErrorTimers = {};
+                if (this._timedErrorTimers[field]) {
+                    clearTimeout(this._timedErrorTimers[field]);
+                    delete this._timedErrorTimers[field];
+                }
                 this[field] = message;
-                setTimeout(() => { this[field] = ''; }, 5000);
+                if (message) {
+                    this._timedErrorTimers[field] = setTimeout(() => {
+                        delete this._timedErrorTimers[field];
+                        this[field] = '';
+                    }, 5000);
+                }
             },
 
             async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {
@@ -11910,6 +11943,7 @@
                         if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
                         if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
                         if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
+                        if (this.hfSearchCapabilities.length > 0) params.set('capabilities', this.hfSearchCapabilities.join(','));
                         if (this.hfSearchSort === 'largest') {
                             params.set('sort_by_size', 'true');
                             params.set('sort_ascending', 'false');
@@ -11923,11 +11957,37 @@
                 });
             },
 
+            toggleHFSearchCapability(cap) {
+                if (this.hfSearchCapabilities.includes(cap)) {
+                    this.hfSearchCapabilities = this.hfSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.hfSearchCapabilities = [...this.hfSearchCapabilities, cap];
+                }
+                if (this.hfSearchQuery.trim()) this.debounceSearch();
+            },
+
+            capabilityLabel(cap) {
+                const key = `models.capability.${cap}`;
+                const label = window.t(key);
+                return label && label !== key ? label : cap;
+            },
+
+            capabilityBadgeClass(cap) {
+                const classes = {
+                    vision: 'bg-sky-50 text-sky-700 border-sky-200',
+                    tools: 'bg-teal-50 text-teal-700 border-teal-200',
+                    reasoning: 'bg-violet-50 text-violet-700 border-violet-200',
+                    embedding: 'bg-amber-50 text-amber-700 border-amber-200',
+                };
+                return classes[cap] || 'bg-neutral-100 text-neutral-600 border-neutral-200';
+            },
+
             clearHFSearchFilters() {
                 this.hfSearchMinParams = '';
                 this.hfSearchMaxParams = '';
                 this.hfSearchMaxSize = '';
                 this.hfSearchMinSize = '';
+                this.hfSearchCapabilities = [];
                 if (this.hfSearchQuery.trim()) this.immediateSearch();
             },
 
@@ -12187,13 +12247,33 @@
             // MS Search
             async searchMSModels() {
                 return this._searchHubModels('ms', {
-                    buildParams: () => new URLSearchParams({
-                        q: this.msSearchQuery,
-                        sort: this.msSearchSort,
-                        limit: '50',
-                        mlx_only: this.msMlxOnly,
-                    }),
+                    buildParams: () => {
+                        const params = new URLSearchParams({
+                            q: this.msSearchQuery,
+                            sort: this.msSearchSort,
+                            limit: '50',
+                            mlx_only: this.msMlxOnly,
+                        });
+                        if (this.msSearchCapabilities.length > 0) {
+                            params.set('capabilities', this.msSearchCapabilities.join(','));
+                        }
+                        return params;
+                    },
                 });
+            },
+
+            toggleMSSearchCapability(cap) {
+                if (this.msSearchCapabilities.includes(cap)) {
+                    this.msSearchCapabilities = this.msSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.msSearchCapabilities = [...this.msSearchCapabilities, cap];
+                }
+                if (this.msSearchQuery.trim()) this.msDebounceSearch();
+            },
+
+            clearMSSearchFilters() {
+                this.msSearchCapabilities = [];
+                if (this.msSearchQuery.trim()) this.mImmediateSearch();
             },
 
             mImmediateSearch() { this._immediateHubSearch('ms'); },

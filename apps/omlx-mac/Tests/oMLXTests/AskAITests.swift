@@ -5,6 +5,7 @@
 import AppKit
 @preconcurrency import AVFoundation
 import Carbon.HIToolbox
+import Observation
 import XCTest
 @testable import oMLX
 
@@ -304,10 +305,10 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testStoreBacksUpUnreadableFile() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+            .appending(path: "AskAITests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("ask-ai.json")
+        let url = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
         try Data("{broken".utf8).write(to: url)
 
         let store = AskAIStore(url: url)
@@ -658,22 +659,22 @@ final class AskAITests: XCTestCase {
 
     func testAskAIFileValidationAndSizeCap() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIFileTests-\(UUID().uuidString)")
+            .appending(path: "AskAIFileTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let swiftURL = dir.appendingPathComponent("AskAIConversation.swift")
+        let swiftURL = dir.appending(path: "AskAIConversation.swift", directoryHint: .notDirectory)
         try Data("struct Demo {}".utf8).write(to: swiftURL)
         XCTAssertTrue(AskAIFile.isSupported(url: swiftURL))
         XCTAssertEqual(AskAIFile.kind(for: swiftURL.lastPathComponent), .code)
 
-        let pdfURL = dir.appendingPathComponent("architecture.pdf")
+        let pdfURL = dir.appending(path: "architecture.pdf", directoryHint: .notDirectory)
         try Data("%PDF-1.4".utf8).write(to: pdfURL)
         XCTAssertTrue(AskAIFile.isSupported(url: pdfURL))
         XCTAssertEqual(AskAIFile.kind(for: pdfURL.lastPathComponent), .document)
         XCTAssertEqual(AskAIFile.mimeType(for: pdfURL), "application/pdf")
 
-        let xlsxURL = dir.appendingPathComponent("sheet.xlsx")
+        let xlsxURL = dir.appending(path: "sheet.xlsx", directoryHint: .notDirectory)
         try Data("xlsx".utf8).write(to: xlsxURL)
         XCTAssertFalse(AskAIFile.isSupported(url: xlsxURL))
 
@@ -723,12 +724,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStorePersistsRestoresAndIdleResetArchives() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryTests-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let historyStore = AskAIHistoryStore(url: historyURL)
@@ -777,11 +778,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreMigratesLegacyJSONAndBacksUpUnreadableFile() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryMigration-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryMigration-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let image = try await makeTestAskAIImage()
         let fileData = Data(repeating: 0x42, count: 4096)
         let file = AskAIFile(filename: "quarterly-report.pdf", mimeType: "application/pdf", data: fileData)
@@ -834,13 +835,13 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(summary.turns.first?.images.first?.jpegData.count, 0)
 
         // Raw binary blobs exist on disk without base64 inflation.
-        let imageBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
-        let fileBlobURL = store.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        let imageBlobURL = store.persistence.blobsDirectoryURL.appending(path: "\(image.id.uuidString).jpg", directoryHint: .notDirectory)
+        let fileBlobURL = store.persistence.blobsDirectoryURL.appending(path: "\(file.id.uuidString).bin", directoryHint: .notDirectory)
         XCTAssertEqual(try Data(contentsOf: imageBlobURL), image.jpegData)
         XCTAssertEqual(try Data(contentsOf: fileBlobURL), fileData)
 
         // Thread JSON is compact and omits inline base64 payloads.
-        let threadFileURL = store.persistence.threadsDirectoryURL.appendingPathComponent("\(threadID.uuidString).json")
+        let threadFileURL = store.persistence.threadsDirectoryURL.appending(path: "\(threadID.uuidString).json", directoryHint: .notDirectory)
         let threadJSON = try String(contentsOf: threadFileURL, encoding: .utf8)
         XCTAssertFalse(threadJSON.contains("\n  "))
         XCTAssertFalse(threadJSON.contains(fileData.base64EncodedString()))
@@ -854,9 +855,9 @@ final class AskAITests: XCTestCase {
         XCTAssertGreaterThan(hydrated.turns.first?.images.first?.thumbnail.width ?? 0, 0)
 
         // Unreadable legacy file is backed up to .bak.
-        let badDir = dir.appendingPathComponent("corrupt")
+        let badDir = dir.appending(path: "corrupt", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: badDir, withIntermediateDirectories: true)
-        let badURL = badDir.appendingPathComponent("ask-ai-history.json")
+        let badURL = badDir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let corruptBytes = Data("{ not valid json".utf8)
         try corruptBytes.write(to: badURL, options: [.atomic])
         let badStore = AskAIHistoryStore(url: badURL)
@@ -868,12 +869,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStorePerThreadSaveReloadWithImagesAndFiles() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryAttachments-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryAttachments-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let historyStore = AskAIHistoryStore(url: historyURL)
@@ -908,11 +909,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreEvictionAndDeleteGarbageCollectOrphanBlobs() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryGC-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryGC-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let historyStore = AskAIHistoryStore(url: historyURL)
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
         let baseDate = Date().addingTimeInterval(-10_000)
@@ -952,39 +953,39 @@ final class AskAITests: XCTestCase {
         // Thread 0 was evicted once count exceeded maxThreads = 50.
         XCTAssertEqual(historyStore.threads.count, AskAIHistoryStore.maxThreads)
         let evicted = created[0]
-        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(evicted.threadID.uuidString).json").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.imageID.uuidString).jpg").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(evicted.fileID.uuidString).bin").path))
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appending(path: "\(evicted.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(evicted.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(evicted.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Surviving thread 1 still has its thread file and blobs.
         let survivor = created[1]
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(survivor.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Explicit delete removes the thread file and garbage-collects its blobs.
         historyStore.delete(survivor.threadID)
         await historyStore.flushAsync()
-        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(survivor.threadID.uuidString).json").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.imageID.uuidString).jpg").path))
-        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(survivor.fileID.uuidString).bin").path))
+        XCTAssertFalse(fm.fileExists(atPath: threadsDir.appending(path: "\(survivor.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertFalse(fm.fileExists(atPath: blobsDir.appending(path: "\(survivor.fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // Other surviving threads remain untouched.
         let kept = created[2]
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(kept.threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.imageID.uuidString).jpg").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(kept.fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(kept.threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(kept.imageID.uuidString).jpg", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(kept.fileID.uuidString).bin", directoryHint: .notDirectory).path))
     }
 
     @MainActor
     func testHistoryStoreLazyLoadDoesNotOverwriteUserStartedConversation() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryRace-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryRace-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         store.prefs.newConversationAfter = 300
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
@@ -1023,11 +1024,11 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryStoreIncrementalSaveDoesNotRewriteUntouchedThreadsOrBlobs() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryIncremental-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryIncremental-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let historyStore = AskAIHistoryStore(url: historyURL)
         let profile = AskAIProfile(model: "qwen", systemPrompt: "", allowThinking: false, autoCopy: false)
         let baseDate = Date().addingTimeInterval(-5000)
@@ -1076,10 +1077,10 @@ final class AskAITests: XCTestCase {
         var existingBlobInodes: [UUID: UInt64] = [:]
         for thread in threads {
             if thread.id != targetThread.id {
-                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appendingPathComponent("\(thread.id.uuidString).json"))
+                untouchedThreadInodes[thread.id] = try inode(of: threadsDir.appending(path: "\(thread.id.uuidString).json", directoryHint: .notDirectory))
             }
             let fileID = try XCTUnwrap(thread.turns.first?.files.first?.id)
-            existingBlobInodes[fileID] = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            existingBlobInodes[fileID] = try inode(of: blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory))
         }
 
         // Update only thread 0 (keeping its existing file attachment and adding a second turn).
@@ -1091,11 +1092,11 @@ final class AskAITests: XCTestCase {
 
         // Untouched thread files and all existing blob files (including thread 0's blob) must not be rewritten.
         for (id, expectedInode) in untouchedThreadInodes {
-            let currentInode = try inode(of: threadsDir.appendingPathComponent("\(id.uuidString).json"))
+            let currentInode = try inode(of: threadsDir.appending(path: "\(id.uuidString).json", directoryHint: .notDirectory))
             XCTAssertEqual(currentInode, expectedInode, "Untouched thread file \(id) was unexpectedly rewritten")
         }
         for (fileID, expectedInode) in existingBlobInodes {
-            let currentInode = try inode(of: blobsDir.appendingPathComponent("\(fileID.uuidString).bin"))
+            let currentInode = try inode(of: blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory))
             XCTAssertEqual(currentInode, expectedInode, "Existing blob file \(fileID) was unexpectedly rewritten")
         }
 
@@ -1152,9 +1153,9 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testSessionModelOverrideAppliesToPlainPromptsAndResetsOnNewConversation() async {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAITests-\(UUID().uuidString)")
+            .appending(path: "AskAITests-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        let store = AskAIStore(url: dir.appending(path: "ask-ai.json", directoryHint: .notDirectory))
         store.prefs.defaultModel = "default-llm"
         store.prefs.presets = [AskAIPreset(command: "tldr", model: "preset-llm")]
 
@@ -1433,6 +1434,354 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(turn.reply, "Clean working tree.")
     }
 
+    func testChatCompletionBodyOmitsUnsetSamplingAndEncodesSamplingAndResponseFormat() throws {
+        let messages = [ChatMessage(role: .user, content: "Extract entities")]
+
+        // Unset sampling and `text` response_format must be omitted from the JSON body.
+        let textFormat = AskAIStructuredOutput(mode: .text).chatResponseFormat()
+        XCTAssertNil(textFormat)
+        let defaultBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                responseFormat: textFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertNil(defaultBody["temperature"])
+        XCTAssertNil(defaultBody["top_p"])
+        XCTAssertNil(defaultBody["max_tokens"])
+        XCTAssertNil(defaultBody["response_format"])
+
+        // Configured sampling and json_object encode with exact snake_case keys.
+        let jsonObjectBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: false,
+                temperature: 0.2,
+                topP: 0.9,
+                maxTokens: 512,
+                responseFormat: AskAIStructuredOutput(mode: .jsonObject).chatResponseFormat()
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(jsonObjectBody["temperature"] as? Double, 0.2)
+        XCTAssertEqual(jsonObjectBody["top_p"] as? Double, 0.9)
+        XCTAssertEqual(jsonObjectBody["max_tokens"] as? Int, 512)
+        let jsonObjFmt = try XCTUnwrap(jsonObjectBody["response_format"] as? [String: Any])
+        XCTAssertEqual(jsonObjFmt["type"] as? String, "json_object")
+        XCTAssertNil(jsonObjFmt["json_schema"])
+
+        // Out-of-range sampling values are clamped.
+        let clampedBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 5.0,
+                topP: -0.5,
+                maxTokens: 0
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(clampedBody["temperature"] as? Double, 2.0)
+        XCTAssertEqual(clampedBody["top_p"] as? Double, 0.0)
+        XCTAssertEqual(clampedBody["max_tokens"] as? Int, 1)
+
+        // json_schema encodes name, strict, and nested JSON Schema object with preserved keys.
+        let schemaOutput = AskAIStructuredOutput(
+            mode: .jsonSchema,
+            schemaName: "extract_result",
+            schemaText: #"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#,
+            strict: true
+        )
+        let schemaFormat = try XCTUnwrap(schemaOutput.chatResponseFormat())
+        let schemaBody = try JSONSerialization.jsonObject(
+            with: ChatCompletionBody(
+                model: "qwen",
+                messages: messages,
+                allowThinking: true,
+                temperature: 0.0,
+                responseFormat: schemaFormat
+            ).encoded()
+        ) as! [String: Any]
+        XCTAssertEqual(schemaBody["temperature"] as? Double, 0.0)
+        let rf = try XCTUnwrap(schemaBody["response_format"] as? [String: Any])
+        XCTAssertEqual(rf["type"] as? String, "json_schema")
+        let js = try XCTUnwrap(rf["json_schema"] as? [String: Any])
+        XCTAssertEqual(js["name"] as? String, "extract_result")
+        XCTAssertEqual(js["strict"] as? Bool, true)
+        let schema = try XCTUnwrap(js["schema"] as? [String: Any])
+        XCTAssertEqual(schema["type"] as? String, "object")
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+        XCTAssertEqual(schema["required"] as? [String], ["title"])
+    }
+
+    func testLegacySettingsPresetsAndHistoryDecodeWithUnsetSamplingAndTextFormat() throws {
+        // Legacy AskAIPrefs and AskAIPreset without sampling or structuredOutput keys.
+        let legacyPrefsJSON = #"""
+        {
+          "enabled": true,
+          "defaultModel": "qwen-32b",
+          "defaultSystemPrompt": "Be concise.",
+          "defaultAllowThinking": true,
+          "defaultAutoCopy": false,
+          "presets": [
+            {"command": "tldr", "model": "qwen-8b", "systemPrompt": "Summarize.", "allowThinking": false, "autoCopy": true}
+          ]
+        }
+        """#
+        let prefs = try JSONDecoder().decode(AskAIPrefs.self, from: Data(legacyPrefsJSON.utf8))
+        XCTAssertEqual(prefs.defaultModel, "qwen-32b")
+        XCTAssertNil(prefs.defaultTemperature)
+        XCTAssertNil(prefs.defaultTopP)
+        XCTAssertNil(prefs.defaultMaxTokens)
+        XCTAssertEqual(prefs.defaultStructuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(prefs.defaultProfile.structuredOutput.mode, .text)
+
+        let preset = try XCTUnwrap(prefs.presets.first)
+        XCTAssertEqual(preset.command, "tldr")
+        XCTAssertEqual(preset.model, "qwen-8b")
+        XCTAssertNil(preset.temperature)
+        XCTAssertNil(preset.topP)
+        XCTAssertNil(preset.maxTokens)
+        XCTAssertEqual(preset.structuredOutput, AskAIStructuredOutput())
+        XCTAssertTrue(preset.parameterBadges.isEmpty)
+
+        // Malformed and out-of-range fields decode leniently without losing sibling fields.
+        let malformedJSON = #"""
+        {
+          "enabled": true,
+          "defaultTemperature": 9.5,
+          "defaultTopP": "bad",
+          "defaultMaxTokens": -10,
+          "defaultStructuredOutput": {"mode": "unknown_mode", "strict": "yes"}
+        }
+        """#
+        let malformed = try JSONDecoder().decode(AskAIPrefs.self, from: Data(malformedJSON.utf8))
+        XCTAssertTrue(malformed.enabled)
+        XCTAssertEqual(malformed.defaultTemperature, 2.0)
+        XCTAssertNil(malformed.defaultTopP)
+        XCTAssertEqual(malformed.defaultMaxTokens, 1)
+        XCTAssertEqual(malformed.defaultStructuredOutput.mode, .text)
+        XCTAssertTrue(malformed.defaultStructuredOutput.strict)
+
+        // Legacy AskAIHistoryThread with an old AskAIProfile shape decodes cleanly.
+        let threadID = UUID()
+        let turnID = UUID()
+        let legacyThreadJSON = """
+        {
+          "id": "\(threadID.uuidString)",
+          "title": "Legacy thread",
+          "createdAt": "2026-01-01T12:00:00Z",
+          "updatedAt": "2026-01-01T12:05:00Z",
+          "profile": {
+            "model": "legacy-model",
+            "systemPrompt": "Hi",
+            "allowThinking": false,
+            "autoCopy": false
+          },
+          "command": null,
+          "turns": [
+            {
+              "id": "\(turnID.uuidString)",
+              "question": "Hello",
+              "images": [],
+              "files": [],
+              "answer": "World",
+              "reasoning": "",
+              "wasStopped": false,
+              "activities": [],
+              "exchanges": [],
+              "replyStart": 0
+            }
+          ]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let thread = try decoder.decode(AskAIHistoryThread.self, from: Data(legacyThreadJSON.utf8))
+        XCTAssertEqual(thread.id, threadID)
+        XCTAssertEqual(thread.title, "Legacy thread")
+        XCTAssertEqual(thread.profile.model, "legacy-model")
+        XCTAssertNil(thread.profile.temperature)
+        XCTAssertNil(thread.profile.topP)
+        XCTAssertNil(thread.profile.maxTokens)
+        XCTAssertEqual(thread.profile.structuredOutput, AskAIStructuredOutput())
+        XCTAssertEqual(thread.turns.first?.answer, "World")
+    }
+
+    func testStructuredOutputValidationTemplatesAndPresetValidation() {
+        // Starter templates are all valid JSON objects.
+        for template in AskAIStructuredOutput.starterTemplates {
+            var output = AskAIStructuredOutput(mode: .jsonSchema)
+            output.applyTemplate(template)
+            XCTAssertTrue(output.isValid, "Template \(template.key) should be valid")
+            XCTAssertEqual(output.schemaName, template.name)
+            XCTAssertNotNil(output.chatResponseFormat())
+        }
+
+        // Applying a template preserves a custom schema name.
+        var customNamed = AskAIStructuredOutput(mode: .jsonSchema, schemaName: "my_custom_schema")
+        customNamed.applyTemplate(AskAIStructuredOutput.starterTemplates[0])
+        XCTAssertEqual(customNamed.schemaName, "my_custom_schema")
+
+        // Validation rejects empty, malformed JSON, and non-object roots.
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "   ").validationError, .empty)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "[1, 2]").validationError, .notObject)
+        XCTAssertEqual(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "\"text\"").validationError, .notObject)
+        if case .invalidJSON = AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken").validationError {
+            // Expected.
+        } else {
+            XCTFail("Expected invalidJSON validation error")
+        }
+
+        // Preset validation blocks broken JSON schemas and allows valid ones.
+        let brokenPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            structuredOutput: AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{broken")
+        )
+        if case .invalidSchema = AskAIPresetValidation.check(brokenPreset, among: []) {
+            // Expected.
+        } else {
+            XCTFail("Expected preset validation to reject invalid schema")
+        }
+
+        let validPreset = AskAIPreset(
+            command: "extract",
+            model: "qwen",
+            temperature: 0.0,
+            topP: 0.9,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract",
+                schemaText: #"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#,
+                strict: true
+            )
+        )
+        XCTAssertNil(AskAIPresetValidation.check(validPreset, among: []))
+        XCTAssertEqual(validPreset.parameterBadges, ["T 0.0", "top_p 0.9", "max 256", "Schema"])
+    }
+
+    @MainActor
+    func testControllerPresetSamplingSessionOverridesFollowUpRetryRegenerateAndReset() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "AskAITests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AskAIStore(url: dir.appending(path: "ask-ai.json", directoryHint: .notDirectory))
+        store.prefs.defaultModel = "default-llm"
+        let extractPreset = AskAIPreset(
+            command: "extract",
+            model: "extract-llm",
+            systemPrompt: "Extract fields.",
+            temperature: 0.0,
+            topP: 0.85,
+            maxTokens: 256,
+            structuredOutput: AskAIStructuredOutput(
+                mode: .jsonSchema,
+                schemaName: "extract_fields",
+                schemaText: #"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+                strict: true
+            )
+        )
+        store.prefs.presets = [extractPreset]
+
+        let chat = ScriptedChat([
+            [.content(#"{"name":"Alice"}"#)],
+            [.content(#"{"name":"Bob"}"#)],
+            [.content(#"{"name":"Carol"}"#)],
+        ])
+        let controller = AskAIController(store: store)
+        controller.endpointOverride = AskAIEndpoint(remoteAddress: "127.0.0.1:8000", apiKey: nil)
+        controller.chatClientFactory = { _, _ in chat }
+
+        // Popover presentation suppresses auto-hide, and Escape closes popover first.
+        XCTAssertFalse(controller.suppressesAutoHide)
+        controller.toggleParameters()
+        XCTAssertTrue(controller.showsParameters)
+        XCTAssertTrue(controller.suppressesAutoHide)
+        controller.handle(.escape)
+        XCTAssertFalse(controller.showsParameters)
+        XCTAssertFalse(controller.suppressesAutoHide)
+
+        // 1. `/extract` applies preset sampling and JSON Schema settings.
+        controller.draft = "/extract Alice is here"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 1)
+        XCTAssertEqual(chat.bodies[0]["model"] as? String, "extract-llm")
+        XCTAssertEqual(chat.bodies[0]["temperature"] as? Double, 0.0)
+        XCTAssertEqual(chat.bodies[0]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[0]["max_tokens"] as? Int, 256)
+        let firstRF = try XCTUnwrap(chat.bodies[0]["response_format"] as? [String: Any])
+        XCTAssertEqual(firstRF["type"] as? String, "json_schema")
+        XCTAssertEqual((firstRF["json_schema"] as? [String: Any])?["name"] as? String, "extract_fields")
+
+        // 2. Per-session overrides apply to follow-up without mutating saved preset/prefs.
+        controller.setSessionTemperature(0.4)
+        controller.setSessionMaxTokens(128)
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        XCTAssertTrue(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(store.prefs.presets[0].temperature, 0.0)
+
+        controller.draft = "Now extract Bob"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 2)
+        XCTAssertEqual(chat.bodies[1]["temperature"] as? Double, 0.4)
+        XCTAssertEqual(chat.bodies[1]["top_p"] as? Double, 0.85)
+        XCTAssertEqual(chat.bodies[1]["max_tokens"] as? Int, 128)
+        XCTAssertEqual((chat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 3. Regenerate uses updated per-session overrides.
+        controller.setSessionTemperature(0.7)
+        let secondTurnID = try XCTUnwrap(controller.conversation.turns.last?.id)
+        controller.regenerateTurn(secondTurnID)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertEqual(chat.bodies[2]["temperature"] as? Double, 0.7)
+        XCTAssertEqual(chat.bodies[2]["max_tokens"] as? Int, 128)
+
+        // 4. Invalid JSON Schema blocks sending and surfaces a notice.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonSchema, schemaText: "{invalid"))
+        controller.draft = "Blocked follow-up"
+        controller.submit()
+        XCTAssertEqual(chat.bodies.count, 3)
+        XCTAssertNotNil(controller.notice)
+
+        // 5. Retry after a failed turn applies per-session overrides.
+        controller.setSessionStructuredOutput(AskAIStructuredOutput(mode: .jsonObject))
+        let failingChat = FailingOnceChat(
+            error: ChatStreamError.http(status: 400, message: "response_format cannot be combined with tools"),
+            reply: [.content(#"{"retried":true}"#)]
+        )
+        controller.chatClientFactory = { _, _ in failingChat }
+        controller.draft = "Trigger failure"
+        controller.submit()
+        try await waitUntilDone(controller.conversation)
+
+        let failedTurn = try XCTUnwrap(controller.conversation.turns.last)
+        XCTAssertEqual(failedTurn.error, "response_format cannot be combined with tools")
+
+        controller.setSessionTemperature(0.1)
+        controller.retryTurn(failedTurn.id)
+        try await waitUntilDone(controller.conversation)
+
+        XCTAssertEqual(failingChat.bodies.count, 2)
+        XCTAssertEqual(failingChat.bodies[1]["temperature"] as? Double, 0.1)
+        XCTAssertEqual((failingChat.bodies[1]["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+
+        // 6. Conversation reset clears per-session overrides.
+        controller.handle(.newConversation)
+        XCTAssertFalse(controller.hasSessionParameterOverrides)
+        XCTAssertEqual(controller.sessionParameterOverrides, AskAISessionParameterOverrides())
+    }
+
     @MainActor
     func testConversationEditTruncatesLaterTurnsAndPreservesAttachments() async throws {
         let chat = ScriptedChat([
@@ -1530,12 +1879,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testEditingFirstTurnUpdatesHistoryTitleAndGarbageCollectsDroppedBlobs() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIEditHistoryGC-\(UUID().uuidString)")
+            .appending(path: "AskAIEditHistoryGC-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         let historyStore = AskAIHistoryStore(url: historyURL)
         let controller = AskAIController(store: store, historyStore: historyStore)
@@ -1561,10 +1910,10 @@ final class AskAITests: XCTestCase {
 
         let fm = FileManager.default
         let blobsDir = historyStore.persistence.blobsDirectoryURL
-        let keepImagePath = blobsDir.appendingPathComponent("\(image1.id.uuidString).jpg").path
-        let keepFilePath = blobsDir.appendingPathComponent("\(file1.id.uuidString).bin").path
-        let dropImagePath = blobsDir.appendingPathComponent("\(image2.id.uuidString).jpg").path
-        let dropFilePath = blobsDir.appendingPathComponent("\(file2.id.uuidString).bin").path
+        let keepImagePath = blobsDir.appending(path: "\(image1.id.uuidString).jpg", directoryHint: .notDirectory).path
+        let keepFilePath = blobsDir.appending(path: "\(file1.id.uuidString).bin", directoryHint: .notDirectory).path
+        let dropImagePath = blobsDir.appending(path: "\(image2.id.uuidString).jpg", directoryHint: .notDirectory).path
+        let dropFilePath = blobsDir.appending(path: "\(file2.id.uuidString).bin", directoryHint: .notDirectory).path
 
         XCTAssertEqual(historyStore.threads.first?.title, "Original title")
         XCTAssertTrue(fm.fileExists(atPath: keepImagePath))
@@ -1592,12 +1941,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testControllerInlineEditEscapeCancelsEdit() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIEditEscape-\(UUID().uuidString)")
+            .appending(path: "AskAIEditEscape-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
-        let historyStore = AskAIHistoryStore(url: dir.appendingPathComponent("ask-ai-history.json"))
+        let store = AskAIStore(url: dir.appending(path: "ask-ai.json", directoryHint: .notDirectory))
+        let historyStore = AskAIHistoryStore(url: dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory))
         let controller = AskAIController(store: store, historyStore: historyStore)
 
         let chat = ScriptedChat([[.content("Answer.")]])
@@ -1663,12 +2012,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryDeletionStagesUndoPreservesDiskAndRestoresOrderAndActiveConversation() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryUndo-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryUndo-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .seconds(6))
         let controller = AskAIController(store: store, historyStore: historyStore)
@@ -1711,9 +2060,9 @@ final class AskAITests: XCTestCase {
         XCTAssertEqual(historyStore.threads.map(\.id), [newestID, middleID, oldestID])
 
         let fm = FileManager.default
-        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appendingPathComponent("\(middleID.uuidString).json")
-        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(image.id.uuidString).jpg")
-        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appendingPathComponent("\(file.id.uuidString).bin")
+        let threadFileURL = historyStore.persistence.threadsDirectoryURL.appending(path: "\(middleID.uuidString).json", directoryHint: .notDirectory)
+        let imageBlobURL = historyStore.persistence.blobsDirectoryURL.appending(path: "\(image.id.uuidString).jpg", directoryHint: .notDirectory)
+        let fileBlobURL = historyStore.persistence.blobsDirectoryURL.appending(path: "\(file.id.uuidString).bin", directoryHint: .notDirectory)
         XCTAssertTrue(fm.fileExists(atPath: threadFileURL.path))
         XCTAssertTrue(fm.fileExists(atPath: imageBlobURL.path))
         XCTAssertTrue(fm.fileExists(atPath: fileBlobURL.path))
@@ -1743,12 +2092,12 @@ final class AskAITests: XCTestCase {
     @MainActor
     func testHistoryDeletionCommitsOnSecondDeletePopoverCloseAndTimerExpiry() async throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AskAIHistoryUndoCommit-\(UUID().uuidString)")
+            .appending(path: "AskAIHistoryUndoCommit-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let prefsURL = dir.appendingPathComponent("ask-ai.json")
-        let historyURL = dir.appendingPathComponent("ask-ai-history.json")
+        let prefsURL = dir.appending(path: "ask-ai.json", directoryHint: .notDirectory)
+        let historyURL = dir.appending(path: "ask-ai-history.json", directoryHint: .notDirectory)
         let store = AskAIStore(url: prefsURL)
         let historyStore = AskAIHistoryStore(url: historyURL, undoGraceDuration: .milliseconds(80))
         let controller = AskAIController(store: store, historyStore: historyStore)
@@ -1785,8 +2134,8 @@ final class AskAITests: XCTestCase {
         let blobsDir = historyStore.persistence.blobsDirectoryURL
 
         func waitUntilDeleted(threadID: UUID, fileID: UUID) async throws {
-            let threadPath = threadsDir.appendingPathComponent("\(threadID.uuidString).json").path
-            let blobPath = blobsDir.appendingPathComponent("\(fileID.uuidString).bin").path
+            let threadPath = threadsDir.appending(path: "\(threadID.uuidString).json", directoryHint: .notDirectory).path
+            let blobPath = blobsDir.appending(path: "\(fileID.uuidString).bin", directoryHint: .notDirectory).path
             let deadline = ContinuousClock.now + .seconds(3)
             while (fm.fileExists(atPath: threadPath) || fm.fileExists(atPath: blobPath)),
                   ContinuousClock.now < deadline {
@@ -1802,8 +2151,8 @@ final class AskAITests: XCTestCase {
         controller.deleteHistoryThread(entries[1].threadID)
         XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[1].threadID)
         try await waitUntilDeleted(threadID: entries[0].threadID, fileID: entries[0].fileID)
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[1].threadID.uuidString).json").path))
-        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appendingPathComponent("\(entries[1].fileID.uuidString).bin").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(entries[1].threadID.uuidString).json", directoryHint: .notDirectory).path))
+        XCTAssertTrue(fm.fileExists(atPath: blobsDir.appending(path: "\(entries[1].fileID.uuidString).bin", directoryHint: .notDirectory).path))
 
         // 2. Closing the history popover immediately commits the staged deletion.
         controller.showsHistory = false
@@ -1813,9 +2162,479 @@ final class AskAITests: XCTestCase {
         // 3. Letting the undo grace timer expire commits the deletion and runs garbage collection.
         controller.deleteHistoryThread(entries[2].threadID)
         XCTAssertEqual(historyStore.pendingDeletion?.thread.id, entries[2].threadID)
-        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appendingPathComponent("\(entries[2].threadID.uuidString).json").path))
+        XCTAssertTrue(fm.fileExists(atPath: threadsDir.appending(path: "\(entries[2].threadID.uuidString).json", directoryHint: .notDirectory).path))
         try await waitUntilDeleted(threadID: entries[2].threadID, fileID: entries[2].fileID)
         XCTAssertNil(historyStore.pendingDeletion)
+    }
+
+    func testStreamingMarkdownBlockSplittingConstructs() {
+        // 1. Paragraphs, ATX headings, Setext headings, and consecutive blank lines.
+        var basic = AskAIMarkdownBlockStream()
+        basic.append("\n\n# Heading 1\n\nFirst paragraph.\nStill first.\n\n\nSetext Heading\n---\n\nTrailing tail")
+        XCTAssertEqual(basic.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "# Heading 1"),
+            AskAIMarkdownBlock(id: 1, markdown: "First paragraph.\nStill first."),
+            AskAIMarkdownBlock(id: 2, markdown: "Setext Heading\n---"),
+        ])
+        XCTAssertEqual(basic.activeTail, "Trailing tail")
+
+        // 2. Fenced code blocks (backticks and tildes) with nested blank lines and nested fences.
+        var fenced = AskAIMarkdownBlockStream()
+        fenced.append("""
+        Intro with ```inline``` code.
+
+        ```swift
+        func compute() -> Int {
+            let a = 1
+
+            let b = 2
+            return a + b
+        }
+        ```
+
+        ~~~~markdown
+        ```swift
+        let nested = true
+        ```
+
+        still inside tilde fence
+        ~~~~
+
+        After fences
+        """)
+        XCTAssertEqual(fenced.completedBlocks.count, 3)
+        XCTAssertEqual(fenced.completedBlocks[0].markdown, "Intro with ```inline``` code.")
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.hasPrefix("```swift\n"))
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.contains("let a = 1\n\n    let b = 2"))
+        XCTAssertTrue(fenced.completedBlocks[1].markdown.hasSuffix("```"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.hasPrefix("~~~~markdown\n"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.contains("still inside tilde fence"))
+        XCTAssertTrue(fenced.completedBlocks[2].markdown.hasSuffix("~~~~"))
+        XCTAssertEqual(fenced.activeTail, "After fences")
+
+        // 3. Unclosed fence with nested blank lines stays in activeTail.
+        var unclosed = AskAIMarkdownBlockStream()
+        unclosed.append("Before\n\n```python\ndef f():\n\n    return 1\n\n    # still open")
+        XCTAssertEqual(unclosed.completedBlocks, [AskAIMarkdownBlock(id: 0, markdown: "Before")])
+        XCTAssertEqual(unclosed.activeTail, "```python\ndef f():\n\n    return 1\n\n    # still open")
+
+        // 4. Tables stay in activeTail until closed by a blank line.
+        var table = AskAIMarkdownBlockStream()
+        table.append("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |")
+        XCTAssertTrue(table.completedBlocks.isEmpty)
+        XCTAssertEqual(table.activeTail, "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |")
+        table.append("\n| 3 | 4 |\n\nSummary")
+        XCTAssertEqual(table.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |"),
+        ])
+        XCTAssertEqual(table.activeTail, "Summary")
+
+        // 5. Blockquotes with internal `>` blank-quote lines stay intact until a truly blank line.
+        var quote = AskAIMarkdownBlockStream()
+        quote.append("> First line\n>\n> Second line\n\nNext paragraph")
+        XCTAssertEqual(quote.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "> First line\n>\n> Second line"),
+        ])
+        XCTAssertEqual(quote.activeTail, "Next paragraph")
+
+        // 6. Tight lists stay in one block; loose lists split at blank lines until canonical finalization.
+        var list = AskAIMarkdownBlockStream()
+        list.append("- one\n- two\n- three\n\n1. first\n\n2. second")
+        XCTAssertEqual(list.completedBlocks, [
+            AskAIMarkdownBlock(id: 0, markdown: "- one\n- two\n- three"),
+            AskAIMarkdownBlock(id: 1, markdown: "1. first"),
+        ])
+        XCTAssertEqual(list.activeTail, "2. second")
+
+        // 7. CRLF line endings split across chunks.
+        var crlf = AskAIMarkdownBlockStream()
+        crlf.append("Line one\r")
+        crlf.append("\n\r")
+        crlf.append("\nLine two")
+        XCTAssertEqual(crlf.completedBlocks, [AskAIMarkdownBlock(id: 0, markdown: "Line one")])
+        XCTAssertEqual(crlf.activeTail, "Line two")
+    }
+
+    func testStreamingMarkdownAppendOnlyMutatesActiveTailAndKeepsCompletedBlocksImmutable() {
+        let document = """
+        # Overview
+
+        First paragraph with **bold** and `inline`.
+
+        ```swift
+        struct Point {
+            let x: Int
+
+            let y: Int
+        }
+        ```
+
+        | Key | Value |
+        | --- | --- |
+        | Latency | 12ms |
+
+        > Quoted note
+        >
+        > Second quoted paragraph
+
+        Final paragraph.
+        """
+
+        var stream = AskAIMarkdownBlockStream()
+        var previousCompleted: [AskAIMarkdownBlock] = []
+        var cursor = document.startIndex
+        let chunkSizes = [5, 7, 3, 11, 4, 9]
+        var step = 0
+
+        while cursor < document.endIndex {
+            let size = chunkSizes[step % chunkSizes.count]
+            let next = document.index(cursor, offsetBy: size, limitedBy: document.endIndex) ?? document.endIndex
+            let chunk = String(document[cursor..<next])
+            let result = stream.append(chunk)
+
+            // Previously finalized blocks must never change ID or content.
+            XCTAssertGreaterThanOrEqual(stream.completedBlocks.count, previousCompleted.count)
+            XCTAssertEqual(Array(stream.completedBlocks.prefix(previousCompleted.count)), previousCompleted)
+            XCTAssertEqual(
+                Array(stream.completedBlocks.dropFirst(previousCompleted.count)),
+                result.newCompletedBlocks
+            )
+            for (offset, block) in stream.completedBlocks.enumerated() {
+                XCTAssertEqual(block.id, offset)
+            }
+            previousCompleted = stream.completedBlocks
+            cursor = next
+            step += 1
+        }
+
+        XCTAssertEqual(stream.completedBlocks.count, 5)
+        XCTAssertEqual(stream.activeTail, "Final paragraph.")
+
+        stream.finalize(fullText: document)
+        XCTAssertEqual(stream.canonicalDocument, document)
+        XCTAssertTrue(stream.completedBlocks.isEmpty)
+        XCTAssertTrue(stream.activeTail.isEmpty)
+    }
+
+    @MainActor
+    func testStreamingObservationIsolatesHistoricalTurnsAndCompletedBlocks() async throws {
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+
+        // Complete turn 0 so it becomes a historical turn.
+        let initialChat = ScriptedChat([[.content("Historical answer.")]])
+        XCTAssertTrue(conversation.send("First question", using: initialChat))
+        try await waitUntilDone(conversation)
+        let historicalRow = try XCTUnwrap(conversation.turnRows.first)
+
+        // Start turn 1 with a controllable stream so we can inspect live streaming mutations.
+        let streamControl = ControlledChat()
+        XCTAssertTrue(conversation.send("Second question", using: streamControl))
+        XCTAssertEqual(conversation.turnRows.count, 2)
+        let activeRow = try XCTUnwrap(conversation.turnRows.last)
+
+        let turnRowsChanged = ObservationFlag()
+        let isStreamingChanged = ObservationFlag()
+        let historicalChanged = ObservationFlag()
+        let completedBlocksChanged = ObservationFlag()
+        let activeTailChanged = ObservationFlag()
+
+        withObservationTracking {
+            _ = conversation.turnRows.count
+        } onChange: {
+            turnRowsChanged.mark()
+        }
+        withObservationTracking {
+            _ = conversation.isStreaming
+        } onChange: {
+            isStreamingChanged.mark()
+        }
+        withObservationTracking {
+            _ = historicalRow.answer
+            _ = historicalRow.canonicalMarkdown
+        } onChange: {
+            historicalChanged.mark()
+        }
+        withObservationTracking {
+            _ = activeRow.completedMarkdownBlocks.count
+        } onChange: {
+            completedBlocksChanged.mark()
+        }
+        withObservationTracking {
+            _ = activeRow.activeMarkdownTail
+        } onChange: {
+            activeTailChanged.mark()
+        }
+
+        // Append a non-boundary delta directly via TurnRow (same path as 50 ms flush).
+        activeRow.appendAnswer("Streaming paragraph without blank line")
+        XCTAssertTrue(activeTailChanged.isMarked)
+        XCTAssertFalse(completedBlocksChanged.isMarked)
+        XCTAssertFalse(historicalChanged.isMarked)
+        XCTAssertFalse(turnRowsChanged.isMarked)
+        XCTAssertFalse(isStreamingChanged.isMarked)
+
+        // Crossing a blank-line boundary invalidates completedMarkdownBlocks on the active turn only.
+        activeRow.appendAnswer("\n\nNext block")
+        XCTAssertTrue(completedBlocksChanged.isMarked)
+        XCTAssertFalse(historicalChanged.isMarked)
+        XCTAssertFalse(turnRowsChanged.isMarked)
+        XCTAssertFalse(isStreamingChanged.isMarked)
+        XCTAssertEqual(activeRow.completedMarkdownBlocks.count, 1)
+        XCTAssertEqual(activeRow.activeMarkdownTail, "Next block")
+
+        streamControl.finish()
+        try await waitUntilDone(conversation)
+    }
+
+    @MainActor
+    func testConversationFinishAndStopPreserveAnswerReplyAndSnapshots() async throws {
+        let profile = AskAIProfile(model: "m", systemPrompt: "", allowThinking: false, autoCopy: false)
+        let crossBlockAnswer = """
+        See [GoMLX][ref] for details.
+
+        1. First item
+
+        2. Second item
+
+        [ref]: https://example.com/gomlx
+        """
+
+        // 1. Normal completion finalizes canonical Markdown and preserves answer/reply/snapshot.
+        let conversation = AskAIConversation()
+        conversation.begin(profile: profile, command: nil)
+        let chat = ScriptedChat([[.content(crossBlockAnswer)]])
+        XCTAssertTrue(conversation.send("Links?", using: chat))
+        try await waitUntilDone(conversation)
+
+        let finishedRow = try XCTUnwrap(conversation.turnRows.first)
+        let finishedTurn = try XCTUnwrap(conversation.turns.first)
+        XCTAssertEqual(finishedTurn.answer, crossBlockAnswer)
+        XCTAssertEqual(finishedTurn.reply, crossBlockAnswer)
+        XCTAssertEqual(finishedRow.canonicalMarkdown, crossBlockAnswer)
+        XCTAssertTrue(finishedRow.completedMarkdownBlocks.isEmpty)
+        XCTAssertTrue(finishedRow.activeMarkdownTail.isEmpty)
+        let snapshot = try XCTUnwrap(conversation.snapshot())
+        XCTAssertEqual(snapshot.turns.first?.answer, crossBlockAnswer)
+        XCTAssertEqual(snapshot.turns.first?.replyStart, 0)
+
+        // 2. Stopping mid-stream finalizes the partial answer cleanly and preserves snapshot parity.
+        let controlled = ControlledChat()
+        let expectedPartial = "First block\n\n```swift\nlet partial = 1\nlet more = 2"
+        XCTAssertTrue(conversation.send("Partial?", using: controlled))
+        controlled.yield(.content("First block\n\n```swift\nlet partial = 1"))
+        try await Task.sleep(for: .milliseconds(60))
+        controlled.yield(.content("\nlet more = 2"))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while conversation.turnRows.last?.answer != expectedPartial, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        conversation.stop()
+
+        let stoppedRow = try XCTUnwrap(conversation.turnRows.last)
+        let stoppedTurn = try XCTUnwrap(conversation.turns.last)
+        XCTAssertFalse(conversation.isStreaming)
+        XCTAssertFalse(stoppedTurn.isStreaming)
+        XCTAssertTrue(stoppedTurn.wasStopped)
+        XCTAssertEqual(stoppedTurn.answer, expectedPartial)
+        XCTAssertEqual(stoppedTurn.reply, stoppedTurn.answer)
+        XCTAssertEqual(stoppedRow.canonicalMarkdown, stoppedTurn.answer)
+        XCTAssertTrue(stoppedRow.completedMarkdownBlocks.isEmpty)
+        XCTAssertTrue(stoppedRow.activeMarkdownTail.isEmpty)
+        XCTAssertEqual(conversation.snapshot()?.turns.last?.answer, stoppedTurn.answer)
+        XCTAssertEqual(conversation.snapshot()?.turns.last?.wasStopped, true)
+    }
+
+    func testLazyTranscriptSizingClampsWithoutCollapseOrFlicker() {
+        // Empty transcript collapses to 0.
+        XCTAssertEqual(AskAITranscriptSizing.frameHeight(trackedHeight: 0, maxHeight: 480, isEmpty: true), 0)
+        // Non-empty transcript starts with a non-zero floor so LazyVStack materializes content.
+        XCTAssertEqual(
+            AskAITranscriptSizing.frameHeight(trackedHeight: 0, maxHeight: 480, isEmpty: false),
+            AskAITranscriptSizing.minimumViewportHeight
+        )
+        // During streaming, transient downward LazyVStack measurements are ignored.
+        let grown = AskAITranscriptSizing.nextHeight(
+            current: 260,
+            measured: 180,
+            maxHeight: 480,
+            isStreaming: true,
+            turnCount: 1
+        )
+        XCTAssertEqual(grown, 260)
+        let capped = AskAITranscriptSizing.nextHeight(
+            current: 260,
+            measured: 620,
+            maxHeight: 480,
+            isStreaming: true,
+            turnCount: 1
+        )
+        XCTAssertEqual(capped, 480)
+        // Multi-turn transcript stays steady at maxHeight when off-screen rows virtualize.
+        let steady = AskAITranscriptSizing.nextHeight(
+            current: 480,
+            measured: 390,
+            maxHeight: 480,
+            isStreaming: false,
+            turnCount: 10
+        )
+        XCTAssertEqual(steady, 480)
+        // Single-turn non-streaming transcript can shrink cleanly.
+        let shrunk = AskAITranscriptSizing.nextHeight(
+            current: 300,
+            measured: 140,
+            maxHeight: 480,
+            isStreaming: false,
+            turnCount: 1
+        )
+        XCTAssertEqual(shrunk, 140)
+    }
+
+    @MainActor
+    func testStreamingMarkdownPerformanceBenchmark() {
+        func makeMarkdownDocument(targetBytes: Int) -> String {
+            let section = """
+            ## Section Header
+
+            Streaming performance matters when local MLX inference runs alongside UI updates on macOS.
+
+            ```swift
+            func benchmarkStep(index: Int) -> Int {
+                let value = index * 2
+
+                return value + 1
+            }
+            ```
+
+            | Metric | Value |
+            | --- | --- |
+            | Tokens/s | 84.2 |
+            | Latency | 11.8ms |
+
+            > Blockquote note with multiple lines
+            >
+            > Preserved until closed by a blank line.
+
+            """
+            var out = ""
+            out.reserveCapacity(targetBytes + section.utf8.count)
+            while out.utf8.count < targetBytes {
+                out += section
+            }
+            return out
+        }
+
+        func chunked(_ text: String, chunkSize: Int) -> [String] {
+            var chunks: [String] = []
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                let next = text.index(cursor, offsetBy: chunkSize, limitedBy: text.endIndex) ?? text.endIndex
+                chunks.append(String(text[cursor..<next]))
+                cursor = next
+            }
+            return chunks
+        }
+
+        let sizes = [2_048, 10_240, 30_720]
+        let transcriptTurnCounts = [1, 10]
+        let clock = ContinuousClock()
+
+        for turnCount in transcriptTurnCounts {
+            for targetBytes in sizes {
+                let doc = makeMarkdownDocument(targetBytes: targetBytes)
+                let chunks = chunked(doc, chunkSize: 64)
+
+                // Legacy path: full-document MarkdownUI parse on every flush.
+                var legacyCharsParsed = 0
+                var legacyAccumulated = ""
+                let legacyDuration = clock.measure {
+                    for chunk in chunks {
+                        legacyAccumulated += chunk
+                        legacyCharsParsed += legacyAccumulated.utf8.count
+                        _ = AskAIMarkdownParser.renderPlainTextByteCount(legacyAccumulated)
+                    }
+                }
+
+                // New path: incremental block split + parse completed blocks once + active tail + 1 canonical pass.
+                var historicalRows = (0..<max(0, turnCount - 1)).map { idx in
+                    AskAIConversation.TurnRow(
+                        question: "Q\(idx)",
+                        answer: "Completed turn \(idx)",
+                        isStreaming: false
+                    )
+                }
+                let activeRow = AskAIConversation.TurnRow(question: "Active Q", isStreaming: true)
+                historicalRows.append(activeRow)
+
+                var incrementalCharsParsed = 0
+                var lastCompletedCount = 0
+                let incrementalDuration = clock.measure {
+                    for chunk in chunks {
+                        activeRow.appendAnswer(chunk)
+                        let completed = activeRow.completedMarkdownBlocks
+                        if completed.count > lastCompletedCount {
+                            for block in completed[lastCompletedCount...] {
+                                incrementalCharsParsed += block.markdown.utf8.count
+                                _ = AskAIMarkdownParser.renderPlainTextByteCount(block.markdown)
+                            }
+                            lastCompletedCount = completed.count
+                        }
+                        if !activeRow.activeMarkdownTail.isEmpty {
+                            incrementalCharsParsed += activeRow.activeMarkdownTail.utf8.count
+                            _ = AskAIMarkdownParser.renderPlainTextByteCount(activeRow.activeMarkdownTail)
+                        }
+                    }
+                    activeRow.finalizeMarkdown()
+                    if let canonical = activeRow.canonicalMarkdown {
+                        incrementalCharsParsed += canonical.utf8.count
+                        _ = AskAIMarkdownParser.renderPlainTextByteCount(canonical)
+                    }
+                }
+
+                XCTAssertEqual(historicalRows.count, turnCount)
+                XCTAssertEqual(activeRow.answer, doc)
+                XCTAssertEqual(
+                    AskAIMarkdownParser.renderPlainTextByteCount(activeRow.canonicalMarkdown ?? ""),
+                    AskAIMarkdownParser.renderPlainTextByteCount(doc)
+                )
+
+                // Verify asymptotic O(N^2) -> O(N) reduction in parsed Markdown volume.
+                if targetBytes >= 10_240 {
+                    XCTAssertLessThan(
+                        Double(incrementalCharsParsed),
+                        Double(legacyCharsParsed) * 0.25,
+                        "Expected >=4x reduction in parsed bytes at \(targetBytes)B (\(turnCount)-turn)"
+                    )
+                }
+                if targetBytes >= 30_720 {
+                    XCTAssertLessThan(
+                        incrementalDuration,
+                        legacyDuration,
+                        "Expected incremental streaming to beat legacy full-document reparse at 30 KB (\(turnCount)-turn)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testPrivacySettingsURLs() {
+        XCTAssertEqual(
+            PrivacySettings.url(pane: nil)?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url()?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url(pane: "Privacy_ScreenCapture")?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        )
+        XCTAssertEqual(
+            PrivacySettings.url(pane: "Privacy_Microphone")?.absoluteString,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        )
     }
 
     @MainActor
@@ -1882,6 +2701,60 @@ private final class ScriptedChat: ChatStreaming, @unchecked Sendable {
             events.forEach { continuation.yield($0) }
             continuation.finish()
         }
+    }
+}
+
+private final class ObservationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var marked = false
+
+    var isMarked: Bool { lock.withLock { marked } }
+
+    func mark() {
+        lock.withLock { marked = true }
+    }
+}
+
+private final class ControlledChat: ChatStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation?
+    private var pendingEvents: [ChatStreamEvent] = []
+    private var finished = false
+
+    func stream(_ body: ChatCompletionBody) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let (buffered, alreadyFinished) = self.lock.withLock {
+                self.continuation = continuation
+                let events = self.pendingEvents
+                self.pendingEvents = []
+                return (events, self.finished)
+            }
+            for event in buffered {
+                continuation.yield(event)
+            }
+            if alreadyFinished {
+                continuation.finish()
+            }
+        }
+    }
+
+    func yield(_ event: ChatStreamEvent) {
+        let cont = lock.withLock { () -> AsyncThrowingStream<ChatStreamEvent, Error>.Continuation? in
+            if let continuation {
+                return continuation
+            }
+            pendingEvents.append(event)
+            return nil
+        }
+        cont?.yield(event)
+    }
+
+    func finish() {
+        let cont = lock.withLock { () -> AsyncThrowingStream<ChatStreamEvent, Error>.Continuation? in
+            finished = true
+            return continuation
+        }
+        cont?.finish()
     }
 }
 
