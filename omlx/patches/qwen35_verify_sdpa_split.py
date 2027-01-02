@@ -49,6 +49,7 @@ import mlx.core as mx
 from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
 from ._shared_metal import MPP_HEADER, get_or_compile_kernel, gpu_arch_class
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as ROW_EXACT_MAX_ROWS
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,9 @@ def _vector_plan(key_len: int, gqa_factor: int, rows: int) -> tuple:
     key partitions. A row's arithmetic depends on the plan, not on the rows
     sharing the call."""
     devc = gpu_arch_class()
-    if not ((devc in ("d", "s") and key_len >= 1024) or (gqa_factor > 1 and key_len >= 4096)):
+    if not (
+        (devc in ("d", "s") and key_len >= 1024) or (gqa_factor > 1 and key_len >= 4096)
+    ):
         return (1,)
     n_simds = gqa_factor * rows
     if devc == "s":
@@ -305,6 +308,7 @@ _WIDE_PARTIAL = """
         ml_part[((split * H + qh) * 8 + int(tid)) * 2 + 1] = st_l[tid];
     }
 """
+
 
 def _build_split_combine_source(mode: str) -> str:
     if mode == "wide":
@@ -999,6 +1003,10 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         out = _gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
+                    elif q_len > ROW_EXACT_MAX_ROWS:
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, values, scale=scale, mask="causal"
+                        )
                     else:
                         out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])
@@ -1008,9 +1016,7 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         "verify-split attention failed; falling back",
                         exc_info=True,
                     )
-        return original(
-            queries, keys, values, cache=cache, scale=scale, mask=mask
-        )
+        return original(queries, keys, values, cache=cache, scale=scale, mask=mask)
 
     q35_lang._qwen3_5_left_padded_attention = patched_target_verify_attention
     # Read the core count at load time; system_profiler takes ~0.2s.
