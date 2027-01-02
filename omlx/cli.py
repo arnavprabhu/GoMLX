@@ -1671,6 +1671,348 @@ def quantize_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+    )
+    subparser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
+    )
+    subparser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
+    )
+
+
+def _add_json_and_connection(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(subparser)
+
+
+def _add_settings_input_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--set",
+        action="append",
+        dest="set_values",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Set a profile/template parameter (repeatable)",
+    )
+    subparser.add_argument(
+        "--from-file",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Load settings from a JSON file (--set overrides keys in the file)",
+    )
+    subparser.add_argument(
+        "--display-name",
+        type=str,
+        default=None,
+        help="Human-readable display name",
+    )
+    subparser.add_argument(
+        "--description",
+        type=str,
+        default=None,
+        help="Optional description",
+    )
+
+
+def _register_load_parser(
+    subparsers: argparse._SubParsersAction,
+) -> argparse.ArgumentParser:
+    load_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "load",
+        help="Load a model into server memory",
+        description=(
+            "Manually load a discovered model into memory on the running server. "
+            "--profile, --template, and --alias update the saved model settings "
+            "before loading, while --context-length, --ttl, --kv-bits, and "
+            "--pin/--no-pin remain ephemeral overrides for this load only."
+        ),
+    )
+    load_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to load",
+    )
+    load_preset_group = load_parser.add_mutually_exclusive_group()
+    load_preset_group.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Apply a saved per-model profile (updates saved model settings before loading)",
+    )
+    load_preset_group.add_argument(
+        "--template",
+        type=str,
+        default=None,
+        help="Apply a global profile template (updates saved model settings before loading)",
+    )
+    load_parser.add_argument(
+        "--alias",
+        type=str,
+        default=None,
+        help="Assign a unique API alias (updates saved model_alias before loading)",
+    )
+    load_parser.add_argument(
+        "--context-length",
+        type=int,
+        default=None,
+        help="Ephemeral max context window override for this load",
+    )
+    load_parser.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        help="Ephemeral idle TTL override in seconds for this load",
+    )
+    load_parser.add_argument(
+        "--kv-bits",
+        type=float,
+        default=None,
+        help="Ephemeral KV cache quantization bits (2, 2.5, 3, 3.5, 4, 6, 8)",
+    )
+    pin_group = load_parser.add_mutually_exclusive_group()
+    pin_group.add_argument(
+        "--pin",
+        action="store_true",
+        default=None,
+        dest="pin",
+        help="Ephemerally pin the model in memory until unloaded",
+    )
+    pin_group.add_argument(
+        "--no-pin",
+        action="store_false",
+        default=None,
+        dest="pin",
+        help="Ephemerally unpin the model for this load",
+    )
+    _add_json_and_connection(load_parser)
+    return load_parser
+
+
+def _register_profile_template_alias_parsers(
+    subparsers: argparse._SubParsersAction,
+) -> None:
+    profile_parser = subparsers.add_parser(
+        "profile",
+        help="Manage per-model profiles on the running server",
+        description="Create, inspect, update, apply, and delete per-model profiles.",
+    )
+    profile_subparsers = profile_parser.add_subparsers(
+        dest="profile_action",
+        required=True,
+        help="Profile command",
+    )
+
+    profile_list_parser = profile_subparsers.add_parser(
+        "list",
+        help="List saved profiles for a model",
+    )
+    profile_list_parser.add_argument("model_id", type=str, help="Model ID")
+    _add_json_and_connection(profile_list_parser)
+
+    profile_show_parser = profile_subparsers.add_parser(
+        "show",
+        help="Show details for a saved model profile",
+    )
+    profile_show_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_show_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_show_parser)
+
+    profile_create_parser = profile_subparsers.add_parser(
+        "create",
+        help="Create a new per-model profile",
+    )
+    profile_create_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_create_parser.add_argument("name", type=str, help="Profile slug name")
+    _add_settings_input_args(profile_create_parser)
+    profile_create_parser.add_argument(
+        "--expose-as-model",
+        action="store_true",
+        default=False,
+        help="Expose this profile as a selectable model variant in /v1/models",
+    )
+    profile_create_parser.add_argument(
+        "--api-name",
+        type=str,
+        default=None,
+        help="Custom API suffix for the exposed profile identifier",
+    )
+    profile_create_parser.add_argument(
+        "--save-as-template",
+        action="store_true",
+        default=False,
+        help="Also save the universal fields as a global template",
+    )
+    _add_json_and_connection(profile_create_parser)
+
+    profile_update_parser = profile_subparsers.add_parser(
+        "update",
+        help="Update an existing per-model profile",
+    )
+    profile_update_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_update_parser.add_argument("name", type=str, help="Existing profile name")
+    profile_update_parser.add_argument(
+        "--new-name",
+        type=str,
+        default=None,
+        help="Rename the profile to a new slug",
+    )
+    _add_settings_input_args(profile_update_parser)
+    profile_expose_group = profile_update_parser.add_mutually_exclusive_group()
+    profile_expose_group.add_argument(
+        "--expose-as-model",
+        action="store_true",
+        default=None,
+        dest="expose_as_model",
+        help="Expose this profile as a selectable model variant",
+    )
+    profile_expose_group.add_argument(
+        "--no-expose-as-model",
+        action="store_false",
+        default=None,
+        dest="expose_as_model",
+        help="Stop exposing this profile as a selectable model variant",
+    )
+    profile_update_parser.add_argument(
+        "--api-name",
+        type=str,
+        default=None,
+        help="Custom API suffix for the exposed profile identifier",
+    )
+    profile_update_parser.add_argument(
+        "--save-as-template",
+        action="store_true",
+        default=False,
+        help="Also save the updated universal fields as a global template",
+    )
+    _add_json_and_connection(profile_update_parser)
+
+    profile_delete_parser = profile_subparsers.add_parser(
+        "delete",
+        help="Delete a per-model profile",
+    )
+    profile_delete_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_delete_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_delete_parser)
+
+    profile_apply_parser = profile_subparsers.add_parser(
+        "apply",
+        help="Apply a saved profile to a model's settings",
+    )
+    profile_apply_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_apply_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_apply_parser)
+
+    template_parser = subparsers.add_parser(
+        "template",
+        help="Manage global profile templates on the running server",
+        description="Create, inspect, update, apply, and delete global profile templates.",
+    )
+    template_subparsers = template_parser.add_subparsers(
+        dest="template_action",
+        required=True,
+        help="Template command",
+    )
+
+    template_list_parser = template_subparsers.add_parser(
+        "list",
+        help="List global profile templates",
+    )
+    _add_json_and_connection(template_list_parser)
+
+    template_show_parser = template_subparsers.add_parser(
+        "show",
+        help="Show details for a global profile template",
+    )
+    template_show_parser.add_argument("name", type=str, help="Template name")
+    _add_json_and_connection(template_show_parser)
+
+    template_create_parser = template_subparsers.add_parser(
+        "create",
+        help="Create a new global profile template",
+    )
+    template_create_parser.add_argument("name", type=str, help="Template slug name")
+    _add_settings_input_args(template_create_parser)
+    _add_json_and_connection(template_create_parser)
+
+    template_update_parser = template_subparsers.add_parser(
+        "update",
+        help="Update an existing global profile template",
+    )
+    template_update_parser.add_argument("name", type=str, help="Existing template name")
+    template_update_parser.add_argument(
+        "--new-name",
+        type=str,
+        default=None,
+        help="Rename the template to a new slug",
+    )
+    _add_settings_input_args(template_update_parser)
+    _add_json_and_connection(template_update_parser)
+
+    template_delete_parser = template_subparsers.add_parser(
+        "delete",
+        help="Delete a global profile template",
+    )
+    template_delete_parser.add_argument("name", type=str, help="Template name")
+    _add_json_and_connection(template_delete_parser)
+
+    template_apply_parser = template_subparsers.add_parser(
+        "apply",
+        help="Apply a global template to a model's settings",
+    )
+    template_apply_parser.add_argument("name", type=str, help="Template name to apply")
+    template_apply_parser.add_argument("model_id", type=str, help="Target model ID")
+    _add_json_and_connection(template_apply_parser)
+
+    alias_parser = subparsers.add_parser(
+        "alias",
+        help="Manage unique API aliases for models on the running server",
+        description="List, set, and unset model API aliases.",
+    )
+    alias_subparsers = alias_parser.add_subparsers(
+        dest="alias_action",
+        required=True,
+        help="Alias command",
+    )
+
+    alias_list_parser = alias_subparsers.add_parser(
+        "list",
+        help="List all configured model aliases",
+    )
+    _add_json_and_connection(alias_list_parser)
+
+    alias_set_parser = alias_subparsers.add_parser(
+        "set",
+        help="Assign a unique API alias to a model",
+    )
+    alias_set_parser.add_argument("model_id", type=str, help="Model ID")
+    alias_set_parser.add_argument("alias", type=str, help="Alias name to assign")
+    _add_json_and_connection(alias_set_parser)
+
+    alias_unset_parser = alias_subparsers.add_parser(
+        "unset",
+        help="Clear the API alias for a model",
+    )
+    alias_unset_parser.add_argument("model_id", type=str, help="Model ID")
+    _add_json_and_connection(alias_unset_parser)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="omlx: Production-ready LLM server for Apple Silicon",
@@ -2001,26 +2343,6 @@ Example directory structure:
             "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
         ),
     )
-    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument(
-            "--host",
-            type=str,
-            default=None,
-            help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
-        )
-        subparser.add_argument(
-            "--port",
-            type=int,
-            default=None,
-            help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
-        )
-        subparser.add_argument(
-            "--api-key",
-            type=str,
-            default=None,
-            help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
-        )
-
     launch_parser.add_argument(
         "--model",
         type=str,
@@ -2451,50 +2773,7 @@ Example directory structure:
     )
     _add_connection_args(import_parser)
 
-    load_parser = subparsers.add_parser(
-        "load",
-        help="Load a model into server memory",
-        description="Manually load a discovered model into memory on the running server.",
-    )
-    load_parser.add_argument(
-        "model_id",
-        type=str,
-        help="Model ID to load",
-    )
-    load_parser.add_argument(
-        "--context-length",
-        type=int,
-        default=None,
-        help="Temporary max context window override for this load",
-    )
-    load_parser.add_argument(
-        "--ttl",
-        type=int,
-        default=None,
-        help="Temporary idle TTL override in seconds for this load",
-    )
-    load_parser.add_argument(
-        "--kv-bits",
-        type=float,
-        default=None,
-        help="Temporary KV cache quantization bits (2, 2.5, 3, 3.5, 4, 6, 8)",
-    )
-    pin_group = load_parser.add_mutually_exclusive_group()
-    pin_group.add_argument(
-        "--pin",
-        action="store_true",
-        default=None,
-        dest="pin",
-        help="Temporarily pin the model in memory until unloaded",
-    )
-    pin_group.add_argument(
-        "--no-pin",
-        action="store_false",
-        default=None,
-        dest="pin",
-        help="Temporarily unpin the model for this load",
-    )
-    _add_connection_args(load_parser)
+    _register_load_parser(subparsers)
 
     unload_parser = subparsers.add_parser(
         "unload",
@@ -2827,6 +3106,8 @@ Example directory structure:
     )
     _add_connection_args(logs_parser)
 
+    _register_profile_template_alias_parsers(subparsers)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2918,6 +3199,19 @@ Example directory structure:
                 "logs": logs_command,
             }
             sys.exit(handlers[args.command](args))
+        elif args.command in {"profile", "template", "alias"}:
+            from .cli_profiles import (
+                alias_command,
+                profile_command,
+                template_command,
+            )
+
+            profile_handlers = {
+                "profile": profile_command,
+                "template": template_command,
+                "alias": alias_command,
+            }
+            sys.exit(profile_handlers[args.command](args))
         elif args.command == "quantize":
             sys.exit(quantize_command(args))
         else:
