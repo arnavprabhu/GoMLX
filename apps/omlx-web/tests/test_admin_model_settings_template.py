@@ -70,11 +70,14 @@ def test_kv_compression_dashboard_state_and_profile_serialization():
     if node is None:
         pytest.skip("Node.js is required to exercise dashboard state")
     root = Path(__file__).resolve().parents[1]
-    script = """
+    script = (
+        """
 const assert = require('node:assert/strict');
 globalThis.localStorage = {getItem: () => null};
 globalThis.window = {t: key => key};
-""" + _dashboard_script() + """
+"""
+        + _dashboard_script()
+        + """
 const app = dashboard();
 const legacy = app.buildModelSettingsState({}, {turboquant_kv_enabled: true, turboquant_kv_bits: 2.5});
 assert.equal(legacy.turboquant_kv_scheme, 'turboquant');
@@ -97,7 +100,10 @@ for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]
     assert.equal(payload.turboquant_kv_bits, bits);
 }
 """
-    result = subprocess.run([node], input=script, cwd=root, capture_output=True, text=True)
+    )
+    result = subprocess.run(
+        [node], input=script, cwd=root, capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -368,57 +374,142 @@ def test_qwen_ane_arbitrary_inputs_are_validated_before_save():
 
 
 def test_qwen_ane_web_defaults_match_configured_profile():
-    script = _dashboard_script()
-    state = script.split("buildModelSettingsState(model, settings) {", 1)[1].split(
-        "_resetPresetApplicableFields()", 1
-    )[0]
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    dashboard_path = (
+        Path(__file__).resolve().parents[1] / "omlx_web/static/js/dashboard.js"
+    )
+    runner = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync({json.dumps(str(dashboard_path))}, 'utf8');
+const ctx = vm.createContext({{
+    localStorage: {{ getItem: () => null }},
+    window: {{ t: (key) => key }},
+    URLSearchParams,
+    console,
+}});
+vm.runInContext(source, ctx);
+const app = vm.runInContext('dashboard()', ctx);
+const baseState = app.buildModelSettingsState({{}}, {{}});
+const modelDefaultState = app.buildModelSettingsState({{ ane_prefill_default_fraction: 0.42 }}, {{}});
+const savedState = app.buildModelSettingsState(
+    {{ ane_prefill_default_fraction: 0.42 }},
+    {{ qwen35_ane_prefill_fraction: 0.33, qwen35_ane_prefill_dual_ane: false }},
+);
+console.log(JSON.stringify({{ baseState, modelDefaultState, savedState }}));
+"""
+    result = subprocess.run([node, "-e", runner], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    state = payload["baseState"]
+
+    assert state["qwen35_ane_prefill_sequence_length"] == 2048
+    assert state["qwen35_ane_prefill_fraction"] == 0.53
+    assert state["qwen35_ane_prefill_max_layers"] == 64
+    assert state["qwen35_ane_prefill_dual_ane"] is True
+    assert state["qwen35_ane_prefill_gdn"] is True
+    assert state["qwen35_ane_prefill_gdn_fraction"] == 0.5
+    assert state["qwen35_ane_prefill_gdn_max_layers"] == 48
+    assert state["qwen35_ane_prefill_cpu_enabled"] is False
+    assert state["qwen35_ane_prefill_cpu_fraction"] == 0.135
+    assert state["qwen35_ane_prefill_cpu_down_fraction"] == 0
+    assert state["qwen35_ane_prefill_cpu_gdn_fraction"] == 0
+    assert state["qwen35_ane_prefill_cpu_threads"] == 8
+    assert state["qwen35_ane_prefill_cpu_shared_resource"] is True
+
+    assert payload["modelDefaultState"]["qwen35_ane_prefill_fraction"] == 0.42
+    assert payload["savedState"]["qwen35_ane_prefill_fraction"] == 0.33
+    assert payload["savedState"]["qwen35_ane_prefill_dual_ane"] is False
+
+
+def test_model_settings_defaults_parity_with_backend():
+    """Verify MODEL_SETTINGS_DEFAULTS in dashboard.js matches ModelSettings in omlx/model_settings.py."""
+    from dataclasses import fields
+
+    from omlx.model_settings import ModelSettings
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    dashboard_path = (
+        Path(__file__).resolve().parents[1] / "omlx_web/static/js/dashboard.js"
+    )
+    runner = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync({json.dumps(str(dashboard_path))}, 'utf8');
+const ctx = vm.createContext({{
+    localStorage: {{ getItem: () => null }},
+    window: {{ t: (key) => key }},
+    console,
+}});
+vm.runInContext(source, ctx);
+console.log(JSON.stringify(vm.runInContext('MODEL_SETTINGS_DEFAULTS', ctx)));
+"""
+    result = subprocess.run([node, "-e", runner], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    js_defaults = json.loads(result.stdout)
+
+    backend_defaults = {f.name: f.default for f in fields(ModelSettings)}
+
+    # Intentional UI representation mappings where backend stores None (unset)
+    # and the form binds an empty string or an effective UI control default.
+    expected_ui_overrides = {
+        # String/select inputs bind '' for None; serialized back to null on save.
+        "model_alias": "",
+        "model_type_override": "",
+        "prefill_helper_node_id": "",
+        "prefill_helper_layers": "",
+        "guided_grammar": "",
+        "reasoning_parser": "",
+        "specprefill_draft_model": "",
+        "dflash_draft_model": "",
+        "mtp_adaptive_max_depth": "",
+        "vlm_mtp_draft_model": "",
+        "lora_adapter": "",
+        "external_engine": "",
+        # Effective backend defaults when ModelSettings stores None.
+        "deepseek_v41_ced_prefill_enabled": True,
+        "a8_prefill_enabled": False,
+        "qwen35_ane_prefill_fraction": 0.53,
+        "specprefill_keep_pct": "0.2",
+        "dflash_draft_quant_enabled": True,
+        "dflash_draft_quant_weight_bits": 4,
+        "dflash_draft_quant_group_size": 64,
+        "dflash_verify_mode": "adaptive",
+    }
+
+    shared_keys = sorted(set(js_defaults) & set(backend_defaults))
+    assert (
+        shared_keys
+    ), "Expected shared keys between MODEL_SETTINGS_DEFAULTS and ModelSettings"
+
+    mismatches = {}
+    for key in shared_keys:
+        expected = expected_ui_overrides.get(key, backend_defaults[key])
+        actual = js_defaults[key]
+        if (
+            actual != expected
+            or type(actual) is not type(expected)
+            and not (
+                isinstance(actual, (int, float))
+                and isinstance(expected, (int, float))
+                and not isinstance(actual, bool)
+                and not isinstance(expected, bool)
+                and actual == expected
+            )
+        ):
+            mismatches[key] = {
+                "js": actual,
+                "expected": expected,
+                "backend": backend_defaults[key],
+            }
 
     assert (
-        "qwen35_ane_prefill_sequence_length: s.qwen35_ane_prefill_sequence_length || 2048"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_fraction: s.qwen35_ane_prefill_fraction ?? model?.ane_prefill_default_fraction ?? 0.53"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_max_layers: s.qwen35_ane_prefill_max_layers || 64" in state
-    )
-    assert (
-        "qwen35_ane_prefill_dual_ane: s.qwen35_ane_prefill_dual_ane !== false" in state
-    )
-    assert "qwen35_ane_prefill_gdn: s.qwen35_ane_prefill_gdn !== false" in state
-    assert (
-        "qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? 0.5"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_gdn_max_layers: s.qwen35_ane_prefill_gdn_max_layers ?? 48"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_enabled: s.qwen35_ane_prefill_cpu_enabled || false"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_fraction: s.qwen35_ane_prefill_cpu_fraction ?? 0.135"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_down_fraction: s.qwen35_ane_prefill_cpu_down_fraction ?? 0"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_gdn_fraction: s.qwen35_ane_prefill_cpu_gdn_fraction ?? 0"
-        in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_threads: s.qwen35_ane_prefill_cpu_threads ?? 8" in state
-    )
-    assert (
-        "qwen35_ane_prefill_cpu_shared_resource: s.qwen35_ane_prefill_cpu_shared_resource !== false"
-        in state
-    )
+        mismatches == {}
+    ), f"MODEL_SETTINGS_DEFAULTS drifted from ModelSettings: {mismatches}"
 
 
 def test_js_embedded_translations_escape_apostrophes():

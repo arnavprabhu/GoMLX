@@ -3966,8 +3966,8 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
     def snap_grid(v):
         return (v / grid) * grid
 
-    def build_model(*, enforce_finish_only_skip: bool):
-        tag = "good" if enforce_finish_only_skip else "mut"
+    def build_model(*, branch: str, enforce_finish_only_skip: bool):
+        tag = f"{branch}_{'good' if enforce_finish_only_skip else 'mut'}"
         cap = z3.Int(f"cap_{tag}")
         row_min = z3.Int(f"row_min_{tag}")
         head_rem = z3.Int(f"head_rem_{tag}")
@@ -4019,24 +4019,23 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
             snapped = z3.If(raw_share < head_want, snap_grid(raw_share), raw_share)
             return floor + snapped, budget - snapped
 
-        h1, b1a = alloc_head(budget0)
-        s1_1, b1b = alloc_companion(c1_rem, b1a)
-        s2_1, _ = alloc_companion(c2_rem, b1b)
-
-        s1_2, b2a = alloc_companion(c1_rem, budget0)
-        h2, b2b = alloc_head(b2a)
-        s2_2, _ = alloc_companion(c2_rem, b2b)
-
-        s1_3, b3a = alloc_companion(c1_rem, budget0)
-        s2_3, b3b = alloc_companion(c2_rem, b3a)
-        h3, _ = alloc_head(b3b)
-
-        ord1 = head_rem <= c1_rem
-        ord2 = z3.And(head_rem > c1_rem, head_rem <= c2_rem)
-
-        lim_h = z3.If(ord1, h1, z3.If(ord2, h2, h3))
-        lim_1 = z3.If(ord1, s1_1, z3.If(ord2, s1_2, s1_3))
-        lim_2 = z3.If(ord1, s2_1, z3.If(ord2, s2_2, s2_3))
+        if branch == "head_first":
+            premises.append(head_rem <= c1_rem)
+            lim_h, b1 = alloc_head(budget0)
+            lim_1, b2 = alloc_companion(c1_rem, b1)
+            lim_2, _ = alloc_companion(c2_rem, b2)
+        elif branch == "head_middle":
+            premises.append(z3.And(head_rem > c1_rem, head_rem <= c2_rem))
+            lim_1, b1 = alloc_companion(c1_rem, budget0)
+            lim_h, b2 = alloc_head(b1)
+            lim_2, _ = alloc_companion(c2_rem, b2)
+        elif branch == "head_last":
+            premises.append(head_rem > c2_rem)
+            lim_1, b1 = alloc_companion(c1_rem, budget0)
+            lim_2, b2 = alloc_companion(c2_rem, b1)
+            lim_h, _ = alloc_head(b2)
+        else:
+            raise ValueError(f"Unknown ordering branch: {branch}")
 
         fin_tokens = z3.If(lim_1 == c1_rem, lim_1, 0) + z3.If(lim_2 == c2_rem, lim_2, 0)
         lim_h_final = z3.If(
@@ -4057,15 +4056,18 @@ def test_inv_sch_15_packed_contended_finish_only_budget_conservation():
         )
         return premises, violation
 
-    premises, violation = build_model(enforce_finish_only_skip=True)
-    mut_premises, mut_violation = build_model(enforce_finish_only_skip=False)
-    assert_proven_invariant(
-        name="INV-SCH-15",
-        premises=premises,
-        violation=violation,
-        mutated_premises=mut_premises,
-        mutated_violation=mut_violation,
-    )
+    for branch in ("head_first", "head_middle", "head_last"):
+        premises, violation = build_model(branch=branch, enforce_finish_only_skip=True)
+        mut_premises, mut_violation = build_model(
+            branch=branch, enforce_finish_only_skip=False
+        )
+        assert_proven_invariant(
+            name=f"INV-SCH-15[{branch}]",
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
 
 
 def test_inv_ern_01_dense_mxfp8_prefill_threshold_and_gpu_gate():
@@ -5000,6 +5002,56 @@ def test_inv_cac_20_ssd_leaf_eviction_preserves_ancestors_and_keep_set() -> None
     )
 
 
+def test_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping():
+    """INV-ML5-01: 16-bit DSA indexer sentinels and clamped scores never overflow float16/bfloat16 to -inf/+inf."""
+
+    def build_model(*, use_dtype_safe_sentinel: bool):
+        tag = "safe" if use_dtype_safe_sentinel else "mut"
+        # dtype_code: 0 = float16 (max finite 65504), 1 = bfloat16 (max finite ~3.3895e38)
+        dtype_code = z3.Int(f"dtype_{tag}")
+        raw_score = z3.Real(f"raw_score_{tag}")
+        is_valid = z3.Bool(f"is_valid_{tag}")
+        is_finite_score = z3.Bool(f"is_finite_{tag}")
+
+        fp16_max = z3.RealVal("65504")
+        bf16_max = z3.RealVal("338953138925153547590470800371487866880")
+        max_finite = z3.If(dtype_code == 0, fp16_max, bf16_max)
+        min_finite = -max_finite
+
+        if use_dtype_safe_sentinel:
+            sentinel = min_finite
+            clamped = z3_clamp(raw_score, min_finite, max_finite)
+        else:
+            # Pre-fix bug: hardcoded -1e30 sentinel and unclamped raw_score
+            sentinel = z3.RealVal("-1000000000000000000000000000000")
+            clamped = raw_score
+
+        out_val = z3.If(z3.And(is_valid, is_finite_score), clamped, sentinel)
+
+        premises = [
+            z3.Or(dtype_code == 0, dtype_code == 1),
+            raw_score >= z3.RealVal("-1000000000"),
+            raw_score <= z3.RealVal("1000000000"),
+        ]
+        # Violation: output overflows finite dtype range OR masked sentinel exceeds a valid score
+        violation = z3.Or(
+            out_val < min_finite,
+            out_val > max_finite,
+            z3.And(z3.Not(is_valid), sentinel > clamped),
+        )
+        return premises, violation
+
+    premises, violation = build_model(use_dtype_safe_sentinel=True)
+    mut_premises, mut_violation = build_model(use_dtype_safe_sentinel=False)
+    assert_proven_invariant(
+        name="INV-ML5-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
 def test_inv_qsa_03_quantized_kv_cache_state_restores_offset_without_overwrite():
     """INV-QSA-03: QuantizedKVCache.state.setter restores offset from keys[0].shape[2] so subsequent updates never overwrite restored tokens."""
 
@@ -5078,6 +5130,80 @@ def test_inv_cac_21_tail_index_parent_lru_eviction_bound_and_preservation() -> N
     mut_premises, mut_violation = build_model(evict_oldest_only=False)
     assert_proven_invariant(
         name="INV-CAC-21",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ml5_02_sparse_mqa_mask_dtype_dispatch_and_causal_precedence():
+    """INV-ML5-02: _sparse_mqa branches on bool vs additive float 4D masks and enforces causal precedence."""
+
+    def build_model(*, branch_on_bool_dtype: bool):
+        tag = "safe" if branch_on_bool_dtype else "mut"
+        # mask_kind: 0 = None, 1 = bool 4D, 2 = additive float 4D
+        mask_kind = z3.Int(f"mask_kind_{tag}")
+        k_pos = z3.Int(f"k_pos_{tag}")
+        q_pos = z3.Int(f"q_pos_{tag}")
+        bool_allow = z3.Bool(f"bool_allow_{tag}")
+        raw_score = z3.Real(f"raw_score_{tag}")
+        add_bias = z3.Real(f"add_bias_{tag}")
+
+        causal_ok = k_pos <= q_pos
+        if branch_on_bool_dtype:
+            uses_bitwise_and = mask_kind == 1
+            uses_additive_bias = mask_kind == 2
+        else:
+            # Pre-fix bug: unconditionally applies bitwise AND to every 4D array mask
+            uses_bitwise_and = z3.Or(mask_kind == 1, mask_kind == 2)
+            uses_additive_bias = z3.BoolVal(False)
+
+        eff_valid = z3.If(
+            uses_bitwise_and,
+            z3.And(causal_ok, bool_allow),
+            causal_ok,
+        )
+        eff_is_masked_out = z3.Not(eff_valid)
+        eff_score = z3.If(uses_additive_bias, raw_score + add_bias, raw_score)
+
+        premises = [
+            mask_kind >= 0,
+            mask_kind <= 2,
+            k_pos >= 0,
+            q_pos >= 0,
+            k_pos <= 4096,
+            q_pos <= 4096,
+            raw_score >= -100,
+            raw_score <= 100,
+            add_bias >= -100,
+            add_bias <= 100,
+        ]
+        violation = z3.Or(
+            # Bitwise AND must never be applied to additive float masks
+            z3.And(mask_kind == 2, uses_bitwise_and),
+            # Causal violation must always be masked out regardless of mask kind or bias
+            z3.And(z3.Not(causal_ok), z3.Not(eff_is_masked_out)),
+            # Valid positions under additive float mask must preserve the float bias
+            z3.And(
+                mask_kind == 2,
+                causal_ok,
+                z3.Or(eff_is_masked_out, eff_score != raw_score + add_bias),
+            ),
+            # Boolean mask must mask out disallowed positions even when causally valid
+            z3.And(
+                mask_kind == 1,
+                causal_ok,
+                z3.Not(bool_allow),
+                z3.Not(eff_is_masked_out),
+            ),
+        )
+        return premises, violation
+
+    premises, violation = build_model(branch_on_bool_dtype=True)
+    mut_premises, mut_violation = build_model(branch_on_bool_dtype=False)
+    assert_proven_invariant(
+        name="INV-ML5-02",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
@@ -5208,6 +5334,110 @@ def test_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation() ->
     mut_premises, mut_violation = build_model(gate_on_dual=False)
     assert_proven_invariant(
         name="INV-ANE-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_ml5_03_sparse_mqa_nax_supports_guard_completeness():
+    """INV-ML5-03: sparse_mqa_nax.supports() accepts iff all Metal NAX kernel dtype/shape/rank preconditions hold."""
+
+    def build_model(*, full_guard: bool):
+        tag = "safe" if full_guard else "mut"
+        q_ndim, k_ndim, v_ndim, idx_ndim = z3.Ints(
+            f"q_nd_{tag} k_nd_{tag} v_nd_{tag} idx_nd_{tag}"
+        )
+        q_b, k_b, v_b, idx_b = z3.Ints(f"q_b_{tag} k_b_{tag} v_b_{tag} idx_b_{tag}")
+        q_h, k_kv_h, v_kv_h = z3.Ints(f"q_h_{tag} k_kvh_{tag} v_kvh_{tag}")
+        q_l, k_l, v_l, idx_l = z3.Ints(f"q_l_{tag} k_l_{tag} v_l_{tag} idx_l_{tag}")
+        q_d, k_d, v_d = z3.Ints(f"q_d_{tag} k_d_{tag} v_d_{tag}")
+        # dtype: 0=bf16, 1=fp16, 2=fp32
+        q_dt, k_dt, v_dt = z3.Ints(f"q_dt_{tag} k_dt_{tag} v_dt_{tag}")
+        topk = z3.Int(f"topk_{tag}")
+
+        kernel_preconditions = z3.And(
+            q_ndim == 4,
+            k_ndim == 4,
+            v_ndim == 4,
+            idx_ndim == 3,
+            q_b == 1,
+            k_b == 1,
+            v_b == 1,
+            idx_b == 1,
+            k_kv_h == 1,
+            v_kv_h == 1,
+            q_h > 0,
+            q_h % 16 == 0,
+            q_l > 0,
+            k_l > 0,
+            k_l == v_l,
+            idx_l == q_l,
+            q_d == 256,
+            k_d == 256,
+            v_d == 256,
+            q_dt == 0,
+            k_dt == 0,
+            v_dt == 0,
+            topk > 0,
+            topk % 32 == 0,
+        )
+
+        if full_guard:
+            guard = kernel_preconditions
+        else:
+            # Pre-fix guard omitted v_dt, k_d, v_kv_h, batch/rank checks
+            guard = z3.And(
+                q_b == 1,
+                k_kv_h == 1,
+                q_h % 16 == 0,
+                q_d == 256,
+                v_d == 256,
+                q_dt == 0,
+                k_dt == 0,
+                topk % 32 == 0,
+            )
+
+        premises = [
+            q_ndim >= 2,
+            q_ndim <= 5,
+            k_ndim >= 2,
+            k_ndim <= 5,
+            v_ndim >= 2,
+            v_ndim <= 5,
+            idx_ndim >= 2,
+            idx_ndim <= 4,
+            q_b >= 1,
+            k_b >= 1,
+            v_b >= 1,
+            idx_b >= 1,
+            q_h >= 0,
+            k_kv_h >= 1,
+            v_kv_h >= 1,
+            q_l >= 0,
+            k_l >= 0,
+            v_l >= 0,
+            idx_l >= 0,
+            q_d >= 64,
+            k_d >= 64,
+            v_d >= 64,
+            q_dt >= 0,
+            q_dt <= 2,
+            k_dt >= 0,
+            k_dt <= 2,
+            v_dt >= 0,
+            v_dt <= 2,
+            topk >= 0,
+        ]
+        # Violation: guard accepts an input that violates any Metal NAX kernel precondition
+        violation = z3.And(guard, z3.Not(kernel_preconditions))
+        return premises, violation
+
+    premises, violation = build_model(full_guard=True)
+    mut_premises, mut_violation = build_model(full_guard=False)
+    assert_proven_invariant(
+        name="INV-ML5-03",
         premises=premises,
         violation=violation,
         mutated_premises=mut_premises,
