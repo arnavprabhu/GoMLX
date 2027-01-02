@@ -158,7 +158,7 @@ final class UpdateController {
     private var deferredPromptVersion: String?
 
     init(
-        storeURL: URL = AppConfig.appSupportURL().appendingPathComponent("update-prefs.json"),
+        storeURL: URL = AppConfig.appSupportURL().appending(path: "update-prefs.json", directoryHint: .notDirectory),
         currentVersion: String = Bundle.main.shortVersionString,
         signedUpdatesEnabled: Bool = DistributionConfig.hasReleaseSigningTeamID()
     ) {

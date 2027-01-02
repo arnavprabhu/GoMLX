@@ -9414,6 +9414,7 @@ async def search_hf_models(
     max_params: Optional[int] = None,
     min_size: Optional[int] = None,
     max_size: Optional[int] = None,
+    capabilities: str | None = None,
     sort_by_size: bool = False,
     sort_ascending: bool = False,
     *,
@@ -9423,7 +9424,12 @@ async def search_hf_models(
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
     resolved_format = _hf_model_format(model_format, mlx_only)
-    from .hf_downloader import HFDownloader
+    from .hf_downloader import HFDownloader, parse_capabilities_param
+
+    try:
+        parsed_capabilities = parse_capabilities_param(capabilities)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     return await _hub_call(
         "HuggingFace",
@@ -9436,6 +9442,7 @@ async def search_hf_models(
             max_params=max_params,
             min_size=min_size,
             max_size=max_size,
+            capabilities=parsed_capabilities or None,
             sort_by_size=sort_by_size,
             sort_ascending=sort_ascending,
         ),
@@ -10090,18 +10097,29 @@ async def search_ms_models(
     sort: str = "trending",
     limit: int = 100,
     mlx_only: bool = True,
+    capabilities: str | None = None,
     *,
     is_admin: AdminDep,
 ):
     """Search ModelScope models by query."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
+    from .hf_downloader import parse_capabilities_param
     from .ms_downloader import MSDownloader
+
+    try:
+        parsed_capabilities = parse_capabilities_param(capabilities)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     return await _hub_call(
         "ModelScope",
         MSDownloader.search_models(
-            query=q.strip(), sort=sort, limit=min(limit, 100), mlx_only=mlx_only
+            query=q.strip(),
+            sort=sort,
+            limit=min(limit, 100),
+            mlx_only=mlx_only,
+            capabilities=parsed_capabilities or None,
         ),
     )
 

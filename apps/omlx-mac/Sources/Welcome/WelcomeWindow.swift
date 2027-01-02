@@ -501,7 +501,7 @@ final class WelcomeViewModel {
         // directory is missing, it bails with "Cannot create directory".
         do {
             try FileManager.default.createDirectory(
-                at: URL(fileURLWithPath: resolvedBase),
+                at: URL(filePath: resolvedBase, directoryHint: .isDirectory),
                 withIntermediateDirectories: true
             )
         } catch {
@@ -537,7 +537,7 @@ final class WelcomeViewModel {
                     runtime: runtime,
                     bindAddress: config.bindAddress,
                     port: config.port,
-                    basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
+                    basePath: URL(filePath: config.basePath, directoryHint: .isDirectory)
                 )
             } catch {
                 lastError = String(localized: "welcome.error.python_runtime_failed",
