@@ -16,9 +16,7 @@ enum ScreenCaptureAccess {
     static func request() -> Bool { CGRequestScreenCaptureAccess() }
 
     static func openSystemSettings() {
-        let link = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
-        guard let url = URL(string: link) else { return }
-        NSWorkspace.shared.open(url)
+        PrivacySettings.open(pane: "Privacy_ScreenCapture")
     }
 }
 

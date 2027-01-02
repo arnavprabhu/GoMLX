@@ -564,6 +564,9 @@ class ThinkingBudgetProcessor:
         think_start_token_id: Token ID for the open-think tag (re-entry detection).
         start_in_thinking: False when the model, not the prompt, opens
             thinking. Counting then starts at ``think_start_token_id``.
+        leading_only: True for models with a single leading thinking block
+            (see :func:`leading_thinking_only`), disarming re-entry once the
+            initial block closes.
     """
 
     def __init__(
@@ -576,6 +579,7 @@ class ThinkingBudgetProcessor:
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
         think_start_token_ids: Optional[List[int]] = None,
+        leading_only: bool = False,
     ):
         self._think_end_ids = list(think_end_token_ids)
         self._leading_len = len(leading_token_ids) if leading_token_ids else 0
@@ -598,6 +602,7 @@ class ThinkingBudgetProcessor:
             else think_start_token_id
         )
         self._token_to_piece = token_to_piece
+        self._leading_only: bool = leading_only
 
         # State
         self._thinking_tokens: int = 0
@@ -625,6 +630,9 @@ class ThinkingBudgetProcessor:
         if not hasattr(self, "_accepted_up_to"):
             self._accepted_up_to = n  # skip prompt tokens
         elif n > self._accepted_up_to:
+            if self._done and not self._can_reenter_after_done():
+                self._accepted_up_to = n
+                return logits
             for i in range(self._accepted_up_to, n):
                 self._update_state(int(tokens[i]))
             self._accepted_up_to = n
@@ -680,8 +688,14 @@ class ThinkingBudgetProcessor:
             self._recent_start_tokens.pop(0)
         return self._recent_start_tokens == self._think_start_ids
 
+    def _can_reenter_after_done(self) -> bool:
+        return not self._leading_only and self._budget > 0
+
     def _update_state(self, token_id: int) -> None:
         """Update thinking state based on the last generated token."""
+        if self._done and not self._can_reenter_after_done():
+            return
+
         self._last_token_utf8_complete = self._is_utf8_complete(token_id)
 
         if self._forcing:
@@ -817,6 +831,8 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
+        if self._done and not self._can_reenter_after_done():
+            return True
         if self._done or not self._in_thinking:
             # Entering or re-entering thinking restarts the count at zero.
             return positions < self._budget

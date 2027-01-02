@@ -818,7 +818,7 @@ def affine_gather_qmm_blocks(
     block_count: mx.array,
     group_size: int,
     bits: int,
-    variant: int = 0,
+    variant: int = 1,
     *,
     stream=None,
 ) -> mx.array:
@@ -865,7 +865,7 @@ def affine_gather_qmm_pair_concat_blocks(
     block_count: mx.array,
     group_size: int,
     bits: int,
-    variant: int = 0,
+    variant: int = 1,
     *,
     stream=None,
 ) -> mx.array:

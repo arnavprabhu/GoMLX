@@ -460,41 +460,28 @@ def _compress_proj_nax(comp, x):
 
 
 def _compress_block(att, x, cache, start, proj=None):
+    """Compressor.__call__ for the R tokens x [1, R, dim] at once, returning packed (rows, index_keys)."""
     comp = att.compressor
-    r = comp.ratio
     if proj is None:
         proj = _compress_proj_nax(comp, x)
-    if r == 1:
+    if comp.ratio == 1:
         kv = proj[0] if proj is not None else _rows(comp.wkv, x)
-        return _cached_rows(att, kv, None, start, x.dtype)
+        return _cached_rows(att, comp.norm(kv), start)
     if proj is not None:
         kv, gate = proj
     else:
         x32 = x.astype(mx.float32)
         kv, gate = _rows(comp.wkv, x32), _rows(comp.wgate, x32)
-    rem = start % r
-    if rem:
-        kv = mx.concatenate([cache[4][:, :rem], kv], 1)
-        gate = mx.concatenate([cache[5][:, :rem], gate], 1)
-    verify_state = getattr(cache, "_mtp_verify_state", None)
-    if verify_state is not None:
-        verify_state["compressor"] = (kv, gate)
-    cutoff = kv.shape[1] // r * r
-    cache[4], cache[5] = kv[:, cutoff:], gate[:, cutoff:]
-    if not cutoff:
+    latent = comp.pool(kv, gate, cache, start, x.dtype)
+    if latent is None:
         return None, None
-    return _cached_rows(att, kv[:, :cutoff], gate[:, :cutoff], start // r, x.dtype)
+    return _cached_rows(att, latent, start // comp.ratio)
 
 
-def _cached_rows(att, kv, gate, first, dtype):
-    c, comp, idx = att._config, att.compressor, getattr(att, "indexer", None)
-    r = comp.ratio
-    positions = range(first * r, first * r + kv.shape[1], r)
+def _cached_rows(att, latent, first):
+    c, r, idx = att._config, att.compressor.ratio, getattr(att, "indexer", None)
+    positions = range(first * r, (first + latent.shape[1]) * r, r)
     cos, sin = _cos_sin_nb(c, True, positions)
-    if gate is not None:
-        shape = (1, -1, r, kv.shape[-1])
-        kv = mx.sum(kv.reshape(shape) * mx.softmax(gate.reshape(shape), axis=2), axis=2).astype(dtype)
-    latent = comp.norm(kv)
     rows = pack_activation(rope_activation(latent, cos, sin), bits=4, group_size=16, e4m3_scale=True)
     if idx is None:
         return rows, None
@@ -1066,8 +1053,8 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
     old_len = min(start, c.window_size, 0 if old is None else int(old.shape[1]))
     pooling = state is not None and ratio > 1 and layer in c.kv_source_layers
     if pooling:
-        rem = start % ratio
-        pending = [(cache[4][:, :rem], cache[5][:, :rem])] if rem else []
+        prefix = att.compressor.remainder(cache, start)
+        pending = [prefix] if prefix is not None else []
     tokens = shared.setdefault("_verify_tokens", [{} for _ in range(r_n)])
     w = c.window_size
     if old_len == w:
@@ -1100,7 +1087,7 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
         new = packed.reshape(1, r_n, -1)
         state["window"] = mx.concatenate([old[:, :old_len], new], 1) if old_len else new
         if pooling:
-            state["compressor"] = tuple(mx.concatenate([p[i] for p in pending], 1) for i in (0, 1))
+            state["compressor"] = att.compressor.concat_state(pending)
     return result
 
 
