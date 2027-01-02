@@ -4186,6 +4186,8 @@
                 const turboBlocked = isDiffusion || base.is_paroquant;
                 const state = {
                     ...base,
+                    drafter_error: model?.drafter_error || '',
+                    profile_load_failures: model?.profile_load_failures || {},
                     temperature: isOcr ? 0.0 : (s.temperature ?? base.temperature),
                     qwen4_ple_ssd_offload:
                         base.qwen4_ple_ssd_offload || s.qwen4_ple_ssd_offload === true,

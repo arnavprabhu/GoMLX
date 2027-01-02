@@ -26,7 +26,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._lazy import make_lazy_exports
 
@@ -509,6 +509,9 @@ class EngineEntry:
     is_pinned: bool = False  # Never evict if True
     abort_loading: bool = False  # Set by memory enforcer to abort in-progress load
     in_use: int = 0  # in-flight acquire/use lease count; never evict while > 0
+    drafter_error: str | None = None
+    profile_load_failures: dict[str, str] = field(default_factory=dict)
+    _synced_lora_adapters: tuple[str, ...] | None = None
     abort_requested: bool = False  # Set under hard pressure for leased requests
     pending_unload_reason: str | None = None  # Unload as soon as leases/activity drain
     pending_unload_allow_pinned: bool = False  # Explicit unload may override pinning
@@ -1816,7 +1819,8 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        add("lora_adapter", data.get("lora_adapter") or None)
+        if not self._supports_shared_lora(entry):
+            add("lora_adapter", data.get("lora_adapter") or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -1840,6 +1844,122 @@ class EnginePool:
             settings = self._settings_manager.get_settings(entry.model_id)
         draft = specprefill_draft(settings)
         return None if draft == entry.engine.specprefill_failed_draft else draft
+
+    def _supports_shared_lora(self, entry: EngineEntry | None) -> bool:
+        """True when ``entry`` can share one loaded engine across LoRA adapters."""
+        if entry is None:
+            return False
+        return (
+            entry.engine_type in ("batched", "vlm")
+            and not self._entry_is_diffusion_model(entry)
+            and not entry.realtime_voice
+            and self._distributed_deployment_for_entry(entry) is None
+        )
+
+    def _lora_adapter_set(
+        self, model_id: str, runtime_settings: object | None = None
+    ) -> tuple[str, ...]:
+        """Collect base + exposed-profile LoRA adapter paths for ``model_id``."""
+        paths: list[str] = []
+
+        def _add(candidate: object) -> None:
+            if isinstance(candidate, str):
+                cleaned = candidate.strip()
+                if cleaned and cleaned not in paths:
+                    paths.append(cleaned)
+
+        _add(getattr(runtime_settings, "lora_adapter", None))
+        sm = self._settings_manager
+        if sm is not None:
+            get_settings = getattr(sm, "get_settings", None)
+            if callable(get_settings):
+                _add(getattr(get_settings(model_id), "lora_adapter", None))
+            list_profiles = getattr(sm, "list_profiles", None)
+            if callable(list_profiles):
+                for profile in list_profiles(model_id) or ():
+                    if isinstance(profile, dict) and (
+                        profile.get("expose_as_model") or profile.get("exposed")
+                    ):
+                        prof_settings = profile.get("settings")
+                        if isinstance(prof_settings, dict):
+                            _add(prof_settings.get("lora_adapter"))
+        return tuple(paths)
+
+    def _map_profile_load_failures(
+        self, model_id: str, raw_failures: dict[str, str]
+    ) -> dict[str, str]:
+        """Map adapter-path load failures to exposed profile names (or path fallback)."""
+        if not raw_failures:
+            return {}
+        mapped: dict[str, str] = {}
+        matched_paths: set[str] = set()
+        sm = self._settings_manager
+        if sm is not None and hasattr(sm, "list_profiles"):
+            for profile in sm.list_profiles(model_id) or ():
+                if not isinstance(profile, dict) or not (
+                    profile.get("expose_as_model") or profile.get("exposed")
+                ):
+                    continue
+                prof_settings = profile.get("settings")
+                if not isinstance(prof_settings, dict):
+                    continue
+                path = prof_settings.get("lora_adapter")
+                if isinstance(path, str) and path in raw_failures:
+                    key = str(profile.get("name") or profile.get("id") or path)
+                    mapped[key] = raw_failures[path]
+                    matched_paths.add(path)
+        for path, err in raw_failures.items():
+            if path not in matched_paths:
+                mapped[path] = err
+        return mapped
+
+    async def _sync_shared_adapters(
+        self,
+        entry: EngineEntry | None,
+        model_id: str,
+        runtime_settings: object | None = None,
+    ) -> None:
+        """Sync exposed LoRA adapters on an already-loaded shared engine."""
+        if (
+            entry is None
+            or entry.engine is None
+            or not self._supports_shared_lora(entry)
+        ):
+            return
+        engine = entry.engine
+        sync_adapters = getattr(engine, "sync_lora_adapters", None)
+        if not callable(sync_adapters):
+            return
+        desired = self._lora_adapter_set(model_id, runtime_settings)
+        if desired == entry._synced_lora_adapters:
+            return
+        sync_result = sync_adapters(desired)
+        if not inspect.isawaitable(sync_result):
+            return
+        failures = await sync_result
+        entry.profile_load_failures = self._map_profile_load_failures(
+            model_id, failures
+        )
+        switch = getattr(engine, "adapter_switch", None)
+        loaded = getattr(switch, "loaded_paths", None) if switch is not None else None
+        if isinstance(loaded, (tuple, list, set, frozenset)):
+            wanted = {str(Path(path).expanduser()) for path in desired}
+            retained = {str(Path(path).expanduser()) for path in loaded} - wanted
+            if retained:
+                # An active request still pins an adapter that is no longer
+                # desired; retry on the next sync once the batch drains.
+                entry._synced_lora_adapters = None
+                return
+        entry._synced_lora_adapters = desired
+
+    async def sync_model_lora_adapters(self, model_id: str) -> dict[str, str]:
+        """Force re-sync of exposed LoRA adapters for ``model_id`` if loaded."""
+        entry = self._entries.get(model_id)
+        if entry is None or entry.engine is None:
+            return {}
+        entry._synced_lora_adapters = None
+        await self._sync_shared_adapters(entry, model_id)
+        return dict(entry.profile_load_failures)
 
     async def _attach_specprefill_draft(self, entry: EngineEntry, draft: str) -> None:
         engine = entry.engine
@@ -3383,6 +3503,7 @@ class EnginePool:
             model_id, force_lm, _lease, runtime_settings, reload_failed
         )
         if ready is not None:
+            await self._sync_shared_adapters(entry, model_id, runtime_settings)
             return ready
         unloaded_for_admission = False
         ceiling_rechecks = 0
@@ -3390,6 +3511,8 @@ class EnginePool:
             unload_target: str | None = None
             wait_event: asyncio.Event | None = None
             attach_draft: tuple[EngineEntry, str] | None = None
+            loaded_engine = None
+            sync_entry: EngineEntry | None = None
             recheck_sleep = False
             load_event: asyncio.Event | None = None
             entry = None
@@ -3495,7 +3618,8 @@ class EnginePool:
                                     entry.last_access = time.time()
                                     if _lease:
                                         entry.in_use += 1
-                                    return entry.engine
+                                    loaded_engine = entry.engine
+                                    sync_entry = entry
                         else:
                             self._raise_if_model_path_missing_locked(model_id, entry)
                             self._raise_if_load_failed(model_id, entry)
@@ -3720,6 +3844,9 @@ class EnginePool:
                                 )
                                 self._pre_reserved_loads[model_id] = load_event
 
+            if loaded_engine is not None:
+                await self._sync_shared_adapters(sync_entry, model_id, runtime_settings)
+                return loaded_engine
             if unload_target is not None:
                 await self._unload_engine(unload_target)
                 if unload_target != model_id or not unloaded_for_admission:
@@ -4654,6 +4781,9 @@ class EnginePool:
             entry.runtime_max_context_window = None
             entry.runtime_estimated_size = None
             entry.runtime_settle_size = None
+            entry.drafter_error = None
+            entry.profile_load_failures.clear()
+            entry._synced_lora_adapters = None
             entry.clear_residency_cache()
 
         if external:
@@ -5169,6 +5299,10 @@ class EnginePool:
                     lambda: (mx.synchronize(), mx.clear_cache()),
                 )
                 fallback_engine = fallback_cls(**llm_engine_kwargs)
+                if self._supports_shared_lora(entry):
+                    fallback_engine._initial_lora_adapters = self._lora_adapter_set(
+                        model_id, model_settings
+                    )
                 try:
                     await self._start_engine(fallback_engine)
                 except Exception as fallback_error:
@@ -5246,7 +5380,17 @@ class EnginePool:
                         config_model_type=entry.config_model_type,
                     )
                 else:
-                    engine = _lazy_import('BatchedEngine')(**llm_engine_kwargs)
+                    engine = _lazy_import("BatchedEngine")(**llm_engine_kwargs)
+
+            initial_lora_adapters: tuple[str, ...] = ()
+            if self._supports_shared_lora(entry) and effective_type in (
+                "batched",
+                "vlm",
+            ):
+                initial_lora_adapters = self._lora_adapter_set(model_id, model_settings)
+                if hasattr(engine, "_apply_post_offload_weight_transforms"):
+                    engine_obj: Any = engine
+                    engine_obj._initial_lora_adapters = initial_lora_adapters
 
             if isinstance(engine, _lazy_import('SplashEngine')):
                 self._starting_external[model_id] = engine
@@ -5328,6 +5472,7 @@ class EnginePool:
 
             # Batched DFlash: load the block drafter and attach it to the
             # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
+            drafter_error: str | None = None
             drafter_id = _lazy_import('dflash_draft_for')(model_settings, entry.model_path)
             if (
                 drafter_id
@@ -5369,6 +5514,7 @@ class EnginePool:
                         f"DFlash drafter load raised for {model_id} "
                         f"(drafter={drafter_id}): {e} -- toggle ignored"
                     )
+                    drafter_error = f"DFlash drafter ({drafter_id}): {e}"
                     drafter = None
                 if drafter is not None:
                     engine.set_dflash_drafter(drafter)
@@ -5400,6 +5546,7 @@ class EnginePool:
                             f"MiniMax DSpark drafter load raised for {model_id}: "
                             f"{e} -- Lightning MTP stays off"
                         )
+                        drafter_error = f"MiniMax DSpark drafter: {e}"
                     else:
                         engine.set_dflash_drafter(drafter)
 
@@ -5429,6 +5576,7 @@ class EnginePool:
                             f"Inkling 2 DSpark drafter load raised for {model_id}: "
                             f"{e} -- Lightning MTP stays off"
                         )
+                        drafter_error = f"Inkling 2 DSpark drafter: {e}"
                     else:
                         engine.set_dflash_drafter(drafter)
 
@@ -5459,11 +5607,14 @@ class EnginePool:
                         f"VLM MTP drafter load raised for {model_id} "
                         f"(drafter={drafter_id}): {e} -- toggle ignored"
                     )
+                    drafter_error = f"VLM MTP drafter ({drafter_id}): {e}"
                     drafter = None
                 if drafter is not None:
                     engine.set_vlm_mtp_drafter(drafter)
                     logger.info(f"VLM MTP enabled for {model_id}, drafter={drafter_id}")
                 else:
+                    if drafter_error is None:
+                        drafter_error = f"VLM MTP drafter ({drafter_id}) failed to load"
                     logger.warning(
                         f"VLM MTP toggle on for {model_id} but drafter "
                         f"load failed; toggle ignored"
@@ -5507,6 +5658,20 @@ class EnginePool:
                     entry.runtime_settings_signature = runtime_sig
                     entry.actual_size = observed_delta or resident_size
                     entry.engine = engine
+                    entry.drafter_error = drafter_error
+                    raw_adapter_failures = getattr(
+                        engine, "adapter_load_failures", None
+                    )
+                    entry.profile_load_failures = (
+                        self._map_profile_load_failures(model_id, raw_adapter_failures)
+                        if isinstance(raw_adapter_failures, dict)
+                        else {}
+                    )
+                    entry._synced_lora_adapters = (
+                        initial_lora_adapters
+                        if self._supports_shared_lora(entry)
+                        else None
+                    )
                     entry.last_access = time.time()
                     self._release_load_reservation_locked(entry)
                     self._current_model_memory += resident_size
@@ -5740,6 +5905,8 @@ class EnginePool:
                     "model_format": e.model_format,
                     "source_path": e.source_path,
                     "sym_block": e.sym_block,
+                    "drafter_error": e.drafter_error,
+                    "profile_load_failures": dict(e.profile_load_failures),
                     "last_access": e.last_access if e.last_access > 0 else None,
                 }
             )

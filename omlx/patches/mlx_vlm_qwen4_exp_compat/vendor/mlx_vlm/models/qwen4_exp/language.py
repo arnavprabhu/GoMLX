@@ -3753,6 +3753,17 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         )
 
+    def reset_projection_state(self) -> None:
+        for proj in (
+            getattr(self, "q_proj", None),
+            getattr(self, "k_proj", None),
+            getattr(self, "v_proj", None),
+            getattr(self, "o_proj", None),
+        ):
+            if proj is not None:
+                proj.__dict__.pop("_omlx_fused_dense_qkv_index", None)
+        self.__dict__.pop("_omlx_fused_dense_qkv_index", None)
+
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
         """The four projections in one launch, then the q/k norms and MRoPE in
         one: ``(q_out [R, heads * 2 * D], index_out, v_out, queries, keys,
@@ -3996,6 +4007,9 @@ class Qwen4ExpGatedResidual(nn.Module):
         ):
             return compiled_forward(hyper_input)
         return self._forward(hyper_input, target_verify=target_verify)
+
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_compiled_forward", None)
 
     def _forward(self, hyper_input: mx.array, target_verify: bool = False):
         normed = self.hc_norm(hyper_input)

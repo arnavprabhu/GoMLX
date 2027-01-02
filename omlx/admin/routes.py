@@ -3225,6 +3225,8 @@ async def list_models(is_admin: AdminDep):
             "model_format": model_info.get("model_format"),
             "source_path": model_info.get("source_path"),
             "sym_block": model_info.get("sym_block"),
+            "drafter_error": model_info.get("drafter_error"),
+            "profile_load_failures": model_info.get("profile_load_failures") or {},
             "distributed": model_info.get("distributed", False),
             "cluster": model_info.get("cluster"),
             "last_access": model_info.get("last_access"),
@@ -4172,19 +4174,25 @@ async def update_model_settings(
         model_id, current_settings
     )
     prev_specprefill_draft = specprefill_draft(current_settings)
+    prev_lora_adapter = current_settings.lora_adapter
     is_diffusion_model = _entry_is_diffusion_model(entry)
 
     if "model_alias" in sent:
         alias_value = (request.model_alias.strip() if request.model_alias else None) or None
         if alias_value is not None:
+            alias_folded = alias_value.casefold()
             for mid, ms in settings_manager.get_all_settings().items():
-                if mid != model_id and ms.model_alias == alias_value:
+                if (
+                    mid != model_id
+                    and ms.model_alias
+                    and ms.model_alias.casefold() == alias_folded
+                ):
                     raise HTTPException(
                         status_code=400,
                         detail=f"Alias '{alias_value}' is already used by model '{mid}'",
                     )
             for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
+                if mid != model_id and mid.casefold() == alias_folded:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
@@ -4453,6 +4461,7 @@ async def update_model_settings(
     if entry.load_failed and (
         prev_engine_type != entry.engine_type
         or prev_load_signature != current_load_signature
+        or current_settings.lora_adapter != prev_lora_adapter
     ):
         engine_pool._clear_load_failure(entry)
         logger.info(
@@ -4494,6 +4503,9 @@ async def update_model_settings(
             except Exception as e:
                 logger.warning(f"Auto-reload failed for pinned model {model_id}: {e}")
 
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
+
     return {
         "success": True,
         "model_id": model_id,
@@ -4533,7 +4545,7 @@ def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
     return {
-        ms.model_alias: mid
+        ms.model_alias.casefold(): mid
         for mid, ms in settings_manager.get_all_settings().items()
         if mid != exclude_model_id and ms.model_alias
     }
@@ -4545,8 +4557,9 @@ def _raise_if_profile_id_conflicts_model_id(
     model_id: str,
     engine_pool,
 ):
+    candidate_folded = candidate_id.casefold()
     for existing_id in engine_pool.get_model_ids():
-        if existing_id != model_id and existing_id == candidate_id:
+        if existing_id != model_id and existing_id.casefold() == candidate_folded:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -4563,8 +4576,10 @@ def _raise_if_alias_conflicts_exposed_profiles(
     settings_manager,
     engine_pool,
 ):
-    exposed_ids = settings_manager.get_exposed_profile_model_ids()
-    if alias_value in exposed_ids:
+    exposed_ids = {
+        eid.casefold() for eid in settings_manager.get_exposed_profile_model_ids()
+    }
+    if alias_value.casefold() in exposed_ids:
         raise HTTPException(
             status_code=400,
             detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
@@ -4581,13 +4596,14 @@ def _raise_if_alias_conflicts_exposed_profiles(
             model_id=model_id,
             engine_pool=engine_pool,
         )
-        if candidate_id in aliases:
+        candidate_folded = candidate_id.casefold()
+        if candidate_folded in aliases:
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"Alias '{alias_value}' would expose profile model ID "
                     f"'{candidate_id}', which conflicts with model alias "
-                    f"for '{aliases[candidate_id]}'"
+                    f"for '{aliases[candidate_folded]}'"
                 ),
             )
         other_exposed_ids = settings_manager.get_exposed_profile_model_ids(
@@ -4740,6 +4756,8 @@ async def create_model_profile(
             request.description,
             request.settings or {},
         )
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
     return {"profile": profile}
 
 
@@ -4800,6 +4818,8 @@ async def update_model_profile(
             updated.get("description"),
             request.settings,
         )
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
     return {"profile": updated}
 
 
@@ -4813,6 +4833,9 @@ async def delete_model_profile(
     _require_model(model_id)
     if not mgr.delete_profile(model_id, name):
         raise HTTPException(status_code=404, detail=f"Profile not found: {name}")
+    engine_pool = _get_engine_pool() if callable(_get_engine_pool) else None
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
     return {"deleted": True, "name": name}
 
 
@@ -8539,6 +8562,8 @@ def _build_active_models_data() -> dict:
                 "idle_seconds": idle_seconds,
                 "ttl_remaining_seconds": ttl_remaining_seconds,
                 "sym_block": model_info.get("sym_block"),
+                "drafter_error": model_info.get("drafter_error"),
+                "profile_load_failures": model_info.get("profile_load_failures") or {},
                 "cluster": (
                     {**model_info["cluster"], "live": cluster_live}
                     if model_info.get("cluster")

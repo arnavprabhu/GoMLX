@@ -2617,6 +2617,19 @@ def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
 
+def _lora_adapter_kwargs(
+    engine: BaseEngine, model_id: str, resolved_model: str | None
+) -> dict[str, str | None]:
+    """Return the per-request ``lora_adapter`` for shared multi-LoRA engines."""
+    sm = _server_state.settings_manager
+    if sm is None or getattr(engine, "adapter_switch", None) is None:
+        return {}
+    runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+    settings = runtime[1] if runtime else sm.get_settings(resolved_model or model_id)
+    adapter = getattr(settings, "lora_adapter", None)
+    return {"lora_adapter": adapter if adapter else None}
+
+
 def _specprefill_kwargs(
     engine: BaseEngine, model_id: str, resolved_model: str
 ) -> dict[str, bool | float]:
@@ -4102,6 +4115,49 @@ async def _with_json_keepalive(
                         await task
 
 
+class _CleanupStreamingResponse(StreamingResponse):
+    """StreamingResponse that runs ``on_unstarted`` if ASGI finishes before body iteration starts.
+
+    When a client disconnects or ASGI aborts before Starlette enters
+    ``body_iterator``, a generator wrapped with ``_release_after_stream``
+    never starts and its ``finally`` block never runs, leaking the
+    ``EnginePool`` lease. Tracking whether iteration started guarantees
+    immediate cleanup on unstarted streams.
+    """
+
+    def __init__(
+        self,
+        content: AsyncIterator[Any],
+        *args: Any,
+        on_unstarted: Callable[[], Awaitable[None]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._body_started = False
+        self._cleanup_ran = False
+        self._on_unstarted = on_unstarted
+        super().__init__(self._track_body(content), *args, **kwargs)
+
+    async def _track_body(self, content: AsyncIterator[Any]) -> AsyncIterator[Any]:
+        self._body_started = True
+        async for chunk in content:
+            yield chunk
+
+    async def cleanup_if_unstarted(self) -> None:
+        if (
+            not self._body_started
+            and not self._cleanup_ran
+            and self._on_unstarted is not None
+        ):
+            self._cleanup_ran = True
+            await self._on_unstarted()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.cleanup_if_unstarted()
+
+
 async def _json_response_or_keepalive(
     http_request: FastAPIRequest,
     coro,
@@ -4196,7 +4252,20 @@ async def _json_response_or_keepalive(
     generator = _with_json_keepalive(http_request, task, protocol=resolved_protocol)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+
+    async def _cleanup_unstarted_keepalive() -> None:
+        task.cancel()
+        with suppress(BaseException):
+            await task
+        if lease is not None:
+            await lease.release()
+
+    return _CleanupStreamingResponse(
+        generator,
+        media_type=media_type,
+        headers=headers,
+        on_unstarted=_cleanup_unstarted_keepalive,
+    )
 
 
 @app.get("/health")
@@ -5592,9 +5661,11 @@ async def _chat_model_decisions(
     multimodal = isinstance(engine, _lazy_import("VLMBatchedEngine")) or getattr(
         engine, "supports_multimodal_fallback", False
     )
-    chat_kwargs = _specprefill_kwargs(
-        engine, request.model, _serving_model_id(lease, request.model)
+    serving_model_id = _serving_model_id(lease, request.model) or request.model
+    chat_kwargs: dict[str, Any] = dict(
+        _specprefill_kwargs(engine, request.model, serving_model_id)
     )
+    chat_kwargs.update(_lora_adapter_kwargs(engine, request.model, serving_model_id))
 
     async def _prepare_readout(messages):
         try:
@@ -5711,8 +5782,13 @@ def _build_sampling_generation_kwargs(
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
-    if include_seed and getattr(request, "seed", None) is not None:
-        gen_kwargs["seed"] = request.seed
+    req_model = str(getattr(request, "model", ""))
+    gen_kwargs.update(
+        _lora_adapter_kwargs(engine, req_model, resolved_model or req_model)
+    )
+    seed = getattr(request, "seed", None)
+    if include_seed and seed is not None:
+        gen_kwargs["seed"] = seed
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
     return gen_kwargs, temperature, top_p, max_tokens
@@ -5746,7 +5822,12 @@ async def _streaming_sse_response(
         headers["x-omlx-serving-model"] = serving_attribution
     if response_format_warning:
         headers["Warning"] = response_format_warning
-    return StreamingResponse(
+
+    async def _cleanup_unstarted_sse() -> None:
+        await _aclose_async_iterator(stream_gen)
+        await lease.release()
+
+    return _CleanupStreamingResponse(
         _release_after_stream(
             _with_request_disconnect_abort(
                 _with_sse_keepalive(
@@ -5765,6 +5846,7 @@ async def _streaming_sse_response(
         ),
         media_type="text/event-stream",
         headers=headers,
+        on_unstarted=_cleanup_unstarted_sse,
     )
 
 
