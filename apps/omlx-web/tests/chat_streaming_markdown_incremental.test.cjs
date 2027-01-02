@@ -51,8 +51,12 @@ class FakeTextNode {
         this.isConnected = false;
         this.children = [];
     }
-    get textContent() { return this.data; }
-    set textContent(val) { this.data = String(val ?? ''); }
+    get textContent() {
+        return this.data;
+    }
+    set textContent(val) {
+        this.data = String(val ?? '');
+    }
 }
 
 class FakeElement {
@@ -85,7 +89,7 @@ class FakeElement {
 
     get textContent() {
         if (this.children.length > 0) {
-            return this.children.map(c => c.textContent).join('');
+            return this.children.map((c) => c.textContent).join('');
         }
         return this._textContent;
     }
@@ -247,10 +251,18 @@ function createStreamingHarness({ manualRaf = false, withKatex = true } = {}) {
 
     const documentObj = {
         documentElement: { setAttribute() {}, removeAttribute() {} },
-        createElement(tag) { return new FakeElement(tag); },
-        createTextNode(text) { return new FakeTextNode(text); },
-        querySelector() { return null; },
-        querySelectorAll() { return []; },
+        createElement(tag) {
+            return new FakeElement(tag);
+        },
+        createTextNode(text) {
+            return new FakeTextNode(text);
+        },
+        querySelector() {
+            return null;
+        },
+        querySelectorAll() {
+            return [];
+        },
         getElementById(id) {
             return streamingOutput.querySelector(`#${id}`)
                 || streamingThinkingOutput.querySelector(`#${id}`)
@@ -796,7 +808,10 @@ test('scrollable regions: thinking builders, addCodeCopyButtons, and idempotent 
         return origWrap(root);
     };
     const stableRoot = new FakeElement('div');
-    const promoted = h.app._appendStableMarkdownChunk(stableRoot, '<table><tr><td>1</td></tr></table>');
+    const promoted = h.app._appendStableMarkdownChunk(
+        stableRoot,
+        '<table><tr><td>1</td></tr></table>',
+    );
     assert.equal(wrappedRoots.length, 1);
     assert.equal(wrappedRoots[0], promoted);
 });
@@ -819,7 +834,7 @@ test('open fenced code block streams append-only plain text without re-parsing o
     const openCode = openPre.querySelector('code');
     assert.ok(openCode, 'open code block must contain a <code> element');
     const prefixEl = tailRoot.querySelector('[data-streaming-open-prefix]');
-    assert.ok(prefixEl && prefixEl.innerHTML.includes('Here is Python:'), 'leading prose rendered once');
+    assert.ok(prefixEl?.innerHTML.includes('Here is Python:'), 'leading prose rendered once');
 
     const parsesAfterOpen = h.parseCalls.length;
     const sanitizesAfterOpen = h.sanitizeCalls.length;
@@ -828,20 +843,44 @@ test('open fenced code block streams append-only plain text without re-parsing o
 
     // 2. Stream 50 lines including an HTML/script payload; must append text nodes only
     for (let i = 0; i < 50; i++) {
-        const line = i === 10
-            ? 'payload = "<script>alert(1)</script>"\n'
-            : `def fn_${i}(x):\n    return x + ${i}\n`;
+        const line =
+            i === 10
+                ? 'payload = "<script>alert(1)</script>"\n'
+                : `def fn_${i}(x):\n    return x + ${i}\n`;
         expectedCodeLines.push(line);
         stream.streamingContent += line;
         h.app.updateStreamingDOM(stream.streamingContent);
     }
 
-    assert.equal(h.parseCalls.length, parsesAfterOpen, 'open fence must not call marked.parse on subsequent frames');
-    assert.equal(h.sanitizeCalls.length, sanitizesAfterOpen, 'open fence must not call DOMPurify.sanitize on subsequent frames');
-    assert.equal(tailRoot.writeCount, tailWritesAfterOpen, 'open fence must not replace tailRoot.innerHTML');
-    assert.equal(tailRoot.querySelector('[data-streaming-open-block="code"]'), openPre, 'open <pre> node identity must be preserved');
-    assert.equal(openCode.textContent, expectedCodeLines.join(''), 'appended text nodes must match streamed code body');
-    assert.ok(openCode.children.every(ch => ch.nodeType === 3), 'open code block must only append safe text nodes');
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterOpen,
+        'open fence must not call marked.parse on subsequent frames',
+    );
+    assert.equal(
+        h.sanitizeCalls.length,
+        sanitizesAfterOpen,
+        'open fence must not call DOMPurify.sanitize on subsequent frames',
+    );
+    assert.equal(
+        tailRoot.writeCount,
+        tailWritesAfterOpen,
+        'open fence must not replace tailRoot.innerHTML',
+    );
+    assert.equal(
+        tailRoot.querySelector('[data-streaming-open-block="code"]'),
+        openPre,
+        'open <pre> node identity must be preserved',
+    );
+    assert.equal(
+        openCode.textContent,
+        expectedCodeLines.join(''),
+        'appended text nodes must match streamed code body',
+    );
+    assert.ok(
+        openCode.children.every((ch) => ch.nodeType === 3),
+        'open code block must only append safe text nodes',
+    );
     assert.equal(stream.streamRenderState.scanner.scanIndex, stream.streamingContent.length);
 
     // 3. Closing fence + blank line promotes once to stableRoot with full post-render helpers
@@ -850,12 +889,31 @@ test('open fenced code block streams append-only plain text without re-parsing o
     stream.streamingContent += '```\n\n';
     h.app.updateStreamingDOM(stream.streamingContent);
 
-    assert.equal(h.parseCalls.length, parsesAfterOpen + 1, 'closing fence parses promoted block exactly once');
-    assert.equal(h.sanitizeCalls.length, sanitizesAfterOpen + 1, 'closing fence sanitizes promoted block once');
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterOpen + 1,
+        'closing fence parses promoted block exactly once',
+    );
+    assert.equal(
+        h.sanitizeCalls.length,
+        sanitizesAfterOpen + 1,
+        'closing fence sanitizes promoted block once',
+    );
     assert.equal(stableRoot.children.length, 2, 'completed fenced block promoted to stableRoot');
-    assert.ok(!stableRoot.children[1].innerHTML.includes('<script>'), 'promoted chunk must be sanitized');
-    assert.equal(h.copyButtonRoots.length, copyBeforeClose + 1, 'addCodeCopyButtons runs on promoted code chunk');
-    assert.equal(h.mathRoots.length, mathBeforeClose + 1, 'renderMathInRoot runs on promoted chunk');
+    assert.ok(
+        !stableRoot.children[1].innerHTML.includes('<script>'),
+        'promoted chunk must be sanitized',
+    );
+    assert.equal(
+        h.copyButtonRoots.length,
+        copyBeforeClose + 1,
+        'addCodeCopyButtons runs on promoted code chunk',
+    );
+    assert.equal(
+        h.mathRoots.length,
+        mathBeforeClose + 1,
+        'renderMathInRoot runs on promoted chunk',
+    );
     assert.equal(tailRoot.innerHTML, '', 'tailRoot cleared after promotion');
     assert.equal(stream.streamRenderState.openBlockType, null);
 });
@@ -881,8 +939,16 @@ test('open display math ($$ and \\[) streams append-only in main output and expa
         h.app.updateStreamingDOM(stream.streamingContent);
     }
 
-    assert.equal(h.parseCalls.length, parsesAfterMathOpen, 'open $$ math must not call marked.parse');
-    assert.equal(tailRoot.writeCount, tailWritesAfterMathOpen, 'open $$ math must not rewrite tailRoot.innerHTML');
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterMathOpen,
+        'open $$ math must not call marked.parse',
+    );
+    assert.equal(
+        tailRoot.writeCount,
+        tailWritesAfterMathOpen,
+        'open $$ math must not rewrite tailRoot.innerHTML',
+    );
     assert.ok(mathPre.querySelector('code').textContent.includes('x_14 + y_14 = z_14'));
 
     // Close $$ display math -> promotes to stableRoot with KaTeX hook
@@ -899,7 +965,10 @@ test('open display math ($$ and \\[) streams append-only in main output and expa
 
     const thinkTail = h.streamingThinkingOutput.querySelector('[data-streaming-tail-root]');
     const thinkMathPre = thinkTail.querySelector('[data-streaming-open-block="math"]');
-    assert.ok(thinkMathPre, 'open \\[ display math in thinking panel must use open-block fast path');
+    assert.ok(
+        thinkMathPre,
+        'open \\[ display math in thinking panel must use open-block fast path',
+    );
     const parsesAfterThinkOpen = h.parseCalls.length;
     const thinkWritesAfterOpen = thinkTail.writeCount;
 
@@ -908,8 +977,16 @@ test('open display math ($$ and \\[) streams append-only in main output and expa
         h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
     }
 
-    assert.equal(h.parseCalls.length, parsesAfterThinkOpen, 'open \\[ math in thinking must not re-parse');
-    assert.equal(thinkTail.writeCount, thinkWritesAfterOpen, 'open \\[ math in thinking must not rewrite tailRoot');
+    assert.equal(
+        h.parseCalls.length,
+        parsesAfterThinkOpen,
+        'open \\[ math in thinking must not re-parse',
+    );
+    assert.equal(
+        thinkTail.writeCount,
+        thinkWritesAfterOpen,
+        'open \\[ math in thinking must not rewrite tailRoot',
+    );
 
     stream.streamingThinking += '\\]\n\n';
     h.app.updateStreamingThinkingDOM(stream.streamingThinking, true);
@@ -922,15 +999,33 @@ test('incremental scanner matches findStableRenderCutoff across split delimiters
     const h = createStreamingHarness();
     const chunks = [
         'Start.\n\n',
-        '`', '``py\n',
-        'x = `inline_tick', '`\n',
+        '`',
+        '``py\n',
+        'x = `inline_tick',
+        '`\n',
         'y = 2\n',
-        '`', '``\n', '\n',
-        'Escaped \\', '`not inline code and \\', '$not math\n\n',
-        'Math ', '$', '$a + b\n\nstill math\n', '$', '$\n\n',
-        'Bracket \\', '[m + n\n\nstill bracket\\', ']\n\n',
-        'Paren \\', '(u + v\n\nstill paren\\', ')\n\n',
-        'Four ticks ', '```', '`txt\ninside\n', '``', '``\n\n',
+        '`',
+        '``\n',
+        '\n',
+        'Escaped \\',
+        '`not inline code and \\',
+        '$not math\n\n',
+        'Math ',
+        '$',
+        '$a + b\n\nstill math\n',
+        '$',
+        '$\n\n',
+        'Bracket \\',
+        '[m + n\n\nstill bracket\\',
+        ']\n\n',
+        'Paren \\',
+        '(u + v\n\nstill paren\\',
+        ')\n\n',
+        'Four ticks ',
+        '```',
+        '`txt\ninside\n',
+        '``',
+        '``\n\n',
     ];
 
     const scanner = h.app._createMarkdownScannerState(0);
@@ -943,7 +1038,7 @@ test('incremental scanner matches findStableRenderCutoff across split delimiters
         assert.equal(
             scan.lastSafeBoundary,
             fullCutoff,
-            `incremental scanner cutoff must match full scan after chunk=${JSON.stringify(chunk)}`
+            `incremental scanner cutoff must match full scan after chunk=${JSON.stringify(chunk)}`,
         );
         if (scan.lastSafeBoundary > stableIndex) {
             stableIndex = scan.lastSafeBoundary;
@@ -1015,8 +1110,8 @@ test('chat switching, render epoch reset, and thinking reopen mid-fence reset sc
     assert.equal(stream1.streamingThinkingOpen, true);
     const reopenedTail = h.streamingThinkingOutput.querySelector('[data-streaming-tail-root]');
     const reopenedPre = reopenedTail.querySelector('[data-streaming-open-block="code"]');
-    const reopenedCode = reopenedPre && reopenedPre.querySelector('code');
-    assert.ok(reopenedCode && reopenedCode.textContent.includes('think_chat_1 = 2'));
+    const reopenedCode = reopenedPre?.querySelector('code');
+    assert.ok(reopenedCode?.textContent.includes('think_chat_1 = 2'));
 
     stream1.streamingThinking += '```\n\n';
     h.app.updateStreamingThinkingDOM(stream1.streamingThinking, true);
