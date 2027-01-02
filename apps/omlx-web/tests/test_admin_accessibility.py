@@ -3358,7 +3358,7 @@ def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
 
     # 3. Dashboard JS helpers wire both removals through window.omlxRestoreFocus
     remove_dir_match = re.search(
-        r"removeModelDir\(index,\s*sourceEl\s*=\s*null\)\s*\{.*?\n            \},",
+        r"\n([ \t]*)removeModelDir\(index,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
         dashboard_js,
         re.DOTALL,
     )
@@ -3368,9 +3368,10 @@ def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
     assert "[data-model-dir-remove]" in remove_dir_body
     assert "[data-model-dir-add]" in remove_dir_body
     assert "#main-content" in remove_dir_body
+    assert "loadGlobalSettings" not in remove_dir_body
 
     remove_kwarg_match = re.search(
-        r"removeCtKwargEntry\(idx,\s*sourceEl\s*=\s*null\)\s*\{.*?\n            \},",
+        r"\n([ \t]*)removeCtKwargEntry\(idx,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
         dashboard_js,
         re.DOTALL,
     )
@@ -3380,3 +3381,4 @@ def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
     assert "[data-ct-kwarg-remove]" in remove_kwarg_body
     assert "#mms-add-kwarg-trigger" in remove_kwarg_body
     assert "#main-content" not in remove_kwarg_body
+    assert "buildModelSettingsState" not in remove_kwarg_body
