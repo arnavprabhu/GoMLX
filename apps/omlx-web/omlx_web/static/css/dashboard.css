@@ -120,6 +120,7 @@
     /* === Decorative tag hues (dark mode adjustments) ===
        Fixed hues, not theme roles; the status roles are in status.css. */
     [data-theme="dark"] .bg-orange-50 { background-color: rgb(var(--palette-orange-500) / 0.15) !important; }
+    [data-theme="dark"] .bg-orange-100 { background-color: rgb(var(--palette-orange-500) / 0.2) !important; }
     [data-theme="dark"] .border-orange-200 { border-color: rgb(var(--palette-orange-500) / 0.3) !important; }
     [data-theme="dark"] .text-orange-700 { color: rgb(var(--palette-orange-300)) !important; }
     [data-theme="dark"] .bg-purple-50 { background-color: rgb(var(--palette-purple-500) / 0.15) !important; }
@@ -534,9 +535,6 @@
         border-radius: 0.625rem;
         outline: none;
         transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
-    }
-    .settings-rail__search-input::placeholder {
-        color: var(--text-tertiary);
     }
     .settings-rail__search-input:focus {
         outline: none;
