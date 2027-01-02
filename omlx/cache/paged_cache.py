@@ -25,6 +25,7 @@ Reference: vLLM v1 - vllm/v1/core/block_pool.py, vllm/v1/core/kv_cache_utils.py
 from __future__ import annotations
 
 import hashlib
+import heapq
 import logging
 import threading
 import time
@@ -499,6 +500,11 @@ class PagedCacheManager:
         # Allocated blocks (for fast lookup)
         self.allocated_blocks: Dict[int, CacheBlock] = {}
 
+        # Lazy min-heap of (last_access, block_id) for idle (ref_count == 0)
+        # blocks remaining in allocated_blocks, enabling O(log N) LRU victim
+        # selection at capacity without scanning allocated_blocks.
+        self._evictable_heap: list[tuple[float, int]] = []
+
         # Reserve null block (block 0) - never freed
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
@@ -598,6 +604,45 @@ class PagedCacheManager:
     # Block Allocation (vLLM style)
     # =========================================================================
 
+    def _enqueue_evictable(self, block: CacheBlock) -> None:
+        """Record an idle allocated block in the lazy LRU eviction heap.
+
+        Called with ``self._lock`` held.
+        """
+        if (
+            block.is_null
+            or block.ref_count != 0
+            or self.allocated_blocks.get(block.block_id) is not block
+        ):
+            return
+        heapq.heappush(self._evictable_heap, (block.last_access, block.block_id))
+        if len(self._evictable_heap) > max(2 * self.max_blocks, 1024):
+            self._evictable_heap = [
+                (b.last_access, b.block_id)
+                for b in self.allocated_blocks.values()
+                if not b.is_null and b.ref_count == 0
+            ]
+            heapq.heapify(self._evictable_heap)
+
+    def _pop_evictable_victim(self) -> CacheBlock | None:
+        """Pop the least-recently-used idle block from the lazy min-heap.
+
+        Skips stale entries (freed, null, or re-acquired blocks) and re-pushes
+        entries whose ``last_access`` advanced while idle so exact
+        ``(last_access, block_id)`` LRU ordering is preserved.
+        Called with ``self._lock`` held.
+        """
+        while self._evictable_heap:
+            ts, block_id = heapq.heappop(self._evictable_heap)
+            block = self.allocated_blocks.get(block_id)
+            if block is None or block.is_null or block.ref_count != 0:
+                continue
+            if block.last_access != ts:
+                heapq.heappush(self._evictable_heap, (block.last_access, block_id))
+                continue
+            return block
+        return None
+
     def allocate_block(self) -> Optional[CacheBlock]:
         """
         Allocate a new cache block.
@@ -612,15 +657,7 @@ class PagedCacheManager:
                     min(256, self.max_blocks - self._current_allocated_count)
                 )
                 if grown == 0:
-                    victim = min(
-                        (
-                            b
-                            for b in self.allocated_blocks.values()
-                            if not b.is_null and b.ref_count == 0
-                        ),
-                        key=lambda b: (b.last_access, b.block_id),
-                        default=None,
-                    )
+                    victim = self._pop_evictable_victim()
                     if victim is None or not self.evict_block_permanently(
                         victim.block_id
                     ):
@@ -844,6 +881,8 @@ class PagedCacheManager:
 
                     if block.ref_count == 1:
                         self.stats.shared_blocks = max(0, self.stats.shared_blocks - 1)
+                    elif block.ref_count == 0:
+                        self._enqueue_evictable(block)
 
         return released
 
@@ -965,6 +1004,8 @@ class PagedCacheManager:
             finally:
                 for block in pinned_blocks:
                     block.ref_count = max(0, block.ref_count - 1)
+                    if block.ref_count == 0:
+                        self._enqueue_evictable(block)
 
     # =========================================================================
     # Legacy hash methods (for backwards compatibility)
@@ -1142,6 +1183,7 @@ class PagedCacheManager:
                 block.block_hash = expected
                 self.set_block_token_count(block, length)
                 block.ref_count = 0
+                self._enqueue_evictable(block)
                 self.cached_block_hash_to_block.insert(expected, block)
             tails.move_to_end(expected)
             return block
@@ -1297,6 +1339,7 @@ class PagedCacheManager:
                 self.on_hash_map_cleared()
             self.request_tables.clear()
             self.allocated_blocks.clear()
+            self._evictable_heap.clear()
 
             # Reserve null block
             self.null_block = self.free_block_queue.popleft()
