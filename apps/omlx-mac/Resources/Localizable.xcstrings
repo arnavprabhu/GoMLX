@@ -1153,6 +1153,150 @@
         }
       }
     },
+    "models.manager.reload" : {
+      "comment" : "Button label that reloads the model inventory and per-model settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neu laden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricarica"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载"
+          }
+        }
+      }
+    },
+    "models.manager.reloading" : {
+      "comment" : "Button label while the model inventory is being reloaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird neu geladen..."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reloading..."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricaricamento..."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузка..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载中…"
+          }
+        }
+      }
+    },
+    "models.reload.confirm_title" : {
+      "comment" : "Confirmation dialog title before reloading all models",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Modelle neu laden?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload all models?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricaricare tutti i modelli?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезагрузить все модели?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新加载所有模型？"
+          }
+        }
+      }
+    },
+    "models.reload.confirm_message" : {
+      "comment" : "Confirmation dialog message warning that reloading unloads models and interrupts requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle geladenen Modelle werden entladen und laufende Anfragen werden unterbrochen. Fortfahren?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All loaded models will be unloaded and requests in progress will be interrupted. Continue?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutti i modelli caricati verranno scaricati dalla memoria e le richieste in corso verranno interrotte. Continuare?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все загруженные модели будут выгружены, а активные запросы прерваны. Продолжить?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有已加载的模型将被卸载，进行中的请求将被中断。是否继续？"
+          }
+        }
+      }
+    },
     "models.updates.check" : {
       "localizations" : {
         "de" : {
@@ -2209,6 +2353,150 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "仅收藏"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.always" : {
+      "comment" : "Menu bar item option that always shows the item",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Immer"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Always"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sempre"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Всегда"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始终"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.model" : {
+      "comment" : "Menu bar item option that shows the item only while a model is loaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn ein Modell geladen ist"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "While a Model Is Loaded"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Con modello caricato"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Когда модель загружена"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型已加载时"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.off" : {
+      "comment" : "Menu bar item option that turns the item off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disattivato"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выкл."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
+    "appearance.item_visibility.server" : {
+      "comment" : "Menu bar item option that shows the item only while the server is running",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn der Server läuft"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "While the Server Is Running"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Con server in esecuzione"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Когда сервер запущен"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器运行时"
           }
         }
       }
@@ -39718,6 +40006,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要更新"
+          }
+        }
+      }
+    },
+    "settings.acceleration.prefill_helper.update_required" : {
+      "comment" : "Red warning when the chosen helper is older than this oMLX needs; it keeps working",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update des Helfers erforderlich. Dieser Helfer läuft mit %@; dieses oMLX braucht %@ für volle Geschwindigkeit. Führe docker pull jundot/omlx-cuda-helper aus, entferne den Container omlx-helper und starte ihn mit demselben docker-run-Befehl neu."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper update required. This helper runs %@; this oMLX needs %@ for full speed. Run docker pull jundot/omlx-cuda-helper, remove the omlx-helper container, and start it again with the same docker run command."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiornamento dell'helper richiesto. Questo helper usa la versione %@; questo oMLX richiede la %@ per la massima velocità. Esegui docker pull jundot/omlx-cuda-helper, rimuovi il container omlx-helper e riavvialo con lo stesso comando docker run."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Требуется обновить помощника. На этом помощнике версия %@; для полной скорости этой версии oMLX нужна %@. Выполните docker pull jundot/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要更新辅助设备。此辅助设备运行 %@；此 oMLX 需要 %@ 才能达到全速。请运行 docker pull jundot/omlx-cuda-helper，删除 omlx-helper 容器，然后用相同的 docker run 命令重新启动。"
           }
         }
       }

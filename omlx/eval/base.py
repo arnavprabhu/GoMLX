@@ -178,8 +178,8 @@ class BaseBenchmark(ABC):
         if all_matches:
             return str(all_matches[-1])
 
-        # 6. First-character fallback.
-        if text[0].upper() in valid_upper:
+        # 6. First-character fallback (skip multi-letter words like "Answer").
+        if text[0].upper() in valid_upper and not re.match(r"[A-Za-z]{2}", text):
             return text[0].upper()
 
         # 7. \b treats Han, kana and Hangul as word characters, so steps 4-5 never

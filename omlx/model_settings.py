@@ -1291,9 +1291,10 @@ class ModelSettingsManager:
         """Return the physical model ID mapped to ``alias``, or None."""
         if not alias:
             return None
+        needle = alias.casefold()
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if settings.model_alias and settings.model_alias.casefold() == needle:
                     return model_id
             return None
 
@@ -1507,6 +1508,7 @@ class ModelSettingsManager:
     def _find_exposed_profile_locked(
         self, model_id: str
     ) -> Optional[tuple[str, Dict[str, Any]]]:
+        needle = model_id.casefold()
         for base_model_id, profiles in self._profiles.items():
             base = self._settings.get(base_model_id)
             alias = base.model_alias if base else None
@@ -1514,9 +1516,12 @@ class ModelSettingsManager:
                 if not profile.get("expose_as_model"):
                     continue
                 api_name = self._profile_api_name(profile)
-                if model_id == self._profile_model_id(base_model_id, api_name):
+                if needle == self._profile_model_id(base_model_id, api_name).casefold():
                     return base_model_id, profile
-                if alias and model_id == self._profile_model_id(alias, api_name):
+                if (
+                    alias
+                    and needle == self._profile_model_id(alias, api_name).casefold()
+                ):
                     return base_model_id, profile
         return None
 
@@ -2246,6 +2251,9 @@ def sanitize_chat_template_kwargs(
     return {k: v for k, v in kwargs.items() if k not in blocked}
 
 
+_THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
+
+
 def forced_ct_keys(settings: "ModelSettings | None") -> set[str]:
     """Chat-template keys a request is not allowed to override."""
     if settings is None:
@@ -2264,6 +2272,10 @@ def merge_chat_template_request_kwargs(
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
       3. per-request kwargs, except keys listed in ``forced_ct_kwargs`` or
          ``RESERVED_CHAT_TEMPLATE_KWARGS``
+
+    A request effort of ``none``, ``off`` or ``no_think`` also sets
+    ``enable_thinking=False`` unless the request sets ``enable_thinking``. The
+    effort stays for templates that ignore ``enable_thinking``.
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
@@ -2279,7 +2291,15 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
-        for key, value in sanitize_chat_template_kwargs(request_ct_kwargs).items():
+        request_kwargs = sanitize_chat_template_kwargs(request_ct_kwargs)
+        effort = request_kwargs.get("reasoning_effort")
+        if (
+            "reasoning_effort" not in forced_keys
+            and isinstance(effort, str)
+            and effort.strip().lower() in _THINKING_OFF_EFFORTS
+        ):
+            request_kwargs.setdefault("enable_thinking", False)
+        for key, value in request_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
 

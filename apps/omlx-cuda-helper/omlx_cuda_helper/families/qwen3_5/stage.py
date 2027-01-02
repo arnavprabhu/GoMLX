@@ -9,32 +9,27 @@ whole; an attention layer's state is the K/V rows the chunk appended.
 
 from __future__ import annotations
 
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, to_host
-from ...wire import HostArray
+from ...streaming import Arrays, LayerwiseStage
+from ...tensors import Embedding, from_host, load, to_host
 from .._stage_base import (
-    BaseStage,
     capture_window,
     device_name,
-    load_embedding,
-    materialize_layer,
-    resident_layer_names,
     two_pass_warm,
 )
 from . import check_layout, kernels, linear_layers, resident
 from . import text_config as read_text_config
 from .layers import KVCache, Layer, Weights, rotary_frequencies
 
-Arrays = dict[str, HostArray]
 
-
-class Stage(BaseStage):
-    _kernels_mod = kernels
+class Stage(LayerwiseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = checkpoint.load_config(model_dir)
         text = read_text_config(config)
@@ -46,26 +41,32 @@ class Stage(BaseStage):
         index = checkpoint.tensors(model_dir)
         check_layout(index)
         root = "language_model.model."
-        names = resident_layer_names(index, resident, first, last)
-        linear = linear_layers(text)
+        names = [name for name in index if resident(name)]
 
-        def load_layer(i: int) -> Layer:
+        def load_layer(i: int) -> Any:
             wanted = [n for n in names if n.startswith(f"{root}layers.{i}.")]
+            weights = Weights(load(model_dir, wanted), config, root)
+            return self.build_layer(weights.at(f"layers.{i}"), text, i)
 
-            def build() -> Layer:
-                weights = Weights(load(model_dir, wanted), config, root)
-                return Layer(weights.at(f"layers.{i}"), text, linear[i])
-
-            return materialize_layer(build)
-
-        self._load_layer = load_layer
-        self.layers = [load_layer(i) for i in range(first, last)]
-        self.embedding, self.embedding_quant = load_embedding(
-            model_dir, names, config, f"{root}embed_tokens", first=first
-        )
+        self.load_layers(load_layer)
+        self.embedding = None
+        if first == 0:
+            name = f"{root}embed_tokens"
+            quant = checkpoint.quantization(config, name)
+            self.embedding = Embedding(model_dir, name, quant)
         self.dtype = self.layers[0].input_norm.dtype
         self.frequencies = rotary_frequencies(text)
         mx.eval(self.frequencies)
+
+    def build_layer(self, weights: Any, text: dict[str, Any], index: int) -> Any:
+        return Layer(weights, text, linear_layers(text)[index])
+
+    def embed(self, tokens: mx.array | np.ndarray) -> mx.array:
+        assert self.embedding is not None
+        return self.embedding(tokens)[None]
+
+    def new_job(self, layers: int) -> list:
+        return [layer.new_cache() for layer in self.layers[:layers]]
 
     def load_prefix(self, job: list, state: Arrays) -> None:
         for j, cache in enumerate(job):
@@ -88,7 +89,9 @@ class Stage(BaseStage):
         h: mx.array,
         frequencies: mx.array | None,
         keep: dict[int, int] | None = None,
-    ) -> tuple[mx.array, dict[str, mx.array], dict[int, mx.array]]:
+    ) -> Generator[
+        None, None, tuple[mx.array, dict[str, mx.array], dict[int, mx.array]]
+    ]:
         """Run the job's layers on ``h``.
 
         Returns the hidden state, the chunk's state and, for each layer in
@@ -98,8 +101,6 @@ class Stage(BaseStage):
         kept: dict[int, mx.array] = {}
         for j, cache in enumerate(job):
             layer, index = self.layers[j], self.first + j
-            if not layer.linear and frequencies is None:
-                raise RuntimeError("No rotary frequencies for this chunk (rope)")
             h = layer(h, cache, frequencies)
             if layer.linear:
                 state[f"{index}.0"], state[f"{index}.1"] = cache
@@ -109,7 +110,17 @@ class Stage(BaseStage):
                 kept[index] = h[:, keep[index] :]
             # Bound the lazy graph (and its temporaries) to one layer.
             mx.eval(h, *state.values(), *(() if layer.linear else cache.arrays()))
+            yield
         return h, state, kept
+
+    def take_kernels(self, layer: Layer) -> None:
+        if kernels.available():
+            layer.enable_kernels()
+
+    def enable_kernels(self) -> None:
+        """Take the CUDA kernels whose results match the plain-ops reference."""
+        for layer in self.in_turn(len(self.layers)):
+            self.take_kernels(layer)
 
     def warm(self, tokens: int) -> float:
         self.enable_kernels()
@@ -117,13 +128,18 @@ class Stage(BaseStage):
         if self.first:
             h = mx.random.normal((1, tokens, self.hidden)).astype(self.dtype)
         else:
-            h = self._embed(ids)[None]
+            h = self.embed(ids)
         mx.eval(h)
-        return two_pass_warm(
-            lambda: self._forward(self.new_job(len(self.layers)), h, self.frequencies)
-        )
 
-    def run(
+        def _step() -> None:
+            chunk = self._forward(self.new_job(len(self.layers)), h, self.frequencies)
+            for _ in self.in_turn(len(self.layers)):
+                next(chunk)
+            chunk.close()
+
+        return two_pass_warm(_step)
+
+    def steps(
         self,
         job: list,
         *,
@@ -133,11 +149,11 @@ class Stage(BaseStage):
         inputs: Arrays,
         following: int,
         capture: dict | None,
-    ) -> tuple[Arrays, Arrays]:
+    ) -> Iterator[tuple[Arrays, Arrays] | None]:
         # The host's frequencies reach the first stage as an input and every
         # later stage with the hidden state.
         if boundary is None:
-            h = self._embed(mx.array(np.asarray(tokens, dtype=np.int32)))[None]
+            h = self.embed(tokens)
             rope = inputs.get("rope")
         else:
             h = from_host(boundary["h"])
@@ -146,9 +162,9 @@ class Stage(BaseStage):
         if rope is not None and frequencies.shape != self.frequencies.shape:
             raise ValueError("The rotary frequencies do not fit this model (rope)")
         keep = capture_window(capture, start, h.shape[1])
-        h, state, kept = self._forward(job, h, frequencies, keep)
+        h, state, kept = yield from self._forward(job, h, frequencies, keep)
         out = {f"cap.{i}": to_host(rows) for i, rows in kept.items()}
         out["h"] = to_host(h)
         if rope is not None:
             out["rope"] = rope
-        return out, {name: to_host(a) for name, a in state.items()}
+        yield out, {name: to_host(a) for name, a in state.items()}

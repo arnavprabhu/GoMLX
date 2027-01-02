@@ -2537,5 +2537,7 @@
   "live_updates.refresh": "Obnovit",
   "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
   "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
-  "live_updates.announced.refreshed": "Telemetrie obnovena."
+  "live_updates.announced.refreshed": "Telemetrie obnovena.",
+  "cluster.accelerator.version_update_helper": "Je nutná aktualizace pomocníka",
+  "modal.model_settings.prefill_helper_update_required": "Je nutná aktualizace pomocníka. Tento pomocník má verzi {version}; toto {product_name} potřebuje pro plnou rychlost {needed}. Spusťte docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, odstraňte kontejner omlx-helper a spusťte ho znovu stejným příkazem docker run."
 }

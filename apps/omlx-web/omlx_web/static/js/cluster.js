@@ -1942,6 +1942,7 @@ function clusterWizard() {
             return rows.map((row) => {
                 let detail = row.detail || '';
                 let label = t('row_' + row.key);
+                let status = row.status;
                 if (['ssh', 'control'].includes(row.key) && row.status === 'pass') {
                     detail = t(row.key + '_ok').replace('{target}', row.detail);
                 } else if (row.key === 'link') {
@@ -1961,7 +1962,10 @@ function clusterWizard() {
                 } else if (row.key === 'version' && helper) {
                     // The helper has its own version; an error text stays as is.
                     label = t('row_version_helper');
-                    if (row.families) {
+                    if (row.status === 'warn') {
+                        status = 'update';
+                        detail = t('version_update_helper');
+                    } else if (row.families) {
                         detail = t(row.status === 'fail' ? 'version_mismatch_helper' : 'version_ok_helper')
                             .replace('{version}', row.detail || '?');
                     }
@@ -1985,7 +1989,7 @@ function clusterWizard() {
                 }
                 return {
                     key: row.key,
-                    status: row.status,
+                    status,
                     label,
                     detail,
                     fix: row.fix || '',

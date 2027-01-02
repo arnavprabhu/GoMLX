@@ -1004,3 +1004,37 @@ def test_renamed_and_copied_vendor_files_remain_excluded(tmp_path: Path) -> None
         )
         == 0
     )
+
+
+@_REQUIRES_ALL_TOOLS
+def test_black_line_ranges_import_boundary_false_positive_passes(
+    tmp_path: Path,
+) -> None:
+    initial = (
+        "import os\n" "\n" "\n" "def helper() -> str:\n" "    return os.getcwd()\n"
+    )
+    repo, base_sha = _init_repo(tmp_path, {"pkg/mod.py": initial})
+    updated = (
+        "import os\n"
+        "import sys\n"
+        "\n"
+        "\n"
+        "def helper() -> str:\n"
+        "    return os.getcwd() + sys.version\n"
+    )
+    _commit_changes(repo, {"pkg/mod.py": updated})
+    assert (
+        check_static.main(
+            [
+                "--check",
+                "all",
+                "--base",
+                base_sha,
+                "--head",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 0
+    )

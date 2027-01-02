@@ -4,13 +4,16 @@
 from types import SimpleNamespace
 
 import pytest
+from tokenizers import decoders
 
 from omlx.api.thinking import (
+    BudgetTokenPieces,
     ThinkingParser,
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
 )
+
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -65,6 +68,7 @@ class TestExtractThinking:
         path treats the body as content (matching the streaming
         recovery in ThinkingParser.finish())."""
         from omlx.api.thinking import extract_thinking
+
         thinking, content = extract_thinking("<think>\nthe whole answer body")
         assert thinking == ""
         assert content == "the whole answer body"
@@ -114,9 +118,7 @@ class TestExtractThinking:
     def test_close_tag_only_partial_tail_branch(self):
         """Prompt pre-opened ``<think>``; model emits ``body</think>answer``
         (no opening tag in output). Partial-tail branch splits correctly."""
-        thinking, content = extract_thinking(
-            "thought process</think>visible answer"
-        )
+        thinking, content = extract_thinking("thought process</think>visible answer")
         assert thinking == "thought process"
         assert content == "visible answer"
 
@@ -554,21 +556,25 @@ class TestCleanSpecialTokens:
 
     def test_preserves_think_tags(self):
         from omlx.api.utils import clean_special_tokens
+
         result = clean_special_tokens("<think>reasoning</think>Answer")
         assert "<think>reasoning</think>Answer" == result
 
     def test_removes_special_tokens(self):
         from omlx.api.utils import clean_special_tokens
+
         result = clean_special_tokens("<|im_end|>Hello<|endoftext|>")
         assert result == "Hello"
 
     def test_removes_minimax_m3_special_tokens(self):
         from omlx.api.utils import clean_special_tokens
+
         result = clean_special_tokens("]~!b[]~b]Hello[e~[]!p~[]!d~[")
         assert result == "Hello"
 
     def test_removes_special_preserves_think(self):
         from omlx.api.utils import clean_special_tokens
+
         result = clean_special_tokens(
             "<|im_start|><think>reasoning</think>Answer<|im_end|>"
         )
@@ -580,16 +586,19 @@ class TestCleanOutputTextBackwardCompat:
 
     def test_still_removes_thinking(self):
         from omlx.api.utils import clean_output_text
+
         result = clean_output_text("<think>reasoning</think>Answer")
         assert result == "Answer"
 
     def test_still_removes_partial_think(self):
         from omlx.api.utils import clean_output_text
+
         result = clean_output_text("reasoning content</think>Answer")
         assert result == "Answer"
 
     def test_still_removes_special_tokens(self):
         from omlx.api.utils import clean_output_text
+
         result = clean_output_text("<|im_end|>Hello<|endoftext|>")
         assert result == "Hello"
 
@@ -737,3 +746,39 @@ def test_prompt_opens_thinking_scans_the_final_turn():
     assert prompt_opens_thinking(tokenizer, "", prompt_token_ids=trace)[0]
     earlier = [7, 100, 6, 7, 8]
     assert not prompt_opens_thinking(tokenizer, "", prompt_token_ids=earlier)[0]
+
+
+def _piece_tokenizer(pieces, decoder, added=()):
+    return SimpleNamespace(
+        convert_ids_to_tokens=pieces.__getitem__,
+        backend_tokenizer=SimpleNamespace(decoder=decoder),
+        added_tokens_decoder=dict.fromkeys(added),
+    )
+
+
+@pytest.mark.parametrize(
+    "decoder",
+    [
+        decoders.ByteLevel(),
+        decoders.Sequence([decoders.ByteLevel(), decoders.Strip(" ", 1, 0)]),
+    ],
+)
+def test_budget_pieces_are_bytes_for_byte_level_vocabularies(decoder):
+    vocab = {10: "æĢĿèĢĥ", 20: "ðŁ", 69: "</think>"}
+    pieces = BudgetTokenPieces(_piece_tokenizer(vocab, decoder, added=(69,)))
+
+    assert [pieces(i) for i in vocab] == ["思考".encode(), b"\xf0\x9f", "</think>"]
+
+
+def test_budget_pieces_keep_sentencepiece_text():
+    vocab = {1: "<0xE2><0x82>", 2: "▁hello", 3: "¤"}
+    pieces = BudgetTokenPieces(_piece_tokenizer(vocab, decoders.Metaspace()))
+
+    assert [pieces(i) for i in vocab] == [b"\xe2\x82", "▁hello", "¤"]
+
+
+def test_budget_pieces_use_a_slow_tokenizers_byte_decoder():
+    tokenizer = _piece_tokenizer({5: "Ġa"}, None)
+    tokenizer.byte_decoder = {"Ġ": 32, "a": 97}
+
+    assert BudgetTokenPieces(tokenizer)(5) == b" a"

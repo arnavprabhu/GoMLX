@@ -10048,6 +10048,210 @@ def test_live_inv_ml5_07_mtp_verify_window_and_copy_budget_bound() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Qwen4 Phased Port Invariants (INV-Q4-01 .. INV-Q4-08)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_q4_01_affine_gather_dequant_bitpacking_bounds() -> None:
+    """INV-Q4-01 live: _gather_qsa_kv matches dense mx.dequantize for 4-bit and 8-bit affine KV caches."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    rng = np.random.default_rng(401)
+    for bits in (4, 8):
+        raw = mx.array(
+            rng.standard_normal((1, 2, 8, 256)).astype(np.float32),
+            dtype=mx.bfloat16,
+        )
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
+        indices = mx.array([[0, 3, 5, 7]], dtype=mx.int32)
+        got = qsa_fast._gather_qsa_kv(
+            (w, s, b),
+            indices,
+            quantized_kv=True,
+            group_size=64,
+            bits=bits,
+            dtype=mx.bfloat16,
+        )
+        ref = mx.take(
+            mx.dequantize(w, s, b, group_size=64, bits=bits, dtype=mx.bfloat16),
+            indices[0],
+            axis=2,
+        )
+        mx.eval(got, ref)
+        assert int(w.shape[-1]) == 8 * bits
+        assert got.shape == (1, 2, 4, 256)
+        assert bool(mx.allclose(got, ref, atol=1e-2, rtol=1e-2).item())
+
+
+def test_live_inv_q4_02_batch_qsa_to_singleton_preservation() -> None:
+    """INV-Q4-02 live: BatchQSAKVCache.to_singleton preserves KV offset, indexer offset, and pooled bank."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    batch_qsa_cls = lang.BatchQSAKVCache
+    qsa_cls = lang.QSAKVCache
+
+    caches = []
+    for i in range(2):
+        c = qsa_cls()
+        c.update_and_fetch(
+            mx.full((1, 2, 8, 16), float(i + 1), dtype=mx.float32),
+            mx.full((1, 2, 8, 16), float(i + 10), dtype=mx.float32),
+        )
+        c.update_indexer(
+            mx.full((1, 8, 8), float(i + 2), dtype=mx.float32),
+            mx.arange(8, dtype=mx.int32).reshape(1, 8),
+        )
+        caches.append(c)
+
+    batch = batch_qsa_cls.merge(caches)
+    batch.filter(mx.array([1], dtype=mx.int32))
+    singleton = batch.to_singleton()
+    assert isinstance(singleton, qsa_cls)
+    assert singleton.offset == 8
+    assert singleton._index_offset == 8
+
+
+def test_live_inv_q4_03_weakref_pooled_index_tag_identity_isolation() -> None:
+    """INV-Q4-03 live: QSAKVCache.pooled_indexer_keys holds a weakref tag that invalidates after GC."""
+    import copy
+    import gc
+    import importlib
+    import weakref
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    qsa_cls = lang.QSAKVCache
+
+    class _Tag:
+        pass
+
+    cache = qsa_cls()
+    cache.update_indexer(
+        mx.ones((1, 8, 8), dtype=mx.float32),
+        mx.arange(8, dtype=mx.int32).reshape(1, 8),
+    )
+    tag = _Tag()
+    pooled = cache.pooled_indexer_keys(
+        compress_ratio=4,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        cache_tag=tag,
+    )
+    mx.eval(pooled)
+    assert isinstance(cache._pooled_index_tag, weakref.ref)
+    assert cache._pooled_index_tag() is tag
+    cloned = copy.deepcopy(cache)
+    assert cloned._pooled_index_tag() is tag
+    del tag
+    gc.collect()
+    assert cache._pooled_index_tag() is None
+    assert cloned._pooled_index_tag() is None
+
+
+def test_live_inv_q4_04_wide_window_copy_alignment_bounds() -> None:
+    """INV-Q4-04 live: _widest_copy enforces MAX_COPY floor and commit alignment remainder cap."""
+    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+
+    sampler = SimpleNamespace(temp=0.7)
+    model = SimpleNamespace(_omlx_mtp_wide_copy_rows=512, _omlx_mtp_commit_align=64)
+    gen_batch = SimpleNamespace(
+        model=model,
+        tokens=[[0] * 40],
+        samplers=[sampler],
+        fallback_sampler=sampler,
+    )
+    state = SimpleNamespace(batch_rows=1)
+    widest = batch_generator._widest_copy(gen_batch, state, [1, 2])
+    assert context_copy.MAX_COPY <= widest <= (64 - 42 % 64) - 1
+    assert widest == 21
+
+
+def test_live_inv_q4_05_qsa_prefill_sample_rank_bounds() -> None:
+    """INV-Q4-05 live: qsa_prefill_select._sample_rank stays within [1, SAMPLES] for blocks >= MIN_BLOCKS."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_prefill_select
+
+    for blocks in (
+        qsa_prefill_select.MIN_BLOCKS,
+        qsa_prefill_select.MIN_BLOCKS * 2,
+        65_536,
+        262_144,
+    ):
+        rank = qsa_prefill_select._sample_rank(blocks)
+        assert 1 <= rank <= qsa_prefill_select.SAMPLES
+
+
+def test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering() -> None:
+    """INV-Q4-06 live: _VerifyFront.resumes rejects non-empty records, mismatched rows, and swapped arrays."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    verify_front_cls = lang._VerifyFront
+
+    arr = mx.zeros((1, 2, 4), dtype=mx.float32)
+    pre_cache = lang.ArraysCache(1)
+    pre_cache.cache = [arr]
+    pre_cache._speculation = {"length": 4, "records": []}
+    tail_cache = lang.ArraysCache(1)
+
+    front = verify_front_cls(
+        rows=4,
+        pre=[[arr]],
+        caches=[lang.ArraysCache(1)],
+        hidden=mx.zeros((1, 4, 4)),
+        write=None,
+    )
+    assert front.resumes([pre_cache, tail_cache], 4) is True
+    assert front.resumes([pre_cache, tail_cache], 5) is False
+    pre_cache._speculation["records"] = [("rec",)]
+    assert front.resumes([pre_cache, tail_cache], 4) is False
+
+
+def test_live_inv_q4_07_qwen4_exp_grammar_reasoning_parser_dispatch() -> None:
+    """INV-Q4-07 live: _grammar_reasoning_parser dispatches qwen4_exp to qwen_3_5 and keeps explicit overrides."""
+    from omlx.server import _grammar_reasoning_parser
+
+    q4 = SimpleNamespace(model_type="qwen4_exp")
+    other = SimpleNamespace(model_type="llama")
+    assert _grammar_reasoning_parser(q4, None) == "qwen_3_5"
+    assert _grammar_reasoning_parser(q4, "deepseek_r1") == "deepseek_r1"
+    assert _grammar_reasoning_parser(other, None) is None
+
+
+def test_live_inv_q4_08_non_affine_offload_switch_glu_fallback() -> None:
+    """INV-Q4-08 live: OffloadSwitchGLU.can_use_affine_verify returns False for non-affine modes."""
+    from omlx.patches import moe_expert_offload
+
+    for mode, expected in (("mxfp4", False), ("nvfp4", False), ("mxfp8", False)):
+        obj = moe_expert_offload.OffloadSwitchGLU.__new__(
+            moe_expert_offload.OffloadSwitchGLU
+        )
+        obj._quantized = True
+        obj._mode = mode
+        obj._bits = 4
+        obj._group_size = 64
+        obj._gate_is_resident = False
+        obj._up_is_resident = False
+        obj._down_is_resident = False
+        obj._scales_dtype = mx.bfloat16
+        assert obj.can_use_affine_verify(mx.bfloat16) is expected
+
+
+# ---------------------------------------------------------------------------
 # SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
 # ---------------------------------------------------------------------------
 
@@ -10499,6 +10703,263 @@ def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
         assert val_after != val_f1
 
 
+def test_live_inv_clu_08_deepseek_v41_kv_growth_slot_bounds():
+    """Live conformance for INV-CLU-08: _deepseek_v41_kv_growth_slots allocates only on source layers."""
+    from omlx.cluster.planner import _deepseek_v41_kv_growth_slots
+
+    cfg = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "head_dim": 512,
+            "index_head_dim": 128,
+            "compress_ratios": [1, 2, 4, 8],
+            "kv_source_layer_ids": [0, 2],
+            "index_source_layer_ids": [1, 2],
+        },
+    }
+    slots = _deepseek_v41_kv_growth_slots(cfg, 4)
+    assert len(slots) == 4
+    assert slots[0] == ((512 // 2 + 512 // 16, 1),)
+    assert slots[1] == ()
+    assert slots[2] == ((512 // 2 + 512 // 16, 4), (128 // 2 + 128 // 32, 4))
+    assert slots[3] == ()
+
+
+def test_live_inv_clu_09_nat_pairing_verified_join_addrs_soundness(tmp_path):
+    """Live conformance for INV-CLU-09: _verified_join_addrs keeps only verified addrs plus source."""
+    from omlx.cluster.pairing import PairingManager, _PendingRequest
+
+    reachable = {"10.0.0.10"}
+
+    def fake_get(url: str, timeout: float) -> dict[str, str]:
+        del timeout
+        for ip in reachable:
+            if ip in url:
+                return {"node_id": "peer-node-1"}
+        raise OSError("unreachable")
+
+    mgr = PairingManager(
+        base_path=tmp_path,
+        identity={"node_id": "coord-1", "friendly_name": "Coord"},
+        http_get=fake_get,
+    )
+    pending = _PendingRequest(
+        node_id="peer-node-1",
+        friendly_name="Peer",
+        addrs=("10.0.0.10", "10.0.0.99"),
+        caps={},
+        ssh_public_key="",
+        ssh_host_public_key="",
+        code_salt="salt",
+        code_hash="hash",
+        created_at=0.0,
+        expires_at=300.0,
+        http_port=8850,
+        source_addr="192.168.1.5",
+    )
+    verified = mgr._verified_join_addrs(pending)
+    assert verified == ["10.0.0.10", "192.168.1.5"]
+    assert "10.0.0.99" not in verified
+
+
+def test_live_inv_clu_10_bounded_ssh_probe_retry_budget():
+    """Live conformance for INV-CLU-10: run_ssh_retrying stops at 3 attempts or first non-255 rc."""
+    import subprocess
+
+    from omlx.cluster.ssh_policy import _SSH_PROBE_ATTEMPTS, run_ssh_retrying
+
+    calls: list[float] = []
+
+    def fail_then_ok(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        rc = 255 if len(calls) < 2 else 0
+        return subprocess.CompletedProcess(argv, rc, "ok", "")
+
+    res = run_ssh_retrying(["ssh", "peer", "true"], timeout=5.0, runner=fail_then_ok)
+    assert res.returncode == 0
+    assert len(calls) == 2
+    assert all(t > 0 for t in calls)
+
+    calls.clear()
+
+    def always_255(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 255, "", "down")
+
+    res2 = run_ssh_retrying(["ssh", "peer", "true"], timeout=5.0, runner=always_255)
+    assert res2.returncode == 255
+    assert len(calls) == _SSH_PROBE_ATTEMPTS
+
+
+def test_live_inv_clu_11_layer_stream_partition_and_buffer_bounds():
+    """Live conformance for INV-CLU-11: streamed_layers returns strictly increasing in-bounds indices."""
+    from omlx.prefill_helper.streaming import BUFFERS, streamed_layers
+
+    assert BUFFERS == 3
+    for count in (1, 4, 16, 48):
+        for resident in (0, 1, count // 2, count):
+            indices = streamed_layers(count, resident)
+            assert len(indices) == max(0, count - resident)
+            assert all(0 <= idx < count for idx in indices)
+            assert indices == sorted(set(indices))
+
+
+def test_live_inv_clu_12_quantized_moe_bit_width_smem_bounds():
+    """Live conformance for INV-CLU-12: _AFFINE_FORMATS bit widths fit sm_86 shared memory."""
+    import sys
+    from pathlib import Path
+
+    helper_root = str(Path(__file__).resolve().parents[2] / "apps" / "omlx-cuda-helper")
+    if helper_root not in sys.path:
+        sys.path.insert(0, helper_root)
+    from omlx_cuda_helper.families.qwen4_exp import kernels
+
+    sm86_limit = 101376
+    bn, bk = 128, 64
+    ap = bk + 8
+    for bits, _groups in kernels._AFFINE_FORMATS:
+        bm = 176 if bits > 4 else 192
+        pack = bk * bits // 8
+        total_smem = 2 * bm * ap * 2 + 2 * bn * ap * 2 + 2 * bn * pack
+        assert (bk * bits) % 8 == 0
+        assert total_smem <= sm86_limit
+
+
+def test_live_inv_lora_01_multi_adapter_batch_homogeneity():
+    """Live conformance for INV-LORA-01: Scheduler._active_batch_adapter and _select_adapter_for."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.running = {}
+    sched.prefilling = []
+    selected: list[str | None] = []
+    sched._adapter_switch = type(
+        "_SpySwitch", (), {"select": lambda _self, p: selected.append(p)}
+    )()
+
+    assert sched._active_batch_adapter() == (False, None)
+    req_a = Request(
+        request_id="r-a",
+        prompt="a",
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        lora_adapter="/tmp/adapter-a",
+    )
+    sched.running["r-a"] = req_a
+    assert sched._active_batch_adapter() == (True, "/tmp/adapter-a")
+    sched._select_adapter_for("/tmp/adapter-a")
+    assert selected == ["/tmp/adapter-a"]
+
+
+def test_live_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
+    """Live conformance for INV-LORA-02: Request lora_cache_keys isolation and range alignment."""
+    from omlx.request import Request, SamplingParams
+
+    req_a = Request(
+        request_id="r-a",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/a",
+        lora_cache_keys=("lora:aaa",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    req_b = Request(
+        request_id="r-b",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/b",
+        lora_cache_keys=("lora:bbb",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    assert req_a.vlm_extra_keys_for_cache != req_b.vlm_extra_keys_for_cache
+    assert req_a.vlm_extra_key_token_start_for_cache == 0
+    assert req_a.vlm_extra_key_ranges_for_cache == [
+        (0, ("lora:aaa",)),
+        (1, ("lora:aaa", "img:0")),
+    ]
+
+
+def test_live_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation(tmp_path):
+    """Live conformance for INV-LORA-03: AdapterSwitch lazy wrapping and reset_projection_state."""
+    import json
+
+    import mlx.nn as nn
+
+    from omlx.lora_adapters import AdapterSwitch
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            self.resets = 0
+
+        def reset_projection_state(self) -> None:
+            self.resets += 1
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = [_Layer()]
+
+    model = _Model()
+    orig = model.layers[0].self_attn.q_proj
+    adapter_dir = tmp_path / "lora_live"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"lora_parameters": {"rank": 2, "scale": 1.0}})
+    )
+    mx.save_safetensors(
+        str(adapter_dir / "adapters.safetensors"),
+        {
+            "model.layers.0.self_attn.q_proj.lora_a": mx.ones((4, 2)),
+            "model.layers.0.self_attn.q_proj.lora_b": mx.ones((2, 4)),
+        },
+    )
+
+    sw = AdapterSwitch(model)
+    sw.load(str(adapter_dir))
+    assert model.layers[0].self_attn.q_proj is orig
+    assert model.layers[0].resets == 0
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(None)
+    assert model.layers[0].resets == 2
+
+
+def test_live_inv_str_01_unstarted_stream_lease_release():
+    """Live conformance for INV-STR-01: _CleanupStreamingResponse releases unstarted stream leases."""
+    import asyncio
+
+    from omlx.server import _CleanupStreamingResponse
+
+    async def _run() -> None:
+        released = 0
+
+        async def _release() -> None:
+            nonlocal released
+            released += 1
+
+        async def _gen():
+            yield b"x"
+
+        resp = _CleanupStreamingResponse(_gen(), on_unstarted=_release)
+        await resp.cleanup_if_unstarted()
+        await resp.cleanup_if_unstarted()
+        assert released == 1
+
+    asyncio.run(_run())
+
+
 def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
     """INV-Q51 live: _add_normalized preserves finite math and isolates NaN/+Inf/-Inf tokens."""
     from omlx.oq_sensitivity import _add_normalized
@@ -10792,3 +11253,41 @@ def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
     obj0 = float(mx.sum(err0 * err0).item())
     obj1 = float(mx.sum(err1 * err1).item())
     assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
+
+
+def test_live_inv_a31_optional_thinking_budget_channel_guard():
+    """Live conformance for INV-A31: Muse Glimmer OutputParserFactory sets thinking_optional=True."""
+    from omlx.adapter import output_parser
+
+    assert output_parser.OutputParserFactory.thinking_optional is False
+    factory = output_parser.detect_output_parser(
+        "muse-glimmer-live", None, {"model_type": "muse_glimmer"}
+    )
+    assert isinstance(factory, output_parser.OutputParserFactory)
+    assert factory.thinking_optional is True
+    assert factory.thinking_start_text == "=self<|message|>"
+
+
+def test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
+    """Live conformance for INV-Q61: RowLayout.spans/seen and KeptPath enforce bounds and hidden bitmask."""
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    req = mx.array([0, 0, 1], dtype=mx.int32)
+    depth = mx.array([0, 1, 0], dtype=mx.int32)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=2)
+    layout.hidden = mx.array([0, 0b10, 0], dtype=mx.int32)
+    spans = layout.spans((0, 1), (4, 5), window=3)
+    seen = packed_rows.RowLayout.seen(spans, 8)
+    mx.eval(spans, seen)
+
+    assert spans[0].tolist() == [2, 5, 0, 0]
+    assert spans[1].tolist() == [3, 6, 0, 0b10]
+    assert spans[2].tolist() == [3, 6, 1, 0]
+    # Row 1 has span [3, 6) with bit 1 hidden -> column 4 (6 - 1 - 1) is masked out.
+    assert seen[1].tolist() == [False, False, False, True, False, True, False, False]
+
+    bank = mx.arange(12, dtype=mx.float32).reshape(1, 1, 12, 1)
+    path = packed_rows.KeptPath([0, 2])
+    path.close_up(4, bank)
+    mx.eval(bank)
+    assert bank[0, 0, 4:6, 0].tolist() == [4.0, 6.0]

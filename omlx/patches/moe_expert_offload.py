@@ -174,6 +174,10 @@ class CheckpointExpertStore:
     def has(self, name: str) -> bool:
         return name in self._specs
 
+    def names(self) -> list[str]:
+        """The tensors in the shards that are present."""
+        return list(self._specs)
+
     def spec(self, name: str) -> tuple[tuple[int, ...], str]:
         _, dtype, shape, _ = self._specs[name]
         return shape, dtype
@@ -762,15 +766,32 @@ def _expert_route_chunks(
 class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
+    _verify_dtype = None
+
     def __init__(
         self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
     ):
         super().__init__()
         self.cache = ExpertCache(glu, capacity, disk, floor)
         self.activation = glu.activation
+        dtype = glu.gate_proj["scales"].dtype
+        if not getattr(disk, "_per_expert", False) and all(
+            moe_verify_gather.supported(glu[name], dtype) for name in _PROJS
+        ):
+            types = {np.uint32: mx.uint32, np.float16: mx.float16}
+            if all(
+                (plan.mx_view or types.get(plan.np_dtype))
+                == self.cache.resident[name][field].dtype
+                for name, field, plan in self.cache._plans(0)
+            ):
+                self._verify_dtype = dtype
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
+
+    def can_use_affine_verify(self, dtype: mx.Dtype) -> bool:
+        """True only when offloaded experts match the affine verify kernel dtype."""
+        return self._verify_dtype is not None and dtype == self._verify_dtype
 
     def _glu(self, x: mx.array, slots: mx.array, do_sort: bool = False) -> mx.array:
         c = self.cache

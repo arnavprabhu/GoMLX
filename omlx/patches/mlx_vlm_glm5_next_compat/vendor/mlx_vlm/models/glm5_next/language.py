@@ -435,6 +435,12 @@ class Glm5NextLinearAttention(nn.Module):
         # share one quantization (None: not built yet, False: not covered).
         self._decode_groups = None
 
+    def reset_projection_state(self) -> None:
+        self._fused_ready = False
+        self._decode_groups = None
+        for attr in ("_split_pts", "_fq", "_fw", "_fs", "_fb", "_gs", "_bits"):
+            self.__dict__.pop(attr, None)
+
     def _fused_in_proj(self, inputs, split=True):
         # q,k,v,f_a,g_a,b all take `inputs`; fuse into one matmul via a lossless
         # output-axis concat of the (quantized) weights, built once and cached.
@@ -2149,6 +2155,11 @@ class Glm5NextMLP(nn.Module):
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
         self._fused_gu_ready = None
+
+    def reset_projection_state(self) -> None:
+        self._fused_gu_ready = None
+        for attr in ("_gu_inter", "_gu_w", "_gu_s", "_gu_b", "_gu_bits", "_gu_gs"):
+            self.__dict__.pop(attr, None)
 
     def _fused_gate_up(self, x: mx.array):
         if self._fused_gu_ready is None:

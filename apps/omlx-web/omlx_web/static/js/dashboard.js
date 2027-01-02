@@ -4186,6 +4186,8 @@
                 const turboBlocked = isDiffusion || base.is_paroquant;
                 const state = {
                     ...base,
+                    drafter_error: model?.drafter_error || '',
+                    profile_load_failures: model?.profile_load_failures || {},
                     temperature: isOcr ? 0.0 : (s.temperature ?? base.temperature),
                     qwen4_ple_ssd_offload:
                         base.qwen4_ple_ssd_offload || s.qwen4_ple_ssd_offload === true,
@@ -5157,6 +5159,7 @@
                 } else if (device.layers_fit > 0) {
                     parts.push(window.t('modal.model_settings.prefill_helper_fits')
                         .replace('{n}', device.layers_fit));
+                    if (device.update_to) parts.push(window.t('modal.model_settings.prefill_helper_update'));
                 } else {
                     parts.push(window.t('modal.model_settings.prefill_helper_no_memory'));
                 }
@@ -5257,6 +5260,13 @@
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 return true;
+            },
+
+            prefillHelperUpdateText(device) {
+                if (!device?.update_to) return '';
+                return window.t('modal.model_settings.prefill_helper_update_required')
+                    .replace('{version}', device.version || '?')
+                    .replace('{needed}', device.update_to);
             },
 
             prefillHelperTakeoverText(device) {

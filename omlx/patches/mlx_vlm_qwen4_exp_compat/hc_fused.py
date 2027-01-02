@@ -33,10 +33,12 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.custom_kernels import matrix_rows_qmm
 from omlx.patches._shared_metal import HC_TG_LOAD_HEADER as _TG_HEADER
 from omlx.patches._shared_metal import get_or_compile_kernel
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 from omlx.patches.module_cache import cached_per_module, stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 
 from . import hc_prefill_nax
 from .hc_projection import _HEADER as _PROJ_HEADER
@@ -44,6 +46,7 @@ from .hc_projection import _HEADER as _PROJ_HEADER
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 16
+_MATRIX_ROWS_8_BIT = 6
 # Each projection's group size is a template parameter (GS_D, GS_I, GS_U): the
 # traversal is the same for every group size, only the scale/bias index moves.
 _GROUP_SIZES = (32, 64)
@@ -551,6 +554,40 @@ _TI_SOURCE = r"""
     }
 """
 
+_ROW_TAIL_MAX_HIDDEN = 3072
+_ROW_TAIL_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint h = 4 * thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[HC][H / 128];
+    float4 mix = 0.0f;
+    float dots[HC] = {0.0f};
+    for (int s = 0; s < HC; ++s) {
+        const uint n = s * H + h;
+        const float4 x = float4(((const device vec<T, 4>*)(xn + row * HC * H + n))[0]);
+        const float4 u = float4(((const device vec<T, 4>*)(up + row * HC * H + n))[0]);
+        mix += x / (1.0f + metal::exp(-u));
+        for (int r = 0; r < HC; ++r) {
+            const uint g = (r * HC * H + n) / GS_I;
+            const float4 q = float4(((const device uchar4*)((const device uchar*)inject_w + r * HC * H + n))[0]);
+            dots[r] += metal::dot(x, float(inject_s[g]) * q + float(inject_b[g]));
+        }
+    }
+    vec<T, 4> mean = vec<T, 4>(mix / float(HC));
+    ((device vec<T, 4>*)(mixed + row * H + h))[0] = mean;
+    for (int r = 0; r < HC; ++r) {
+        const float v = simd_sum(dots[r]);
+        if (lane == 0) part[r][simdgroup_index_in_threadgroup] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = thread_index_in_threadgroup;
+    if (r < HC) {
+        float v = 0.0f;
+        for (int i = 0; i < H / 128; ++i) v += part[r][i];
+        inj[row * HC + r] = T(2.0f / (1.0f + metal::exp(-v / float(HC))));
+    }
+"""
+
 _V2_HEADER = _HEADER
 _DECODE_HEADER = _HEADER
 
@@ -562,7 +599,9 @@ def _kernel(
     source: str,
     header: str = "",
 ):
-    return get_or_compile_kernel(_KERNELS, name, input_names, output_names, source, header)
+    return get_or_compile_kernel(
+        _KERNELS, name, input_names, output_names, source, header
+    )
 
 
 def enabled() -> bool:
@@ -624,17 +663,32 @@ def compatible(module, hyper_input) -> bool:
     return (
         len(shape) == 3
         and 1 <= shape[0] * shape[1] <= MAX_ROWS
+        and not _shares_matrix_rows(module, shape[0] * shape[1])
         and _layout_compatible(module, hyper_input)
     )
 
 
+def _fewest_matrix_rows(projection) -> int:
+    eight_bit = getattr(projection, "bits", None) == 8
+    return _MATRIX_ROWS_8_BIT if eight_bit else matrix_rows_qmm.MIN_ROWS
+
+
+def _shares_matrix_rows(module, rows: int) -> bool:
+    """Whether a verify's projections read each weight once for all ``rows``."""
+    return (
+        rows >= _fewest_matrix_rows(module.input_mix_weight_up)
+        and is_verify_armed()
+        and matrix_rows_qmm.runs_here()
+    )
+
+
 def prefill_compatible(module, hyper_input) -> bool:
-    """Whether rows above MAX_ROWS can use the compiled prefill mean."""
+    """Whether the rows can use the compiled prefill mean."""
     rows = _rows_of(hyper_input)
     return (
         enabled()
         and rows is not None
-        and rows > MAX_ROWS
+        and (rows > MAX_ROWS or _shares_matrix_rows(module, rows))
         and _layout_compatible(module, hyper_input)
     )
 
@@ -720,10 +774,21 @@ def _hc_norm_dtype(module, hc_count: int, hidden: int):
 
 
 def _prepare_stream_norm(
-    module, flat, write, hyper_input, rows: int, hc: int, hidden: int, dtype, *, precise: bool
+    module,
+    flat,
+    write,
+    hyper_input,
+    rows: int,
+    hc: int,
+    hidden: int,
+    dtype,
+    *,
+    precise: bool,
 ):
     if write is None:
-        return hyper_input, _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=precise)
+        return hyper_input, _kernel_norm(
+            module, flat, rows, hc, hidden, dtype, precise=precise
+        )
     operands = _write_operands(hyper_input, write, hidden, hc)
     if operands is None:
         return None
@@ -733,7 +798,15 @@ def _prepare_stream_norm(
     return written.reshape(hyper_input.shape), normed
 
 
-def _finish_hc_output(hyper_input, mixed, injection, write, signature, *, reshape_hidden: int | None = None):
+def _finish_hc_output(
+    hyper_input,
+    mixed,
+    injection,
+    write,
+    signature,
+    *,
+    reshape_hidden: int | None = None,
+):
     if signature not in _VALIDATED:
         mx.eval(mixed) if injection is None else mx.eval(mixed, injection)
         _VALIDATED.add(signature)
@@ -790,7 +863,9 @@ def _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=False):
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, width)],
         output_dtypes=[dtype],
-    )[0]
+    )[
+        0
+    ]
 
 
 def _write_operands(hyper_input, write, hidden, hc):
@@ -819,9 +894,11 @@ def _kernel_write_norm(
 ):
     width = hc * hidden
     return _kernel(
-        "omlx_qwen4_hc_prefill_write_norm"
-        if precise
-        else "omlx_qwen4_hc_fused_write_norm",
+        (
+            "omlx_qwen4_hc_prefill_write_norm"
+            if precise
+            else "omlx_qwen4_hc_fused_write_norm"
+        ),
         ["x", "branch", "gate", "w", "eps"],
         ["y_out", "xn"],
         _WN_SOURCE if precise else _WND_SOURCE,
@@ -869,7 +946,9 @@ def _down_row_groups(lowrank: int, inject: bool, rps: int) -> int:
     return lowrank // (8 * rps) + int(inject)
 
 
-def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inject: bool) -> bool:
+def _decode_v2(
+    rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inject: bool
+) -> bool:
     """Whether the two-launch decode kernels apply: four streams, one stored
     256-element strip per norm/down threadgroup, and each kernel's threadgroup
     arrays within threadgroup memory."""
@@ -887,9 +966,12 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
     )
 
 
-def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject):
+def _kernel_norm_down(
+    module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
+):
     """(written or None, normed, parts): the stream norm (with the pending write)
-    and the per-slice down/inject simd sums, parts[row][slice][R + HC], in one launch."""
+    and the per-slice down/inject simd sums, parts[row][slice][R + HC], in one launch.
+    """
     width = hc * hidden
     tensors = inject if inject is not None else down
     inputs = [
@@ -902,7 +984,16 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         tensors["scales"],
         tensors["biases"],
     ]
-    names = ["w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"]
+    names = [
+        "w",
+        "eps",
+        "down_w",
+        "down_s",
+        "down_b",
+        "inject_w",
+        "inject_s",
+        "inject_b",
+    ]
     rps = _down_rps(rows)
     launch = dict(
         template=[
@@ -991,6 +1082,38 @@ def _act(hc: int):
         fn = mx.compile(lambda y: nn.silu(y / hc), shapeless=True)
         _ACTS[hc] = fn
     return fn
+
+
+def _matrix_product(projection, x, rows: int, silu: int = 0):
+    width, outputs = x.shape[-1], projection.weight.shape[0]
+    if not (
+        is_verify_armed()
+        and matrix_rows_qmm.eligible(
+            rows,
+            width,
+            outputs,
+            projection.bits,
+            projection.group_size,
+            x.dtype,
+            _fewest_matrix_rows(projection),
+        )
+    ):
+        return None
+    out = matrix_rows_qmm.multiply(
+        x.reshape(rows, width),
+        projection.weight,
+        projection.scales,
+        projection.biases,
+        bits=projection.bits,
+        group_size=projection.group_size,
+        silu=silu,
+    )
+    return out.reshape(*x.shape[:-1], outputs)
+
+
+def _down_silu(down, normed, rows: int, hc: int):
+    mix = _matrix_product(down, normed, rows, silu=hc)
+    return _act(hc)(down(normed)) if mix is None else mix
 
 
 def _inj_act(hc: int):
@@ -1091,8 +1214,16 @@ def _nax_prefill(
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
         if fused_down:
             written, inv, inj_part = hc_prefill_nax.norm_inject(
-                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
-                inject, inv=True,
+                module,
+                flat,
+                pending,
+                rows,
+                hc,
+                hidden,
+                dtype,
+                _eps_array(module),
+                inject,
+                inv=True,
             )
             residual = flat if written is None else written
             norm_w = module.hc_norm.weight
@@ -1102,16 +1233,26 @@ def _nax_prefill(
             )
         else:
             written, normed, inj_part = hc_prefill_nax.norm_inject(
-                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
+                module,
+                flat,
+                pending,
+                rows,
+                hc,
+                hidden,
+                dtype,
+                _eps_array(module),
+                inject,
             )
             if bitwise_validate:
                 # MLX splits K for this few row tiles: keep its kernel.
                 act = nn.silu(down(normed) / hc)
             else:
-                down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
-                    rows, module.hc_lowrank
-                )
-                act = _act(hc)(down_out)
+                act = hc_prefill_nax.few_rows_down_silu(normed, down, rows, hc)
+                if act is None:
+                    down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
+                        rows, module.hc_lowrank
+                    )
+                    act = _act(hc)(down_out)
             mixed, injection = hc_prefill_nax.up_tail(
                 act, up, normed, inj_part, rows, hc, hidden
             )
@@ -1227,18 +1368,30 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             return None
         hyper_input, normed = prepared
         normed = normed.reshape(hyper_input.shape)
-        mix = _act(hc)(module.input_mix_weight_down(normed))
-        up = module.input_mix_weight_up(mix)
+        mix = _down_silu(module.input_mix_weight_down, normed, rows, hc)
+        up = _matrix_product(module.input_mix_weight_up, mix, rows)
+        if up is None:
+            up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
             # Each of the 256 threads dots whole packs of the inject row.
             mixed = _tail(hc, hidden)(up, normed)
             injection = None if inject is None else 2 * mx.sigmoid(inject(normed) / hc)
         else:
+            per_row = (
+                _shares_matrix_rows(module, rows)
+                and inject.bits == 8
+                and hidden % 128 == 0
+                and hidden <= _ROW_TAIL_MAX_HIDDEN
+            )
             mixed, injection = _kernel(
-                "omlx_qwen4_hc_prefill_tail_inject",
+                (
+                    "omlx_qwen4_hc_row_tail"
+                    if per_row
+                    else "omlx_qwen4_hc_prefill_tail_inject"
+                ),
                 ["up", "xn", "inject_w", "inject_s", "inject_b"],
                 ["mixed", "inj"],
-                _TI_SOURCE,
+                _ROW_TAIL_SOURCE if per_row else _TI_SOURCE,
                 header=_HEADER,
             )(
                 inputs=[
@@ -1256,8 +1409,8 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
                     ("H", hidden),
                     ("HC", hc),
                 ],
-                grid=(256, 1, rows),
-                threadgroup=(256, 1, 1),
+                grid=(hidden // 4, rows, 1) if per_row else (256, 1, rows),
+                threadgroup=(hidden // 4 if per_row else 256, 1, 1),
                 output_shapes=[(rows, hidden), (rows, hc)],
                 output_dtypes=[dtype, dtype],
             )
@@ -1325,7 +1478,15 @@ def fused_forward(module, hyper_input, write=None):
             )
             act, injection = _kernel(
                 "omlx_qwen4_hc_fused_down",
-                ["xn", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+                [
+                    "xn",
+                    "down_w",
+                    "down_s",
+                    "down_b",
+                    "inject_w",
+                    "inject_s",
+                    "inject_b",
+                ],
                 ["act", "inj"],
                 _D_SOURCE,
                 header=_DECODE_HEADER,
@@ -1336,7 +1497,10 @@ def fused_forward(module, hyper_input, write=None):
                     ("BITS_D", down.bits),
                     ("BITS_I", inject.bits if inject is not None else down.bits),
                     ("GS_D", down.group_size),
-                    ("GS_I", inject.group_size if inject is not None else down.group_size),
+                    (
+                        "GS_I",
+                        inject.group_size if inject is not None else down.group_size,
+                    ),
                     ("K", width),
                     ("R", lowrank),
                     ("HC", hc),
@@ -1368,7 +1532,9 @@ def fused_forward(module, hyper_input, write=None):
                 threadgroup=(256, 1, 1),
                 output_shapes=[(rows, hidden)],
                 output_dtypes=[dtype],
-            )[0]
+            )[
+                0
+            ]
         if written is not None:
             hyper_input = written.reshape(hyper_input.shape)
         signature = (
@@ -1665,7 +1831,9 @@ def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, hidden)],
         output_dtypes=[dtype],
-    )[0]
+    )[
+        0
+    ]
 
 
 def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
@@ -1734,13 +1902,13 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
             return None
         hyper_input, normed = prepared
         down, up = module.input_mix_weight_down, module.input_mix_weight_up
-        if (rows == 1 or target_verify) and _dense_decode_v2(
-            rows, hc, hidden, lowrank
-        ):
+        if (rows == 1 or target_verify) and _dense_decode_v2(rows, hc, hidden, lowrank):
             act, inj = _kernel_dense_down(
                 normed, rows, hc, hidden, lowrank, dtype, down, inject
             )
-            mixed = _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up)
+            mixed = _kernel_dense_up_mix(
+                normed, act, rows, hc, hidden, lowrank, dtype, up
+            )
             signature = (
                 "dense_v2",
                 dtype,

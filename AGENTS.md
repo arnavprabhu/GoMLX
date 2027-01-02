@@ -54,6 +54,16 @@ make test-web-browser
 OMLX_PW_ARTIFACT_DIR=/tmp/web-ui-browser-artifacts make test-web-browser
 ```
 
+## Workflow Linting
+
+When modifying `.github/workflows/*.yml`, run both semantic and schema workflow checks locally (requires `pre-commit` and `shellcheck` on `PATH`):
+
+```bash
+pre-commit run actionlint --all-files
+pre-commit run check-github-workflows --all-files
+python3 .github/scripts/check_guardrails.py
+```
+
 ## Templates & Guidelines
 
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)

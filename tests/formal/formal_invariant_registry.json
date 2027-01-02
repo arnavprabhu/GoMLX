@@ -1,12 +1,12 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 87,
-    "total_math_api_invariants": 92,
-    "total_quantization_invariants": 62,
-    "total_api_invariants": 30,
-    "total_invariants": 197,
-    "total_speculative_invariants": 18
+    "total_runtime_invariants": 99,
+    "total_math_api_invariants": 97,
+    "total_quantization_invariants": 65,
+    "total_api_invariants": 32,
+    "total_invariants": 216,
+    "total_speculative_invariants": 20
   },
   "invariants": {
     "INV-SCH-01": {
@@ -2086,6 +2086,57 @@
         "long_batch_attention"
       ]
     },
+    "INV-CLU-08": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_08_deepseek_v41_kv_growth_slot_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_08_deepseek_v41_kv_growth_slot_bounds",
+      "production_target": "omlx/cluster/planner.py",
+      "production_symbols": [
+        "_deepseek_v41_kv_growth_slots"
+      ]
+    },
+    "INV-CLU-09": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_09_nat_pairing_verified_join_addrs_soundness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_09_nat_pairing_verified_join_addrs_soundness",
+      "production_target": "omlx/cluster/pairing.py",
+      "production_symbols": [
+        "PairingManager",
+        "_verified_join_addrs"
+      ]
+    },
+    "INV-CLU-10": {
+      "category": "runtime",
+      "subsystem": "cluster",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_10_bounded_ssh_probe_retry_budget",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_10_bounded_ssh_probe_retry_budget",
+      "production_target": "omlx/cluster/ssh_policy.py",
+      "production_symbols": [
+        "run_ssh_retrying"
+      ]
+    },
+    "INV-CLU-11": {
+      "category": "runtime",
+      "subsystem": "prefill_helper",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_11_layer_stream_partition_and_buffer_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_11_layer_stream_partition_and_buffer_bounds",
+      "production_target": "omlx/prefill_helper/streaming.py",
+      "production_symbols": [
+        "streamed_layers"
+      ]
+    },
+    "INV-CLU-12": {
+      "category": "runtime",
+      "subsystem": "prefill_helper",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_clu_12_quantized_moe_bit_width_smem_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_clu_12_quantized_moe_bit_width_smem_bounds",
+      "production_target": "apps/omlx-cuda-helper/omlx_cuda_helper/families/qwen4_exp/kernels.py",
+      "production_symbols": [
+        "_AFFINE_FORMATS"
+      ]
+    },
     "INV-Q51": {
       "category": "quantization",
       "subsystem": "oq_sensitivity",
@@ -2222,6 +2273,158 @@
       "production_target": "omlx/sym_block_int.py",
       "production_symbols": [
         "_hessian_refine_codes"
+      ]
+    },
+    "INV-Q4-01": {
+      "category": "quantization",
+      "subsystem": "qwen4_qsa",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_01_affine_gather_dequant_bitpacking_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_01_affine_gather_dequant_bitpacking_bounds",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/qsa_fast.py",
+      "production_symbols": [
+        "_gather_qsa_kv"
+      ]
+    },
+    "INV-Q4-02": {
+      "category": "runtime",
+      "subsystem": "qwen4_qsa",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_02_batch_qsa_to_singleton_preservation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_02_batch_qsa_to_singleton_preservation",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
+      "production_symbols": [
+        "BatchQSAKVCache",
+        "to_singleton",
+        "QSAKVCache"
+      ]
+    },
+    "INV-Q4-03": {
+      "category": "runtime",
+      "subsystem": "qwen4_qsa",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_03_weakref_pooled_index_tag_identity_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_03_weakref_pooled_index_tag_identity_isolation",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
+      "production_symbols": [
+        "QSAKVCache",
+        "pooled_indexer_keys"
+      ]
+    },
+    "INV-Q4-04": {
+      "category": "speculative",
+      "subsystem": "mtp_context_copy",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_04_wide_window_copy_alignment_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_04_wide_window_copy_alignment_bounds",
+      "production_target": "omlx/patches/mlx_lm_mtp/batch_generator.py",
+      "production_symbols": [
+        "_widest_copy"
+      ]
+    },
+    "INV-Q4-05": {
+      "category": "runtime",
+      "subsystem": "qwen4_qsa",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_05_qsa_prefill_sample_rank_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_05_qsa_prefill_sample_rank_bounds",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/qsa_prefill_select.py",
+      "production_symbols": [
+        "_sample_rank",
+        "MIN_BLOCKS",
+        "SAMPLES"
+      ]
+    },
+    "INV-Q4-06": {
+      "category": "speculative",
+      "subsystem": "mtp_lazy_verify",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering",
+      "production_target": "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
+      "production_symbols": [
+        "_VerifyFront",
+        "resumes"
+      ]
+    },
+    "INV-Q4-07": {
+      "category": "api",
+      "subsystem": "grammar",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_07_qwen4_exp_grammar_reasoning_parser_dispatch",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_07_qwen4_exp_grammar_reasoning_parser_dispatch",
+      "production_target": "omlx/server.py",
+      "production_symbols": [
+        "_grammar_reasoning_parser"
+      ]
+    },
+    "INV-Q4-08": {
+      "category": "quantization",
+      "subsystem": "moe_offload",
+      "proof_node": "tests/formal/test_formal_qwen4_port.py::test_inv_q4_08_non_affine_offload_switch_glu_fallback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q4_08_non_affine_offload_switch_glu_fallback",
+      "production_target": "omlx/patches/moe_expert_offload.py",
+      "production_symbols": [
+        "OffloadSwitchGLU",
+        "can_use_affine_verify"
+      ]
+    },
+    "INV-A31": {
+      "category": "api",
+      "subsystem": "thinking_budget",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_a31_optional_thinking_budget_channel_guard",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_a31_optional_thinking_budget_channel_guard",
+      "production_target": "omlx/adapter/output_parser.py",
+      "production_symbols": [
+        "OutputParserFactory",
+        "detect_output_parser"
+      ]
+    },
+    "INV-Q61": {
+      "category": "quantization",
+      "subsystem": "packed_rows",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds",
+      "production_target": "omlx/patches/mlx_lm_mtp/packed_rows.py",
+      "production_symbols": [
+        "RowLayout",
+        "KeptPath"
+      ]
+    },
+    "INV-LORA-01": {
+      "category": "runtime",
+      "subsystem": "lora_scheduler",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_01_multi_adapter_batch_homogeneity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_01_multi_adapter_batch_homogeneity",
+      "production_target": "omlx/scheduler.py",
+      "production_symbols": [
+        "_active_batch_adapter",
+        "_select_adapter_for"
+      ]
+    },
+    "INV-LORA-02": {
+      "category": "runtime",
+      "subsystem": "lora_prefix_cache",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_02_prefix_and_vlm_cache_adapter_isolation",
+      "production_target": "omlx/request.py",
+      "production_symbols": [
+        "Request",
+        "vlm_extra_keys_for_cache",
+        "vlm_extra_key_ranges_for_cache"
+      ]
+    },
+    "INV-LORA-03": {
+      "category": "runtime",
+      "subsystem": "lora_adapter_switch",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation",
+      "production_target": "omlx/lora_adapters.py",
+      "production_symbols": [
+        "AdapterSwitch"
+      ]
+    },
+    "INV-STR-01": {
+      "category": "runtime",
+      "subsystem": "streaming_lease",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_str_01_unstarted_stream_lease_release",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_str_01_unstarted_stream_lease_release",
+      "production_target": "omlx/server.py",
+      "production_symbols": [
+        "_CleanupStreamingResponse"
       ]
     },
     "INV-ML5-04": {
