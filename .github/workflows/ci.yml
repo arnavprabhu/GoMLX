@@ -518,6 +518,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
+            pre-commit run actionlint --all-files --show-diff-on-failure
             pre-commit run gitleaks --all-files --show-diff-on-failure
           else
             if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -932,7 +933,8 @@ jobs:
           trap 'rm -rf build/temp.*' EXIT
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
-          export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          export CMAKE_ARGS
           python setup.py build_ext --inplace --force
 
       - name: Verify native custom kernels and NAX library
@@ -943,12 +945,20 @@ jobs:
           HYPOTHESIS_PROFILE: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
             && 'deep' || 'ci' }}
-        run: >-
-          python -m pytest
-          -m "native_kernel and not slow and not integration"
-          -n 3 --dist loadgroup --no-loadscope-reorder
-          --durations=50 --junitxml=custom-kernels-test-results.xml
-          $(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
+        run: |
+          test_files=()
+          while IFS= read -r test_file; do
+            test_files+=("$test_file")
+          done < <(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "No native_kernel test files found." >&2
+            exit 1
+          fi
+          python -m pytest \
+            -m "native_kernel and not slow and not integration" \
+            -n 3 --dist loadgroup --no-loadscope-reorder \
+            --durations=50 --junitxml=custom-kernels-test-results.xml \
+            "${test_files[@]}"
 
       - name: Verify native kernel property test execution
         run: >-
