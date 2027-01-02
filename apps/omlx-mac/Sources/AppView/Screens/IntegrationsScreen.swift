@@ -18,9 +18,9 @@ struct IntegrationsScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: vm.lastError,
-                onRetry: { Task { await vm.load(client: services.client) } },
-                onDismiss: { vm.lastError = nil }
+                message: vm.bannerError.displayedError,
+                onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                onDismiss: { vm.bannerError.dismiss() }
             )
             ExternalEnginesSection(vm: vm, client: services.client)
             TransformersEngineSection(vm: vm, client: services.client)
@@ -231,9 +231,21 @@ private struct ExternalEnginesSection: View {
                 sublabel: String(localized: "integrations.splash.ane_prefill.sub",
                                  defaultValue: "Let Splash run part of long prompts on the Neural Engine when that is faster.",
                                  comment: "Sublabel for Splash Neural Engine prefill"),
-                isLast: running.isEmpty) {
+                isLast: false) {
                 RowSwitch(isOn: vm.bind($vm.splashAnePrefill, save: {
                     Task { await vm.save(.splashAnePrefill, client: client) }
+                }))
+            }
+
+            Row(label: String(localized: "integrations.splash.exact_cached_states",
+                              defaultValue: "Exact Cached States",
+                              comment: "Row label for Splash exact cached states"),
+                sublabel: String(localized: "integrations.splash.exact_cached_states.sub",
+                                 defaultValue: "Restore cached conversations bit for bit instead of from 8-bit codes. Each cached state takes about four times the memory and SSD space. Needs Splash 1.7.0 or later and applies the next time the model loads.",
+                                 comment: "Sublabel for Splash exact cached states"),
+                isLast: running.isEmpty) {
+                RowSwitch(isOn: vm.bind($vm.splashExactCachedStates, save: {
+                    Task { await vm.save(.splashExactCachedStates, client: client) }
                 }))
             }
 

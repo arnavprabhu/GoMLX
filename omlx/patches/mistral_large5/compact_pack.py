@@ -2,6 +2,7 @@
 """Load-time compaction for group-32 MXFP4 routed experts."""
 
 from functools import cache
+from typing import Any, cast
 
 import mlx.core as mx
 
@@ -178,7 +179,7 @@ def pack_experts(
 
     # mlx: metal_kernel copies non-contiguous inputs to row-contiguous arrays.
     mx.eval(*arrays)
-    if not all(memoryview(a).c_contiguous for a in arrays):
+    if not all(memoryview(cast(Any, a)).c_contiguous for a in arrays):
         return None
     mask, index, up, down = _kernels()
     masks, counts = mask(
@@ -198,8 +199,8 @@ def pack_experts(
     mx.eval(masks, prefix, offsets, low, high, total, scale1, scale2)
     if scale1.item() == 255 or scale2.item() == 255 or low.item() == 0:
         return None
-    rows = int(total.item())
-    cap = int(high.item())
+    rows = int(cast(float, total.item()))
+    cap = int(cast(float, high.item()))
     if not packed_saving(experts, rows, min_saving):
         return None
 

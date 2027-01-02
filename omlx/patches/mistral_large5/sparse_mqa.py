@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """NoPE Sparse MQA and DSA Lightning Indexer for Mistral Large 5."""
 
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -12,7 +12,12 @@ from .. import qwen35_verify_qmm
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import kv_affine8, sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
-from .kernels import decode_exact_linear, indexer_scores_h4_d128, project
+from .kernels import (
+    decode_exact_linear,
+    indexer_mask_sentinel,
+    indexer_scores_h4_d128,
+    project,
+)
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -109,7 +114,9 @@ class MistralLarge5Indexer(nn.Module):
                 w_chunk,
                 q_offset,
                 out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
-                sentinel=-1e30 if use_native_topk else -float("inf"),
+                sentinel=indexer_mask_sentinel(
+                    q_chunk.dtype if use_native_topk else mx.float32
+                ),
             )
 
         if (
@@ -125,13 +132,14 @@ class MistralLarge5Indexer(nn.Module):
                 index_fast.is_native_available()
                 and self.index_topk in _NATIVE_TOPK_SIZES
             )
+            out_dtype = q_chunk.dtype if use_native_topk else mx.float32
             return indexer_scores_h4_d128(
                 q_chunk,
                 k,
                 w_chunk,
                 q_offset,
-                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
-                sentinel=-1e30 if use_native_topk else -float("inf"),
+                out_dtype=out_dtype,
+                sentinel=indexer_mask_sentinel(out_dtype),
             )
 
         q_h = q_chunk.transpose(0, 2, 1, 3)
@@ -159,8 +167,12 @@ class MistralLarge5Indexer(nn.Module):
             and self.index_topk in _NATIVE_TOPK_SIZES
             and q_chunk.dtype in (mx.bfloat16, mx.float16)
         ):
-            sentinel = mx.array(-1e30, dtype=mx.float32)
-            scores = mx.where(mx.isfinite(scores), scores, sentinel).astype(
+            finfo = mx.finfo(q_chunk.dtype)
+            lo = mx.array(float(finfo.min), dtype=mx.float32)
+            hi = mx.array(float(finfo.max), dtype=mx.float32)
+            sentinel = mx.array(indexer_mask_sentinel(q_chunk.dtype), dtype=mx.float32)
+            clamped = mx.clip(scores, lo, hi)
+            scores = mx.where(mx.isfinite(scores), clamped, sentinel).astype(
                 q_chunk.dtype
             )
         return scores
@@ -271,8 +283,17 @@ class MistralSparseMQAAttention(nn.Module):
         offset = kv_len - q_len
         q_pos = mx.arange(offset, kv_len, dtype=mx.int32)[None, :, None]
         valid = topk_idx <= q_pos
+        additive_bias: mx.array | None = None
         if isinstance(mask, mx.array) and mask.ndim == 4:
-            valid = valid & mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
+            gathered_mask = mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
+            if mask.dtype == mx.bool_:
+                valid = valid & gathered_mask
+            else:
+                additive_bias = mx.where(
+                    valid,
+                    gathered_mask.astype(mx.float32),
+                    mx.array(-mx.inf, dtype=mx.float32),
+                )
 
         packed = keys.dtype == mx.uint8
         if packed and q_len >= _SPARSE_MQA_BATCHED_ROWS:
@@ -288,6 +309,14 @@ class MistralSparseMQAAttention(nn.Module):
             v_sel = mx.take_along_axis(values.squeeze(1), idx_1[:, :, None], axis=1)[
                 :, None, :, :
             ]
+            if additive_bias is not None:
+                scores = (
+                    mx.matmul(queries, k_sel.swapaxes(-1, -2)).astype(mx.float32)
+                    * self.scale
+                    + additive_bias[:, None, :, :]
+                )
+                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+                return mx.matmul(probs, v_sel)
             sel_mask = valid[:, None, :, :]
             return mx.fast.scaled_dot_product_attention(
                 queries, k_sel, v_sel, scale=self.scale, mask=sel_mask
@@ -300,9 +329,10 @@ class MistralSparseMQAAttention(nn.Module):
             and sparse_mqa_nax.supports(queries, keys, values, topk_idx)
         ):
             kernel = sparse_mqa_nax if is_nax_available() else sparse_mqa_metal3
-            return kernel.sparse_mqa_attention(
+            out = kernel.sparse_mqa_attention(
                 queries, keys, values, topk_idx, self.scale
             )
+            return cast(mx.array, out)
 
         outs: list[mx.array] = []
         k_flat = keys.squeeze(1)
@@ -315,6 +345,9 @@ class MistralSparseMQAAttention(nn.Module):
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
+            bias_c = (
+                additive_bias[:, start:end, :] if additive_bias is not None else None
+            )
             if packed:
                 k_sel = kv_affine8.gather(k_flat, idx_c, queries.dtype)
                 v_sel = kv_affine8.gather(v_flat, idx_c, queries.dtype)
@@ -325,12 +358,15 @@ class MistralSparseMQAAttention(nn.Module):
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]
 
-            if q_len >= _SPARSE_MQA_BATCHED_ROWS:
+            if q_len >= _SPARSE_MQA_BATCHED_ROWS or bias_c is not None:
                 scores = (
                     mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32)
                     * self.scale
                 )
-                scores = mx.where(val_c[:, :, None, :], scores, -mx.inf)
+                if bias_c is not None:
+                    scores = scores + bias_c[:, :, None, :]
+                else:
+                    scores = mx.where(val_c[:, :, None, :], scores, -mx.inf)
                 probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
                 outs.append(mx.matmul(probs, v_sel).transpose(0, 2, 1, 3))
                 continue

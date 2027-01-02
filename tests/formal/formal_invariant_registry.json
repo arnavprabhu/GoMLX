@@ -1,11 +1,11 @@
 {
   "metadata": {
     "schema_version": 2,
-    "total_runtime_invariants": 84,
-    "total_math_api_invariants": 82,
-    "total_quantization_invariants": 52,
+    "total_runtime_invariants": 87,
+    "total_math_api_invariants": 92,
+    "total_quantization_invariants": 62,
     "total_api_invariants": 30,
-    "total_invariants": 184,
+    "total_invariants": 197,
     "total_speculative_invariants": 18
   },
   "invariants": {
@@ -2086,43 +2086,181 @@
         "long_batch_attention"
       ]
     },
+    "INV-Q51": {
+      "category": "quantization",
+      "subsystem": "oq_sensitivity",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation",
+      "production_target": "omlx/oq_sensitivity.py",
+      "production_symbols": [
+        "_add_normalized"
+      ]
+    },
+    "INV-Q52": {
+      "category": "quantization",
+      "subsystem": "oq_sensitivity",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q52_oq_sensitivity_empty_input_safety",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q52_oq_sensitivity_empty_input_safety",
+      "production_target": "omlx/oq_sensitivity.py",
+      "production_symbols": [
+        "_add_normalized",
+        "streamed_layer_fisher"
+      ]
+    },
+    "INV-Q53": {
+      "category": "quantization",
+      "subsystem": "mistral_large5_oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q53_mistral_large5_check_level_domain_and_finiteness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q53_mistral_large5_check_level_domain_and_finiteness",
+      "production_target": "omlx/patches/mistral_large5/oq.py",
+      "production_symbols": [
+        "check_level"
+      ]
+    },
+    "INV-Q54": {
+      "category": "quantization",
+      "subsystem": "mistral_large5_oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q54_mistral_large5_plan_level_mapping",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q54_mistral_large5_plan_level_mapping",
+      "production_target": "omlx/patches/mistral_large5/oq.py",
+      "production_symbols": [
+        "plan_level"
+      ]
+    },
+    "INV-Q55": {
+      "category": "quantization",
+      "subsystem": "mistral_large5_oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q55_mistral_large5_routed_up_formats_selection",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q55_mistral_large5_routed_up_formats_selection",
+      "production_target": "omlx/patches/mistral_large5/oq.py",
+      "production_symbols": [
+        "routed_up_formats"
+      ]
+    },
+    "INV-Q56": {
+      "category": "quantization",
+      "subsystem": "mistral_large5_oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q56_mistral_large5_quant_override_rules",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q56_mistral_large5_quant_override_rules",
+      "production_target": "omlx/patches/mistral_large5/oq.py",
+      "production_symbols": [
+        "quant_override"
+      ]
+    },
+    "INV-Q57": {
+      "category": "quantization",
+      "subsystem": "mistral_large5_oq",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety",
+      "production_target": "omlx/patches/mistral_large5/oq.py",
+      "production_symbols": [
+        "calibration_bytes"
+      ]
+    },
     "INV-ML5-01": {
       "category": "runtime",
       "subsystem": "mistral_large5",
-      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_01_open_think_respects_turn_boundary",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_01_open_think_respects_turn_boundary",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_01_indexer_sentinel_finiteness_and_16bit_clamping",
+      "production_target": "omlx/patches/mistral_large5/kernels.py",
+      "production_symbols": [
+        "indexer_mask_sentinel",
+        "indexer_scores_h4_d128"
+      ]
+    },
+    "INV-ML5-02": {
+      "category": "runtime",
+      "subsystem": "mistral_large5",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ml5_02_sparse_mqa_mask_dtype_dispatch_and_causal_precedence",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_02_sparse_mqa_mask_dtype_dispatch_and_causal_precedence",
+      "production_target": "omlx/patches/mistral_large5/sparse_mqa.py",
+      "production_symbols": [
+        "MistralSparseMQAAttention",
+        "_sparse_mqa",
+        "MistralLarge5Indexer",
+        "_score_chunk"
+      ]
+    },
+    "INV-ML5-03": {
+      "category": "runtime",
+      "subsystem": "mistral_large5",
+      "proof_node": "tests/formal/test_formal_runtime_invariants.py::test_inv_ml5_03_sparse_mqa_nax_supports_guard_completeness",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_03_sparse_mqa_nax_supports_guard_completeness",
+      "production_target": "omlx/patches/mistral_large5/sparse_mqa_nax.py",
+      "production_symbols": [
+        "supports",
+        "HEAD_DIM",
+        "HEADS_PER_TILE"
+      ]
+    },
+    "INV-Q58": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_search_wls_scales"
+      ]
+    },
+    "INV-Q59": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_validate_cd_sweep_step",
+        "_run_gpu_cd_refinement"
+      ]
+    },
+    "INV-Q60": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q60_cpu_cd_nonfinite_d_obj_rejection",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_hessian_refine_codes"
+      ]
+    },
+    "INV-ML5-04": {
+      "category": "runtime",
+      "subsystem": "mistral_large5",
+      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_04_open_think_respects_turn_boundary",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_04_open_think_respects_turn_boundary",
       "production_target": "omlx/api/thinking.py",
       "production_symbols": [
         "final_turn_start",
         "prompt_opens_thinking"
       ]
     },
-    "INV-ML5-02": {
+    "INV-ML5-05": {
       "category": "quantization",
       "subsystem": "mistral_large5",
-      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_02_kv_affine8_row_width_alignment_and_compression",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_02_kv_affine8_row_width_alignment_and_compression",
+      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_05_kv_affine8_row_width_alignment_and_compression",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_05_kv_affine8_row_width_alignment_and_compression",
       "production_target": "omlx/patches/mistral_large5/kv_affine8.py",
       "production_symbols": [
         "row_width",
         "pack"
       ]
     },
-    "INV-ML5-03": {
+    "INV-ML5-06": {
       "category": "runtime",
       "subsystem": "mistral_large5",
-      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_03_compact_restore_workspace_gating",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_03_compact_restore_workspace_gating",
+      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_06_compact_restore_workspace_gating",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_06_compact_restore_workspace_gating",
       "production_target": "omlx/patches/mistral_large5/compact.py",
       "production_symbols": [
         "_use_qmv"
       ]
     },
-    "INV-ML5-04": {
+    "INV-ML5-07": {
       "category": "speculative",
       "subsystem": "mistral_large5",
-      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_04_mtp_verify_window_and_copy_budget_bound",
-      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_04_mtp_verify_window_and_copy_budget_bound",
+      "proof_node": "tests/formal/test_mistral_large5_formal.py::test_inv_ml5_07_mtp_verify_window_and_copy_budget_bound",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_ml5_07_mtp_verify_window_and_copy_budget_bound",
       "production_target": "omlx/patches/mlx_lm_mtp/batch_generator.py",
       "production_symbols": [
         "_max_verify_rows",

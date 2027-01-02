@@ -2,6 +2,7 @@
 """Sorted NAX down projection from the packed Flash MXFP4 bank."""
 
 from functools import cache
+from typing import cast
 
 import mlx.core as mx
 
@@ -187,29 +188,32 @@ def project_down(
     if plan.gx:
         gx = plan.gx
         gy = ((max_tiles + gx - 1) // gx) * cols
-    return _kernel()(
-        inputs=[
-            h,
-            w2,
-            s2,
-            offsets,
-            segments,
-            tiles,
-            tile_count,
-            mx.array([_N, _K], dtype=mx.int32),
-        ],
-        template=[
-            ("T", mx.bfloat16),
-            ("SCHED", plan.sched),
-            ("ALIGN_N", True),
-            ("ALIGN_K", True),
-            ("BM", bm),
-            ("BK", plan.bk),
-            ("GX", plan.gx),
-            ("PAD", plan.pad),
-        ],
-        grid=(gx * 32, gy * nax._WN, bm // 32),
-        threadgroup=(32, nax._WN, bm // 32),
-        output_shapes=[(rows, 1, _N)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    return cast(
+        mx.array,
+        _kernel()(
+            inputs=[
+                h,
+                w2,
+                s2,
+                offsets,
+                segments,
+                tiles,
+                tile_count,
+                mx.array([_N, _K], dtype=mx.int32),
+            ],
+            template=[
+                ("T", mx.bfloat16),
+                ("SCHED", plan.sched),
+                ("ALIGN_N", True),
+                ("ALIGN_K", True),
+                ("BM", bm),
+                ("BK", plan.bk),
+                ("GX", plan.gx),
+                ("PAD", plan.pad),
+            ],
+            grid=(gx * 32, gy * nax._WN, bm // 32),
+            threadgroup=(32, nax._WN, bm // 32),
+            output_shapes=[(rows, 1, _N)],
+            output_dtypes=[mx.bfloat16],
+        )[0],
+    )

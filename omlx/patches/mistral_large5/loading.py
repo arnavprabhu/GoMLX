@@ -4,7 +4,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -125,7 +125,10 @@ def load(
             pending = {}
     packed: dict[int, tuple] = {}
     for shard in shards:
-        values = mx.load(str(shard)) if lazy else _load_shard(shard, skipped)
+        values = cast(
+            dict[str, mx.array],
+            mx.load(str(shard)) if lazy else _load_shard(shard, skipped),
+        )
         if (pending or packed) and weights.keys() & values.keys():
             raise ValueError("Duplicate tensor names across checkpoint shards")
         for key in values:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+from typing import cast
 
 import mlx.core as mx
 
@@ -392,7 +393,7 @@ def sparse_mqa_attention(
         output_shapes=[(1, q_len, n_heads, HEAD_DIM)],
         output_dtypes=[queries.dtype],
     )
-    return out.transpose(0, 2, 1, 3)
+    return cast(mx.array, out.transpose(0, 2, 1, 3))
 
 
 def supports_indexer(q_chunk: mx.array, k: mx.array, w_chunk: mx.array) -> bool:
@@ -443,4 +444,4 @@ def indexer_scores_tiled(
         output_shapes=[(1, lc, kv_len)],
         output_dtypes=[out_dtype],
     )
-    return out
+    return cast(mx.array, out)

@@ -21,7 +21,17 @@ final class NetworkScreenVM: SettingsResettable {
     var showResetNotice = false
     private(set) var isLoading = false
     var isResetting = false
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
 
     /// Trimmed draft != loaded for at least one field. Whitespace-only edits
     /// don't count as changes.
@@ -59,6 +69,7 @@ final class NetworkScreenVM: SettingsResettable {
     }
 
     func load(client: OMLXClient) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
@@ -73,13 +84,17 @@ final class NetworkScreenVM: SettingsResettable {
                 self.loadedNoProxy    = net.noProxy
                 self.loadedCaBundle   = net.caBundle
             }
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(client: client)
+            }
         }
     }
 
     func save(client: OMLXClient) async {
+        guard !isSaving else { return }
         // Only send fields the user actually changed so we don't clobber
         // values set out-of-band (e.g. CLI or another admin client).
         var patch = GlobalSettingsPatch()
@@ -111,9 +126,12 @@ final class NetworkScreenVM: SettingsResettable {
             self.loadedHttpsProxy = trim(httpsProxy)
             self.loadedNoProxy    = trim(noProxy)
             self.loadedCaBundle   = trim(caBundle)
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.save(client: client)
+            }
         }
     }
 

@@ -389,6 +389,8 @@
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.max_concurrent": "Requêtes simultanées",
   "settings.integrations.splash.max_concurrent_hint": "Nombre de requêtes que chaque modèle Splash traite en même temps. Auto utilise la valeur par défaut de Splash, 4 ; les autres requêtes attendent dans la file de Splash. Nécessite Splash 1.7.1 ou ultérieur et s'applique au prochain chargement du modèle.",
+  "settings.integrations.splash.exact_cached_states": "États en cache exacts",
+  "settings.integrations.splash.exact_cached_states_hint": "Restaure les conversations en cache bit à bit au lieu de codes 8 bits, qui peuvent modifier des choix de jetons proches. Chaque état en cache utilise environ quatre fois plus de mémoire et d’espace SSD, et les requêtes mises en cache avant le changement seront relues. Nécessite Splash 1.7.0 ou ultérieur et s’applique au prochain chargement du modèle.",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
@@ -1471,5 +1473,10 @@
   "settings.search.status_many": "{count} paramètres correspondants.",
   "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
   "settings.search.status_switched_tab": "Basculé vers {tab}.",
-  "settings.search.status_cleared": "Recherche effacée."
+  "settings.search.status_cleared": "Recherche effacée.",
+  "models.search.filter.capabilities_aria": "Filtrer par capacité",
+  "models.capability.vision": "Vision",
+  "models.capability.tools": "Outils",
+  "models.capability.reasoning": "Raisonnement",
+  "models.capability.embedding": "Plongement"
 }

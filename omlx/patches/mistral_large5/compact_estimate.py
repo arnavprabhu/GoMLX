@@ -9,6 +9,7 @@ import struct
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 
@@ -26,7 +27,7 @@ def _tensor(plan) -> np.ndarray:
     if nocache is not None:
         fcntl.fcntl(plan.fd, nocache, 1)
     raw = np.empty(plan.nbytes, np.uint8)
-    view = memoryview(raw)
+    view = memoryview(cast(Any, raw))
     got = 0
     while got < plan.nbytes:
         chunk = os.pread(plan.fd, plan.nbytes - got, plan.offset + got)
@@ -34,7 +35,7 @@ def _tensor(plan) -> np.ndarray:
             raise EOFError("short read while scanning checkpoint tensor")
         view[got : got + len(chunk)] = chunk
         got += len(chunk)
-    return raw.view(plan.np_dtype).reshape(plan.shape)
+    return cast(np.ndarray, raw.view(plan.np_dtype).reshape(plan.shape))
 
 
 def _expert_width(plan) -> int:

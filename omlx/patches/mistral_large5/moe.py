@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 from functools import partial
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -148,7 +149,10 @@ class SwitchClampedReLU2MLP(nn.Module):
             and supported(w, x.dtype)
             and supported(self.w2, x.dtype)
         ):
-            return self._affine_rows(x, indices, scores if weighted_sum else None)
+            return cast(
+                mx.array,
+                self._affine_rows(x, indices, scores if weighted_sum else None),
+            )
         do_sort = not fused and _sort_experts(indices)
         idx = indices
         inv_order = None
@@ -194,8 +198,8 @@ class SwitchClampedReLU2MLP(nn.Module):
             y = _scatter_unsort(y, inv_order, indices.shape)
         y = y.squeeze(-2)
         if weighted_sum:
-            return _combine_experts(y, scores)
-        return y
+            return _combine_experts(y, cast(mx.array, scores))
+        return cast(mx.array, y)
 
     def _affine_rows(self, x, indices, scores):
         routes = indices.reshape(-1)
@@ -370,9 +374,9 @@ class MistralLatentMoE(nn.Module):
             routed_out = self.switch_mlp(
                 routed_in, inds, scores=weights, weighted_sum=True
             )
-            return self._combine(ffn_input, routed_out)
+            return cast(mx.array, self._combine(ffn_input, routed_out))
         inputs = self._routed_inputs(shortcut_input, routes)
         routed_out, shared_out = self.switch_mlp.decode(
             self.shared_experts, ffn_input, *inputs
         )
-        return self._combine(ffn_input, routed_out, shared_out)
+        return cast(mx.array, self._combine(ffn_input, routed_out, shared_out))

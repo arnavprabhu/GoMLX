@@ -3,7 +3,7 @@
 
 import logging
 import weakref
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -294,7 +294,8 @@ class MistralLarge5Model(nn.Module):
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
         if expert_batch_step:
-            return self._wide_prefill(streams, layer_caches, expert_batch_step)
+            prefilled = self._wide_prefill(streams, layer_caches, expert_batch_step)
+            return cast(mx.array, prefilled)
 
         fa_mask: object | None = None
         if self.fa_idx is not None:
@@ -552,6 +553,7 @@ class LanguageModel(nn.Module):
             and head.weight.shape[0] >= 65536
             and head.weight.shape[1] == width // 4
             and head.scales.shape == (head.weight.shape[0], width // 64)
+            and head.biases is not None
             and head.biases.shape == head.scales.shape
             and head.weight.dtype == mx.uint32
             and head.scales.dtype == head.biases.dtype == mx.bfloat16

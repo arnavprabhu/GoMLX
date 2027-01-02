@@ -2,6 +2,7 @@
 """Ordered MXFP4 decode for compact Mistral Large 5 routed experts."""
 
 from functools import cache
+from typing import cast
 
 import mlx.core as mx
 
@@ -188,4 +189,4 @@ def decode(
         output_shapes=[(batch, tokens, 10, 1536)],
         output_dtypes=[mx.bfloat16],
     )
-    return out
+    return cast(mx.array, out)

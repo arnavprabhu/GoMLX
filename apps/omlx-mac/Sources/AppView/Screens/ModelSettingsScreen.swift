@@ -26,9 +26,9 @@ struct ModelSettingsScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 ErrorBanner(
-                    message: vm.lastError,
-                    onRetry: { Task { await vm.load(modelID: modelID, client: services.client) } },
-                    onDismiss: { vm.lastError = nil }
+                    message: vm.bannerError.displayedError,
+                    onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                    onDismiss: { vm.bannerError.dismiss() }
                 )
                 page
             }

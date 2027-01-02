@@ -2,6 +2,7 @@
 """Fused Metal kernels for Mistral Large 5 wide residuals, norms, and activations."""
 
 from collections.abc import Callable
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -350,6 +351,8 @@ _INDEXER_SCORES_H4_D128_SOURCE = """
                      + (d1 > 0.0f ? d1 : 0.0f) * w1
                      + (d2 > 0.0f ? d2 : 0.0f) * w2
                      + (d3 > 0.0f ? d3 : 0.0f) * w3;
+            const float sent = sentinel[0];
+            sc = isfinite(sc) ? clamp(sc, sent, -sent) : sent;
             out[out_base + kp] = T_OUT(sc);
         }
     }
@@ -400,13 +403,13 @@ _KERNELS: dict[str, object] = {}
 A8_CALL = "_omlx_ml5_a8"
 
 
-def a8_or_none(projection, *args):
+def a8_or_none(projection, *args) -> mx.array | None:
     """The A8 result of a projection that ``a8.tag`` tagged, or None for A16."""
     call = getattr(projection, A8_CALL, None)
-    return None if call is None else call(projection, *args)
+    return None if call is None else cast(mx.array, call(projection, *args))
 
 
-def project(projection, x):
+def project(projection, x) -> mx.array:
     """``projection(x)``, through the A8 GEMM when tagged and long enough."""
     y = a8_or_none(projection, x)
     return decode_exact_linear(projection, x) if y is None else y
@@ -847,13 +850,16 @@ def mxfp4_relu2(
         _MXFP4_RELU2,
         header=_MXFP4_HEADER,
     )
-    return kernel(
-        inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        grid=((4096 // 32) * 128, indices.size, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(*indices.shape, 1, 4096)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
+            grid=((4096 // 32) * 128, indices.size, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(*indices.shape, 1, 4096)],
+            output_dtypes=[mx.bfloat16],
+        )[0],
+    )
 
 
 _MXFP4_PROJECT = """
@@ -921,14 +927,17 @@ def mxfp4_offload_relu2(
         ["out"],
         _MXFP4_OFFLOAD_RELU2,
     )
-    return kernel(
-        inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        template=[("UP", True)],
-        grid=(4096 // 4 * 32, indices.size, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(*indices.shape, 1, 4096)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
+            template=[("UP", True)],
+            grid=(4096 // 4 * 32, indices.size, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(*indices.shape, 1, 4096)],
+            output_dtypes=[mx.bfloat16],
+        )[0],
+    )
 
 
 _MXFP4_DOWN = _MXFP4_PROJECT + """
@@ -947,14 +956,17 @@ def mxfp4_down(
     kernel = _get_kernel(
         "ml5_mxfp4_down", ["x", "weight", "scales", "indices"], ["out"], _MXFP4_DOWN
     )
-    return kernel(
-        inputs=[x, weight, scales, indices],
-        template=[("UP", False)],
-        grid=(768 // 8 * 32, 10, indices.size // 10),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(*indices.shape, 1, 768)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, indices],
+            template=[("UP", False)],
+            grid=(768 // 8 * 32, 10, indices.size // 10),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(*indices.shape, 1, 768)],
+            output_dtypes=[mx.bfloat16],
+        )[0],
+    )
 
 
 def mxfp4_w2_weighted_sum(
@@ -974,13 +986,16 @@ def mxfp4_w2_weighted_sum(
         _MXFP4_W2_WEIGHTED_SUM,
         header=_MXFP4_HEADER,
     )
-    return kernel(
-        inputs=[h, weight, scales, indices, scores],
-        grid=((768 // 2) * 160, m, 1),
-        threadgroup=(160, 1, 1),
-        output_shapes=[(b, t, 768)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[h, weight, scales, indices, scores],
+            grid=((768 // 2) * 160, m, 1),
+            threadgroup=(160, 1, 1),
+            output_shapes=[(b, t, 768)],
+            output_dtypes=[mx.bfloat16],
+        )[0],
+    )
 
 
 _AFFINE8_DOT_LOOP_SRC = """
@@ -1217,28 +1232,34 @@ def affine_decode_head(
             ["out"],
             _AFFINE_HEAD_M1_U4,
         )
-        return kernel(
-            inputs=[x, weight, scales, biases],
-            template=[("K", hidden)],
-            grid=(grid_x, rows, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(1, rows, vocab)],
-            output_dtypes=[mx.float32],
-        )[0]
+        return cast(
+            mx.array,
+            kernel(
+                inputs=[x, weight, scales, biases],
+                template=[("K", hidden)],
+                grid=(grid_x, rows, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, rows, vocab)],
+                output_dtypes=[mx.float32],
+            )[0],
+        )
     kernel = _get_kernel(
         "ml5_affine_head_multi_u2",
         ["x", "weight", "scales", "biases"],
         ["out"],
         _AFFINE_HEAD_MULTI_U2,
     )
-    return kernel(
-        inputs=[x, weight, scales, biases],
-        template=[("M", rows), ("K", hidden)],
-        grid=(grid_x, 1, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(1, rows, vocab)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, biases],
+            template=[("M", rows), ("K", hidden)],
+            grid=(grid_x, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, rows, vocab)],
+            output_dtypes=[mx.float32],
+        )[0],
+    )
 
 
 def affine_q4_decode_head(
@@ -1255,13 +1276,16 @@ def affine_q4_decode_head(
             _AFFINE_Q4_HEAD_M1_U2,
             header=_AFFINE_Q4_HEADER,
         )
-        return kernel(
-            inputs=[x, weight, scales, biases],
-            grid=(grid_x, 1, 1),
-            threadgroup=(64, 1, 1),
-            output_shapes=[(1, 1, vocab)],
-            output_dtypes=[mx.float32],
-        )[0]
+        return cast(
+            mx.array,
+            kernel(
+                inputs=[x, weight, scales, biases],
+                grid=(grid_x, 1, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(1, 1, vocab)],
+                output_dtypes=[mx.float32],
+            )[0],
+        )
     grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
     kernel = _get_kernel(
         "ml5_affine_q4_head_multi_u2",
@@ -1270,14 +1294,17 @@ def affine_q4_decode_head(
         _AFFINE_Q4_HEAD_MULTI_U2,
         header=_AFFINE_Q4_HEADER,
     )
-    return kernel(
-        inputs=[x, weight, scales, biases],
-        template=[("M", rows)],
-        grid=(grid_x, 1, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(1, rows, vocab)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, biases],
+            template=[("M", rows)],
+            grid=(grid_x, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, rows, vocab)],
+            output_dtypes=[mx.float32],
+        )[0],
+    )
 
 
 DRAFT_SCAN_GROUP = 128
@@ -1424,14 +1451,17 @@ def draft_scan(x: mx.array, bits: mx.array, meta: mx.array) -> mx.array:
     kernel = _get_kernel(
         "ml5_draft_scan", ["planes", "bits", "meta"], ["out"], _DRAFT_SCAN
     )
-    return kernel(
-        inputs=[planes, bits, meta],
-        template=[("K", width), ("G", DRAFT_SCAN_GROUP), ("M", rows)],
-        grid=((((vocab // 4) * 32 + 63) // 64) * 64, 1, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(rows, vocab)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[planes, bits, meta],
+            template=[("K", width), ("G", DRAFT_SCAN_GROUP), ("M", rows)],
+            grid=((((vocab // 4) * 32 + 63) // 64) * 64, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(rows, vocab)],
+            output_dtypes=[mx.float32],
+        )[0],
+    )
 
 
 def draft_candidate_head(
@@ -1454,14 +1484,17 @@ def draft_candidate_head(
         ["out"],
         _AFFINE_HEAD_GATED,
     )
-    return kernel(
-        inputs=[x, weight, scales, biases, score, cut],
-        template=[("K", x.shape[-1]), ("M", rows)],
-        grid=((((vocab // 2) * 32 + 127) // 128) * 128, 1, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(1, rows, vocab)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return cast(
+        mx.array,
+        kernel(
+            inputs=[x, weight, scales, biases, score, cut],
+            template=[("K", x.shape[-1]), ("M", rows)],
+            grid=((((vocab // 2) * 32 + 127) // 128) * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, rows, vocab)],
+            output_dtypes=[mx.float32],
+        )[0],
+    )
 
 
 def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
@@ -1496,6 +1529,20 @@ def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     return out.reshape(x.shape)
 
 
+def indexer_mask_sentinel(dtype: mx.Dtype) -> float:
+    """Return the dtype-safe masked-position sentinel for DSA indexer scores.
+
+    Matches ``omlx/custom_kernels/sparse_index/fast.py`` and
+    ``steel_dsa_indexer_score.h``: finite ``finfo(dtype).min`` for 16-bit
+    native top-k outputs (``-65504.0`` / ``0xFBFF`` for float16 and
+    ``-3.3895313892515355e+38`` / ``0xFF7F`` for bfloat16) and ``-inf`` for
+    float32.
+    """
+    if dtype in (mx.float16, mx.bfloat16):
+        return float(mx.finfo(dtype).min)
+    return -float("inf")
+
+
 def indexer_scores_h4_d128(
     q_chunk: mx.array,
     k: mx.array,
@@ -1503,7 +1550,7 @@ def indexer_scores_h4_d128(
     q_offset: int,
     *,
     out_dtype: mx.Dtype,
-    sentinel: float,
+    sentinel: float | None = None,
 ) -> mx.array:
     """Fused NoPE DSA indexer score kernel for H=4, D=128.
 
@@ -1513,11 +1560,47 @@ def indexer_scores_h4_d128(
         w_chunk: [B, lc, 4] (float32)
         q_offset: causal starting position of q_chunk[:, 0]
         out_dtype: bfloat16/float16 (for native topk) or float32
-        sentinel: causal mask fill value (-1e30 for bf16/fp16, -inf for fp32)
+        sentinel: causal mask fill value (defaults to ``indexer_mask_sentinel(out_dtype)``:
+            ``finfo(out_dtype).min`` for bf16/fp16, ``-inf`` for fp32)
     """
     batch, lc, n_heads, head_dim = q_chunk.shape
     kv_len = k.shape[2]
     assert n_heads == 4 and head_dim == 128
+
+    if sentinel is None:
+        resolved_sentinel = indexer_mask_sentinel(out_dtype)
+    elif out_dtype in (mx.float16, mx.bfloat16):
+        finfo = mx.finfo(out_dtype)
+        resolved_sentinel = max(
+            float(finfo.min), min(float(finfo.max), float(sentinel))
+        )
+    else:
+        resolved_sentinel = float(sentinel)
+
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        q_h = q_chunk.transpose(0, 2, 1, 3)
+        dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
+        scores = mx.sum(
+            mx.maximum(dots, 0.0)
+            * w_chunk.astype(mx.float32).transpose(0, 2, 1)[..., None],
+            axis=1,
+        )
+        q_pos = mx.arange(q_offset, q_offset + lc, dtype=mx.int32)[None, :, None]
+        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
+        causal_allowed = k_pos <= q_pos
+        sent_arr = mx.array(resolved_sentinel, dtype=mx.float32)
+        if out_dtype in (mx.float16, mx.bfloat16):
+            finfo = mx.finfo(out_dtype)
+            lo = mx.array(float(finfo.min), dtype=mx.float32)
+            hi = mx.array(float(finfo.max), dtype=mx.float32)
+            clamped = mx.clip(scores, lo, hi)
+            scores = mx.where(
+                causal_allowed & mx.isfinite(scores), clamped, sent_arr
+            ).astype(out_dtype)
+        else:
+            scores = mx.where(causal_allowed, scores, sent_arr).astype(out_dtype)
+        return scores
+
     kernel = _get_kernel(
         "ml5_indexer_scores_h4_d128",
         ["q", "k", "w", "q_offset", "sentinel"],
@@ -1531,7 +1614,7 @@ def indexer_scores_h4_d128(
             mx.contiguous(k.squeeze(1)),
             mx.contiguous(w_chunk.astype(mx.float32)),
             mx.array([q_offset], dtype=mx.int32),
-            mx.array([sentinel], dtype=mx.float32),
+            mx.array([resolved_sentinel], dtype=mx.float32),
         ],
         template=[("T_IO", q_chunk.dtype), ("T_OUT", out_dtype)],
         grid=(32, n_tiles, batch * lc),

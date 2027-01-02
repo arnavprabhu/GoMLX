@@ -266,6 +266,11 @@ class BaseEngine(ABC):
         return False
 
     @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        """Sampling fields the API rejects because the engine cannot apply them."""
+        return ()
+
+    @property
     def supports_logprobs(self) -> bool:
         """Whether chat outputs can carry per-token logprobs."""
         return False
@@ -1314,13 +1319,14 @@ class _BatchedEngineBase(BaseEngine):
             sp_kwargs["stop_token_ids"] = stop_token_ids
         return SamplingParams(**sp_kwargs)
 
-    @staticmethod
     def _to_generation_output(
-        output: Any, *, streaming: bool = False
+        self, output: Any, *, streaming: bool = False
     ) -> GenerationOutput:
         from ..api.utils import clean_special_tokens
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(
+            output.output_text, getattr(self, "_tokenizer", None)
+        )
         if not streaming:
             return GenerationOutput(
                 text=text,

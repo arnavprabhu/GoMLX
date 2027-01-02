@@ -66,8 +66,8 @@ enum UpdateInstaller {
 
         let request = WorkerRequest(
             parentPID: parentPID,
-            liveApp: URL(fileURLWithPath: arguments[3]).standardizedFileURL,
-            stagedApp: URL(fileURLWithPath: arguments[4]).standardizedFileURL
+            liveApp: URL(filePath: arguments[3], directoryHint: .checkFileSystem).standardizedFileURL,
+            stagedApp: URL(filePath: arguments[4], directoryHint: .checkFileSystem).standardizedFileURL
         )
         try validateBundlePaths(liveApp: request.liveApp, stagedApp: request.stagedApp)
         return request
@@ -244,7 +244,7 @@ enum UpdateInstaller {
         arguments: [String]
     ) throws -> ProcessResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
+        process.executableURL = URL(filePath: executable, directoryHint: .notDirectory)
         process.arguments = arguments
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

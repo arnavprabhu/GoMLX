@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import mlx.core as mx
 
 from .kernels import _get_kernel
@@ -87,7 +89,7 @@ def pack(x: mx.array) -> mx.array:
             output_shapes=[(*lead, row_width(width))],
             output_dtypes=[mx.uint8],
         )
-        return out
+        return cast(mx.array, out)
     g = x.reshape(*lead, groups, GROUP).astype(mx.float32)
     lo = mx.min(g, axis=-1)
     hi = mx.max(g, axis=-1)
@@ -132,7 +134,7 @@ def unpack(rows: mx.array, dtype: mx.Dtype) -> mx.array:
         output_shapes=[(*rows.shape[:-1], width)],
         output_dtypes=[dtype],
     )
-    return out
+    return cast(mx.array, out)
 
 
 def gather(rows: mx.array, idx: mx.array, dtype: mx.Dtype) -> mx.array:
@@ -162,4 +164,4 @@ def gather(rows: mx.array, idx: mx.array, dtype: mx.Dtype) -> mx.array:
         output_shapes=[(1, n_query, picks, width)],
         output_dtypes=[dtype],
     )
-    return out
+    return cast(mx.array, out)

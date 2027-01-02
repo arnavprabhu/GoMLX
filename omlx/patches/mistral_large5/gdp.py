@@ -2,7 +2,7 @@
 """Gated DeltaProduct (GDP) linear-attention layer for Mistral Large 5."""
 
 from functools import cache, partial
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -757,4 +757,4 @@ class MistralGDPAttention(nn.Module):
         out = project(self.o_proj, out)
         if self.offloaded_prefill and cache is not None and seq_len > 8:
             mx.async_eval(out, cache[0])
-        return out
+        return cast(mx.array, out)
