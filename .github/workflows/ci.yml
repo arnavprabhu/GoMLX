@@ -576,9 +576,9 @@ jobs:
               for r in groups["test"]
               if isinstance(r, str)
               and r.split(">")[0].split("<")[0].split("=")[0].strip()
-              in {"pytest", "z3-solver"}
+              in {"pytest", "pytest-timeout", "z3-solver"}
           )
-          assert len(reqs) == 2, reqs
+          assert len(reqs) == 3, reqs
           payload = "\n".join(reqs) + "\n"
           pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
               payload, encoding="utf-8"
@@ -604,7 +604,16 @@ jobs:
       - name: Run formal registry gate and Z3 proofs
         run: >-
           python -m pytest -o addopts="" --noconftest -v
+          --timeout=60 --durations=25 --junitxml=formal-test-results.xml
           tests/formal --ignore=tests/formal/test_formal_live_conformance.py
+
+      - name: Upload formal test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-test-results
+          path: formal-test-results.xml
+          retention-days: 14
 
   test:
     runs-on: macos-15

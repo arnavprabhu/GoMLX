@@ -1093,6 +1093,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('planFitFailure'",
             "ui.status_banner('stagingError'",
             "ui.status_banner('membershipError'",
+            "ui.status_banner('accelerator.running'",
+            "ui.status_banner('accelerator.error'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
@@ -1129,6 +1131,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
             "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\"",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\"",
+            "ui.status_banner('aneTuningForSelectedModel() && aneTuning.error'",
+        ],
+        "omlx_web/templates/dashboard/blocks/_cache_observability.html": [
+            "ui.status_banner('stats.runtime_cache?.ssd_cache_unavailable'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -2696,13 +2704,43 @@ def test_unified_menus_and_popovers_contract():
     assert "ui.dropdown_panel(" in modal_ms
     assert CHAT.count("ui.dropdown_panel(") >= 5
 
+    allowed_menu_child_roles = {
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "separator",
+        "group",
+        "none",
+        "presentation",
+    }
+    void_tags = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
     class _MenuAuditParser(HTMLParser):
         def __init__(self):
             super().__init__()
             self.invalid_menuitem_pressed: list[tuple[int, dict[str, str]]] = []
+            self.invalid_menu_children: list[tuple[int, str, str, str]] = []
             self.menus: list[dict[str, str]] = []
             self.triggers_by_controls: dict[str, dict[str, str]] = {}
             self.dialogs_by_id: dict[str, dict[str, str]] = {}
+            self.menu_descendants: dict[str, list[tuple[str, dict[str, str]]]] = {}
+            self._stack: list[tuple[str, str, bool]] = []
+            self._active_menus: list[str] = []
 
         def handle_starttag(self, tag, attrs):
             attr_map = {k: (v or "") for k, v in attrs}
@@ -2711,13 +2749,44 @@ def test_unified_menus_and_popovers_contract():
                 "aria-pressed" in attr_map or ":aria-pressed" in attr_map
             ):
                 self.invalid_menuitem_pressed.append((self.getpos()[0], attr_map))
+            if self._active_menus:
+                menu_key = self._active_menus[-1]
+                self.menu_descendants.setdefault(menu_key, []).append((tag, attr_map))
+                if tag != "template":
+                    parent_role = ""
+                    for p_tag, p_role, _ in reversed(self._stack):
+                        if p_tag != "template":
+                            parent_role = p_role
+                            break
+                    if (
+                        parent_role in {"menu", "group", "none"}
+                        and role not in allowed_menu_child_roles
+                    ):
+                        self.invalid_menu_children.append(
+                            (self.getpos()[0], menu_key, tag, role)
+                        )
+            is_managed_menu = False
             if role == "menu":
                 self.menus.append(attr_map)
+                menu_id = attr_map.get("id") or attr_map.get(":id")
+                if menu_id and "handleMenuKeydown(" in attr_map.get("@keydown", ""):
+                    is_managed_menu = True
+                    self._active_menus.append(menu_id)
             if role == "dialog" and attr_map.get("id"):
                 self.dialogs_by_id[attr_map["id"]] = attr_map
             controls = attr_map.get("aria-controls") or attr_map.get(":aria-controls")
             if controls and tag == "button":
                 self.triggers_by_controls[controls] = attr_map
+            if tag not in void_tags:
+                self._stack.append((tag, role, is_managed_menu))
+
+        def handle_endtag(self, tag):
+            while self._stack:
+                open_tag, _, is_managed_menu = self._stack.pop()
+                if is_managed_menu and self._active_menus:
+                    self._active_menus.pop()
+                if open_tag == tag:
+                    break
 
     for template_name in ("dashboard.html", "chat.html"):
         parser = _MenuAuditParser()
@@ -2725,6 +2794,10 @@ def test_unified_menus_and_popovers_contract():
         assert not parser.invalid_menuitem_pressed, (
             f"{template_name} pairs role='menuitem' with aria-pressed: "
             f"{parser.invalid_menuitem_pressed}"
+        )
+        assert not parser.invalid_menu_children, (
+            f"{template_name} has invalid ARIA owned children inside role='menu': "
+            f"{parser.invalid_menu_children}"
         )
         menus_by_id = {
             (m.get("id") or m.get(":id")): m
@@ -2762,6 +2835,48 @@ def test_unified_menus_and_popovers_contract():
                 menu = menus_by_id.get(menu_key)
                 assert menu is not None, f"Missing role='menu' panel for {menu_key}"
                 assert "handleMenuKeydown(" in menu.get("@keydown", "")
+
+            attach_descendants = parser.menu_descendants.get("chat-attach-menu", [])
+            doc_buttons = [
+                attrs
+                for tag, attrs in attach_descendants
+                if tag == "button"
+                and attrs.get("role") == "menuitem"
+                and attrs.get("aria-describedby") == "chat-attach-doc-hint"
+            ]
+            assert len(doc_buttons) == 1, (
+                "chat-attach-menu must link Upload document menuitem to "
+                "chat-attach-doc-hint via aria-describedby"
+            )
+            assert doc_buttons[0].get("aria-labelledby") == "chat-attach-doc-label"
+            attach_ids = {attrs.get("id") for _, attrs in attach_descendants}
+            assert "chat-attach-doc-label" in attach_ids
+            assert "chat-attach-doc-hint" in attach_ids
+
+            regen_descendants = parser.menu_descendants.get(
+                "'assistant-msg-menu-' + index", []
+            )
+            regen_groups = [
+                attrs
+                for _, attrs in regen_descendants
+                if attrs.get("role") == "group"
+                and attrs.get(":aria-labelledby")
+                == "'assistant-msg-regen-label-' + index"
+            ]
+            assert len(regen_groups) == 1, (
+                "assistant-msg-menu must wrap model regeneration items in "
+                "role='group' labelled by assistant-msg-regen-label-{index}"
+            )
+            regen_labels = [
+                attrs
+                for _, attrs in regen_descendants
+                if attrs.get(":id") == "'assistant-msg-regen-label-' + index"
+                and attrs.get("role") == "presentation"
+            ]
+            assert len(regen_labels) == 1, (
+                "assistant-msg-menu regeneration heading must use "
+                "role='presentation' with matching :id"
+            )
 
             for pop_id in ("chat-settings-popover", "chat-reasoning-popover"):
                 trigger = parser.triggers_by_controls.get(pop_id)
@@ -3300,6 +3415,44 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     )
     assert '<svg aria-hidden="true"></svg>' in rendered_icon_caller
     assert "data-lucide=" not in rendered_icon_caller
+
+
+def test_cluster_ane_and_cache_observability_status_banners_render_persistent_live_regions():
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        '    <div x-show="accelerator.running" x-cloak class="mt-4 text-xs text-neutral-500">'
+    ) in rendered_cluster
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="accelerator.error" x-cloak class="mt-4 text-xs text-red-700" x-text="accelerator.error"></div>'
+    ) in rendered_cluster
+
+    rendered_modal = _render_template("dashboard/_modal_model_settings.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\""
+        ' x-cloak class="text-xs text-red-600" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\""
+        ' x-cloak class="text-xs text-amber-700" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="aneTuningForSelectedModel() && aneTuning.error" x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></div>'
+    ) in rendered_modal
+
+    rendered_cache = _render_template("dashboard/blocks/_cache_observability.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="stats.runtime_cache?.ssd_cache_unavailable" x-cloak'
+        ' class="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl flex items-center gap-2">'
+    ) in rendered_cache
+    assert (
+        '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
+    ) in rendered_cache
 
 
 def test_chat_workflows_adopt_shared_focus_helpers():
