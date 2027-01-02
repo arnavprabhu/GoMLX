@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 
 @testable import oMLX
@@ -257,5 +258,379 @@ final class LogRecordsTests: XCTestCase {
             XCTAssertFalse(payload.contains("/Users/alice/"))
         }
         XCTAssertTrue(serverLogText.contains("~/models/foo"))
+    }
+
+    // MARK: - Record-Based Raw Filtering & Case-Insensitive Matching
+
+    func testRecordBasedRawFilterMatchesLegacyFilterAcrossCases() {
+        let lines = [
+            "Traceback (most recent call last):",
+            "  File \"server.py\", line 42, in handle",
+            "2026-09-24 00:00:01,000 - omlx.server - TRACE - [req-alpha-1] - trace payload",
+            "2026-09-24 00:00:02,000 - omlx.server - DEBUG - [req-beta-2] - debug detail",
+            "2026-09-24 00:00:03,000 - omlx.engine - INFO - no request id info",
+            "  continuation line for info",
+            "2026-09-24 00:00:04,000 - omlx.server - WARNING - [req-gamma-3] - slow prefill",
+            "2026-09-24 00:00:05,000 - omlx.server - ERROR - [req-delta-4] - Timeout exceeded",
+            "  stack frame detail",
+            "2026-09-24 00:00:06,000 - omlx.server - CRITICAL - [req-omega-5] - fatal crash",
+        ]
+
+        let variants = [
+            lines.joined(separator: "\n"),
+            lines.joined(separator: "\n") + "\n",
+            "",
+            "\n",
+        ]
+
+        let filterCases: [(LogLevel, String)] = [
+            (.trace, ""),
+            (.debug, ""),
+            (.warning, ""),
+            (.error, ""),
+            (.critical, ""),
+            (.trace, "req-gamma-3"),
+            (.trace, "REQ-DELTA-4"),
+            (.warning, "req-delta-4"),
+            (.info, "traceback"),
+            (.trace, "stack frame detail"),
+            (.trace, "  TIMEOUT  "),
+            (.error, "no request id"),
+            (.trace, "nonexistent-keyword"),
+        ]
+
+        for text in variants {
+            let lineCount = text.isEmpty ? 0 : text.split(separator: "\n", omittingEmptySubsequences: false).count
+            let records = LogParser.parse(text, totalLines: lineCount)
+            for (level, query) in filterCases {
+                let expected = LogParser.filter(text, minLevel: level, query: query)
+                let actual = LogParser.filter(
+                    records,
+                    originalText: text,
+                    minLevel: level,
+                    query: query
+                )
+                XCTAssertEqual(
+                    actual,
+                    expected,
+                    "Mismatch for level=\(level.rawValue), query='\(query)', trailingNewline=\(text.hasSuffix("\n"))"
+                )
+            }
+        }
+    }
+
+    func testCaseInsensitiveRowMatchingAcrossFields() {
+        let text = [
+            "2026-09-24 12:34:56,789 - omlx.Scheduler - INFO - [req-1] - Batch Completed",
+            "2026-09-24 12:34:57,000 - omlx.Engine - WARNING - [-] - Memory High",
+        ].joined(separator: "\n")
+        let records = LogParser.parse(text, totalLines: 2)
+
+        // Match message case-insensitively
+        XCTAssertEqual(LogParser.rows(records, minLevel: .trace, query: "  batch completed ").count, 1)
+        // Match module case-insensitively
+        XCTAssertEqual(LogParser.rows(records, minLevel: .trace, query: "OMLX.SCHEDULER").count, 1)
+        // Match level case-insensitively
+        XCTAssertEqual(LogParser.rows(records, minLevel: .trace, query: "warning").count, 1)
+        // Match timestamp
+        XCTAssertEqual(LogParser.rows(records, minLevel: .trace, query: "12:34:56,789").count, 1)
+    }
+}
+
+// MARK: - LogsScreenVM Async Offloading, Debounce, Lazy Raw Text & Benchmark
+
+@MainActor
+final class LogsScreenVMTests: XCTestCase {
+    private func makeLine(
+        _ level: String,
+        _ message: String,
+        second: Int = 0,
+        requestID: String = "-"
+    ) -> String {
+        let hh = (second / 3600) % 24
+        let mm = (second / 60) % 60
+        let ss = second % 60
+        return String(
+            format: "2026-09-24 %02d:%02d:%02d,000 - omlx.server - %@ - [%@] - %@",
+            hh, mm, ss, level, requestID, message
+        )
+    }
+
+    private func makeLargeLogPayload(lineCount: Int) -> String {
+        let levels = ["TRACE", "DEBUG", "INFO", "WARNING", "ERROR"]
+        var lines: [String] = []
+        lines.reserveCapacity(lineCount)
+        lines.append("Traceback (most recent call last):")
+        var i = 1
+        while i < lineCount {
+            let level = levels[i % levels.count]
+            let reqID = "req-\(i % 250)"
+            if i % 100 == 0 {
+                lines.append(makeLine("ERROR", "Request timeout after 30s on batch \(i)", second: i, requestID: reqID))
+                if i + 1 < lineCount {
+                    lines.append("  at omlx.scheduler.step(batch=\(i))")
+                    i += 1
+                }
+            } else {
+                lines.append(makeLine(level, "Processed token batch \(i) latency=12.4ms", second: i, requestID: reqID))
+            }
+            i += 1
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    func testRapidSearchQueryCoalescesViaDebounceAndClearAndMinLevelApplyImmediately() async {
+        let sample = [
+            makeLine("INFO", "boot complete", second: 1),
+            makeLine("WARNING", "slow disk", second: 2),
+            makeLine("ERROR", "error reading socket", second: 3),
+            makeLine("ERROR", "fatal error occurred", second: 4),
+        ].joined(separator: "\n") + "\n"
+
+        let vm = LogsScreenVM(searchDebounceInterval: .milliseconds(150))
+        vm.apply(logs: sample, totalLines: 4)
+        await vm.waitForPendingUpdates()
+        XCTAssertEqual(vm.rows.count, 4)
+
+        let baselineRowBuilds = vm.rowsBuildCount
+
+        // Rapidly type a multi-character keyword within the 150ms debounce window.
+        let partials = ["e", "er", "err", "erro", "error"]
+        for (index, partial) in partials.enumerated() {
+            vm.searchQuery = partial
+            if index < partials.count - 1 {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // Still inside debounce window after the final keystroke: no redundant passes ran.
+        XCTAssertEqual(vm.rowsBuildCount, baselineRowBuilds)
+
+        await vm.waitForPendingUpdates()
+        XCTAssertEqual(
+            vm.rowsBuildCount,
+            baselineRowBuilds + 1,
+            "Rapid search keystrokes should coalesce into a single background filter pass"
+        )
+        XCTAssertEqual(vm.rows.count, 2)
+
+        // Empty-query clear applies without the 150ms debounce delay.
+        let clearStart = ContinuousClock.now
+        vm.searchQuery = ""
+        await vm.waitForPendingUpdates()
+        let clearElapsed = ContinuousClock.now - clearStart
+        XCTAssertLessThan(clearElapsed, .milliseconds(140), "Clearing searchQuery should not wait for debounce")
+        XCTAssertEqual(vm.rows.count, 4)
+
+        // minLevel change applies without artificial delay.
+        let levelStart = ContinuousClock.now
+        vm.minLevel = .error
+        await vm.waitForPendingUpdates()
+        let levelElapsed = ContinuousClock.now - levelStart
+        XCTAssertLessThan(levelElapsed, .milliseconds(140), "minLevel changes should not wait for debounce")
+        XCTAssertEqual(vm.rows.count, 2)
+    }
+
+    func testStaleBackgroundFilterResultsAreDiscarded() async {
+        let sample = [
+            makeLine("INFO", "alpha event", second: 1),
+            makeLine("INFO", "beta event", second: 2),
+            makeLine("INFO", "gamma event", second: 3),
+        ].joined(separator: "\n") + "\n"
+
+        let vm = LogsScreenVM(searchDebounceInterval: .zero)
+        vm.apply(logs: sample, totalLines: 3)
+        await vm.waitForPendingUpdates()
+        XCTAssertEqual(vm.rows.count, 3)
+
+        // Delay the older "alpha" filter so the newer "beta" filter finishes first.
+        vm.backgroundWorkHook = { label in
+            if label == "filter:alpha" {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+
+        vm.searchQuery = "alpha"
+        try? await Task.sleep(for: .milliseconds(20))
+        vm.searchQuery = "beta"
+
+        await vm.waitForPendingUpdates()
+        XCTAssertEqual(vm.rows.map(\.record.message), ["beta event"])
+
+        // Wait past the slow "alpha" task's completion to verify it is discarded.
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(
+            vm.rows.map(\.record.message),
+            ["beta event"],
+            "Older background filter result must never overwrite newer state"
+        )
+        XCTAssertGreaterThanOrEqual(vm.discardedUpdateCount, 1)
+    }
+
+    func testTableModeSkipsRawTextComputationUntilSwitchingToRaw() async {
+        let sample = [
+            "leading fragment line",
+            makeLine("DEBUG", "quiet line", second: 1, requestID: "req-10"),
+            makeLine("WARNING", "slow prefill", second: 2, requestID: "req-42"),
+            makeLine("ERROR", "timeout", second: 3, requestID: "req-42"),
+        ].joined(separator: "\n") + "\n"
+
+        let vm = LogsScreenVM(searchDebounceInterval: .zero)
+        XCTAssertEqual(vm.viewMode, .table)
+
+        vm.apply(logs: sample, totalLines: 4)
+        await vm.waitForPendingUpdates()
+        vm.minLevel = .warning
+        await vm.waitForPendingUpdates()
+        vm.searchQuery = "req-42"
+        await vm.waitForPendingUpdates()
+
+        // Regression guards: table mode must never eagerly build rawText or reparse logs.
+        XCTAssertEqual(vm.rawTextBuildCount, 0, "Table-mode updates must not compute rawText")
+        XCTAssertEqual(vm.rawText, "", "rawText must stay empty in table mode before switching to raw")
+        XCTAssertEqual(vm.parseExecutionCount, 1, "Filtering must reuse parsed records without reparsing")
+
+        // Switching to .raw materializes rawText lazily from parsed records.
+        vm.viewMode = .raw
+        await vm.waitForPendingUpdates()
+
+        XCTAssertEqual(vm.rawTextBuildCount, 1)
+        XCTAssertEqual(vm.parseExecutionCount, 1, "Switching to raw mode must not reparse logs")
+        XCTAssertEqual(
+            vm.rawText,
+            LogParser.filter(sample, minLevel: .warning, query: "req-42")
+        )
+    }
+
+    func testCopyToPasteboardComputesRawTextLazilyInRawModeOnly() async {
+        let previous = NSPasteboard.general.string(forType: .string)
+        defer {
+            if let previous {
+                Clipboard.copy(previous)
+            }
+        }
+
+        let sample = [
+            makeLine("INFO", "ignored info", second: 1, requestID: "req-1"),
+            makeLine("ERROR", "important error", second: 2, requestID: "req-2"),
+        ].joined(separator: "\n") + "\n"
+
+        let vm = LogsScreenVM(searchDebounceInterval: .zero)
+        vm.apply(logs: sample, totalLines: 2)
+        await vm.waitForPendingUpdates()
+        vm.minLevel = .error
+        await vm.waitForPendingUpdates()
+
+        // In .table mode, copyToPasteboard copies logText without building rawText.
+        vm.copyToPasteboard()
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), sample)
+        XCTAssertEqual(vm.rawTextBuildCount, 0)
+
+        // Switching to .raw and copying immediately materializes filtered rawText on demand.
+        vm.viewMode = .raw
+        vm.copyToPasteboard()
+        let expectedRaw = LogParser.filter(sample, minLevel: .error)
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), expectedRaw)
+        XCTAssertEqual(vm.rawText, expectedRaw)
+        XCTAssertGreaterThanOrEqual(vm.rawTextBuildCount, 1)
+    }
+
+    func testSelectedRowInvalidationAndStopCancelsInFlightTasks() async {
+        let sample = [
+            makeLine("INFO", "first", second: 1),
+            makeLine("ERROR", "second", second: 2),
+        ].joined(separator: "\n") + "\n"
+
+        let vm = LogsScreenVM(searchDebounceInterval: .milliseconds(200))
+        vm.apply(logs: sample, totalLines: 2)
+        await vm.waitForPendingUpdates()
+        XCTAssertEqual(vm.rows.count, 2)
+
+        let firstRow = vm.rows[0]
+        vm.toggleSelection(firstRow)
+        XCTAssertEqual(vm.selectedRowID, firstRow.id)
+
+        // Poll with updated logs where the selected line disappeared invalidates selection.
+        let rotated = [
+            makeLine("INFO", "third", second: 3),
+            makeLine("ERROR", "fourth", second: 4),
+        ].joined(separator: "\n") + "\n"
+        vm.apply(logs: rotated, totalLines: 10)
+        await vm.waitForPendingUpdates()
+        XCTAssertNil(vm.selectedRowID)
+
+        // stop() cancels a pending debounced search before it executes.
+        let buildsBeforeStop = vm.rowsBuildCount
+        vm.searchQuery = "fourth"
+        vm.stop()
+        try? await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(vm.rowsBuildCount, buildsBeforeStop)
+    }
+
+    func testBenchmark20kLinesMainThreadAndFilterPerformance() async {
+        let lineCount = 20_000
+        let payload = makeLargeLogPayload(lineCount: lineCount)
+
+        // Baseline: synchronous parse + rows + raw filter on @MainActor (previous implementation).
+        let baselineApplyStart = CFAbsoluteTimeGetCurrent()
+        let baselineRecords = LogParser.parse(payload, totalLines: lineCount)
+        let baselineRows = LogParser.rows(baselineRecords, minLevel: .trace, query: "")
+        _ = LogParser.filter(payload, minLevel: .trace, query: "")
+        let baselineApplyMs = (CFAbsoluteTimeGetCurrent() - baselineApplyStart) * 1000.0
+
+        let baselineFilterStart = CFAbsoluteTimeGetCurrent()
+        let baselineFilteredRows = LogParser.rows(baselineRecords, minLevel: .warning, query: "timeout")
+        let baselineFilteredRaw = LogParser.filter(payload, minLevel: .warning, query: "timeout")
+        let baselineFilterMs = (CFAbsoluteTimeGetCurrent() - baselineFilterStart) * 1000.0
+
+        // After: offloaded LogsScreenVM in .table mode with lazy rawText.
+        let vm = LogsScreenVM(searchDebounceInterval: .zero)
+
+        let afterApplyMainStart = CFAbsoluteTimeGetCurrent()
+        vm.apply(logs: payload, totalLines: lineCount)
+        let afterApplyMainMs = (CFAbsoluteTimeGetCurrent() - afterApplyMainStart) * 1000.0
+        await vm.waitForPendingUpdates()
+
+        XCTAssertEqual(vm.rows.count, baselineRows.count)
+        XCTAssertEqual(vm.parseExecutionCount, 1)
+        XCTAssertEqual(vm.rawTextBuildCount, 0)
+
+        let afterKeystrokeMainStart = CFAbsoluteTimeGetCurrent()
+        vm.searchQuery = "timeout"
+        let afterKeystrokeMainMs = (CFAbsoluteTimeGetCurrent() - afterKeystrokeMainStart) * 1000.0
+        await vm.waitForPendingUpdates()
+
+        let afterFilterTotalStart = CFAbsoluteTimeGetCurrent()
+        vm.minLevel = .warning
+        await vm.waitForPendingUpdates()
+        let afterFilterTotalMs = (CFAbsoluteTimeGetCurrent() - afterFilterTotalStart) * 1000.0
+
+        XCTAssertEqual(vm.rows.count, baselineFilteredRows.count)
+        XCTAssertEqual(vm.parseExecutionCount, 1, "Table-mode filter must not reparse raw logs")
+        XCTAssertEqual(vm.rawTextBuildCount, 0, "Table-mode filter must not eagerly rebuild rawText")
+        XCTAssertLessThan(afterApplyMainMs, 5.0, "Main-thread work for 20k-line apply should stay under 5 ms")
+        XCTAssertLessThan(afterKeystrokeMainMs, 5.0, "Main-thread work per search keystroke should stay under 5 ms")
+
+        // Verify lazy raw projection matches legacy LogParser.filter on 20,000 lines.
+        let lazyRawStart = CFAbsoluteTimeGetCurrent()
+        vm.viewMode = .raw
+        await vm.waitForPendingUpdates()
+        let lazyRawMs = (CFAbsoluteTimeGetCurrent() - lazyRawStart) * 1000.0
+
+        XCTAssertEqual(vm.rawText, baselineFilteredRaw)
+        XCTAssertEqual(vm.parseExecutionCount, 1)
+        XCTAssertEqual(vm.rawTextBuildCount, 1)
+
+        print(
+            String(
+                format: "[LogsBenchmark 20k] baselineApply=%.2fms afterApplyMain=%.3fms afterKeystrokeMain=%.3fms baselineFilter=%.2fms afterTableFilter=%.2fms lazyRaw=%.2fms",
+                baselineApplyMs,
+                afterApplyMainMs,
+                afterKeystrokeMainMs,
+                baselineFilterMs,
+                afterFilterTotalMs,
+                lazyRawMs
+            )
+        )
     }
 }

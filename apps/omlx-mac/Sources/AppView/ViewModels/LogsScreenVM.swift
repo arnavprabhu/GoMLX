@@ -551,22 +551,51 @@ enum LogViewMode: Sendable {
 @MainActor
 @Observable
 final class LogsScreenVM {
+    static let defaultSearchDebounce: Duration = .milliseconds(150)
+
     // Defaults match the web UI log viewer.
     var lines: Int = 500
     var selectedFile: String = "" {
         didSet { if selectedFile != oldValue { selectedRowID = nil } }
     }
-    var viewMode: LogViewMode = .table
+    var viewMode: LogViewMode = .table {
+        didSet {
+            guard viewMode != oldValue else { return }
+            if viewMode == .raw {
+                if rawTextDirty, parseTask == nil, filterTask == nil {
+                    scheduleRawTextRebuild()
+                }
+            } else {
+                rawTask?.cancel()
+                rawTask = nil
+            }
+        }
+    }
     var minLevel: LogLevel = .trace {
         didSet {
+            guard minLevel != oldValue else { return }
             selectedRowID = nil
-            rebuildRows()
+            filterGeneration &+= 1
+            rawGeneration &+= 1
+            rawTextDirty = !logText.isEmpty || !rawText.isEmpty
+            pendingSearchDebounce = false
+            rawTask?.cancel()
+            rawTask = nil
+            scheduleFilter(debounce: false)
         }
     }
     var searchQuery: String = "" {
         didSet {
+            guard searchQuery != oldValue else { return }
             selectedRowID = nil
-            rebuildRows()
+            filterGeneration &+= 1
+            rawGeneration &+= 1
+            rawTextDirty = !logText.isEmpty || !rawText.isEmpty
+            let shouldDebounce = !searchQuery.isEmpty
+            pendingSearchDebounce = shouldDebounce
+            rawTask?.cancel()
+            rawTask = nil
+            scheduleFilter(debounce: shouldDebounce)
         }
     }
     var autoScroll = true
@@ -585,6 +614,18 @@ final class LogsScreenVM {
     @ObservationIgnored
     private var records: [LogRecord] = []
     @ObservationIgnored
+    private var dataGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var recordsDataGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var filterGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var rawGeneration: UInt64 = 0
+    @ObservationIgnored
+    private var rawTextDirty: Bool = false
+    @ObservationIgnored
+    private var pendingSearchDebounce: Bool = false
+    @ObservationIgnored
     private weak var client: OMLXClient?
     private var serverState: ServerProcess.State = .stopped
     @ObservationIgnored
@@ -593,6 +634,31 @@ final class LogsScreenVM {
     private var config: AppConfig = .default
     @ObservationIgnored
     private var pollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var parseTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var filterTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var rawTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private let searchDebounceInterval: Duration
+    @ObservationIgnored
+    var backgroundWorkHook: (@Sendable (String) async -> Void)?
+
+    // Internal counters for regression tests and benchmarks.
+    @ObservationIgnored
+    private(set) var parseExecutionCount: Int = 0
+    @ObservationIgnored
+    private(set) var rowsBuildCount: Int = 0
+    @ObservationIgnored
+    private(set) var rawTextBuildCount: Int = 0
+    @ObservationIgnored
+    private(set) var discardedUpdateCount: Int = 0
+
+    init(searchDebounceInterval: Duration = LogsScreenVM.defaultSearchDebounce) {
+        self.searchDebounceInterval = searchDebounceInterval
+    }
 
     var selectedRow: LogRow? {
         rows.first { $0.id == selectedRowID }
@@ -689,6 +755,12 @@ final class LogsScreenVM {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+        parseTask?.cancel()
+        parseTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        rawTask?.cancel()
+        rawTask = nil
     }
 
     func reload() async {
@@ -704,7 +776,14 @@ final class LogsScreenVM {
     }
 
     func copyToPasteboard() {
-        Clipboard.copy(viewMode == .raw ? rawText : logText)
+        if viewMode == .raw {
+            if rawTextDirty {
+                materializeRawTextSynchronously()
+            }
+            Clipboard.copy(rawText)
+        } else {
+            Clipboard.copy(logText)
+        }
     }
 
     func revealInFinder() {
@@ -732,8 +811,75 @@ final class LogsScreenVM {
         guard logs != logText || totalLines != self.totalLines else { return }
         logText = logs
         self.totalLines = totalLines
-        records = LogParser.parse(logs, totalLines: totalLines)
-        rebuildRows()
+        dataGeneration &+= 1
+        filterGeneration &+= 1
+        rawGeneration &+= 1
+        rawTextDirty = true
+        pendingSearchDebounce = false
+
+        let dataGen = dataGeneration
+        let filterGen = filterGeneration
+        let rawGen = rawGeneration
+        let minLevelSnapshot = minLevel
+        let querySnapshot = searchQuery
+        let includeRaw = viewMode == .raw
+        let hook = backgroundWorkHook
+
+        parseTask?.cancel()
+        filterTask?.cancel()
+        filterTask = nil
+        rawTask?.cancel()
+        rawTask = nil
+
+        parseTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let hook {
+                await hook("parse:\(totalLines)")
+            }
+            guard !Task.isCancelled else { return }
+            let parsedRecords = LogParser.parse(logs, totalLines: totalLines)
+            guard !Task.isCancelled else { return }
+            let computedRows = LogParser.rows(
+                parsedRecords,
+                minLevel: minLevelSnapshot,
+                query: querySnapshot
+            )
+            let computedRaw: String?
+            if includeRaw {
+                guard !Task.isCancelled else { return }
+                computedRaw = LogParser.filter(
+                    parsedRecords,
+                    originalText: logs,
+                    minLevel: minLevelSnapshot,
+                    query: querySnapshot
+                )
+            } else {
+                computedRaw = nil
+            }
+            await self?.applyParseSnapshot(
+                records: parsedRecords,
+                rows: computedRows,
+                rawText: computedRaw,
+                dataGen: dataGen,
+                filterGen: filterGen,
+                rawGen: rawGen
+            )
+        }
+    }
+
+    /// Awaits all currently scheduled parse, filter, and raw-text tasks.
+    /// Intended for deterministic async verification in unit tests.
+    func waitForPendingUpdates() async {
+        while true {
+            let pendingParse = parseTask
+            let pendingFilter = filterTask
+            let pendingRaw = rawTask
+            if pendingParse == nil && pendingFilter == nil && pendingRaw == nil {
+                return
+            }
+            await pendingParse?.value
+            await pendingFilter?.value
+            await pendingRaw?.value
+        }
     }
 
     private var isServerRunning: Bool {
@@ -741,12 +887,211 @@ final class LogsScreenVM {
         return false
     }
 
-    private func rebuildRows() {
-        rows = LogParser.rows(records, minLevel: minLevel, query: searchQuery)
-        rawText = LogParser.filter(logText, minLevel: minLevel, query: searchQuery)
+    private func invalidateSelectionIfNeeded() {
         if let id = selectedRowID, !rows.contains(where: { $0.id == id }) {
             selectedRowID = nil
         }
+    }
+
+    private func materializeRawTextSynchronously() {
+        rawTask?.cancel()
+        rawTask = nil
+        rawGeneration &+= 1
+        if recordsDataGeneration == dataGeneration {
+            rawText = LogParser.filter(
+                records,
+                originalText: logText,
+                minLevel: minLevel,
+                query: searchQuery
+            )
+        } else {
+            rawText = LogParser.filter(
+                logText,
+                minLevel: minLevel,
+                query: searchQuery
+            )
+        }
+        rawTextBuildCount += 1
+        rawTextDirty = false
+    }
+
+    private func scheduleFilter(debounce: Bool) {
+        filterTask?.cancel()
+        filterTask = nil
+
+        // Wait for the in-flight parse of the latest payload to finish before
+        // filtering; `applyParseSnapshot` will kick off filtering on the fresh records.
+        guard recordsDataGeneration == dataGeneration else { return }
+
+        let dataGen = dataGeneration
+        let filterGen = filterGeneration
+        let rawGen = rawGeneration
+        let recordsSnapshot = records
+        let logTextSnapshot = logText
+        let minLevelSnapshot = minLevel
+        let querySnapshot = searchQuery
+        let includeRaw = viewMode == .raw
+        let delay: Duration? = debounce ? searchDebounceInterval : nil
+        let hook = backgroundWorkHook
+
+        filterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let delay, delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let hook {
+                await hook("filter:\(querySnapshot)")
+            }
+            let computedRows = LogParser.rows(
+                recordsSnapshot,
+                minLevel: minLevelSnapshot,
+                query: querySnapshot
+            )
+            let computedRaw: String?
+            if includeRaw {
+                computedRaw = LogParser.filter(
+                    recordsSnapshot,
+                    originalText: logTextSnapshot,
+                    minLevel: minLevelSnapshot,
+                    query: querySnapshot
+                )
+            } else {
+                computedRaw = nil
+            }
+            await self?.applyFilterSnapshot(
+                rows: computedRows,
+                rawText: computedRaw,
+                dataGen: dataGen,
+                filterGen: filterGen,
+                rawGen: rawGen
+            )
+        }
+    }
+
+    private func scheduleRawTextRebuild() {
+        rawTask?.cancel()
+        rawTask = nil
+
+        guard recordsDataGeneration == dataGeneration else { return }
+
+        rawGeneration &+= 1
+        let dataGen = dataGeneration
+        let filterGen = filterGeneration
+        let rawGen = rawGeneration
+        let recordsSnapshot = records
+        let logTextSnapshot = logText
+        let minLevelSnapshot = minLevel
+        let querySnapshot = searchQuery
+        let hook = backgroundWorkHook
+
+        rawTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let hook {
+                await hook("raw:\(querySnapshot)")
+            }
+            guard !Task.isCancelled else { return }
+            let computedRaw = LogParser.filter(
+                recordsSnapshot,
+                originalText: logTextSnapshot,
+                minLevel: minLevelSnapshot,
+                query: querySnapshot
+            )
+            await self?.applyRawSnapshot(
+                rawText: computedRaw,
+                dataGen: dataGen,
+                filterGen: filterGen,
+                rawGen: rawGen
+            )
+        }
+    }
+
+    private func applyParseSnapshot(
+        records parsedRecords: [LogRecord],
+        rows computedRows: [LogRow],
+        rawText computedRaw: String?,
+        dataGen: UInt64,
+        filterGen: UInt64,
+        rawGen: UInt64
+    ) {
+        parseExecutionCount += 1
+        rowsBuildCount += 1
+        if computedRaw != nil {
+            rawTextBuildCount += 1
+        }
+
+        guard dataGen == dataGeneration else {
+            discardedUpdateCount += 1
+            return
+        }
+
+        parseTask = nil
+        self.records = parsedRecords
+        self.recordsDataGeneration = dataGen
+
+        if filterGen == filterGeneration {
+            self.rows = computedRows
+            invalidateSelectionIfNeeded()
+            if let computedRaw, rawGen == rawGeneration {
+                self.rawText = computedRaw
+                self.rawTextDirty = false
+            } else if viewMode == .raw && rawTextDirty {
+                scheduleRawTextRebuild()
+            }
+        } else {
+            discardedUpdateCount += 1
+            scheduleFilter(debounce: pendingSearchDebounce)
+        }
+    }
+
+    private func applyFilterSnapshot(
+        rows computedRows: [LogRow],
+        rawText computedRaw: String?,
+        dataGen: UInt64,
+        filterGen: UInt64,
+        rawGen: UInt64
+    ) {
+        rowsBuildCount += 1
+        if computedRaw != nil {
+            rawTextBuildCount += 1
+        }
+
+        guard dataGen == dataGeneration, filterGen == filterGeneration else {
+            discardedUpdateCount += 1
+            return
+        }
+
+        filterTask = nil
+        pendingSearchDebounce = false
+        self.rows = computedRows
+        invalidateSelectionIfNeeded()
+
+        if let computedRaw, rawGen == rawGeneration {
+            self.rawText = computedRaw
+            self.rawTextDirty = false
+        } else if viewMode == .raw && rawTextDirty {
+            scheduleRawTextRebuild()
+        }
+    }
+
+    private func applyRawSnapshot(
+        rawText computedRaw: String,
+        dataGen: UInt64,
+        filterGen: UInt64,
+        rawGen: UInt64
+    ) {
+        rawTextBuildCount += 1
+
+        guard dataGen == dataGeneration, filterGen == filterGeneration, rawGen == rawGeneration else {
+            discardedUpdateCount += 1
+            return
+        }
+
+        rawTask = nil
+        self.rawText = computedRaw
+        self.rawTextDirty = false
     }
 
     private func loadFromDisk(file: String?) async {
@@ -763,6 +1108,7 @@ final class LogsScreenVM {
             }
             self.isOfflineMode = true
             self.lastError = nil
+            await parseTask?.value
         } catch {
             self.isOfflineMode = true
             self.lastError = error.omlxDescription
@@ -785,6 +1131,7 @@ final class LogsScreenVM {
                 }
                 self.isOfflineMode = false
                 self.lastError = nil
+                await parseTask?.value
                 return
             } catch {
                 // Server HTTP call failed while running; fall back to local disk logs
