@@ -278,6 +278,19 @@ private struct TransformersEngineSection: View {
     let client: OMLXClient
 
     @Environment(AppServices.self) private var services
+    @State private var confirmingTorchRemoval = false
+
+    private var torchRemovalMessage: String {
+        if let sizeBytes = vm.transformers?.runtime.sizeBytes, sizeBytes > 0 {
+            let size = ByteFormat.binary(Int64(sizeBytes))
+            return String(localized: "integrations.transformers.remove.confirm_message_size",
+                          defaultValue: "This will delete the downloaded PyTorch runtime (\(size)) from disk. You will need to download it again to use the Transformers engine.",
+                          comment: "Body text inside the remove PyTorch runtime confirmation dialog when disk size is known; placeholder is formatted size")
+        }
+        return String(localized: "integrations.transformers.remove.confirm_message",
+                      defaultValue: "This will delete the downloaded PyTorch runtime from disk. You will need to download it again to use the Transformers engine.",
+                      comment: "Body text inside the remove PyTorch runtime confirmation dialog when disk size is unknown")
+    }
 
     private var runtimeText: String {
         guard let status = vm.transformers else { return "" }
@@ -328,13 +341,20 @@ private struct TransformersEngineSection: View {
                                  total: Double(runtime?.downloadBytes ?? 0))
                         .frame(width: 120)
                 } else if runtime?.state == "installed" {
-                    Button(String(localized: "integrations.transformers.remove",
-                                  defaultValue: "Remove",
-                                  comment: "Button that deletes the PyTorch runtime")) {
-                        Task { await vm.removeTorchRuntime(client: client) }
+                    Button {
+                        confirmingTorchRemoval = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            if vm.removingTorchRuntime {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(String(localized: "integrations.transformers.remove",
+                                        defaultValue: "Remove",
+                                        comment: "Button that deletes the PyTorch runtime"))
+                        }
                     }
-                    .buttonStyle(.omlx(.normal, size: .small))
-                    .disabled(runtime?.active == true)
+                    .buttonStyle(.omlx(.destructive, size: .small))
+                    .disabled(runtime?.active == true || vm.removingTorchRuntime)
                     .help(runtime?.active == true
                           ? String(localized: "integrations.transformers.remove.in_use",
                                    defaultValue: "The server is using it. Turn off the engine and restart the server to remove it.",
@@ -384,6 +404,26 @@ private struct TransformersEngineSection: View {
             LatestTransformersRows(vm: vm, client: client)
         }
         .task { await vm.loadLatestTransformersOnPyPI(client: client) }
+        .confirmationDialog(
+            String(localized: "integrations.transformers.remove.confirm_title",
+                   defaultValue: "Remove PyTorch Runtime?",
+                   comment: "Confirmation dialog title before deleting the downloaded PyTorch runtime"),
+            isPresented: $confirmingTorchRemoval,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "integrations.transformers.remove.confirm_button",
+                          defaultValue: "Remove PyTorch Runtime",
+                          comment: "Destructive confirm button inside the remove PyTorch runtime dialog"),
+                   role: .destructive) {
+                Task { await vm.removeTorchRuntime(client: client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Generic cancel button"),
+                   role: .cancel) {}
+        } message: {
+            Text(torchRemovalMessage)
+        }
     }
 }
 
@@ -392,6 +432,18 @@ private struct LatestTransformersRows: View {
     let client: OMLXClient
 
     @Environment(AppServices.self) private var services
+    @State private var confirmingLatestRemoval = false
+
+    private var latestRemovalMessage: String {
+        if let version = vm.transformers?.latest.version, !version.isEmpty {
+            return String(localized: "integrations.transformers.latest.remove.confirm_message_version",
+                          defaultValue: "This will delete downloaded Transformers \(version) from disk. You will need to download it again to use it instead of the bundled version.",
+                          comment: "Body text inside the remove Latest Transformers confirmation dialog when version is known; placeholder is version")
+        }
+        return String(localized: "integrations.transformers.latest.remove.confirm_message",
+                      defaultValue: "This will delete the downloaded Transformers package from disk. You will need to download it again to use it instead of the bundled version.",
+                      comment: "Body text inside the remove Latest Transformers confirmation dialog")
+    }
 
     private var latestText: String {
         guard let latest = vm.transformers?.latest else { return "" }
@@ -452,15 +504,23 @@ private struct LatestTransformersRows: View {
                             Task { await vm.downloadLatestTransformers(client: client) }
                         }
                         .buttonStyle(.omlx(.primary, size: .small))
+                        .disabled(vm.removingLatestTransformers)
                     }
                     if latest?.state == "installed" {
-                        Button(String(localized: "integrations.transformers.remove",
-                                      defaultValue: "Remove",
-                                      comment: "Button that deletes the PyTorch runtime")) {
-                            Task { await vm.removeLatestTransformers(client: client) }
+                        Button {
+                            confirmingLatestRemoval = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                if vm.removingLatestTransformers {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(String(localized: "integrations.transformers.remove",
+                                            defaultValue: "Remove",
+                                            comment: "Button that deletes the PyTorch runtime"))
+                            }
                         }
-                        .buttonStyle(.omlx(.normal, size: .small))
-                        .disabled(inUse)
+                        .buttonStyle(.omlx(.destructive, size: .small))
+                        .disabled(inUse || vm.removingLatestTransformers)
                         .help(inUse
                               ? String(localized: "integrations.transformers.latest.in_use",
                                        defaultValue: "The server is using it. Turn it off and restart the server to remove it.",
@@ -469,6 +529,26 @@ private struct LatestTransformersRows: View {
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            String(localized: "integrations.transformers.latest.remove.confirm_title",
+                   defaultValue: "Remove Latest Transformers?",
+                   comment: "Confirmation dialog title before deleting the downloaded Latest Transformers package"),
+            isPresented: $confirmingLatestRemoval,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "integrations.transformers.latest.remove.confirm_button",
+                          defaultValue: "Remove Latest Transformers",
+                          comment: "Destructive confirm button inside the remove Latest Transformers dialog"),
+                   role: .destructive) {
+                Task { await vm.removeLatestTransformers(client: client) }
+            }
+            Button(String(localized: "common.cancel",
+                          defaultValue: "Cancel",
+                          comment: "Generic cancel button"),
+                   role: .cancel) {}
+        } message: {
+            Text(latestRemovalMessage)
         }
 
         Row(label: String(localized: "integrations.transformers.latest.enabled",

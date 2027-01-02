@@ -56,6 +56,8 @@ final class IntegrationsScreenVM: SettingsBindable {
     var transformersEngineEnabled = false
     var latestTransformersEnabled = false
     private(set) var latestTransformersOnPyPI: GlobalSettingsDTO.LatestTransformersOnPyPI?
+    private(set) var removingTorchRuntime = false
+    private(set) var removingLatestTransformers = false
 
     // MarkItDown
     var markitdownEnabled = true
@@ -629,28 +631,57 @@ final class IntegrationsScreenVM: SettingsBindable {
         }
     }
 
-    func restartServer(services: AppServices, client: OMLXClient) async {
+    func restartServer(
+        services: AppServices,
+        client: OMLXClient,
+        pollAttempts: Int = 60,
+        pollInterval: Duration = .seconds(1)
+    ) async {
         do {
             try await services.restartServer()
         } catch {
             lastError = error.omlxDescription
             return
         }
-        for _ in 0..<60 {
-            try? await Task.sleep(for: .seconds(1))
+        await waitForServerAfterRestart(client: client, pollAttempts: pollAttempts, pollInterval: pollInterval)
+    }
+
+    func waitForServerAfterRestart(
+        client: OMLXClient,
+        pollAttempts: Int = 60,
+        pollInterval: Duration = .seconds(1)
+    ) async {
+        let attempts = max(1, pollAttempts)
+        for _ in 0..<attempts {
+            do {
+                try await Task.sleep(for: pollInterval)
+            } catch {
+                return
+            }
             if let status = try? await client.getTransformersRuntime() {
                 transformers = status
                 lastError = nil
                 return
             }
         }
+        lastError = String(
+            localized: "integrations.transformers.restart_timeout",
+            defaultValue: "The server did not respond within 60 seconds after restarting. Check the server status or logs.",
+            comment: "Error banner shown when polling the server after a Transformers restart times out"
+        )
     }
 
     func removeTorchRuntime(client: OMLXClient) async {
+        guard !removingTorchRuntime else { return }
+        removingTorchRuntime = true
+        defer { removingTorchRuntime = false }
         await remove(client: client) { try await client.removeTransformersRuntime() }
     }
 
     func removeLatestTransformers(client: OMLXClient) async {
+        guard !removingLatestTransformers else { return }
+        removingLatestTransformers = true
+        defer { removingLatestTransformers = false }
         await remove(client: client) { try await client.removeLatestTransformers() }
     }
 
@@ -660,6 +691,7 @@ final class IntegrationsScreenVM: SettingsBindable {
     ) async {
         do {
             transformers = try await call()
+            lastError = nil
             await load(client: client)
         } catch {
             lastError = error.omlxDescription

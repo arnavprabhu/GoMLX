@@ -83,8 +83,6 @@ enum ClipboardAccess {
     }
 
     static func openSystemSettings() {
-        let link = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
-        guard let url = URL(string: link) else { return }
-        NSWorkspace.shared.open(url)
+        PrivacySettings.open()
     }
 }

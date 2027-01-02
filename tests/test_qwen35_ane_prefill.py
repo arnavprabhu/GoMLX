@@ -1,5 +1,6 @@
 import logging
 import re
+import sys
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,13 +133,20 @@ def test_ane_hybrid_drift_defects_stay_fixed():
     assert "@{}" not in init_helper
 
     # 3. ane_dual_cpu_fp16_q4_swiglu_t forwards to ane_dual_cpu_fp16_swiglu_t
-    #    with bits = 4 so K % group_size != 0 is enforced uniformly.
+    #    with bits = 4 and both route through validate_hybrid_affine so
+    #    gpu_scales.ndim() == 2 and K % group_size == 0 are enforced uniformly.
     q4_wrapper = source.split("array ane_dual_cpu_fp16_q4_swiglu_t(", 1)[1]
     q4_wrapper = q4_wrapper.split("array ane_q4_swiglu_down_t(", 1)[0]
     assert "return ane_dual_cpu_fp16_swiglu_t(" in q4_wrapper
     swiglu_entry = source.split("array ane_dual_cpu_fp16_swiglu_t(", 1)[1]
     swiglu_entry = swiglu_entry.split("array ane_dual_affine_swiglu_t(", 1)[0]
-    assert "K % group_size != 0" in swiglu_entry
+    assert "validate_hybrid_affine(" in swiglu_entry
+    affine_cfg = source.split("bool is_valid_affine_gpu_config(", 1)[1]
+    affine_cfg = affine_cfg.split("bool is_valid_affine_gpu_shape(", 1)[0]
+    assert "gpu_scales.ndim() == 2" in affine_cfg
+    affine_shape = source.split("bool is_valid_affine_gpu_shape(", 1)[1]
+    affine_shape = affine_shape.split("bool ane_model_matches(", 1)[0]
+    assert "K % group_size == 0" in affine_shape
 
 
 @pytest.fixture(autouse=True)
@@ -189,15 +197,9 @@ class _GDN(nn.Module):
 class _Q6MLP(nn.Module):
     def __init__(self):
         super().__init__()
-        self.gate_proj = nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=6
-        )
-        self.up_proj = nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=6
-        )
-        self.down_proj = nn.QuantizedLinear(
-            256, 128, bias=False, group_size=64, bits=6
-        )
+        self.gate_proj = nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=6)
+        self.up_proj = nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=6)
+        self.down_proj = nn.QuantizedLinear(256, 128, bias=False, group_size=64, bits=6)
         for linear in (self.gate_proj, self.up_proj, self.down_proj):
             linear.scales = linear.scales.astype(mx.bfloat16)
             linear.biases = linear.biases.astype(mx.bfloat16)
@@ -209,15 +211,9 @@ class _Q6GDN(nn.Module):
         self.in_proj_qkv = nn.QuantizedLinear(
             128, 256, bias=False, group_size=64, bits=6
         )
-        self.in_proj_z = nn.QuantizedLinear(
-            128, 128, bias=False, group_size=64, bits=6
-        )
-        self.in_proj_b = nn.QuantizedLinear(
-            128, 48, bias=False, group_size=64, bits=6
-        )
-        self.in_proj_a = nn.QuantizedLinear(
-            128, 48, bias=False, group_size=64, bits=6
-        )
+        self.in_proj_z = nn.QuantizedLinear(128, 128, bias=False, group_size=64, bits=6)
+        self.in_proj_b = nn.QuantizedLinear(128, 48, bias=False, group_size=64, bits=6)
+        self.in_proj_a = nn.QuantizedLinear(128, 48, bias=False, group_size=64, bits=6)
         for linear in (
             self.in_proj_qkv,
             self.in_proj_z,
@@ -450,9 +446,7 @@ def test_validator_and_warning_share_one_minimum(caplog):
         )
 
     exact = SimpleNamespace(
-        config=SimpleNamespace(
-            prefill_step_size=2048, paged_cache_block_size=minimum
-        ),
+        config=SimpleNamespace(prefill_step_size=2048, paged_cache_block_size=minimum),
         _qwen35_prefill_floor=4096,
         block_aware_cache=object(),
     )
@@ -495,9 +489,7 @@ def test_wide_tile_tail_routes_native_qmm_from_min_tokens(monkeypatch):
         _omlx_ane_prefill_config=ane_patch._AnePrefillConfig(4096, 0.5, 8),
     )
 
-    result = ane_patch._backend(
-        mlp, mx.zeros((1, 4096 + 2048, 8), dtype=mx.float16)
-    )
+    result = ane_patch._backend(mlp, mx.zeros((1, 4096 + 2048, 8), dtype=mx.float16))
 
     assert result is not None
     mx.eval(result)
@@ -544,9 +536,7 @@ def test_mlp_wide_call_tiles_full_blocks_and_keeps_gpu_tail(monkeypatch):
         _omlx_ane_prefill_config=ane_patch._AnePrefillConfig(2048, 0.53, 8),
     )
 
-    result = ane_patch._backend(
-        mlp, mx.zeros((1, 4095, 8), dtype=mx.float16)
-    )
+    result = ane_patch._backend(mlp, mx.zeros((1, 4095, 8), dtype=mx.float16))
     mx.eval(result)
 
     assert result.shape == (1, 4095, 8)
@@ -626,9 +616,7 @@ def test_low_fraction_wide_mlp_still_dispatches_complete_tile(monkeypatch):
         down_proj=lambda value: value,
         _omlx_ane_prefill_config=ane_patch._AnePrefillConfig(2048, 0.25, 8),
     )
-    result = ane_patch._backend(
-        mlp, mx.zeros((1, 4095, 8), dtype=mx.float16)
-    )
+    result = ane_patch._backend(mlp, mx.zeros((1, 4095, 8), dtype=mx.float16))
     assert result is not None
     mx.eval(result)
     assert calls == [2048]
@@ -652,9 +640,7 @@ def test_gdn_wide_call_tiles_only_tokenwise_projections(monkeypatch):
 
         def __call__(self, block):
             calls.append((self.value, int(block.shape[-2])))
-            return mx.full(
-                (1, block.shape[-2], 1), self.value, dtype=block.dtype
-            )
+            return mx.full((1, block.shape[-2], 1), self.value, dtype=block.dtype)
 
     monkeypatch.setattr(ane_patch, "_gdn_backend_exact", exact)
     monkeypatch.setattr(mx, "async_eval", lambda *values: scheduled.append(values))
@@ -667,14 +653,10 @@ def test_gdn_wide_call_tiles_only_tokenwise_projections(monkeypatch):
         _omlx_ane_gdn_config=ane_patch._AneGDNConfig(2048, 0.50, 8),
     )
 
-    result = ane_patch._gdn_backend(
-        gdn, mx.zeros((1, 4095, 8), dtype=mx.float16)
-    )
+    result = ane_patch._gdn_backend(gdn, mx.zeros((1, 4095, 8), dtype=mx.float16))
     assert result is not None
     assert len(scheduled) == 1
-    assert all(
-        actual is expected for actual, expected in zip(scheduled[0], result)
-    )
+    assert all(actual is expected for actual, expected in zip(scheduled[0], result))
     mx.eval(*result)
 
     assert [part.shape for part in result] == [(1, 4095, 1)] * 4
@@ -788,13 +770,9 @@ def test_enable_marks_only_requested_number_of_loaded_mlps(monkeypatch):
 
 
 @pytest.mark.parametrize("available", [False, True])
-def test_cpu_shared_resource_scheduler_is_capability_guarded(
-    monkeypatch, available
-):
+def test_cpu_shared_resource_scheduler_is_capability_guarded(monkeypatch, available):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
-    monkeypatch.setattr(
-        fast, "cpu_shared_resource_available", lambda: available
-    )
+    monkeypatch.setattr(fast, "cpu_shared_resource_available", lambda: available)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     captured = []
@@ -914,9 +892,7 @@ def test_enable_logs_gdn_starvation_when_budget_exhausted(monkeypatch, caplog):
 def test_enable_packs_all_dual_layers_into_two_procedure_banks(monkeypatch):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     compiled = []
@@ -1127,9 +1103,7 @@ def test_compile_single_bank_targets_unpinned_instance(monkeypatch):
 def test_enable_splits_banks_when_monolithic_load_fails(monkeypatch):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     monkeypatch.setattr(ane_patch, "_ane_bank_memory_headroom_ok", lambda: True)
@@ -1179,9 +1153,7 @@ def test_enable_splits_banks_when_monolithic_load_fails(monkeypatch):
 def test_enable_first_retry_is_a_near_half_split(monkeypatch):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     monkeypatch.setattr(ane_patch, "_ane_bank_memory_headroom_ok", lambda: True)
@@ -1213,9 +1185,7 @@ def test_enable_first_retry_is_a_near_half_split(monkeypatch):
 def test_enable_falls_back_to_per_layer_when_split_banks_fail(monkeypatch):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     monkeypatch.setattr(ane_patch, "_ane_bank_memory_headroom_ok", lambda: True)
@@ -1385,9 +1355,7 @@ def test_q6_mlp_is_eligible_and_uses_generic_fused_swiglu(monkeypatch, dual):
     assert ane_patch._eligible_pair(_make_affine_mlp(6, 64))
     generic_name = ane_patch._fused_swiglu_symbol(6, dual=dual)
     assert generic_name == (
-        "ane_dual_affine_swiglu_t"
-        if dual
-        else "ane_affine_swiglu_t"
+        "ane_dual_affine_swiglu_t" if dual else "ane_affine_swiglu_t"
     )
     q4_name = "ane_dual_q4_swiglu_t" if dual else "ane_q4_swiglu_t"
     captured = {}
@@ -1424,9 +1392,7 @@ def test_q6_mlp_is_eligible_and_uses_generic_fused_swiglu(monkeypatch, dual):
     )
     mlp = SimpleNamespace(
         down_proj=object(),
-        _omlx_ane_prefill_config=ane_patch._AnePrefillConfig(
-            1, 0.5, 8, dual_ane=dual
-        ),
+        _omlx_ane_prefill_config=ane_patch._AnePrefillConfig(1, 0.5, 8, dual_ane=dual),
         _omlx_ane_prefill_state=state,
     )
     x = mx.zeros((1, 1, 16), dtype=mx.bfloat16)
@@ -1592,9 +1558,7 @@ def test_q6_gdn_packs_suffix_and_extracts_b_a(group_size, monkeypatch):
     total_outputs = (
         state.z_outputs + state.qkv_outputs + state.b_outputs + state.a_outputs
     )
-    combined = mx.arange(total_outputs).reshape(1, 1, total_outputs).astype(
-        mx.bfloat16
-    )
+    combined = mx.arange(total_outputs).reshape(1, 1, total_outputs).astype(mx.bfloat16)
     monkeypatch.setattr(
         fast,
         "ane_affine_qmm_t",
@@ -1775,15 +1739,9 @@ def test_split_suffix_keeps_gate_and_up_rows_in_place(monkeypatch):
 @pytest.mark.parametrize("bits", [5, 6, 8])
 def test_prepare_pair_enables_cpu_gate_share_for_q5_plus(monkeypatch, bits):
     mlp = SimpleNamespace(
-        gate_proj=nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=bits
-        ),
-        up_proj=nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=bits
-        ),
-        down_proj=nn.QuantizedLinear(
-            256, 128, bias=False, group_size=64, bits=bits
-        ),
+        gate_proj=nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=bits),
+        up_proj=nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=bits),
+        down_proj=nn.QuantizedLinear(256, 128, bias=False, group_size=64, bits=bits),
     )
     for linear in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
         linear.scales = linear.scales.astype(mx.float16)
@@ -1796,9 +1754,7 @@ def test_prepare_pair_enables_cpu_gate_share_for_q5_plus(monkeypatch, bits):
 
     state = ane_patch._prepare_pair_runtime_state(
         mlp,
-        ane_patch._AnePrefillConfig(
-            2048, 0.5, 8, dual_ane=True, cpu_fraction=0.25
-        ),
+        ane_patch._AnePrefillConfig(2048, 0.5, 8, dual_ane=True, cpu_fraction=0.25),
         object(),
         object(),
     )
@@ -1815,15 +1771,9 @@ def test_prepare_pair_enables_cpu_gate_share_for_q5_plus(monkeypatch, bits):
 @pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_prepare_pair_enables_cpu_gate_share_for_single_ane(monkeypatch, bits):
     mlp = SimpleNamespace(
-        gate_proj=nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=bits
-        ),
-        up_proj=nn.QuantizedLinear(
-            128, 256, bias=False, group_size=64, bits=bits
-        ),
-        down_proj=nn.QuantizedLinear(
-            256, 128, bias=False, group_size=64, bits=bits
-        ),
+        gate_proj=nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=bits),
+        up_proj=nn.QuantizedLinear(128, 256, bias=False, group_size=64, bits=bits),
+        down_proj=nn.QuantizedLinear(256, 128, bias=False, group_size=64, bits=bits),
     )
     for linear in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
         linear.scales = linear.scales.astype(mx.float16)
@@ -1833,9 +1783,7 @@ def test_prepare_pair_enables_cpu_gate_share_for_single_ane(monkeypatch, bits):
 
     state = ane_patch._prepare_pair_runtime_state(
         mlp,
-        ane_patch._AnePrefillConfig(
-            2048, 0.5, 8, dual_ane=False, cpu_fraction=0.25
-        ),
+        ane_patch._AnePrefillConfig(2048, 0.5, 8, dual_ane=False, cpu_fraction=0.25),
         object(),
         None,
     )
@@ -1952,9 +1900,7 @@ def test_prepare_gdn_splits_residual_qkv_across_cpu_and_gpu(monkeypatch):
 
     prepared = ane_patch._prepare_gdn_for_bank(
         gdn,
-        ane_patch._AneGDNConfig(
-            2048, 0.5, 8, dual_ane=True, cpu_fraction=0.20
-        ),
+        ane_patch._AneGDNConfig(2048, 0.5, 8, dual_ane=True, cpu_fraction=0.20),
     )
 
     assert prepared is not None
@@ -1986,9 +1932,7 @@ def test_prepare_gdn_splits_cpu_work_with_single_ane(monkeypatch):
 
     prepared = ane_patch._prepare_gdn_for_bank(
         gdn,
-        ane_patch._AneGDNConfig(
-            2048, 0.5, 8, dual_ane=False, cpu_fraction=0.20
-        ),
+        ane_patch._AneGDNConfig(2048, 0.5, 8, dual_ane=False, cpu_fraction=0.20),
     )
 
     assert prepared is not None
@@ -2035,9 +1979,7 @@ def test_gdn_backend_routes_cpu_split_through_three_way_native_merge(monkeypatch
         in_proj_z=object(),
         in_proj_b=object(),
         in_proj_a=object(),
-        _omlx_ane_gdn_config=ane_patch._AneGDNConfig(
-            1, 0.4, 8, True, 0.1, 6, True
-        ),
+        _omlx_ane_gdn_config=ane_patch._AneGDNConfig(1, 0.4, 8, True, 0.1, 6, True),
         _omlx_ane_gdn_state=state,
     )
     x = mx.zeros((1, 1, 128), dtype=mx.float16)
@@ -2084,9 +2026,7 @@ def test_gdn_backend_routes_single_ane_cpu_split(monkeypatch):
         in_proj_z=object(),
         in_proj_b=object(),
         in_proj_a=object(),
-        _omlx_ane_gdn_config=ane_patch._AneGDNConfig(
-            1, 0.4, 8, False, 0.1, 6, True
-        ),
+        _omlx_ane_gdn_config=ane_patch._AneGDNConfig(1, 0.4, 8, False, 0.1, 6, True),
         _omlx_ane_gdn_state=state,
     )
     x = mx.zeros((1, 1, 128), dtype=mx.float16)
@@ -2305,9 +2245,7 @@ def test_fused_down_backend_runs_compatible_cpu_hidden_branch(monkeypatch):
         captured["args"] = args
         return output
 
-    monkeypatch.setattr(
-        fast, "ane_dual_cpu_fp16_q4_swiglu_down_t", fused
-    )
+    monkeypatch.setattr(fast, "ane_dual_cpu_fp16_q4_swiglu_down_t", fused)
     model0, model1 = object(), object()
     state = ane_patch._FusedDownMLPState(
         model=model0,
@@ -2365,9 +2303,7 @@ def test_fused_down_backend_runs_compatible_cpu_hidden_branch(monkeypatch):
     ("bits", "expected_kernel"),
     [(4, "q4"), (5, "generic"), (6, "generic"), (8, "generic")],
 )
-def test_cpu_gate_uses_bit_appropriate_fused_swiglu(
-    monkeypatch, bits, expected_kernel
-):
+def test_cpu_gate_uses_bit_appropriate_fused_swiglu(monkeypatch, bits, expected_kernel):
     activation = mx.zeros((1, 1, 4), dtype=mx.float16)
     captured = {}
 
@@ -2381,12 +2317,8 @@ def test_cpu_gate_uses_bit_appropriate_fused_swiglu(
         captured["args"] = args
         return activation
 
-    monkeypatch.setattr(
-        fast, "ane_dual_cpu_fp16_q4_swiglu_t", q4_fused
-    )
-    monkeypatch.setattr(
-        fast, "ane_dual_cpu_fp16_swiglu_t", generic_fused
-    )
+    monkeypatch.setattr(fast, "ane_dual_cpu_fp16_q4_swiglu_t", q4_fused)
+    monkeypatch.setattr(fast, "ane_dual_cpu_fp16_swiglu_t", generic_fused)
     monkeypatch.setattr(
         ane_patch,
         "_post_ane_linear",
@@ -2693,9 +2625,7 @@ def test_bank_prepare_keeps_packed_q6_suffix():
 def test_enable_survives_warmup_failure(monkeypatch, caplog):
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
 
@@ -2794,7 +2724,9 @@ def test_ane_prefill_transient_bytes_sums_program_weights():
 
     def _ane_model(weight_bytes):
         return SimpleNamespace(
-            input_dim=5120, output_dim=4608, sequence_length=2048,
+            input_dim=5120,
+            output_dim=4608,
+            sequence_length=2048,
             weight_bytes=weight_bytes,
         )
 
@@ -2879,9 +2811,7 @@ def _builder_test_setup(monkeypatch, builders):
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
     monkeypatch.setattr(ane_patch, "_ane_bank_memory_headroom_ok", lambda: True)
     monkeypatch.setattr(ane_patch.time, "sleep", lambda *_a: None)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", lambda seq: builders.pop(0)
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", lambda seq: builders.pop(0))
     monkeypatch.setattr(
         fast,
         "ane_compile_linear_bank",
@@ -2935,9 +2865,7 @@ def test_builder_split_ladder_retries_without_restaging(monkeypatch):
     # staged exactly once despite the retry
     assert len(builder0.added) == 4
     # first attempt failed on the monolithic span, retry split into two banks
-    assert builder0.compiled_spans[0][1:] != (0, 4) or len(
-        builder0.compiled_spans
-    ) > 1
+    assert builder0.compiled_spans[0][1:] != (0, 4) or len(builder0.compiled_spans) > 1
     assert model._omlx_ane_resident_program_count == 4
 
 
@@ -2945,9 +2873,7 @@ def test_warmup_failure_latches_only_the_owning_module(monkeypatch, caplog):
     """One broken procedure disables its module; the rest keep warming (#2940)."""
     monkeypatch.setattr(fast, "ane_available", lambda: True)
     monkeypatch.setattr(fast, "has_symbol", lambda name: True)
-    monkeypatch.setattr(
-        fast, "ane_linear_bank_builder", _no_bank_builder
-    )
+    monkeypatch.setattr(fast, "ane_linear_bank_builder", _no_bank_builder)
     monkeypatch.setattr(ane_patch, "_install_dispatch", lambda: True)
     monkeypatch.setattr(ane_patch, "_eligible_pair", lambda mlp: True)
 
@@ -3063,9 +2989,7 @@ def test_prepare_fused_down_for_bank_sliced_dequant_matches_full_dequant():
     ).astype(mx.float32)
     per_ane, total_ane, gpu_start = 128, 256, 384
     assert bool(mx.array_equal(down0, mx.contiguous(reference[:, :per_ane])))
-    assert bool(
-        mx.array_equal(down1, mx.contiguous(reference[:, per_ane:total_ane]))
-    )
+    assert bool(mx.array_equal(down1, mx.contiguous(reference[:, per_ane:total_ane])))
     assert bool(
         mx.array_equal(
             state.cpu_down_weight,
@@ -3116,9 +3040,7 @@ def test_fused_bank_staging_streams_through_builder(monkeypatch):
         builders.append(builder)
         return builder
 
-    monkeypatch.setattr(
-        fast, "ane_fused_bank_builder", _make_builder, raising=False
-    )
+    monkeypatch.setattr(fast, "ane_fused_bank_builder", _make_builder, raising=False)
     monkeypatch.setattr(
         ane_patch,
         "_prepare_fused_down_for_bank",
@@ -3129,9 +3051,7 @@ def test_fused_bank_staging_streams_through_builder(monkeypatch):
     )
     monkeypatch.setattr(ane_patch, "_warm_ane_models", lambda models: None)
 
-    config = ane_patch._AnePrefillConfig(
-        2048, 0.3, 8, dual_ane=True, fused_down=True
-    )
+    config = ane_patch._AnePrefillConfig(2048, 0.3, 8, dual_ane=True, fused_down=True)
     model = SimpleNamespace()
     modules = [SimpleNamespace() for _ in range(3)]
 
@@ -3157,9 +3077,7 @@ def test_fused_bank_staging_falls_back_without_builder(monkeypatch):
         compiled.append((len(gates), sequence_length, ane_instance))
         return [object() for _ in gates]
 
-    monkeypatch.setattr(
-        fast, "ane_compile_swiglu_down_bank", _compile_bank
-    )
+    monkeypatch.setattr(fast, "ane_compile_swiglu_down_bank", _compile_bank)
     monkeypatch.setattr(
         ane_patch,
         "_prepare_fused_down_for_bank",
@@ -3170,9 +3088,7 @@ def test_fused_bank_staging_falls_back_without_builder(monkeypatch):
     )
     monkeypatch.setattr(ane_patch, "_warm_ane_models", lambda models: None)
 
-    config = ane_patch._AnePrefillConfig(
-        2048, 0.3, 8, dual_ane=True, fused_down=True
-    )
+    config = ane_patch._AnePrefillConfig(2048, 0.3, 8, dual_ane=True, fused_down=True)
     model = SimpleNamespace()
     modules = [SimpleNamespace() for _ in range(2)]
 
@@ -3211,6 +3127,7 @@ def test_warm_cpu_sharing_path_dispatches_mlp_and_gdn(monkeypatch):
 
     assert calls == [("mlp", (1, 64, 32)), ("gdn", (1, 64, 32))]
 
+
 # --- opt-in reuse of Apple ANE compiled programs ---
 
 
@@ -3234,8 +3151,9 @@ def test_compile_cache_native_gate_is_exact_opt_in(ane_mm):
 
 def test_compile_cache_covers_all_five_native_compile_sites(ane_mm):
     """Qwen and K2 compile sites share the content-hash cache."""
-    assert ane_mm.count("load_or_compile_ane_model(") == 5
-    assert ane_mm.count("model, identifier, ane_instance") == 3
+    assert ane_mm.count("load_or_compile_ane_model(") == 2
+    assert ane_mm.count("compile_ane_in_memory_model(") == 3
+    assert ane_mm.count("compile_shared_ane_program(") == 4
     assert ane_mm.count("init_standalone_model(") == 3
     assert ane_mm.count("@selector(compileWithQoS:options:error:)") == 1
 
@@ -3255,9 +3173,9 @@ def test_compile_cache_cleanup_keeps_the_entry_lock_file_stable(ane_mm):
 def test_compile_cache_keeps_historical_delete_on_unload(ane_mm):
     """Apple owns the compiled AOT cache; oMLX staging files remain temporary."""
     assert "persistent_" not in ane_mm
-    assert ane_mm.count(
-        "remove_ane_staging_directory(directory_, cache_lock_entry_)"
-    ) == 2
+    assert (
+        ane_mm.count("remove_ane_staging_directory(directory_, cache_lock_entry_)") == 2
+    )
     assert "ScopedAneCacheLock cache_lock(cache_lock_entry);" in ane_mm
     assert "ANE compile cache cleanup deferred" in ane_mm
     assert "NSTemporaryDirectory()" in ane_mm
@@ -3322,6 +3240,7 @@ def test_compile_cache_lock_acquisition_is_bounded(ane_mm):
     assert "LOCK_EX | LOCK_NB" in ane_mm
     assert "kAneCacheLockTimeout" in ane_mm
     assert "ANE compile cache lock acquisition timed out" in ane_mm
+
 
 class _ReleasableModel(nn.Module):
     def __init__(self):
@@ -3445,9 +3364,9 @@ def test_compile_cache_setting_exports_the_native_env_gate(monkeypatch):
     compile; an explicit env override wins."""
     import os
 
-    source = (
-        Path(__file__).resolve().parents[1] / "omlx/cli.py"
-    ).read_text(encoding="utf-8")
+    source = (Path(__file__).resolve().parents[1] / "omlx/cli.py").read_text(
+        encoding="utf-8"
+    )
     assert 'os.environ.setdefault("OMLX_QWEN35_ANE_COMPILE_CACHE", "1")' in source
 
     monkeypatch.delenv("OMLX_QWEN35_ANE_COMPILE_CACHE", raising=False)
@@ -3471,14 +3390,8 @@ def _floor_gdn(z_outputs: int, qkv_outputs: int):
 
 def test_recurrent_safe_gdn_slice_caps_ane_at_z():
     """A wider requested slice must not move recurrent qkv rows onto ANE."""
-    assert (
-        ane_patch._recurrent_safe_gdn_ane_outputs(6144, 10240, 0.50, 128)
-        == 6144
-    )
-    assert (
-        ane_patch._recurrent_safe_gdn_ane_outputs(6144, 10240, 0.375, 128)
-        == 6144
-    )
+    assert ane_patch._recurrent_safe_gdn_ane_outputs(6144, 10240, 0.50, 128) == 6144
+    assert ane_patch._recurrent_safe_gdn_ane_outputs(6144, 10240, 0.375, 128) == 6144
     assert ane_patch._recurrent_safe_gdn_ane_outputs(6144, 10240, 0.35, 128) == 0
 
 
@@ -3909,3 +3822,193 @@ def test_causal_pipeline_hot_loop_has_no_host_sync_calls():
                     and node.func.value.id == "mx"
                     and node.func.attr == "eval"
                 ), f"Forbidden mx.eval() host sync in {fn_name}:{node.lineno}"
+
+
+def test_mil_builders_share_unified_header_constants_and_op_annotations(ane_mm):
+    """All five MIL builders emit one buildInfo block and uniform op names."""
+    assert ane_mm.count("coremlc-component-MIL") == 1
+    assert ane_mm.count("coremlc-version") == 1
+    assert "3510.2.1" not in ane_mm
+    assert "3505.4.1" not in ane_mm
+    assert "coremltools-version" not in ane_mm
+    assert ane_mm.count("mil_program_header()") == 6
+    assert ane_mm.count("mil_conv_constants()") == 3
+    assert ane_mm.count("append_mil_linear_conv_epilogue(") == 4
+    assert ane_mm.count("append_fp16_swiglu_down_func(") == 3
+
+    swiglu_helper = ane_mm.split("void append_fp16_swiglu_down_func(", 1)[1]
+    swiglu_helper = swiglu_helper.split("NSString *fp16_swiglu_down_mil(", 1)[0]
+    for op_name in ("gate", "up", "silu", "swiglu", "down"):
+        assert f'[name=string(\\"{op_name}\\")]' in swiglu_helper
+
+
+def test_ane_compile_paths_check_private_classes_before_objc_msgsend(ane_mm):
+    """Every _ANEInMemoryModel compilation path guards nil classes before objc_msgSend."""
+    compile_helper = ane_mm.split("CompiledAneModel compile_ane_in_memory_model(", 1)[1]
+    compile_helper = compile_helper.split("NSData *make_blob(", 1)[0]
+    assert compile_helper.index("if (!descriptor_class || !model_class)") < (
+        compile_helper.index("objc_msgSend")
+    )
+    assert "std::runtime_error" in compile_helper
+
+    init_standalone = ane_mm.split("void init_standalone_model(", 1)[1]
+    init_standalone = init_standalone.split("AneLinearModel::AneLinearModel(", 1)[0]
+    assert "if (!request_class || !surface_class)" in init_standalone
+    assert "compile_ane_in_memory_model(" in init_standalone
+    assert "execution_options_" in init_standalone
+
+    for fn_header, end_marker in (
+        ("AneLinearBankBuilder::compile(", "ane_compile_linear_bank("),
+        ("ane_compile_program(", "ane_compile_swiglu_down("),
+        ("AneFusedBankBuilder::compile(", "ane_compile_swiglu_down_bank("),
+    ):
+        block = ane_mm.split(fn_header, 1)[1].split(end_marker, 1)[0]
+        assert "compile_shared_ane_program(" in block
+        assert "_ANEInMemoryModelDescriptor" not in block
+
+
+def test_all_twelve_hybrid_entrypoints_share_validation_helpers(ane_mm):
+    """All 12 validated *_t entrypoints route through shared validation helpers."""
+    affine_entries = (
+        ("array cpu_fp16_affine_qmm_t(", "array ane_affine_qmm_t("),
+        ("array ane_affine_qmm_t(", "array ane_cpu_fp16_affine_qmm_t("),
+        ("array ane_cpu_fp16_affine_qmm_t(", "array ane_q4_affine_qmm_t("),
+        ("array ane_affine_swiglu_t(", "array ane_cpu_fp16_swiglu_t("),
+        ("array ane_cpu_fp16_swiglu_t(", "array ane_cpu_fp16_q4_swiglu_t("),
+        ("array ane_dual_affine_qmm_t(", "array ane_dual_cpu_fp16_affine_qmm_t("),
+        (
+            "array ane_dual_cpu_fp16_affine_qmm_t(",
+            "array ane_dual_cpu_fp16_swiglu_t(",
+        ),
+        ("array ane_dual_cpu_fp16_swiglu_t(", "array ane_dual_affine_swiglu_t("),
+        ("array ane_dual_affine_swiglu_t(", "array ane_dual_q4_swiglu_t("),
+    )
+    for start_marker, end_marker in affine_entries:
+        block = ane_mm.split(start_marker, 1)[1].split(end_marker, 1)[0]
+        assert "validate_hybrid_affine(" in block
+
+    swiglu_down_entries = (
+        ("array ane_q4_swiglu_down_t(", "array ane_dual_q4_swiglu_down_t("),
+        (
+            "array ane_dual_q4_swiglu_down_t(",
+            "array ane_dual_cpu_fp16_q4_swiglu_down_t(",
+        ),
+        (
+            "array ane_dual_cpu_fp16_q4_swiglu_down_t(",
+            "class AneDualOnlyPrimitive",
+        ),
+    )
+    for start_marker, end_marker in swiglu_down_entries:
+        block = ane_mm.split(start_marker, 1)[1].split(end_marker, 1)[0]
+        assert "validate_hybrid_swiglu_down(" in block
+
+    q4_valid = ane_mm.split("bool is_valid_q4_weight(", 1)[1].split(
+        "BNNSNDArrayDescriptor", 1
+    )[0]
+    assert "input_dim % 128 == 0" in q4_valid
+    assert "scales.ndim() == 2" in q4_valid
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
+def test_cpu_fp16_affine_qmm_rejects_bad_scale_rank_and_non_divisible_k():
+    if not mx.metal.is_available():
+        pytest.skip("Metal is unavailable")
+    if not fast.has_symbol("cpu_fp16_affine_qmm_t"):
+        pytest.skip("Qwen3.5 native custom kernel is unavailable")
+
+    rows, k_valid, cpu_n, gpu_n = 64, 128, 64, 64
+    x = mx.ones((1, rows, k_valid), dtype=mx.float16)
+    cpu_weight = mx.ones((cpu_n, k_valid), dtype=mx.float16)
+    gpu_weight = mx.zeros((gpu_n, k_valid * 4 // 32), dtype=mx.uint32)
+
+    # Rank-1 and rank-3 gpu_scales must be rejected with ValueError.
+    for bad_shape in ((gpu_n,), (gpu_n, 1, 1)):
+        bad_scales = mx.zeros(bad_shape, dtype=mx.float16)
+        bad_biases = mx.zeros_like(bad_scales)
+        with pytest.raises(ValueError):
+            fast.cpu_fp16_affine_qmm_t(
+                x, cpu_weight, gpu_weight, bad_scales, bad_biases, 4, group_size=128
+            )
+
+    # Non-divisible K % group_size != 0 must be rejected even when K * bits % 32 == 0.
+    k_bad = 160
+    x_bad = mx.ones((1, rows, k_bad), dtype=mx.float16)
+    cpu_bad = mx.ones((cpu_n, k_bad), dtype=mx.float16)
+    gpu_bad = mx.zeros((gpu_n, k_bad * 4 // 32), dtype=mx.uint32)
+    scales_bad = mx.zeros((gpu_n, k_bad // 128), dtype=mx.float16)
+    biases_bad = mx.zeros_like(scales_bad)
+    with pytest.raises(ValueError):
+        fast.cpu_fp16_affine_qmm_t(
+            x_bad, cpu_bad, gpu_bad, scales_bad, biases_bad, 4, group_size=128
+        )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only native API")
+def test_ane_cpu_hybrid_entrypoints_reject_bad_scale_rank():
+    if not mx.metal.is_available() or not fast.ane_available():
+        pytest.skip("Metal/ANE unavailable")
+    for sym in (
+        "ane_compile_linear",
+        "ane_cpu_fp16_affine_qmm_t",
+        "ane_cpu_fp16_swiglu_t",
+        "ane_dual_cpu_fp16_affine_qmm_t",
+        "ane_dual_cpu_fp16_swiglu_t",
+    ):
+        if not fast.has_symbol(sym):
+            pytest.skip(f"Missing native symbol {sym}")
+
+    rows, k_dim, cpu_n, gpu_n = 64, 128, 128, 128
+    model = fast.ane_compile_linear(mx.ones((64, k_dim), dtype=mx.float32), rows)
+    x = mx.ones((1, rows, k_dim), dtype=mx.float16)
+    cpu_weight = mx.ones((cpu_n, k_dim), dtype=mx.float16)
+    gpu_weight = mx.zeros((gpu_n, k_dim * 4 // 32), dtype=mx.uint32)
+
+    for bad_shape in ((gpu_n,), (gpu_n, 1, 1)):
+        bad_scales = mx.zeros(bad_shape, dtype=mx.float16)
+        bad_biases = mx.zeros_like(bad_scales)
+        with pytest.raises(ValueError):
+            fast.ane_cpu_fp16_affine_qmm_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                4,
+                group_size=128,
+            )
+        with pytest.raises(ValueError):
+            fast.ane_cpu_fp16_swiglu_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                4,
+                group_size=128,
+            )
+        with pytest.raises(ValueError):
+            fast.ane_dual_cpu_fp16_affine_qmm_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                model,
+                4,
+                group_size=128,
+            )
+        with pytest.raises(ValueError):
+            fast.ane_dual_cpu_fp16_swiglu_t(
+                x,
+                cpu_weight,
+                gpu_weight,
+                bad_scales,
+                bad_biases,
+                model,
+                model,
+                4,
+                group_size=128,
+            )
