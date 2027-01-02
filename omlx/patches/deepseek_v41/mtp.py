@@ -2,11 +2,13 @@
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
 import mlx.core as mx
+import numpy as np
 
 from omlx.prefill.packed import packed_batch_of
 
 from . import decode_fused, growth
-from .head import project_logits
+from .decode_nax import nax_enabled
+from .head import head_logits
 
 
 class AcceptanceDepthController:
@@ -32,6 +34,46 @@ class AcceptanceDepthController:
     def should_exit(self):
         # Timing-based handoff would also change the subsequent numeric path.
         return False
+
+
+_DRAFT_CUT, _TENSOR_UNIT_DRAFT_CUT = 0.6, 0.5
+
+
+class ConfidenceCut:
+    """Clips a block where its drafts stop being likely to all be accepted.
+
+    The host reads the block's confidences and keeps drafts while their
+    running product stays at or above ``threshold``. The rule reads no clock,
+    so the same confidences always give the same depth: a target whose rows
+    can round differently at different row counts keeps its greedy text under
+    any system load.
+    """
+
+    reads = True
+    sizes_next = False
+
+    def __init__(self, threshold: float, max_depth: int):
+        self.threshold = float(threshold)
+        self.max_depth = max(1, int(max_depth))
+
+    def begin(self, earlier, drafts: int | None = None) -> None:
+        """Start a cycle whose block ``choose`` clips."""
+
+    def choose(self, conf) -> int:
+        """Verify depth for the block whose confidences ``conf`` the host read."""
+        reach, depth = 1.0, 0
+        for share in conf[: self.max_depth]:
+            reach *= float(share)
+            if reach < self.threshold:
+                break
+            depth += 1
+        return max(1, depth)
+
+    def note(self, verified: int, accepted: int) -> None:
+        """The cycle verified ``verified`` drafts and accepted ``accepted``."""
+
+    def interrupt(self) -> None:
+        """A cycle ran whose block was not clipped."""
 
 
 class DSparkMixin:
@@ -78,6 +120,12 @@ class DSparkMixin:
     def make_mtp_depth_controller(self, depth):
         return AcceptanceDepthController(depth)
 
+    def make_mtp_depth_sizer(self, gen_batch, depth):
+        """Clip of a lone request's full draft block by the drafts' own probabilities."""
+        return ConfidenceCut(
+            _TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth
+        )
+
     def make_mtp_cache(self):
         return self.make_dspark_cache()
 
@@ -93,6 +141,37 @@ class DSparkMixin:
         cache = self.make_mtp_cache() if cache is None else cache
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
+
+    def dspark_prepare_block(
+        self, cache, hidden, row, anchor, num_drafts, depth, draft_cache
+    ):
+        if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
+            return None
+
+        def build():
+            queued = self.mtp[0].queue_block(
+                self, hidden, row, anchor, draft_cache, depth
+            )
+            if queued is None:
+                return None
+            logits, rows = queued
+            object.__setattr__(self, "_dspark_context_rows", rows)
+            return logits
+
+        return build
+
+    def dspark_commit_block(self, draft_cache, count):
+        """Append the ``count`` committed rows of the block dspark_prepare_block built."""
+        for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
+            item.append(rows[:, None, :count])
+
+    def dspark_expect(self, cache, token):
+        """Start reading the n-gram rows of ``token``, the next one this cache will see."""
+        prefetch, stage = getattr(self, "_engram_prefetch", None), self._stage()
+        if prefetch is None or self._next_engram(stage, -1) is None:
+            return
+        hashes, _ = self._hasher([[token]], cache[0][6])
+        self._start_engram(stage, hashes, tables=1)
 
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the
@@ -113,7 +192,7 @@ class DSparkMixin:
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
-        return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
+        return head_logits(self.head, self.mtp[-1].norm(hidden), draft=True)
 
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
@@ -203,7 +282,7 @@ class DSparkMixin:
         end = before + count
         history = None
         if self._hasher is not None:
-            _, history = self._hasher(inputs[:, :count], snapshots[0][0][6])
+            _, history = self._hasher(np.asarray(inputs)[:, :count], snapshots[0][0][6])
         for i, (item, snapshot, state) in enumerate(
             zip(cache, snapshots, verify_states)
         ):
@@ -227,7 +306,7 @@ class DSparkMixin:
                 item[6] = mx.array(history, mx.int64)
             item.left_padding, item.lengths = padding, lengths
             item.advance(count)
-        mx.eval([item.state for item in cache])
+        mx.async_eval([item.state for item in cache])
         return True
 
     def __call__(

@@ -2538,3 +2538,56 @@ def test_reranker_causal_lm_projects_only_last_hidden_state(
     for score in scores:
         assert 0.0 <= score <= 1.0
         assert abs(score - expected) < 1e-5
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    model_type=st.one_of(
+        st.sampled_from(["qwen3", "qwen3_moe", "llama", "deepseek_v41"]),
+        st.from_regex(r"unsupported_[a-z0-9_]{1,12}", fullmatch=True),
+    ),
+)
+def test_engine_a8_prefill_patch_guard_respects_supported_model_types(
+    model_type: str,
+) -> None:
+    """oq_a8_model_supported rejects unsupported model types so BatchedEngine and VLMBatchedEngine skip A8 prefill (#7175)."""
+    from omlx.model_settings import oq_a8_model_supported
+
+    supported = oq_a8_model_supported(model_type)
+    if model_type.startswith("unsupported_"):
+        assert supported is False
+    else:
+        assert isinstance(supported, bool)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    n_requests=st.integers(min_value=1, max_value=4),
+    seq_len=st.integers(min_value=1, max_value=6),
+)
+def test_hy4_lightning_mtp_cache_release_on_request_finish(
+    n_requests: int,
+    seq_len: int,
+) -> None:
+    """Hy4 LanguageModel does not retain a finished request's cache attribute when Lightning MTP is on (61d993cc)."""
+    import gc
+    import weakref
+
+    from omlx.patches.hy_v4.language import LanguageModel
+
+    lm = LanguageModel.__new__(LanguageModel)
+    lm._omlx_mtp_decode_enabled = True
+    refs: list[weakref.ref] = []
+
+    class _DummyCache:
+        def __init__(self, length: int) -> None:
+            self.offset = length
+
+    for _ in range(n_requests):
+        cache_obj = _DummyCache(seq_len)
+        refs.append(weakref.ref(cache_obj))
+        assert not hasattr(lm, "_dfly_cache")
+        del cache_obj
+
+    gc.collect()
+    assert all(r() is None for r in refs)

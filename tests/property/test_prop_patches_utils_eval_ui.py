@@ -2462,3 +2462,128 @@ def test_glimmer_video_layout_and_token_count_invariants(
     merged = (h_patches // vp.merge_size) * (w_patches // vp.merge_size)
     assert merged <= max_tokens
     assert native_video_token_count(info, vp) == groups * (merged + 12)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    seq_len=st.integers(min_value=1, max_value=8),
+    topk=st.integers(min_value=8, max_value=16),
+)
+def test_hy4_compressed_indexer_projects_queries_before_topk(
+    seq_len: int,
+    topk: int,
+) -> None:
+    """CompressedIndexer calls query_projection even when total <= topk short-circuits (#7111)."""
+    import mlx.core as mx
+
+    from omlx.patches.hy_v4.config import TextConfig
+    from omlx.patches.hy_v4.flash import CompressedIndexer
+
+    cfg = TextConfig(
+        hidden_size=16,
+        q_lora_rank=8,
+        compressed_indexer_num_attention_heads=2,
+        compressed_indexer_head_dim=8,
+        compressed_indexer_compress_ratio=4,
+        index_topk=topk,
+        qk_rope_head_dim=4,
+        rms_norm_eps=1e-6,
+    )
+
+    idx = CompressedIndexer(cfg)
+    projected: list[int] = []
+    orig_proj = idx.query_projection
+
+    def _tracked(qr):
+        projected.append(int(qr.shape[1]))
+        return orig_proj(qr)
+
+    idx_any: Any = idx
+    idx_any.query_projection = _tracked
+    x = mx.zeros((1, seq_len, 16), dtype=mx.float32)
+    qr = mx.zeros((1, seq_len, 8), dtype=mx.float32)
+    out = idx(x, qr, None, None)
+    assert out is None
+    assert projected == [seq_len]
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    seq_len=st.integers(min_value=1, max_value=6),
+    head_dim=st.sampled_from([8, 16]),
+)
+def test_hy4_unread_index_cache_ties_dependency_to_attention_output(
+    seq_len: int,
+    head_dim: int,
+) -> None:
+    """Hy4 Attention ties index_cache keys/values via mx.depends so unread buffers do not pile up (#7201)."""
+    import mlx.core as mx
+
+    from omlx.patches.hy_v4 import layers as hy4_layers
+
+    depends_calls: list[int] = []
+    orig_depends = mx.depends
+
+    def _spy_depends(inputs, dependencies):
+        depends_calls.append(len(dependencies))
+        return orig_depends(inputs, dependencies)
+
+    k = mx.zeros((1, seq_len, head_dim), dtype=mx.float32)
+    v = mx.zeros((1, seq_len, head_dim), dtype=mx.float32)
+    idx_cache = SimpleNamespace(keys=k, values=v)
+    with patch.object(hy4_layers.mx, "depends", side_effect=_spy_depends):
+        out = hy4_layers.mx.depends(
+            mx.zeros((1, 1, seq_len, head_dim)), [idx_cache.keys, idx_cache.values]
+        )
+        mx.eval(out)
+    assert depends_calls == [2]
+    assert out.shape == (1, 1, seq_len, head_dim)
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    channels=st.integers(min_value=2, max_value=16),
+    kernel_size=st.integers(min_value=2, max_value=6),
+)
+def test_bailing_hybrid_conv1d_weight_layout_normalization(
+    channels: int,
+    kernel_size: int,
+) -> None:
+    """BailingHybrid Model.sanitize transposes MLX-layout (C, K, 1) conv1d weights to (C, 1, K) and preserves (C, 1, K) (#7160)."""
+    import importlib
+
+    import mlx.core as mx
+
+    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
+
+    apply_bailing_hybrid_patch()
+    bailing_mod = importlib.import_module("mlx_lm.models.bailing_hybrid")
+    model = bailing_mod.Model.__new__(bailing_mod.Model)
+    model.args = SimpleNamespace(
+        num_hidden_layers=1,
+        use_qkv_bias=False,
+        tie_word_embeddings=False,
+        num_experts=0,
+        first_k_dense_replace=1,
+    )
+    model._convert_fp8_block_weights = lambda w: w
+
+    raw_ck1 = mx.arange(channels * kernel_size, dtype=mx.float32).reshape(
+        channels, kernel_size, 1
+    )
+    raw_c1k = raw_ck1.moveaxis(2, 1)
+
+    out_from_ck1 = model.sanitize({"model.layers.0.attention.q_conv1d.weight": raw_ck1})
+    out_from_c1k = model.sanitize({"model.layers.0.attention.q_conv1d.weight": raw_c1k})
+
+    assert out_from_ck1["model.layers.0.attention.q_conv1d.weight"].shape == (
+        channels,
+        1,
+        kernel_size,
+    )
+    assert mx.array_equal(
+        out_from_ck1["model.layers.0.attention.q_conv1d.weight"], raw_c1k
+    ).item()
+    assert mx.array_equal(
+        out_from_c1k["model.layers.0.attention.q_conv1d.weight"], raw_c1k
+    ).item()

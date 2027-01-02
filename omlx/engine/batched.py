@@ -19,6 +19,7 @@ from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    oq_a8_model_supported,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -263,9 +264,15 @@ class BatchedEngine(_BatchedEngineBase):
 
         # oQ mixed-bit QxA8 prefill kernels.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
+        a8_on = a8_prefill_on(self._model_settings)
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+        elif a8_on and oqh:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
+        elif a8_on:
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
