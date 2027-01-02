@@ -2,7 +2,7 @@
 // Appended to ServerProcess.swift by test_server_process_health.py. Stubs its app dependencies.
 
 struct PythonRuntime {
-    let executable = URL(fileURLWithPath: CommandLine.arguments[2])
+    let executable = URL(filePath: CommandLine.arguments[2], directoryHint: .notDirectory)
     func makeEnvironment() -> [String: String] { [:] }
 }
 
@@ -14,7 +14,7 @@ struct AppConfig {
     }
     static func readSettings(basePath: String) throws -> ServerSettingsSlice { ServerSettingsSlice() }
     static func connectableHost(for host: String, tlsEnabled: Bool = false) -> String { host }
-    static func appSupportURL() -> URL { URL(fileURLWithPath: CommandLine.arguments[1]) }
+    static func appSupportURL() -> URL { URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory) }
 }
 
 enum DistributionConfig {
@@ -104,7 +104,7 @@ extension ServerProcess {
         var children: [Process] = []
         func child() throws -> Process {
             let child = Process()
-            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.executableURL = URL(filePath: "/bin/sleep", directoryHint: .notDirectory)
             child.arguments = ["30"]
             try child.run()
             children.append(child)
@@ -180,7 +180,7 @@ extension ServerProcess {
 private struct ServerProcessHealthHarness {
     @MainActor
     static func main() async {
-        let root = URL(fileURLWithPath: CommandLine.arguments[1])
+        let root = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
         let scenario = CommandLine.arguments[3]
         do {
             let server = ServerProcess(runtime: PythonRuntime(), basePath: root)
