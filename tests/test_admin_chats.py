@@ -377,3 +377,119 @@ def test_chat_search_route_precedence_special_chars_and_bounds(chat_client):
         ).status_code
         == 422
     )
+    client, store, _ = chat_client
+
+    # Initial list always contains System Default
+    initial = client.get("/admin/api/prompt-profiles")
+    assert initial.status_code == 200
+    assert [p["name"] for p in initial.json()["profiles"]] == ["System Default"]
+
+    # Create a custom profile
+    create_resp = client.post(
+        "/admin/api/prompt-profiles",
+        json={
+            "name": "Coding Assistant",
+            "content": "Be concise and accurate.",
+            "params": {"temperature": 0.2},
+            "structuredOutput": {
+                "mode": "json_object",
+                "name": "response",
+                "schemaText": "",
+                "strict": True,
+            },
+        },
+    )
+    assert create_resp.status_code == 200
+    assert create_resp.json()["name"] == "Coding Assistant"
+
+    # Duplicate create returns 409
+    dup_resp = client.post(
+        "/admin/api/prompt-profiles",
+        json={"name": "Coding Assistant", "content": "dup"},
+    )
+    assert dup_resp.status_code == 409
+
+    # Update via PUT
+    put_resp = client.put(
+        "/admin/api/prompt-profiles/Coding%20Assistant",
+        json={
+            "content": "Updated instructions.",
+            "params": {"temperature": 0.15},
+        },
+    )
+    assert put_resp.status_code == 200
+    assert put_resp.json()["content"] == "Updated instructions."
+
+    # Link a chat to Coding Assistant
+    assert (
+        client.put(
+            "/admin/api/chats/chat_prof_1",
+            json={
+                "title": "Profile Chat",
+                "activeProfile": "Coding Assistant",
+                "messages": [],
+            },
+        ).status_code
+        == 200
+    )
+
+    # Rename updates profile and linked chat activeProfile
+    rename_resp = client.post(
+        "/admin/api/prompt-profiles/rename",
+        json={"oldName": "Coding Assistant", "newName": "Senior Engineer"},
+    )
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["profile"]["name"] == "Senior Engineer"
+    assert store.get_chat("chat_prof_1")["activeProfile"] == "Senior Engineer"
+
+    # Cannot delete or rename System Default
+    assert (
+        client.delete("/admin/api/prompt-profiles/System%20Default").status_code == 400
+    )
+    assert (
+        client.post(
+            "/admin/api/prompt-profiles/rename",
+            json={"oldName": "System Default", "newName": "Renamed Default"},
+        ).status_code
+        == 400
+    )
+
+    # Export returns downloadable JSON bundle
+    export_resp = client.get("/admin/api/prompt-profiles/export")
+    assert export_resp.status_code == 200
+    assert "omlx-prompt-profiles.json" in export_resp.headers["content-disposition"]
+    assert export_resp.headers["x-content-type-options"] == "nosniff"
+    exported = export_resp.json()
+    assert [p["name"] for p in exported] == ["System Default", "Senior Engineer"]
+
+    # Delete clears linked chat activeProfile
+    del_resp = client.delete("/admin/api/prompt-profiles/Senior%20Engineer")
+    assert del_resp.status_code == 200
+    assert store.get_chat("chat_prof_1")["activeProfile"] is None
+    assert (
+        client.delete("/admin/api/prompt-profiles/Senior%20Engineer").status_code == 404
+    )
+
+    # Import restores exported profile cleanly and is idempotent under only_missing
+    import_resp = client.post(
+        "/admin/api/prompt-profiles/import",
+        json={"profiles": exported, "only_missing": True},
+    )
+    assert import_resp.status_code == 200
+    assert import_resp.json()["imported"] == 1
+
+    # Malformed import payloads return HTTP 400
+    assert (
+        client.post(
+            "/admin/api/prompt-profiles/import",
+            json={"profiles": "not-a-list"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/admin/api/prompt-profiles/import",
+            json={"profiles": [{"name": ""}]},
+        ).status_code
+        == 400
+    )

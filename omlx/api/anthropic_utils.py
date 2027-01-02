@@ -26,6 +26,7 @@ from .anthropic_models import (
 from .openai_models import ToolCall
 from .utils import (
     _PRESERVE_BOUNDARY_KEY,
+    _TOOL_IMAGES_KEY,
     _chat_template_supports_tool_role,
     _convert_anthropic_image_block,
     _format_harmony_tool_result,
@@ -360,6 +361,11 @@ def convert_anthropic_to_internal(
                     saw_tool_markup = True
             elif block_type == "tool_result":
                 if native_role and role == "user":
+                    tool_images: list[dict] = []
+                    if preserve_images:
+                        _extract_images_from_tool_result_content(
+                            block_dict.get("content", ""), tool_images
+                        )
                     tool_results.append(
                         {
                             "role": "tool",
@@ -370,6 +376,7 @@ def convert_anthropic_to_internal(
                                 tokenizer=tokenizer,
                                 is_error=bool(block_dict.get("is_error")),
                             ),
+                            _TOOL_IMAGES_KEY: tool_images,
                         }
                     )
                 else:
@@ -386,10 +393,10 @@ def convert_anthropic_to_internal(
                     )
                     text_parts.append(f"{prefix} ({tool_use_id})]: {result_content}")
                     saw_tool_markup = True
-                if preserve_images:
-                    _extract_images_from_tool_result_content(
-                        block_dict.get("content", ""), image_parts
-                    )
+                    if preserve_images:
+                        _extract_images_from_tool_result_content(
+                            block_dict.get("content", ""), image_parts
+                        )
             elif block_type == "thinking":
                 thinking_text = block_dict.get("thinking", "")
                 if thinking_text:

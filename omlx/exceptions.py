@@ -290,6 +290,10 @@ class PrefillMemoryAbortedError(PrefillMemoryExceededError):
     """
 
 
+class DecodeMemoryExceededError(OMLXMemoryError):
+    """Metal refused an allocation while requests were decoding."""
+
+
 # =============================================================================
 # Engine Pool Exceptions
 # =============================================================================
@@ -437,6 +441,7 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
         if (
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
+            or "[metal::malloc] Resource limit" in text
         ):
             return True
         exc = exc.__cause__

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
     syncModalDialog,
     trapDialogFocus,
+    getTabbableControls,
     createDisclosureFocusManager,
     restoreFocusToTarget,
     omlxRestoreFocus,
@@ -319,4 +320,443 @@ test('restoreFocusToTarget focuses primary target or fallback when primary is de
     global.document.activeElement = body;
     restoreFocusToTarget(primary, fallback);
     assert.equal(global.document.activeElement, fallback);
+});
+
+function makeDetails(name, { open = false, parentElement = null, children = [] } = {}) {
+    const details = {
+        name,
+        tagName: 'DETAILS',
+        open,
+        parentElement,
+        children,
+        closest(sel) {
+            if (sel === 'details:not([open])') {
+                if (!this.open) return this;
+                return this.parentElement && typeof this.parentElement.closest === 'function'
+                    ? this.parentElement.closest(sel)
+                    : null;
+            }
+            return null;
+        },
+    };
+    return details;
+}
+
+function makeRichControl(
+    name,
+    {
+        tagName = 'BUTTON',
+        tabIndex = 0,
+        disabled = false,
+        disabledProp = false,
+        inert = false,
+        visible = true,
+        connected = true,
+        parentElement = null,
+        docOrder = 0,
+    } = {},
+) {
+    const el = {
+        name,
+        tagName,
+        tabIndex,
+        disabled: disabledProp,
+        isConnected: connected,
+        parentElement,
+        docOrder,
+        focusedCount: 0,
+        focus() {
+            this.focusedCount += 1;
+            global.document.activeElement = this;
+        },
+        matches(sel) {
+            return sel === ':disabled' && disabled;
+        },
+        closest(sel) {
+            if (sel === '[inert]') return inert ? {} : null;
+            if (sel === 'details:not([open])') {
+                let node = this.parentElement;
+                while (node) {
+                    if (node.tagName === 'DETAILS' && !node.open) return node;
+                    node = node.parentElement;
+                }
+                return null;
+            }
+            return null;
+        },
+        getClientRects() {
+            return visible ? [{}] : [];
+        },
+        compareDocumentPosition(other) {
+            if (!other || this === other) return 0;
+            return this.docOrder < other.docOrder ? 4 : 2;
+        },
+    };
+    return el;
+}
+
+test('getTabbableControls includes details > summary:first-of-type and filters closed details, disabled, inert, and hidden controls', () => {
+    setupDom();
+    const closedDetails = makeDetails('closed-guide', { open: false });
+    const firstSummary = makeRichControl('first-summary', {
+        tagName: 'SUMMARY',
+        parentElement: closedDetails,
+    });
+    const secondSummary = makeRichControl('second-summary', {
+        tagName: 'SUMMARY',
+        parentElement: closedDetails,
+    });
+    const closedChildInput = makeRichControl('closed-checkbox', {
+        tagName: 'INPUT',
+        parentElement: closedDetails,
+    });
+    const nestedDetails = makeDetails('nested-details', {
+        open: false,
+        parentElement: closedDetails,
+    });
+    const nestedSummary = makeRichControl('nested-summary', {
+        tagName: 'SUMMARY',
+        parentElement: nestedDetails,
+    });
+    nestedDetails.children = [nestedSummary];
+    closedDetails.children = [firstSummary, secondSummary, closedChildInput, nestedDetails];
+
+    const openDetails = makeDetails('open-overrides', { open: true });
+    const openSummary = makeRichControl('open-summary', {
+        tagName: 'SUMMARY',
+        parentElement: openDetails,
+    });
+    const enabledCheckbox = makeRichControl('enabled-checkbox', {
+        tagName: 'INPUT',
+        parentElement: openDetails,
+    });
+    const disabledAttrCheckbox = makeRichControl('disabled-attr-checkbox', {
+        tagName: 'INPUT',
+        disabled: true,
+        parentElement: openDetails,
+    });
+    const disabledPropCheckbox = makeRichControl('disabled-prop-checkbox', {
+        tagName: 'INPUT',
+        disabledProp: true,
+        parentElement: openDetails,
+    });
+    openDetails.children = [
+        openSummary,
+        enabledCheckbox,
+        disabledAttrCheckbox,
+        disabledPropCheckbox,
+    ];
+
+    const inertBtn = makeRichControl('inert-btn', { inert: true });
+    const negTabBtn = makeRichControl('neg-tab-btn', { tabIndex: -1 });
+    const hiddenRectBtn = makeRichControl('hidden-rect-btn', { visible: false });
+    const displayNoneBtn = makeRichControl('display-none-btn');
+    const visibilityHiddenBtn = makeRichControl('visibility-hidden-btn');
+    const visibleBtn = makeRichControl('visible-btn');
+
+    global.getComputedStyle = (el) => ({
+        visibility: el === visibilityHiddenBtn ? 'hidden' : 'visible',
+        display: el === displayNoneBtn ? 'none' : 'block',
+    });
+
+    let queriedSelector = '';
+    const container = {
+        querySelectorAll(sel) {
+            queriedSelector = sel;
+            return [
+                firstSummary,
+                secondSummary,
+                closedChildInput,
+                nestedSummary,
+                openSummary,
+                enabledCheckbox,
+                disabledAttrCheckbox,
+                disabledPropCheckbox,
+                inertBtn,
+                negTabBtn,
+                hiddenRectBtn,
+                displayNoneBtn,
+                visibilityHiddenBtn,
+                visibleBtn,
+            ];
+        },
+    };
+
+    const controls = getTabbableControls(container);
+    assert.ok(queriedSelector.includes('details > summary:first-of-type'));
+    assert.ok(queriedSelector.includes('input:not([type="hidden"])'));
+    assert.ok(queriedSelector.includes('area[href]'));
+    assert.ok(queriedSelector.includes('audio[controls]'));
+    assert.ok(queriedSelector.includes('video[controls]'));
+    assert.ok(queriedSelector.includes('[contenteditable]:not([contenteditable="false"])'));
+    assert.deepEqual(controls, [firstSummary, openSummary, enabledCheckbox, visibleBtn]);
+
+    // Toggling closedDetails open exposes its child input, while keeping second summary excluded when closed again.
+    closedDetails.open = true;
+    assert.deepEqual(getTabbableControls(container), [
+        firstSummary,
+        secondSummary,
+        closedChildInput,
+        nestedSummary,
+        openSummary,
+        enabledCheckbox,
+        visibleBtn,
+    ]);
+    closedDetails.open = false;
+    assert.deepEqual(getTabbableControls(container), [
+        firstSummary,
+        openSummary,
+        enabledCheckbox,
+        visibleBtn,
+    ]);
+});
+
+test('trapDialogFocus allows Tab past summary disclosures and traverses open checkboxes while skipping disabled ones', () => {
+    setupDom();
+    const firstBtn = makeRichControl('close-btn', { docOrder: 1 });
+    const details = makeDetails('ane-overrides', { open: false });
+    const summary = makeRichControl('overrides-summary', {
+        tagName: 'SUMMARY',
+        parentElement: details,
+        docOrder: 2,
+    });
+    const cbAllowCpu = makeRichControl('allow-cpu', {
+        tagName: 'INPUT',
+        parentElement: details,
+        docOrder: 3,
+    });
+    const cbCpuGate = makeRichControl('allow-cpu-gate', {
+        tagName: 'INPUT',
+        disabled: true,
+        disabledProp: true,
+        parentElement: details,
+        docOrder: 4,
+    });
+    const cbAllowAneGdn = makeRichControl('allow-ane-gdn', {
+        tagName: 'INPUT',
+        parentElement: details,
+        docOrder: 5,
+    });
+    details.children = [summary, cbAllowCpu, cbCpuGate, cbAllowAneGdn];
+    const saveBtn = makeRichControl('save-btn', { docOrder: 6 });
+
+    const allNodes = [firstBtn, summary, cbAllowCpu, cbCpuGate, cbAllowAneGdn, saveBtn];
+    const dialog = makeDialog('model-settings', { controls: allNodes });
+
+    // Collapsed: Tab and Shift+Tab on summary are not hijacked.
+    summary.focus();
+    let prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, summary);
+
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, summary);
+
+    // Expanded: enabled checkboxes are included, disabled checkbox is excluded.
+    details.open = true;
+    assert.deepEqual(getTabbableControls(dialog), [
+        firstBtn,
+        summary,
+        cbAllowCpu,
+        cbAllowAneGdn,
+        saveBtn,
+    ]);
+
+    cbAllowCpu.focus();
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, cbAllowCpu);
+
+    // Wrapping still works at dialog boundaries.
+    saveBtn.focus();
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, firstBtn);
+});
+
+test('trapDialogFocus hardens boundary checks when activeElement is inside container but absent from controls', () => {
+    const body = setupDom();
+    const heading = makeRichControl('modal-title', { tagName: 'H2', tabIndex: -1, docOrder: 1 });
+    const first = makeRichControl('first-btn', { docOrder: 2 });
+    const customWidget = makeRichControl('custom-widget', {
+        tagName: 'DIV',
+        tabIndex: -1,
+        docOrder: 3,
+    });
+    const last = makeRichControl('last-btn', { docOrder: 4 });
+    const footerNote = makeRichControl('footer-note', {
+        tagName: 'DIV',
+        tabIndex: -1,
+        docOrder: 5,
+    });
+
+    const containedNodes = [heading, first, customWidget, last, footerNote];
+    const dialog = {
+        ...makeDialog('modal', { controls: [first, last] }),
+        contains(node) {
+            return node === this || containedNodes.includes(node);
+        },
+    };
+
+    // Focus inside container between first and last: neither Tab nor Shift+Tab snaps focus.
+    customWidget.focus();
+    let prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, customWidget);
+
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, customWidget);
+
+    // Focus inside container BEFORE first control: Shift+Tab wraps to last, Tab lets native advance.
+    heading.focus();
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, heading);
+
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, last);
+
+    // Focus inside container AFTER last control: Tab wraps to first, Shift+Tab lets native retreat.
+    footerNote.focus();
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, false);
+    assert.equal(global.document.activeElement, footerNote);
+
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, first);
+
+    // Focus outside container: snaps to first on Tab and last on Shift+Tab.
+    global.document.activeElement = body;
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: false,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, first);
+
+    global.document.activeElement = body;
+    prevented = false;
+    trapDialogFocus({
+        currentTarget: dialog,
+        shiftKey: true,
+        preventDefault() {
+            prevented = true;
+        },
+    });
+    assert.equal(prevented, true);
+    assert.equal(global.document.activeElement, last);
+});
+
+test('createDisclosureFocusManager.focusPanel reuses getTabbableControls for summaries and skips closed or disabled children', () => {
+    setupDom();
+    const closedDetails = makeDetails('panel-details', { open: false });
+    const hiddenChild = makeRichControl('hidden-child', {
+        tagName: 'INPUT',
+        parentElement: closedDetails,
+    });
+    const disabledBtn = makeRichControl('disabled-btn', { disabled: true, disabledProp: true });
+    const summary = makeRichControl('panel-summary', {
+        tagName: 'SUMMARY',
+        parentElement: closedDetails,
+    });
+    closedDetails.children = [summary, hiddenChild];
+
+    const panel = makeDialog('disclosure-panel', {
+        controls: [disabledBtn, hiddenChild, summary],
+    });
+    const mgr = createDisclosureFocusManager();
+    const focused = mgr.focusPanel(panel);
+    assert.equal(focused, summary);
+    assert.equal(global.document.activeElement, summary);
+
+    // Falls back to panel with tabindex="-1" when all controls are ineligible.
+    const attrs = {};
+    const emptyPanel = {
+        ...makeDialog('empty-panel', { controls: [disabledBtn, hiddenChild] }),
+        setAttribute(k, v) {
+            attrs[k] = v;
+        },
+    };
+    const fallbackFocused = mgr.focusPanel(emptyPanel);
+    assert.equal(fallbackFocused, emptyPanel);
+    assert.equal(attrs.tabindex, '-1');
+    assert.equal(global.document.activeElement, emptyPanel);
 });
