@@ -42,6 +42,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels import matrix_rows_qmm
 from ..sym_block_int import (
     SymBlockLinear,
     sym_block_shared_call,
@@ -91,8 +92,7 @@ _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
 _QWEN4_VERIFY_MAX_ROWS = 16
-# The widest block the fused and replay verify commits record.
-_VERIFY_PREWORK_MAX_ROWS = 32
+_VERIFY_PREWORK_MAX_ROWS = 512
 _VERIFY_REJECT_DIAG = 0
 
 # mx.sum reduces a row's lane partials with simd_sum, which MLX runs in FP32
@@ -666,7 +666,7 @@ def _kernel():
         "omlx_qwen35_gdn_prework",
         ["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
         ["q_out", "k_out", "v_out", "conv_out"],
-        _SOURCE,
+        lambda: _runtime_width_prework_source("qkv_shape[1]"),
         _L2_SUM_HEADER,
     )
 
@@ -692,7 +692,6 @@ def gdn_prework_fused(
             ("DV", dv),
             ("NKEEP", 3),
             ("C", c_dim),
-            ("S", s_len),
             ("L2", 1 if l2 else 0),
         ],
         grid=(32, batch_size * s_len, 2 * hk + hv),
@@ -795,9 +794,7 @@ def qwen4_decode_prework_fused(
     )
 
 
-def _qwen4_prefill_prework_source() -> str:
-    # The verify L2 prework with the row count read at run time, so every
-    # prefill width shares one pipeline.
+def _runtime_width_prework_source(width: str) -> str:
     source = _SOURCE
     for old, new in (
         ("uint(NKEEP - S)", "uint(NKEEP) - S_rt"),
@@ -807,7 +804,7 @@ def _qwen4_prefill_prework_source() -> str:
         if old not in source:
             raise RuntimeError(f"GDN prework source changed: {old!r} missing")
         source = source.replace(old, new)
-    return "    const uint S_rt = uint(s_len);\n" + source
+    return f"    const uint S_rt = uint({width});\n" + source
 
 
 def _qwen4_prefill_norm_gate_source() -> str:
@@ -835,7 +832,7 @@ def _qwen4_prefill_kernels():
                 "s_len",
             ],
             ["q_out", "k_out", "v_out", "conv_out"],
-            _qwen4_prefill_prework_source,
+            lambda: _runtime_width_prework_source("s_len"),
             _L2_SUM_HEADER,
         ),
         get_or_compile_kernel(
@@ -1439,22 +1436,15 @@ def _one_row_fused_projections(linears, dtype):
     )
 
 
-def _decode_quantized_linears_fused(linears, x):
+def _decode_quantized_linears_fused(linears, x, product=None):
     if x.ndim != 3 or x.shape[1] != 1 or len(linears) != 4:
         return None
     fused = _one_row_fused_projections(linears, x.dtype)
     if fused is None:
         return None
     weights, scales, biases, split_indices, group_size, bits, mode = fused
-    output = mx.quantized_matmul(
-        x,
-        weights,
-        scales=scales,
-        biases=biases,
-        transpose=True,
-        group_size=group_size,
-        bits=bits,
-        mode=mode,
+    output = (product or mx.quantized_matmul)(
+        x, weights, scales, biases, group_size=group_size, bits=bits, mode=mode
     )
     return tuple(mx.split(output, split_indices, axis=-1))
 
@@ -1659,7 +1649,7 @@ def _ultra_without_nax() -> bool:
 
 def _quant_batch_verify_proj(weight, scales, biases, bits, group_size, mode, use_verify_qmm):
     n_dim = int(scales.shape[0])
-    if use_verify_qmm:
+    if mode == "affine":
         stub = type(
             "_QStub",
             (),
@@ -1675,15 +1665,21 @@ def _quant_batch_verify_proj(weight, scales, biases, bits, group_size, mode, use
         def run(x):
             batch_sz, seq_len, k_dim = x.shape
             rows_n = batch_sz * seq_len
-            route = qwen35_verify_qmm._verify_route(
-                rows_n, k_dim, n_dim, bits, group_size, x.dtype
-            )
-            if route is not None:
-                routed = qwen35_verify_qmm.run_route(
-                    stub, x.reshape(rows_n, k_dim), route
+            if qwen35_verify_qmm._is_armed() and (
+                use_verify_qmm
+                or matrix_rows_qmm.eligible(
+                    rows_n, k_dim, n_dim, bits, group_size, x.dtype
                 )
-                if routed is not None:
-                    return routed.reshape(batch_sz, seq_len, n_dim)
+            ):
+                route = qwen35_verify_qmm._verify_route(
+                    rows_n, k_dim, n_dim, bits, group_size, x.dtype
+                )
+                if route is not None:
+                    routed = qwen35_verify_qmm.run_route(
+                        stub, x.reshape(rows_n, k_dim), route
+                    )
+                    if routed is not None:
+                        return routed.reshape(batch_sz, seq_len, n_dim)
             return mx.quantized_matmul(
                 x,
                 weight,
@@ -2395,7 +2391,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
             layer, q, cache, length
         )
-        if fused and 0 not in cache._speculation["records"]:
+        deferred = (
+            length > 32
+            and inputs.shape[0] == 1
+            and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, length)
+        )
+        if (fused or deferred) and 0 not in cache._speculation["records"]:
             qwen35_gdn_verify_fused.record_window(
                 cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
             )
@@ -2405,7 +2406,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         cache[0] = conv_state
         if fused:
             out = qwen35_gdn_verify_fused.verify_block(layer, cache, q, k, v, a, b, z)
-        elif replayed:
+        elif replayed or deferred:
             batch = inputs.shape[0]
             start = cache[1]
             if start is None:
@@ -2424,15 +2425,35 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 state=start,
                 use_kernel=not layer.training,
             )
-            rows = (
-                k,
-                v,
-                a.reshape(batch, length, layer.num_v_heads),
-                b.reshape(batch, length, layer.num_v_heads),
-            )
-            qwen35_gdn_verify_fused.record_replay(
-                cache, 1, layer, start, rows, length, final
-            )
+            if replayed:
+                rows = (
+                    k,
+                    v,
+                    a.reshape(batch, length, layer.num_v_heads),
+                    b.reshape(batch, length, layer.num_v_heads),
+                )
+                qwen35_gdn_verify_fused.record_replay(
+                    cache, 1, layer, start, rows, length, final
+                )
+            else:
+
+                def state_after(keep):
+                    return q35.gated_delta_update(
+                        q[:, :keep],
+                        k[:, :keep],
+                        v[:, :keep],
+                        a[:, :keep],
+                        b[:, :keep],
+                        layer.A_log,
+                        layer.dt_bias,
+                        state=start,
+                        use_kernel=not layer.training,
+                    )[1]
+
+                qwen35_gdn_verify_fused.record_deferred_states(
+                    cache, 1, start, final, length, state_after
+                )
+                cache[1] = final
         else:
             out, _ = q35.gated_delta_update(
                 q,

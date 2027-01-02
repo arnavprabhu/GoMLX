@@ -43,12 +43,12 @@ class RowLayout:
         self.counts = mx.zeros((self.requests,), dtype=mx.int32).at[request].add(1)
         self.first = mx.cumsum(self.counts) - self.counts
         self.hidden = mx.zeros((self.total,), dtype=mx.int32)
-        self.positions = None
-        self._columns: dict = {}
-        self._places: dict = {}
-        self._spans: dict = {}
-        self._spread = None
-        self._leads = None
+        self.positions: mx.array | None = None
+        self._columns: dict[tuple, mx.array] = {}
+        self._places: dict[tuple, list[mx.array]] = {}
+        self._spans: dict[tuple, mx.array] = {}
+        self._spread: mx.array | None = None
+        self._leads: mx.array | None = None
 
     def columns(self, ends: tuple) -> mx.array:
         """Each row's position when request ``r`` continues at ``ends[r]``."""
@@ -139,7 +139,7 @@ def share_rows(confidence: mx.array, total: int) -> RowLayout:
 
 
 @contextmanager
-def window(layout: RowLayout | None):
+def window(layout: RowLayout):
     previous = current()
     _STATE.layout = layout
     try:
