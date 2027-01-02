@@ -248,7 +248,7 @@
                                class="text-xs text-neutral-400" x-text="'{{ t('modal.model_settings.enable_thinking_default')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></p>
                             <button type="button"
                                     x-show="modelSettings.enable_thinking != null && modelSettings.thinking_default != null && modelSettings.enable_thinking !== modelSettings.thinking_default"
-                                    class="block text-left bg-transparent border-0 p-0 text-xs text-amber-500 cursor-pointer hover:text-amber-700 rounded"
+                                    class="min-h-6 inline-flex items-center text-left bg-transparent border-0 py-1 text-xs text-amber-500 cursor-pointer hover:text-amber-700 rounded"
                                     @click="modelSettings.enable_thinking = null"
                                     x-text="'{{ t('modal.model_settings.enable_thinking_reset')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></button>
                         </div>
@@ -924,7 +924,7 @@
 
                             <!-- Dynamic entries -->
                             <template x-for="(entry, idx) in modelSettings.ctKwargEntries" :key="idx">
-                                <div class="space-y-2">
+                                <div class="space-y-2" data-ct-kwarg-row>
                                     <!-- Row 1: Label + Remove -->
                                     <div class="flex items-center justify-between">
                                         <template x-if="entry.type === 'enable_thinking'">
@@ -936,7 +936,7 @@
                                         <template x-if="entry.type === 'custom'">
                                             <span class="text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.kwarg_custom') }}</span>
                                         </template>
-                                        <button type="button" @click="modelSettings.ctKwargEntries.splice(idx, 1)"
+                                        <button type="button" data-ct-kwarg-remove @click="removeCtKwargEntry(idx, $el)"
                                                 aria-label="{{ t('modal.model_settings.remove_kwarg') }}"
                                                 class="p-1 text-neutral-400 hover:text-red-500 transition-colors">
                                             <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -1227,14 +1227,9 @@
                                                 {{ t('modal.model_settings.qwen_ane_tune_again') }}
                                             </button>
                                     </div>
-                                    <p x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason"
-                                       x-cloak
-                                       :class="aneTuning.status?.status === 'error' ? 'text-red-600' : 'text-amber-700'"
-                                       class="text-xs"
-                                       x-text="aneTuning.status?.termination_reason"></p>
-
-                                    <p x-show="aneTuningForSelectedModel() && aneTuning.error"
-                                       x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></p>
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'", kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'", kind='status', cls='text-xs text-amber-700', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner('aneTuningForSelectedModel() && aneTuning.error', kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.error"') %}{% endcall %}
                                 </div>
 {% endmacro %}
                                 {{ ane_tuning_controls() }}

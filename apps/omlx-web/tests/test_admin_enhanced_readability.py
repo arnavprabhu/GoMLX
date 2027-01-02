@@ -17,7 +17,6 @@ also lifted to primary, no blanket disabled-text override, and the i18n key
 exists in every locale (English fallback, not translated here).
 """
 
-import json
 import re
 from pathlib import Path
 

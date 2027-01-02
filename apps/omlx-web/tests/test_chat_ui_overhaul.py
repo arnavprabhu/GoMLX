@@ -555,6 +555,7 @@ def test_keyboard_shortcuts_modal_lists_all_eight_shortcuts():
         "chat.shortcut_new_chat",
         "chat.shortcut_toggle_sidebar",
         "chat.shortcut_export_markdown",
+        "chat.shortcut_cmd_slash",
         "chat.shortcut_cmd_k",
         "chat.shortcut_cmd_shift_o",
         "chat.shortcut_cmd_b",
@@ -562,6 +563,7 @@ def test_keyboard_shortcuts_modal_lists_all_eight_shortcuts():
     ]
     for key in expected_keys:
         assert key in modal
+    assert ">?</kbd>" not in modal
 
 
 def test_markdown_export_and_shortcut_i18n_keys_resolve_in_every_locale():
@@ -574,6 +576,7 @@ def test_markdown_export_and_shortcut_i18n_keys_resolve_in_every_locale():
         "chat.shortcut_new_chat",
         "chat.shortcut_toggle_sidebar",
         "chat.shortcut_export_markdown",
+        "chat.shortcut_cmd_slash",
         "chat.shortcut_cmd_k",
         "chat.shortcut_cmd_shift_o",
         "chat.shortcut_cmd_b",
@@ -609,7 +612,7 @@ Object.assign(app, {
     messages: session.messages, editingIndex: null, editContent: '', editImages: [],
     isCurrentChatStreaming: () => false, getChatSession: () => session,
     scheduleEnhanceMessages() {}, scrollToBottom() {}, newMessageId: () => 'u1',
-    async streamResponse() {},
+    _restoreChatFocus() {}, async streamResponse() {},
 });
 app.startEdit(0);
 app.editContent = 'new';
