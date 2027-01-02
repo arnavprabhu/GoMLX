@@ -1287,6 +1287,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "Salva impostazioni",
+  "settings.save.retry": "Riprova salvataggio",
   "settings.save.saving": "Salvataggio...",
   "settings.models.table.pin": "Fissa",
   "settings.models.table.pin_on_tooltip": "Fissato: precaricato, mai rilasciato automaticamente; rischio OOM",
