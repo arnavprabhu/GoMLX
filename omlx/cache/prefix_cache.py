@@ -3223,8 +3223,7 @@ class BlockAwarePrefixCache:
         if type(tensor) is mx.array:
             return mx.array(tensor)
         try:
-            if hasattr(mx, "copy"):
-                return mx.copy(tensor)
+            return mx.copy(tensor)
         except Exception:
             pass
 

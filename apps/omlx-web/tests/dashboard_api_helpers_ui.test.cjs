@@ -675,7 +675,6 @@ test('static regression guard: no non-exempt raw fetch() calls remain in dashboa
         // HF/MS hub helpers (outside scope / PR #384)
         '_submitHubDownload',
         'checkHFUpdates',
-        'deleteHFModel',
         '_fetchHubJson',
         'initMsDownloader',
     ]);

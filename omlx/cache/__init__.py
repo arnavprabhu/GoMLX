@@ -13,7 +13,6 @@ This package contains cache implementations including:
 from .stats import (
     BaseCacheStats,
     PagedCacheStats,
-    VLMCacheStats,
     PagedSSDCacheStats,
 )
 
@@ -74,7 +73,6 @@ __all__ = [
     # Stats
     "BaseCacheStats",
     "PagedCacheStats",
-    "VLMCacheStats",
     "PagedSSDCacheStats",
     # Paged cache
     "PagedCacheManager",
