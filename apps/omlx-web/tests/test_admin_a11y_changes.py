@@ -3518,3 +3518,240 @@ def test_model_settings_modal_disclosure_keyboard_traversal(keyboard_page):
         return controls.filter(el => el !== details.querySelector('summary') && details.contains(el)).length;
     }""")
     assert recollapsed_cb_count == 0
+
+
+def test_chat_five_workflows_keyboard_focus_restoration():
+    """WCAG 2.2 SC 2.4.3: All five dynamic chat workflows restore keyboard focus without dropping to body."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    expect = playwright.expect
+
+    chat_html = _render_template(
+        "chat.html",
+        api_key="test-key",
+        api_key_configured=True,
+        keyless_allowed=False,
+    )
+
+    def route_chat(route):
+        path = urlparse(route.request.url).path
+        if path == "/v1/models":
+            route.fulfill(
+                status=200,
+                json={"data": [{"id": "Qwen3-32B-4bit", "owned_by": "local"}]},
+            )
+        elif path in ("/v1/models/status", "/admin/api/models"):
+            route.fulfill(
+                status=200,
+                json={"models": [{"id": "Qwen3-32B-4bit", "model_type": "llm"}]},
+            )
+        elif path == "/admin/api/chats":
+            route.fulfill(status=200, json={"chats": []})
+        elif path.startswith("/admin/api/chats/"):
+            route.fulfill(status=200, json={"success": True})
+        elif path == "/health":
+            route.fulfill(status=200, json={"status": "ok"})
+        else:
+            _route_static_and_html(chat_html)(route)
+
+    with playwright.sync_playwright() as driver:
+        browser = launch_chromium(driver)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.set_default_timeout(5000)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.route("http://127.0.0.1:8000/**", route_chat)
+        page.goto("http://127.0.0.1:8000/admin/chat", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => typeof Alpine !== 'undefined' && Boolean(document.querySelector('[x-data=\"chatApp()\"]'))"
+        )
+
+        # 1. Dismissing chatLoadError and legacyMigrationError moves focus to #chat-model-picker-trigger.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.apiKeySet = true;
+            app.currentModel = 'Qwen3-32B-4bit';
+            app.chatLoadError = 'Could not load chat';
+            app.chatLoadFailedId = 'c1';
+            app.legacyMigrationError = 'Could not migrate legacy chats';
+        }""")
+        load_banner = page.locator("text=Could not load chat").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(load_banner).to_be_visible()
+        load_dismiss = load_banner.locator('button[aria-label="Dismiss"]')
+        load_dismiss.focus()
+        page.keyboard.press("Enter")
+        expect(load_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        mig_banner = page.locator("text=Could not migrate legacy chats").locator(
+            "xpath=ancestor::div[@x-show][1]"
+        )
+        expect(mig_banner).to_be_visible()
+        mig_dismiss = mig_banner.locator('button[aria-label="Dismiss"]')
+        mig_dismiss.focus()
+        page.keyboard.press("Space")
+        expect(mig_banner).not_to_be_visible()
+        expect(page.locator("#chat-model-picker-trigger")).to_be_focused()
+
+        # 2. Inline message edit: Escape restores focus to message edit button.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.currentChatId = 'chat-1';
+            app.chatHistory = [{ id: 'chat-1', title: 'Alpha Chat', manualTitle: false, updatedAt: '' }];
+            app.chatSessions['chat-1'] = {
+                messages: [
+                    { id: 'u1', role: 'user', content: 'Hello world', _activeVariantId: 'v1' },
+                    { id: 'v1', role: 'assistant', content: 'Reply 1' },
+                    { id: 'v2', role: 'assistant', content: 'Reply 2' },
+                    { id: 'v3', role: 'assistant', content: 'Reply 3' },
+                ],
+            };
+            app.messages = app.chatSessions['chat-1'].messages;
+        }""")
+        edit_btn = page.locator('[data-msg-index="0"] [data-message-edit-trigger]')
+        edit_btn.click()
+        edit_textarea = page.locator(".inline-edit-textarea")
+        expect(edit_textarea).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(edit_textarea).not_to_be_visible()
+        expect(edit_btn).to_be_focused()
+
+        # 3a. Sidebar chat rename: cancel and save restore focus to #chat-history-select-<id>.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.sidebarOpen = true;
+            app.startRenamingChat(app.chatHistory[0]);
+        }""")
+        rename_input = page.locator('input[x-ref="renameInput"]')
+        expect(rename_input).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(page.locator("#chat-history-select-chat-1")).to_be_focused()
+
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.startRenamingChat(app.chatHistory[0]);
+            app.renameDraft = 'Renamed Chat';
+        }""")
+        expect(rename_input).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(page.locator("#chat-history-select-chat-1")).to_be_focused()
+
+        # 3b. Prompt profile rename: focuses input on repeat opens and restores focus to row button.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.rightSidebarOpen = true;
+            app.rightSidebarTab = 'profile';
+            app.promptProfiles = [
+                { name: 'System Default', content: '' },
+                { name: 'Coder', content: 'Be concise' },
+            ];
+            app.activePromptProfile = 'Coder';
+        }""")
+        coder_row_btn = page.locator(
+            '[data-prompt-profile-row][data-prompt-profile-name="Coder"] button'
+        ).first
+        expect(coder_row_btn).to_be_visible()
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.startRenamingPromptProfile();
+        }""")
+        profile_input = page.locator("[data-prompt-profile-row] input")
+        expect(profile_input).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(coder_row_btn).to_be_focused()
+
+        # Repeat open still focuses input (proving $nextTick works unlike HTML autofocus)
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.startRenamingPromptProfile();
+            app.newProfileNameDraft = 'Reviewer';
+        }""")
+        expect(profile_input).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(
+            page.locator(
+                '[data-prompt-profile-row][data-prompt-profile-name="Reviewer"] button'
+            ).first
+        ).to_be_focused()
+
+        # 4. Composer attachment chips: removing moves focus to neighbor chip, then #chat-attach-trigger.
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.uploadImages = [
+                { id: 'img1', base64: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', name: 'a.gif' },
+                { id: 'img2', base64: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', name: 'b.gif' },
+            ];
+            app.uploadDocuments = [
+                { id: 'doc1', filename: 'notes.txt', size: 120, base64: 'YQ==', category: 'text', badge: 'TXT' },
+            ];
+            app.uploadAudio = { id: 'aud1', filename: 'clip.wav', size: 1024 };
+        }""")
+        img_removes = page.locator('[data-attachment-remove="image"]')
+        expect(img_removes).to_have_count(2)
+        img_removes.first.focus()
+        page.keyboard.press("Enter")
+        expect(img_removes).to_have_count(1)
+        expect(img_removes.first).to_be_focused()
+
+        page.keyboard.press("Enter")
+        expect(
+            page.locator('[data-attachment-remove="document"]').first
+        ).to_be_focused()
+
+        page.keyboard.press("Enter")
+        expect(page.locator('[data-attachment-remove="audio"]').first).to_be_focused()
+
+        page.keyboard.press("Enter")
+        expect(page.locator("#chat-attach-trigger")).to_be_focused()
+
+        # 5. Variant deletion, error card dismissal, and message deletion never drop focus to body.
+        del_v1 = page.locator('[data-msg-index="0"] .response-tab-delete').first
+        del_v1.focus()
+        page.keyboard.press("Enter")
+        expect(
+            page.locator('[data-msg-index="0"] [data-variant-tab="v3"]')
+        ).to_be_focused()
+
+        # Delete second variant (leaves 1 -> tabs unmount, focus moves to owning user message control)
+        del_next = page.locator('[data-msg-index="0"] .response-tab-delete').first
+        del_next.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator('[data-msg-index="0"] .response-tabs')).not_to_be_visible()
+        page.wait_for_function(
+            "() => document.activeElement !== document.body && Boolean(document.activeElement?.closest('[data-msg-index=\"0\"]'))"
+        )
+
+        # Dismiss inline error card moves focus to owning message action control
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.chatSessions['chat-1'].messages.push({
+                id: 'err1',
+                role: 'assistant',
+                content: '',
+                _error: { message: 'Request failed' },
+            });
+            app.chatSessions['chat-1'].messages[0]._activeVariantId = 'err1';
+            app.messages = [...app.chatSessions['chat-1'].messages];
+        }""")
+        err_dismiss = page.locator(".chat-error-btn-dismiss:visible").first
+        expect(err_dismiss).to_be_visible()
+        err_dismiss.focus()
+        page.keyboard.press("Enter")
+        expect(err_dismiss).not_to_be_visible()
+        page.wait_for_function(
+            "() => document.activeElement !== document.body && Boolean(document.activeElement?.closest('[data-msg-index=\"0\"]'))"
+        )
+
+        # Deleting remaining assistant message keeps focus inside message row (never body)
+        page.evaluate("""() => {
+            const app = Alpine.$data(document.querySelector('[x-data="chatApp()"]'));
+            app.deleteMessage(1);
+        }""")
+        page.wait_for_function(
+            "() => document.activeElement !== document.body && Boolean(document.activeElement?.closest('[data-msg-index=\"0\"]'))"
+        )
+
+        page.close()
+        browser.close()
+        assert not errors

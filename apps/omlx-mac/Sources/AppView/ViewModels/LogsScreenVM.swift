@@ -292,7 +292,7 @@ enum OfflineDiagnosticBundleBuilder {
                     truncated = true
                     break
                 }
-                let fileURL = logDir.appendingPathComponent(fname)
+                let fileURL = logDir.appending(path: fname, directoryHint: .notDirectory)
                 let (rawContent, _) = (try? LocalLogReader.tail(
                     fileURL: fileURL, lines: cappedLines, countTotal: false
                 )) ?? ("", 0)
@@ -440,16 +440,16 @@ enum OfflineDiagnosticBundleBuilder {
 
     private static func packageZip(entries: [(String, Data)]) throws -> Data {
         let fm = FileManager.default
-        let tempRoot = fm.temporaryDirectory.appendingPathComponent(
-            "omlx-offline-diag-\(UUID().uuidString)", isDirectory: true
+        let tempRoot = fm.temporaryDirectory.appending(
+            path: "omlx-offline-diag-\(UUID().uuidString)", directoryHint: .isDirectory
         )
-        let stagingDir = tempRoot.appendingPathComponent("bundle", isDirectory: true)
-        let zipURL = tempRoot.appendingPathComponent("diagnostics.zip")
+        let stagingDir = tempRoot.appending(path: "bundle", directoryHint: .isDirectory)
+        let zipURL = tempRoot.appending(path: "diagnostics.zip", directoryHint: .notDirectory)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempRoot) }
 
         for (relativePath, data) in entries {
-            let destURL = stagingDir.appendingPathComponent(relativePath)
+            let destURL = stagingDir.appending(path: relativePath, directoryHint: .notDirectory)
             try fm.createDirectory(
                 at: destURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -628,7 +628,7 @@ final class LogsScreenVM {
         let logDir = logURL.deletingLastPathComponent()
         let trimmed = selectedFile.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty, LocalLogReader.isValidFilename(trimmed) {
-            return logDir.appendingPathComponent(trimmed)
+            return logDir.appending(path: trimmed, directoryHint: .notDirectory)
         }
         return logURL
     }
