@@ -73,7 +73,7 @@ final class LogRecordsTests: XCTestCase {
 
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-log-tests-\(UUID().uuidString)", isDirectory: true)
+            .appending(path: "omlx-log-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
@@ -81,7 +81,7 @@ final class LogRecordsTests: XCTestCase {
 
     func testLocalLogReaderTailsLinesWithAndWithoutTrailingNewline() throws {
         let dir = try makeTempDir()
-        let logURL = dir.appendingPathComponent("server.log")
+        let logURL = dir.appending(path: "server.log", directoryHint: .notDirectory)
 
         let contentWithNewline = (1...10).map { line("INFO", "msg-\($0)", second: $0) }
             .joined(separator: "\n") + "\n"
@@ -107,7 +107,7 @@ final class LogRecordsTests: XCTestCase {
 
     func testLocalLogReaderRespectsMaxBytesBound() throws {
         let dir = try makeTempDir()
-        let logURL = dir.appendingPathComponent("server.log")
+        let logURL = dir.appending(path: "server.log", directoryHint: .notDirectory)
 
         let payload = (1...200)
             .map { String(format: "2026-09-24 00:00:00,000 - omlx.server - INFO - [-] - entry-%03d-%@", $0, String(repeating: "x", count: 80)) }
@@ -122,10 +122,10 @@ final class LogRecordsTests: XCTestCase {
 
     func testLocalLogReaderDiscoversRotatedArchivesAndRejectsTraversal() throws {
         let dir = try makeTempDir()
-        let active = dir.appendingPathComponent("server.log")
-        let older = dir.appendingPathComponent("server.log.2026-09-23-100000")
-        let newer = dir.appendingPathComponent("server.log.2026-09-24-120000")
-        let unrelated = dir.appendingPathComponent("notes.txt")
+        let active = dir.appending(path: "server.log", directoryHint: .notDirectory)
+        let older = dir.appending(path: "server.log.2026-09-23-100000", directoryHint: .notDirectory)
+        let newer = dir.appending(path: "server.log.2026-09-24-120000", directoryHint: .notDirectory)
+        let unrelated = dir.appending(path: "notes.txt", directoryHint: .notDirectory)
 
         try "active\n".write(to: active, atomically: true, encoding: .utf8)
         try "older\n".write(to: older, atomically: true, encoding: .utf8)
@@ -185,8 +185,8 @@ final class LogRecordsTests: XCTestCase {
 
     func testOfflineDiagnosticBundleProducesValidRedactedZipArchive() throws {
         let dir = try makeTempDir()
-        let baseDir = dir.appendingPathComponent("omlx-base", isDirectory: true)
-        let logDir = dir.appendingPathComponent("logs", isDirectory: true)
+        let baseDir = dir.appending(path: "omlx-base", directoryHint: .isDirectory)
+        let logDir = dir.appending(path: "logs", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
 
@@ -200,7 +200,7 @@ final class LogRecordsTests: XCTestCase {
         let settingsData = try JSONSerialization.data(withJSONObject: settingsPayload, options: [.prettyPrinted])
         try settingsData.write(to: AppConfig.settingsURL(basePath: baseDir.path))
 
-        let logURL = logDir.appendingPathComponent("server.log")
+        let logURL = logDir.appending(path: "server.log", directoryHint: .notDirectory)
         let logContent = [
             line("INFO", "Starting server with HF_TOKEN=\(secretHFToken)", second: 1),
             line("ERROR", "Crash loading /Users/alice/models/foo with key \(secretAPIKey)", second: 2),
@@ -231,8 +231,8 @@ final class LogRecordsTests: XCTestCase {
         XCTAssertEqual(Array(zipData.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
 
         // Extract using ditto and verify archive contents and redaction.
-        let zipFile = dir.appendingPathComponent("out.zip")
-        let extractDir = dir.appendingPathComponent("extracted", isDirectory: true)
+        let zipFile = dir.appending(path: "out.zip", directoryHint: .notDirectory)
+        let extractDir = dir.appending(path: "extracted", directoryHint: .isDirectory)
         try zipData.write(to: zipFile)
         let unpack = try UpdateInstaller.runProcess(
             "/usr/bin/ditto",
@@ -240,10 +240,10 @@ final class LogRecordsTests: XCTestCase {
         )
         XCTAssertEqual(unpack.status, 0, "Expected ditto to unpack offline bundle: \(unpack.stderr)")
 
-        let manifestText = try String(contentsOf: extractDir.appendingPathComponent("manifest.json"), encoding: .utf8)
-        let systemText = try String(contentsOf: extractDir.appendingPathComponent("system.json"), encoding: .utf8)
-        let settingsText = try String(contentsOf: extractDir.appendingPathComponent("settings.redacted.json"), encoding: .utf8)
-        let serverLogText = try String(contentsOf: extractDir.appendingPathComponent("logs/server.log"), encoding: .utf8)
+        let manifestText = try String(contentsOf: extractDir.appending(path: "manifest.json", directoryHint: .notDirectory), encoding: .utf8)
+        let systemText = try String(contentsOf: extractDir.appending(path: "system.json", directoryHint: .notDirectory), encoding: .utf8)
+        let settingsText = try String(contentsOf: extractDir.appending(path: "settings.redacted.json", directoryHint: .notDirectory), encoding: .utf8)
+        let serverLogText = try String(contentsOf: extractDir.appending(path: "logs/server.log", directoryHint: .notDirectory), encoding: .utf8)
 
         XCTAssertTrue(manifestText.contains("\"macos_offline\""))
         XCTAssertTrue(systemText.contains("\"failed\""))
