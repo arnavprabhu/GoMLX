@@ -9,6 +9,7 @@ text processing, content extraction, and format conversion.
 import base64
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -54,6 +55,7 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
@@ -268,6 +270,23 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
         assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
         assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+
+    def test_tokenizer_limits_removal_to_its_own_special_tokens(self):
+        qwen = SimpleNamespace(
+            all_special_tokens=["<|im_end|>", "<think>", "</think>"],
+            added_tokens_decoder={
+                1: SimpleNamespace(content="<|im_start|>", special=True),
+                2: SimpleNamespace(content="<tool_call>", special=True),
+            },
+        )
+        text = r"<|im_start|><think>r</think><tool_call>(?P<s>\d+) [CLS]<|im_end|>"
+        assert clean_special_tokens(text, qwen) == (
+            r"<think>r</think><tool_call>(?P<s>\d+) [CLS]"
+        )
+        mistral = SimpleNamespace(
+            all_special_tokens=["<s>", "</s>"], added_tokens_decoder=lambda: {}
+        )
+        assert clean_special_tokens("<s>hi <pad></s>", mistral) == "hi <pad>"
 
 
 class TestExtractTextContent:
@@ -791,6 +810,9 @@ class TestUsesNativeReasoningContent:
     def test_detects_glm5_next(self, key):
         assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
 
+    def test_detects_mistral5_nano_gguf(self):
+        assert uses_native_reasoning_content("any-name", config_model_type="nemochonk")
+
     @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
     def test_detects_mimo_v2_family(self, model_type):
         assert uses_native_reasoning_content("any-name", config_model_type=model_type)
@@ -1223,6 +1245,57 @@ class TestConvertAnthropicToInternal:
         image_parts = [p for p in content if p.get("type") == "image_url"]
         assert len(image_parts) == 1
         assert "iVBOR" in image_parts[0]["image_url"]["url"]
+
+    @pytest.mark.parametrize("split_messages", [False, True])
+    def test_parallel_tool_result_images_follow_tool_call_order(self, split_messages):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        results = [
+            {
+                "type": "tool_result",
+                "tool_use_id": tid,
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": f"https://x.test/{tid}.png"},
+                    }
+                ],
+            }
+            for tid in ("b", "a")
+        ]
+        text = {"type": "text", "text": "Compare both."}
+        user_contents = (
+            [results[:1], [results[1], text]] if split_messages else [[*results, text]]
+        )
+        request = MessagesRequest(
+            model="claude-3",
+            max_tokens=1024,
+            messages=[
+                AnthropicMessage(
+                    role="assistant",
+                    content=[
+                        ContentBlockToolUse(id=tid, name="shot", input={})
+                        for tid in ("a", "b")
+                    ],
+                ),
+                *(AnthropicMessage(role="user", content=c) for c in user_contents),
+            ],
+        )
+
+        result = convert_anthropic_to_internal(
+            request, tokenizer=NativeToolTokenizer(), preserve_images=True
+        )
+
+        assert [m.get("tool_call_id") for m in result] == [None, "a", "b", None]
+        assert result[3] == {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+                text,
+            ],
+        }
 
     def test_interleaved_text_and_out_of_order_tool_results_native_and_harmony(self):
         """Interleaved user text does not split tool runs or break call-order sorting."""
