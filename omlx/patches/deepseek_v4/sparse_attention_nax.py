@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 _D = 512
 _HEADS_PER_GROUP = 32
+# Short verify blocks stay on the native kernel.
 MIN_ROWS = 16
 
 _BROKEN: set = set()
@@ -63,6 +64,8 @@ _SOURCE = build_nax_sparse_mla_512(
     const int pvis = min((p_abs + 1) / ratio, NP);
     const device T* qr0 = q + (QT ? ulong(qi) * H + head0 + fm : ulong(head0 + fm) * L + qi) * D + fn;
     const device T* qr1 = q + (QT ? ulong(qi) * H + head0 + fm + 8 : ulong(head0 + fm + 8) * L + qi) * D + fn;
+    const device T* qt0 = qtail + (ulong(qi) * H + head0 + fm) * QTAIL + fn - (D - QTAIL);
+    const device T* qt1 = qt0 + 8 * QTAIL;
     auto stage = [&](int t, int b) {
         if (tid < uint(BK)) {
             const int slot = t * BK + int(tid);
@@ -89,6 +92,12 @@ _SOURCE = build_nax_sparse_mla_512(
     plo_cond="PLO",
     epilogue_decl="const float denom = l_run[i] + exp(float(sinks[head]) - m_run[i]);\n        const float inv = denom == 0.0f ? 0.0f : 1.0f / denom;",
     out_scale_op="* inv",
+    qk_q_setup=(
+        "                const device T* q0 = kk < D - QTAIL ? qr0 : qt0;\n"
+        "                const device T* q1 = kk < D - QTAIL ? qr1 : qt1;\n"
+    ),
+    q0_var="q0",
+    q1_var="q1",
 )
 
 _KERNELS: dict[str, object] = {}
@@ -98,7 +107,7 @@ def _get_kernel():
     return get_or_compile_kernel(
         _KERNELS,
         "omlx_dsv4_sparse_attention_nax",
-        ["q", "kv", "pooled", "topk", "sinks", "params", "scalep"],
+        ["q", "kv", "pooled", "topk", "sinks", "params", "scalep", "qtail"],
         ["out"],
         _SOURCE,
         _HEADER,
@@ -107,7 +116,7 @@ def _get_kernel():
 
 def nax_sparse_attention_ready(q_token_major: bool = False, p_lo: bool = True) -> bool:
     """True once that kernel instantiation has run in this process."""
-    return (q_token_major, p_lo) in _READY
+    return any(key[:2] == (q_token_major, p_lo) for key in _READY)
 
 
 def sparse_topk_attention_nax(
@@ -123,6 +132,7 @@ def sparse_topk_attention_nax(
     *,
     q_token_major: bool = False,
     p_lo: bool = True,
+    q_tail: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``wsdpa_topk_prefill`` on the tensor units, or None.
 
@@ -130,9 +140,11 @@ def sparse_topk_attention_nax(
     ``q_token_major``); kv: [1, 1, S, 512] bf16 local rows (row 0 is absolute
     position ``offset + L - S``); pooled: [1, P, 512] bf16; topk: [1, L, K]
     uint32, temporally sorted; sinks: [H]. ``p_lo=False`` feeds P V a single
-    fp16 piece of P. Returns [1, H, L, 512] bf16.
+    fp16 piece of P. ``q_tail`` [1, L, H, R] replaces the last R channels of
+    ``q``. Returns [1, H, L, 512] bf16.
     """
-    key = (bool(q_token_major), bool(p_lo))
+    tail = 0 if q_tail is None else q_tail.shape[-1]
+    key = (bool(q_token_major), bool(p_lo), tail)
     if key in _BROKEN or not nax_sparse_attention_available() or q.ndim != 4:
         return None
     heads, length = (q.shape[2], q.shape[1]) if q_token_major else q.shape[1:3]
@@ -178,17 +190,24 @@ def sparse_topk_attention_nax(
             ],
             dtype=mx.int32,
         )
+        q = mx.contiguous(q.squeeze(0))
         out = _get_kernel()(
             inputs=[
-                mx.contiguous(q[0]),
-                mx.contiguous(kv[0, 0]),
-                mx.contiguous(pooled[0]),
-                mx.contiguous(topk[0]),
+                q,
+                mx.contiguous(kv.squeeze((0, 1))),
+                mx.contiguous(pooled.squeeze(0)),
+                mx.contiguous(topk.squeeze(0)),
                 sinks.astype(mx.float32),
                 params,
                 mx.array([scale], dtype=mx.float32),
+                q if q_tail is None else q_tail,
             ],
-            template=[("T", mx.bfloat16), ("QT", key[0]), ("PLO", key[1])],
+            template=[
+                ("T", mx.bfloat16),
+                ("QT", key[0]),
+                ("PLO", key[1]),
+                ("QTAIL", tail),
+            ],
             grid=(length * 256, heads // _HEADS_PER_GROUP, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(heads, length, _D)],
@@ -198,7 +217,7 @@ def sparse_topk_attention_nax(
             # Compile and run once here so a kernel failure falls back.
             mx.eval(out)
             _READY.add(key)
-    except Exception:  # noqa: BLE001
+    except Exception:
         _BROKEN.add(key)
         logger.warning(
             "DSV4 tensor-unit sparse attention kernel failed; using wsdpa topk",

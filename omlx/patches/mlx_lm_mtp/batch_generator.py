@@ -730,6 +730,18 @@ def _model_supports_batch_mtp(model: Any) -> bool:
     )
 
 
+def _model_mtp_max_batch(model: Any) -> int | None:
+    for host in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        val = getattr(host, "_omlx_mtp_max_batch", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
 def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     if not _mtp_common_eligible(gen_batch):
         return False
@@ -738,6 +750,9 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
+        return False
+    max_batch = _model_mtp_max_batch(model)
+    if max_batch is not None and len(uids) > max_batch:
         return False
     if _has_grammar_processors(gen_batch):
         return False
@@ -774,6 +789,11 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        max_batch = _model_mtp_max_batch(gen_batch.model)
+        if max_batch is not None and len(uids) > max_batch:
+            return (
+                f"batch size {len(uids)} exceeds model _omlx_mtp_max_batch={max_batch}"
+            )
         if _has_grammar_processors(gen_batch):
             return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
@@ -879,6 +899,7 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    block_ids: list[int] = field(default_factory=list)
     block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -1849,7 +1870,7 @@ def _sample_draft_with_logprobs(sampler, lp):
     return sampler(lp), _accept_lp_for(sampler, lp)
 
 
-def _sample_draft_sparse(sampler, lp, top_k: int):
+def _sample_draft_sparse(sampler, logits, top_k: int):
     """``sample_with_logprobs`` on the ``top_k`` support only.
 
     Returns the token, the candidate ids and their draft log-densities. The
@@ -1860,10 +1881,14 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
 
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
+    ids, vals = fused_topk_logprobs(logits, top_k)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
+    if float(getattr(sampler, "min_p", 0.0) or 0.0) > 0.0:
+        vals = mx.where(
+            vals < vals[:, :1] + math.log(float(sampler.min_p)), -mx.inf, vals
+        )
     scaled = vals * (1.0 / temp)
     pick = mx.random.categorical(scaled)
     token = mx.take_along_axis(ids, pick[:, None], axis=-1).reshape(-1)
@@ -2166,29 +2191,28 @@ def _quantize_mtp_fc(mtp) -> None:
     mx.eval(mtp.fc.parameters())
 
 
-def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
-    """The coarse chain head for Qwen3.5/Qwen4 MTP.
-
-    The first call per head builds the 3-bit coarse copy and stores the MTP
-    ``fc`` at 4 bits.
-    """
+def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
     import mlx.core as mx
     import mlx.nn as nn
 
     lang = _mtp_language_model(model)
     head = getattr(lang, "lm_head", None)
+    if head is None:
+        return None
     mtp = _mtp_module(lang)
     forward = getattr(type(lang), "mtp_forward", None)
     is_quantized = (
         isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows")
     ) and getattr(head, "mode", "affine") == "affine"
-    is_dense = (
-        type(head) is nn.Linear
-        and head.weight.dtype in (mx.bfloat16, mx.float16)
-        and head.weight.shape[1] % _COARSE_HEAD_GROUP == 0
+    is_dense = type(head) is nn.Linear and head.weight.dtype in (
+        mx.bfloat16,
+        mx.float16,
     )
     if (
-        not getattr(forward, "_omlx_lm_head_logits", False)
+        not (
+            getattr(forward, "_omlx_lm_head_logits", False)
+            or (greedy and getattr(lang, "_omlx_mtp_greedy_coarse", False))
+        )
         or mtp is None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
         or not (is_quantized or is_dense)
@@ -2198,6 +2222,14 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
         return None
     cached = _COARSE_HEADS.get(id(head))
     if cached is None:
+        if is_dense:
+            width = head.weight.shape[1]
+        elif isinstance(head, nn.QuantizedLinear):
+            width = head.scales.shape[1] * head.group_size
+        else:
+            width = head.input_dims
+        if width % _COARSE_HEAD_GROUP:
+            return None
         _quantize_mtp_fc(mtp)
         rows = _head_vocab(head)
         parts = []
@@ -2217,7 +2249,7 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
             mx.eval(part)
             parts.append(part)
         coarse = nn.QuantizedLinear(
-            int(weight.shape[1]),
+            width,
             rows,
             bias=False,
             group_size=_COARSE_HEAD_GROUP,
@@ -3260,12 +3292,16 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
             mx.take(residual, mx.minimum(m, k - 1)),
             packet[2 * k + 1 : 2 * k + 2],
         )
-    build = prepare(gen_batch.prompt_cache, hidden, m, anchor, k, depth)
+    build = prepare(
+        gen_batch.prompt_cache, hidden, m, anchor, k, depth, draft_cache=state.mtp_cache
+    )
     if build is None:
         return None
     # The host reads the acceptance packet without waiting for the new block.
     mx.async_eval(packet)
     block = build()
+    if block is None:
+        return None
     mx.async_eval(block)
     return depth, block
 
@@ -3307,11 +3343,12 @@ def _dspark_next_drafts(
     if logits is None:
         if prepared_block is not None and prepared_block[0] == depth:
             logits = prepared_block[1]
+            host.dspark_commit_block(state.mtp_cache, n)
         else:
             logits, _ = host.dspark_forward(
                 hidden_rows,
                 anchor,
-                state.mtp_cache,
+                state.mtp_cache or gen_batch.prompt_cache,
                 draft_length=depth,
             )
         state.hist_offset += n
@@ -3356,9 +3393,10 @@ def _dspark_next_drafts(
     _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    state.draft_lps = draft_lps
+    tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
-    mx.async_eval(state.drafts)
+    mx.async_eval(state.drafts, tops)
 
 
 def _dspark_draft_jobs(jobs: List[tuple]) -> None:
@@ -3537,11 +3575,12 @@ def _chain_next_drafts(
     is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
     coarse = (
-        _coarse_draft_head(model)
+        _coarse_draft_head(model, greedy=is_greedy_draft)
         if (is_greedy_draft or 0 < sparse_k <= 32)
         else None
     )
     n = committed.shape[0]
+    narrow = _draft_candidates_kwargs(model) if draft_procs is None else {}
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
             hidden_rows,
@@ -3549,6 +3588,7 @@ def _chain_next_drafts(
             state.mtp_cache,
             return_hidden=True,
             logits_keep=1,
+            **narrow,
         )
     else:
         logits = None
@@ -3596,8 +3636,10 @@ def _chain_next_drafts(
                 )
                 logits_2d = _apply_processors(draft_procs, prev, logits_2d)
             lp_2d = _logprobs(logits_2d)
+            if draft_procs is None and _min_p_eligible(sampler, lp_2d.shape[-1]):
+                sparse_k = _MIN_P_DRAFT_CANDIDATES
             if sparse_k:
-                tok, ids, accept_lp = _sample_draft_sparse(sampler, lp_2d, sparse_k)
+                tok, ids, accept_lp = _sample_draft_sparse(sampler, logits_2d, sparse_k)
                 sparse_ids.append(ids)
             else:
                 tok, accept_lp = _sample_draft_with_logprobs(sampler, lp_2d)
@@ -3616,6 +3658,7 @@ def _chain_next_drafts(
                 tok.reshape(1, 1),
                 chain_cache,
                 return_hidden=True,
+                **narrow,
             )
         else:
             source, head_hidden = coarse.hidden(h, tok.reshape(1, 1), chain_cache)
@@ -4434,6 +4477,12 @@ def _dense_q_rows(draft_accept_lps) -> list:
     return list(draft_accept_lps)
 
 
+class _BlockRows(list):
+    def __init__(self, rows, tops):
+        super().__init__(rows)
+        self.tops = tops
+
+
 def _clip_block_drafts(state: _MtpState, limit: int) -> None:
     """Keep the first ``limit`` drafts of a block for this verify.
 
@@ -4562,6 +4611,43 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps):
 
 
 _NUCLEUS_CANDIDATES = 512
+_MIN_P_CANDIDATES = 256
+_MIN_P_DRAFT_CANDIDATES = 64
+
+
+def _min_p_eligible(sampler, vocab: int) -> bool:
+    return (
+        vocab > 2 * _MIN_P_CANDIDATES
+        and float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
+        and 0.0 < float(getattr(sampler, "min_p", 0.0) or 0.0) < 1.0
+        and not 0.0 < float(getattr(sampler, "top_p", 0.0) or 0.0) < 1.0
+        and int(getattr(sampler, "top_k", 0) or 0) == 0
+        and int(getattr(sampler, "min_tokens_to_keep", 1) or 1) == 1
+        and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
+        and getattr(sampler, "_mtp_sampling_logits", None) is not None
+    )
+
+
+def _draft_candidates_kwargs(model) -> dict:
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    narrows = getattr(forward, "_omlx_draft_candidates", False)
+    return {"candidates": True} if narrows else {}
+
+
+def _min_p_support(sampler, logits):
+    import mlx.core as mx
+
+    from omlx.utils.sampling import top_k_indices_wide
+
+    log_min_p = math.log(float(sampler.min_p))
+    inv_temp = 1.0 / float(sampler.temp)
+    ids = top_k_indices_wide(logits, _MIN_P_CANDIDATES)
+    vals = mx.take_along_axis(logits, ids, axis=-1).astype(mx.float32)
+    cutoff = vals.max(axis=-1, keepdims=True) + log_min_p
+    exact = mx.all(vals.min(axis=-1, keepdims=True) < cutoff)
+    scaled = mx.where(vals < cutoff, -float("inf"), vals) * inv_temp
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp, exact
 
 
 def _nucleus_verify_eligible(sampler, vocab: int) -> bool:
@@ -4610,7 +4696,7 @@ def _nucleus_support(sampler, combined_lp):
     return ids, logp, exact
 
 
-def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps, *, rows=None):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
@@ -4618,6 +4704,11 @@ def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
         sampler, combined_lp.shape[-1]
     ):
         ids, logp, exact = _nucleus_support(sampler, combined_lp)
+        packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
+        return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
+    if int(drafts.shape[0]) > 0 and _min_p_eligible(sampler, combined_lp.shape[-1]):
+        logits = combined_lp if rows is None else rows
+        ids, logp, exact = _min_p_support(sampler, logits)
         packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
         return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
     packet = _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps)
@@ -4705,7 +4796,7 @@ _SHARED_COPY_ROWS = 32
 def _max_verify_rows(
     model: Any, attribute: str = "_omlx_mtp_max_verify_rows"
 ) -> int | None:
-    """The target's ``_omlx_mtp_max_verify_rows`` cap, or None without one."""
+    """The target's ``attribute`` cap (default ``_omlx_mtp_max_verify_rows``), or None."""
     for candidate in (
         model,
         getattr(model, "_language_model", None),
@@ -4767,8 +4858,9 @@ def _context_copy_drafts(
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
+            wide_after_one_window=bool(
+                getattr(_drafter_for(gen_batch.model), "wide_after_one_window", False)
+                or _max_verify_rows(gen_batch.model, "_omlx_mtp_wide_after_one_window")
             ),
         )
     copier = state.context_copy
@@ -4961,7 +5053,13 @@ def _run_verify_cycle_chain(
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
 
-    inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
+    if state.block_ids:
+        window = mx.array(
+            [state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32
+        )
+    else:
+        window = mx.concatenate([state.next_main, state.drafts])[None, :]
+    state.block_ids = []
 
     # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
     # processor prefix is everything before that input position.
@@ -4992,7 +5090,7 @@ def _run_verify_cycle_chain(
         try:
             verify_result = _call_backbone_captured(
                 gen_batch.model,
-                inputs[None, :],
+                window,
                 gen_batch.prompt_cache,
                 n_confirmed=1,
                 capture_layer_ids=_drafter_capture_ids(gen_batch.model),
@@ -5051,6 +5149,7 @@ def _run_verify_cycle_chain(
     if (
         k > 0
         and drafter is None
+        and not copy_cycle
         and sync is None
         and not defer_commit
         and draft_jobs is None
@@ -5130,6 +5229,7 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
+                    rows=rows,
                 )
             m_arr = result[:1]
             anchor = mx.where(
@@ -5272,7 +5372,7 @@ def _run_verify_cycle_chain(
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)
-        next_main = committed[-1:]
+        next_main = mx.array(committed_ids[-1:], dtype=mx.uint32)
         hidden_rows = hidden[:, : m + 1]
         prev_buf = None
         if procs is not None:
@@ -5379,6 +5479,9 @@ def _run_verify_cycle_chain(
         state.stats.cache_ops_ms += (time.perf_counter() - t0) * 1000 + shared_commit_ms
         if not draft_first:
             draft_next()
+        expect = getattr(dspark, "dspark_expect", None)
+        if expect is not None:
+            expect(gen_batch.prompt_cache, int(emit_last_id))
         if state.verify_front is not None:
             _mtp_language_model(gen_batch.model).mtp_adopt_front(
                 state.verify_front[0], gen_batch.prompt_cache

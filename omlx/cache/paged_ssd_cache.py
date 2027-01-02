@@ -436,8 +436,11 @@ def numerics_revision_for_model(model: Any) -> str | None:
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.
-    if any(getattr(module, "_omlx_fp16_recast", False) for module in modules):
-        revisions.add("fp16-recast")
+    revisions.update(
+        "fp16-recast-lm" if getattr(module, "bf16_only_prefixes", ()) else "fp16-recast"
+        for module in modules
+        if getattr(module, "_omlx_fp16_recast", False)
+    )
     # Set by apply_adapter: KV depends on the LoRA weights.
     revisions.update(
         f"lora-{signature}"
@@ -463,6 +466,7 @@ def numerics_revision_for_model(model: Any) -> str | None:
         getattr(module, "_omlx_oq_a8_config", None) is not None
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
+        or hasattr(module, "_omlx_ml5_a8")
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
             and getattr(getattr(module, "_config", None), "a8_prefill", False)
@@ -470,6 +474,8 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    if any(getattr(module, "kv_affine8", False) for module in modules):
+        revisions.add("kv-affine8-1")
     return ",".join(sorted(revisions)) or None
 
 

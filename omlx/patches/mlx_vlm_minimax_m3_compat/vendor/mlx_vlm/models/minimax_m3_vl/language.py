@@ -560,6 +560,9 @@ _up.MiniMaxM3BatchKVCache = MiniMaxM3BatchKVCache
 
 
 class MiniMaxMLP(_up.MiniMaxMLP):
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
+
     def __call__(self, x):
         projected = _project(self, ("gate_proj", "up_proj"), x, rows_linear)
         act = self.act_fn(projected["up_proj"], projected["gate_proj"])
@@ -800,6 +803,9 @@ def _project(module, names, x: mx.array, unfused=None) -> dict:
 
 
 class MiniMaxAttention(_up.MiniMaxAttention):
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_fused_projections", None)
+
     def __init__(self, args: TextConfig, layer_idx: int):
         super().__init__(args, layer_idx)
         if self.use_qk_norm:

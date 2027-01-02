@@ -892,7 +892,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "품질 저하 가능",
-  "modal.model_settings.qwen_oq_a8_hint": "지원되는 Qwen·DeepSeek V4.1·MiniMax M3 모델에서 INT8 활성화로 prefill을 실행합니다. M5 이상 칩과 네이티브 커널이 필요합니다. 출력 품질이 달라질 수 있고 ANE prefill과 함께 쓸 수 없습니다. 모델을 다시 로드한 뒤 적용됩니다.",
+  "modal.model_settings.qwen_oq_a8_hint": "지원되는 Qwen·DeepSeek V4.1·MiniMax M3·Mistral Large 5 모델에서 INT8 활성화로 prefill을 실행합니다. M5 이상 칩과 네이티브 커널이 필요합니다. 출력 품질이 달라질 수 있고 ANE prefill과 함께 쓸 수 없습니다. 모델을 다시 로드한 뒤 적용됩니다.",
   "modal.model_settings.moe_expert_offload_speculative_hint": "Lightning MTP, VLM MTP, DFlash와 동시에 사용할 수 없습니다.",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "Lightning MTP와 함께 사용할 수 있습니다: 드래프트 헤드는 메모리에 상주하고 백본 익스퍼트는 SSD에서 스트리밍됩니다. VLM MTP 또는 DFlash와는 사용할 수 없습니다.",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",

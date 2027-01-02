@@ -165,7 +165,7 @@ def _gpu_hidden(module):
 
 
 _V41 = "omlx.patches.deepseek_v41."
-_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection")
+_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection", "engram")
 _V41_ACTIVATION_MODULES = ("language", "quantization")
 _V41_ATTENTION_KV_FORMATS = frozenset({(8, 32, False), (4, 16, True)})
 
@@ -263,6 +263,24 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         )
     ),
     (
+        "omlx.patches.m5_gather_qmm",
+        "_on_nax_host",
+        lambda m: _while_measuring(lambda: False, m._on_nax_host),
+    ),
+    *(
+        (
+            module,
+            name,
+            lambda m, name=name: _while_measuring(
+                lambda *a, **k: None, getattr(m, name)
+            ),
+        )
+        for module, name in (
+            ("omlx.utils.nax_attention", "nax_banded_sink_attention"),
+            ("omlx.utils.fast_attention", "nax_mixed_head_dim_attention"),
+        )
+    ),
+    (
         "omlx.patches.hy_v4.kernels",
         "available",
         lambda m: _while_measuring(lambda: False, m.available),
@@ -272,6 +290,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         "omlx.patches.flint_decode",
         "_fused_rows",
         lambda m: _while_measuring(lambda x: False, m._fused_rows),
+    ),
+    (
+        "omlx.patches.mlx_vlm_muse_glimmer_compat.norm_kernels",
+        "fits",
+        lambda m: _while_measuring(lambda x: False, m.fits),
     ),
     (
         "mlx_lm.models.deepseek_v4",
@@ -526,6 +549,7 @@ def _recorded(targets, calls, eps) -> Iterator[dict]:
     for cls in {type(block) for block, _ in targets.values()}:
         originals[cls] = cls.__call__
 
+        @functools.wraps(originals[cls])
         def hooked(self, *args, _call=originals[cls], **kwargs):
             layer = blocks.get(id(self))
             if layer is None:

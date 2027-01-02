@@ -813,7 +813,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Может снизить качество",
-  "modal.model_settings.qwen_oq_a8_hint": "Выполняет префилл с INT8-активациями на поддерживаемых моделях Qwen, DeepSeek V4.1 и MiniMax M3. Требуется M5 или новее и нативные ядра. Качество вывода может измениться; нельзя сочетать с префиллом на ANE. Применяется после перезагрузки модели.",
+  "modal.model_settings.qwen_oq_a8_hint": "Выполняет префилл с INT8-активациями на поддерживаемых моделях Qwen, DeepSeek V4.1, MiniMax M3 и Mistral Large 5. Требуется M5 или новее и нативные ядра. Качество вывода может измениться; нельзя сочетать с префиллом на ANE. Применяется после перезагрузки модели.",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "Можно сочетать с Lightning MTP: черновая голова остаётся в памяти, а эксперты основной модели загружаются с SSD. Нельзя сочетать с VLM MTP или DFlash.",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",
   "modal.model_settings.lightning_mtp": "Lightning MTP",

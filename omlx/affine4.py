@@ -199,6 +199,7 @@ METAL_FUNC void affine_attention_impl(
     int mask_head_stride,
     int mask_query_stride,
     int mask_token_stride,
+    int hidden,
     bool causal,
     float attention_scale,
     uint tid,
@@ -335,7 +336,8 @@ METAL_FUNC void affine_attention_impl(
                             absolute_token < row_valid_end &&
                             (!HasMask || mask[(global_row / QueryLength) * mask_head_stride +
                                  position * mask_query_stride +
-                                 absolute_token * mask_token_stride])
+                                 absolute_token * mask_token_stride]) &&
+                            !((hidden >> clamp(valid_end - 1 - absolute_token, 0, 31)) & 1)
                         ? score_tile[i] * query_scales[row] * attention_scale *
                               tile_key_scales[column]
                         : -INFINITY;
@@ -472,13 +474,14 @@ _MPP_ATTENTION_SOURCE = r"""
     int tokens = int(params[0]);
     int blocks = int(params[1]);
     float attention_scale = as_type<float>(params[2]);
-    int key_word_offset = batch * int(keys_strides[0]) +
+    int bank = int(banks[batch]);
+    int key_word_offset = bank * int(keys_strides[0]) +
         kv_head * int(keys_strides[1]);
-    int value_word_offset = batch * int(values_strides[0]) +
+    int value_word_offset = bank * int(values_strides[0]) +
         kv_head * int(values_strides[1]);
-    int key_scale_offset = batch * int(key_scales_strides[0]) +
+    int key_scale_offset = bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    int value_scale_offset = batch * int(value_scales_strides[0]) +
+    int value_scale_offset = bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     affine_attention_impl<
         Dim, Repeats, QueryLength, ChunkRows, Chunks, PaddedRows, Warps,
@@ -502,6 +505,7 @@ _MPP_ATTENTION_SOURCE = r"""
         int(mask_strides[1]),
         int(mask_strides[2]),
         int(mask_strides[3]),
+        int(hidden[batch]),
         bool(params[3]),
         attention_scale,
         tid,
@@ -572,6 +576,7 @@ _MPP_ROWS_SOURCE = r"""
     int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);
 
     int batch = int(group.y);
+    int bank = int(banks[batch]);
     int kv_head = int(group.x) / Chunks;
     int row_base = (int(group.x) % Chunks) * 16;
     int block = int(group.z);
@@ -586,9 +591,9 @@ _MPP_ROWS_SOURCE = r"""
     int tile_begin = block * tiles_per_block;
     int tile_end = min(ntiles, tile_begin + tiles_per_block);
 
-    auto key_scale = key_scales + batch * int(key_scales_strides[0]) +
+    auto key_scale = key_scales + bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    auto value_scale = value_scales + batch * int(value_scales_strides[0]) +
+    auto value_scale = value_scales + bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     int key_scale_stride = int(key_scales_strides[2]);
     int value_scale_stride = int(value_scales_strides[2]);
@@ -600,12 +605,12 @@ _MPP_ROWS_SOURCE = r"""
     using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
     KVTensor k_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(keys +
-            batch * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+            bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
     KVTensor v_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(values +
-            batch * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+            bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
 
@@ -646,7 +651,8 @@ _MPP_ROWS_SOURCE = r"""
     int row_end[2];
     bool live[2];
     long mask_row[2];
-    int unmasked_end = valid_end;
+    uint unread = uint(hidden[batch]);
+    int unmasked_end = valid_end - 32 + int(clz(unread));
     #pragma clang loop unroll(full)
     for (short i = 0; i < 2; ++i) {
         int row = row_base + fm + 8 * i;
@@ -742,7 +748,8 @@ _MPP_ROWS_SOURCE = r"""
                     float(value_scale[stored * value_scale_stride]) / block_scale;
                 #pragma clang loop unroll(full)
                 for (short i = 0; i < 2; ++i) {
-                    bool on = live[i] && t >= valid_start && t < row_end[i];
+                    bool on = live[i] && t >= valid_start && t < row_end[i] &&
+                        !((unread >> clamp(valid_end - 1 - t, 0, 31)) & 1);
                     if (HasMask)
                         on = on && mask[mask_row[i] + t * mask_stride];
                     s[i][k] = on ? s[i][k] * gain[i] * ks : Masked;

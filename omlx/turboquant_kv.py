@@ -383,6 +383,7 @@ def _join_state_token_axis(states, capacity: int):
         start += _state_length(state)
     return _place_states(states[0], placements, _state_rows(states[0]), capacity)
 
+
 def _write_state_rows(dst, src, starts):
     """Write row ``b`` of ``src`` at token column ``starts[b]`` of ``dst``."""
     length = _state_length(src)
@@ -394,8 +395,6 @@ def _write_state_rows(dst, src, starts):
                 ]
         else:
             _write_state_rows(dst_field, src_field, starts)
-
-
 
 
 def _shift_state_rows(state, moves, end: int):
@@ -437,12 +436,10 @@ def _roll_state(state, shifts, axis: int = 2):
             dynamic_roll(state.qjl_signs, shifts, axis=axis),
         )
     if isinstance(state, TurboQuantPolarState):
+        roll_fn = globals()["dynamic_roll"]
         return TurboQuantPolarState(
-            dynamic_roll(state.radii, shifts, axis=axis),
-            tuple(
-                dynamic_roll(level, shifts, axis=axis)
-                for level in state.level_indices
-            ),
+            roll_fn(state.radii, shifts, axis=axis),
+            tuple(roll_fn(level, shifts, axis=axis) for level in state.level_indices),
         )
     if isinstance(state, TurboQuantPolarProdState):
         return TurboQuantPolarProdState(
@@ -457,6 +454,16 @@ def _roll_state(state, shifts, axis: int = 2):
             _roll_state(state.high, shifts, axis=axis),
         )
     raise TypeError(f"Unsupported TurboQuant state type: {type(state)!r}")
+
+
+def quantize_kv(cache, keys: mx.array, values: mx.array) -> tuple:
+    """The packed states of ``keys`` and ``values`` with the codecs of ``cache``."""
+    cache._ensure_codecs(keys, values)
+    new_keys, new_values = cache._try_fused_kv_quantize(keys, values)
+    if new_keys is None:
+        new_keys = cache.key_codec.quantize(keys)
+        new_values = cache.value_codec.quantize(values)
+    return new_keys, new_values
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +558,8 @@ def _build_batch_class(tq_base):
 
         @property
         def cache_step(self):
-            return _growth_step(_state_length(self.keys) if self.keys is not None else 0)
+            state_len = globals()["_state_length"]
+            return _growth_step(state_len(self.keys) if self.keys is not None else 0)
 
         @tq_base.meta_state.getter
         def meta_state(self):
@@ -659,22 +667,25 @@ def _build_batch_class(tq_base):
             self._set_ends([end - n for end, n in zip(ends, counts)])
             return max(counts)
 
+        def _reserve_columns(self, needed: int) -> None:
+            """Ensure packed state banks have room for ``needed`` columns."""
+            keys = getattr(self, "keys", None)
+            values = getattr(self, "values", None)
+            if keys is None or values is None:
+                return
+            used = self._phys_end
+            reserve = globals()["_reserve_state_capacity"]
+            self.keys = reserve(keys, used, needed, self.cache_step)
+            self.values = reserve(values, used, needed, self.cache_step)
+
         def _update_rows(self, keys: mx.array, values: mx.array):
             """Append ``keys``/``values`` row by row at each row's own end."""
             self._head_dim = int(keys.shape[-1])
-            self._ensure_codecs(keys, values)
-            new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-            if new_keys is None:
-                new_keys = self.key_codec.quantize(keys)
-                new_values = self.value_codec.quantize(values)
+            new_keys, new_values = quantize_kv(self, keys, values)
             ends = self._ends()
             n_new = keys.shape[2]
-            used = self._phys_end
             needed = max(ends) + n_new
-            self.keys = _reserve_state_capacity(self.keys, used, needed, self.cache_step)
-            self.values = _reserve_state_capacity(
-                self.values, used, needed, self.cache_step
-            )
+            self._reserve_columns(needed)
             _write_state_rows(self.keys, new_keys, ends)
             _write_state_rows(self.values, new_values, ends)
             new_host = (
@@ -1188,7 +1199,9 @@ def _build_batch_class(tq_base):
                 batch.values = slice_state(source.values, state_length(source.values))
             elif rows:
                 capacity = _spare_capacity(max_length)
-                batch.keys = _place_states(reference_key_state, key_states, rows, capacity)
+                batch.keys = _place_states(
+                    reference_key_state, key_states, rows, capacity
+                )
                 batch.values = _place_states(
                     reference_value_state, value_states, rows, capacity
                 )
@@ -1197,9 +1210,11 @@ def _build_batch_class(tq_base):
             if isinstance(batch._offset, mx.array):
                 batch._set_offset(
                     batch._offset + max_length,
-                    [o + max_length for o in batch._offset_host]
-                    if batch._offset_host is not None
-                    else None,
+                    (
+                        [o + max_length for o in batch._offset_host]
+                        if batch._offset_host is not None
+                        else None
+                    ),
                 )
             else:
                 new_off = batch._offset + max_length

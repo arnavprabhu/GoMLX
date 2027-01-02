@@ -845,6 +845,8 @@ class EngineCore:
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
+        lora_adapter: str | None = None,
+        lora_cache_keys: tuple[str, ...] | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -883,6 +885,8 @@ class EngineCore:
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
+            lora_adapter=lora_adapter,
+            lora_cache_keys=lora_cache_keys,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,

@@ -5766,3 +5766,153 @@ def test_inv_clu_12_quantized_moe_bit_width_smem_bounds():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+
+def test_inv_lora_01_multi_adapter_batch_homogeneity():
+    """INV-LORA-01: Scheduler._schedule_waiting never admits a request whose adapter differs from active batch."""
+
+    def build_model(*, enforce_homogeneity: bool):
+        tag = "safe" if enforce_homogeneity else "buggy"
+        batch_has_active = z3.Bool(f"batch_has_active_{tag}")
+        batch_adapter = z3.Int(f"batch_adapter_{tag}")  # 0 = base, >0 = adapter id
+        req_adapter = z3.Int(f"req_adapter_{tag}")
+
+        premises = [
+            batch_adapter >= 0,
+            req_adapter >= 0,
+        ]
+        admitted = (
+            z3.Or(z3.Not(batch_has_active), req_adapter == batch_adapter)
+            if enforce_homogeneity
+            else z3.BoolVal(True)
+        )
+        violation = z3.And(
+            batch_has_active,
+            admitted,
+            req_adapter != batch_adapter,
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_homogeneity=True)
+    mut_premises, mut_violation = build_model(enforce_homogeneity=False)
+    assert_proven_invariant(
+        name="INV-LORA-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
+    """INV-LORA-02: Distinct LoRA adapters never share a prefix cache key tuple and always start at token 0."""
+
+    def build_model(*, prepend_lora_key: bool):
+        tag = "safe" if prepend_lora_key else "buggy"
+        adapter_a = z3.Int(f"adapter_a_{tag}")
+        adapter_b = z3.Int(f"adapter_b_{tag}")
+        vlm_key = z3.Int(f"vlm_key_{tag}")
+        vlm_start = z3.Int(f"vlm_start_{tag}")
+
+        premises = [
+            adapter_a >= 0,
+            adapter_b >= 0,
+            adapter_a != adapter_b,
+            vlm_key >= 0,
+            vlm_start >= 0,
+        ]
+        effective_key_a = adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        effective_key_b = adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        effective_start_a = (
+            z3.If(adapter_a > 0, 0, vlm_start) if prepend_lora_key else vlm_start
+        )
+
+        violation = z3.Or(
+            effective_key_a == effective_key_b,
+            z3.And(adapter_a > 0, effective_start_a != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(prepend_lora_key=True)
+    mut_premises, mut_violation = build_model(prepend_lora_key=False)
+    assert_proven_invariant(
+        name="INV-LORA-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation():
+    """INV-LORA-03: AdapterSwitch leaves projections unwrapped on base-only load and invalidates state iff active changes."""
+
+    def build_model(*, lazy_and_invalidate: bool):
+        tag = "safe" if lazy_and_invalidate else "buggy"
+        prev_active = z3.Int(f"prev_active_{tag}")  # 0 = base, >0 = adapter id
+        next_active = z3.Int(f"next_active_{tag}")
+        was_wrapped = z3.Bool(f"was_wrapped_{tag}")
+
+        premises = [
+            prev_active >= 0,
+            next_active >= 0,
+            z3.Implies(prev_active > 0, was_wrapped),
+        ]
+        now_wrapped = (
+            z3.Or(was_wrapped, next_active > 0)
+            if lazy_and_invalidate
+            else z3.BoolVal(True)
+        )
+        reset_called = (
+            (next_active != prev_active) if lazy_and_invalidate else z3.BoolVal(False)
+        )
+        violation = z3.Or(
+            # Base-only path must not wrap projections
+            z3.And(
+                z3.Not(was_wrapped), prev_active == 0, next_active == 0, now_wrapped
+            ),
+            # Selecting a non-base adapter must wrap projections
+            z3.And(next_active > 0, z3.Not(now_wrapped)),
+            # Changing active adapter must trigger projection-state invalidation
+            z3.And(next_active != prev_active, z3.Not(reset_called)),
+            # No-op select must not trigger redundant invalidation
+            z3.And(next_active == prev_active, reset_called),
+        )
+        return premises, violation
+
+    premises, violation = build_model(lazy_and_invalidate=True)
+    mut_premises, mut_violation = build_model(lazy_and_invalidate=False)
+    assert_proven_invariant(
+        name="INV-LORA-03",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_str_01_unstarted_stream_lease_release():
+    """INV-STR-01: _CleanupStreamingResponse guarantees exactly one lease release whether body iteration starts or aborts unstarted."""
+
+    def build_model(*, has_unstarted_cleanup: bool):
+        tag = "safe" if has_unstarted_cleanup else "buggy"
+        body_started = z3.Bool(f"body_started_{tag}")
+
+        premises = [z3.BoolVal(True)]
+        stream_finally_releases = z3.If(body_started, 1, 0)
+        unstarted_releases = (
+            z3.If(z3.Not(body_started), 1, 0) if has_unstarted_cleanup else z3.IntVal(0)
+        )
+        total_releases = stream_finally_releases + unstarted_releases
+        violation = total_releases != 1
+        return premises, violation
+
+    premises, violation = build_model(has_unstarted_cleanup=True)
+    mut_premises, mut_violation = build_model(has_unstarted_cleanup=False)
+    assert_proven_invariant(
+        name="INV-STR-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )

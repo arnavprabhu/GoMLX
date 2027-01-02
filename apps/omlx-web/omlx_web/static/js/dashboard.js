@@ -4186,6 +4186,8 @@
                 const turboBlocked = isDiffusion || base.is_paroquant;
                 const state = {
                     ...base,
+                    drafter_error: model?.drafter_error || '',
+                    profile_load_failures: model?.profile_load_failures || {},
                     temperature: isOcr ? 0.0 : (s.temperature ?? base.temperature),
                     qwen4_ple_ssd_offload:
                         base.qwen4_ple_ssd_offload || s.qwen4_ple_ssd_offload === true,
@@ -5371,10 +5373,21 @@
             },
 
             isA8PrefillModel(model) {
-                const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
+                const type = String(model?.config_model_type || '')
+                    .toLowerCase()
+                    .replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
-                    || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
+                return (
+                    [
+                        'qwen4_exp',
+                        'qwen4_moe',
+                        'deepseek_v41',
+                        'minimax_m3',
+                        'minimax_m3_vl',
+                        'mistral_large5',
+                    ].includes(type) ||
+                    ['qwen3_5', 'qwen3_6', 'qwen3_8'].some((prefix) => type.startsWith(prefix))
+                );
             },
 
             // The kernels need native INT8 tensor ops (M5-series or newer),

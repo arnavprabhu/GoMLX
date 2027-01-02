@@ -48,6 +48,7 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_moe",
     "inkling2_loop",
+    "mistral_large5",
 )
 
 QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
@@ -120,16 +121,15 @@ def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -
     # VLM MTP and DFlash have no offload-aware draft path at all.
     if any(settings.get(key) for key in ("vlm_mtp_enabled", "dflash_enabled")):
         raise ValueError(
-            "MoE expert offload cannot be combined with Lightning MTP, "
-            "VLM MTP, or DFlash; disable speculative decoding first."
+            "MoE expert offload cannot be combined with VLM MTP or DFlash."
         )
     # Settings can load before the checkpoint family is known.
     if settings.get("mtp_enabled") and model_type is not None:
         family = model_type.replace("-", "_").lower()
         if family not in MOE_OFFLOAD_MTP_MODEL_TYPES:
             raise ValueError(
-                "MoE expert offload cannot be combined with Lightning MTP, "
-                "VLM MTP, or DFlash; disable speculative decoding first."
+                "MoE expert offload cannot be combined with Lightning MTP "
+                "for this model family."
             )
 
 
@@ -301,6 +301,7 @@ _A8_EXACT_MODEL_TYPES = (
     "minimax_m3",
     "minimax_m3_vl",
     "muse_glimmer",
+    "mistral_large5",
 )
 
 
@@ -308,10 +309,10 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1 and dense Muse Glimmer
-    match exactly: only those validated checkpoint families have routed-expert
-    A8 or model-local dense wrappers, so a ``qwen4`` prefix would admit
-    unvalidated models.
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1, dense Muse Glimmer and
+    Mistral Large 5 (``mistral_large5``) match exactly: only those validated
+    checkpoint families have routed-expert A8 or model-local dense wrappers,
+    so a ``qwen4`` prefix would admit unvalidated models.
     """
     config_type = str(config_type or "").lower().replace("-", "_")
     return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
@@ -453,8 +454,8 @@ class ModelSettings:
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
         a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
-            MiniMax M3 and Muse Glimmer prefill matmuls through the
-            INT8-activation (QxA8) tensor kernels.
+            MiniMax M3, Muse Glimmer and Mistral Large 5 prefill matmuls
+            through the INT8-activation (QxA8) tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
             tensor operations -- M5-series and newer. On anything older it
             applies only to a Prefill Accelerator Mac's layers. Off unless
@@ -468,13 +469,18 @@ class ModelSettings:
             on the A16 path), shared expert and dense projections except the
             sparse-attention indexer. Muse Glimmer covers its affine GS64
             dense attention and MLP projections; the LM head stays on A16.
+            Mistral Large 5 covers its affine GS64 dense projections (except
+            the router gate, decay/beta and sparse-attention indexer) and the
+            routed-expert up projection (MXFP4 or affine GS64); the down
+            projection, MTP draft head and LM head stay on A16.
             Mutually exclusive with qwen35_ane_prefill_enabled.
         a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
             checkpoint on demand instead of keeping them all resident (fits
             models larger than memory; costs decode speed). Requires reload.
-        moe_expert_offload_resident_fraction: Fraction of each layer's experts
-            kept resident (0 < f <= 1, default 0.25).
+        moe_expert_offload_resident_fraction: Fraction of routed experts kept
+            resident (0 < f <= 1, default 0.25). Nano can distribute this
+            budget unevenly across layers.
         specprefill_enabled: Enable SpecPrefill (experimental sparse prefill for MoE).
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
@@ -1285,9 +1291,10 @@ class ModelSettingsManager:
         """Return the physical model ID mapped to ``alias``, or None."""
         if not alias:
             return None
+        needle = alias.casefold()
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if settings.model_alias and settings.model_alias.casefold() == needle:
                     return model_id
             return None
 
@@ -1501,6 +1508,7 @@ class ModelSettingsManager:
     def _find_exposed_profile_locked(
         self, model_id: str
     ) -> Optional[tuple[str, Dict[str, Any]]]:
+        needle = model_id.casefold()
         for base_model_id, profiles in self._profiles.items():
             base = self._settings.get(base_model_id)
             alias = base.model_alias if base else None
@@ -1508,9 +1516,12 @@ class ModelSettingsManager:
                 if not profile.get("expose_as_model"):
                     continue
                 api_name = self._profile_api_name(profile)
-                if model_id == self._profile_model_id(base_model_id, api_name):
+                if needle == self._profile_model_id(base_model_id, api_name).casefold():
                     return base_model_id, profile
-                if alias and model_id == self._profile_model_id(alias, api_name):
+                if (
+                    alias
+                    and needle == self._profile_model_id(alias, api_name).casefold()
+                ):
                     return base_model_id, profile
         return None
 

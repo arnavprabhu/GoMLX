@@ -742,6 +742,7 @@ class _RegisteredRow(NamedTuple):
 
 _UID_ROW_REGISTRY_MAX = 4096
 _QWEN4_WIDE_PREFILL_STEP = 8192
+_MISTRAL5_WIDE_PREFILL_STEP = 8192
 # Keyed by (id(model), uid): mlx-lm's BatchGenerator numbers uids per
 # instance starting at 0, so two engines serving concurrently (or an engine
 # reload) produce colliding uid sequences. The model object is the one
@@ -2606,6 +2607,7 @@ def _expected_chunk_len(
     kv_total: int,
     boundary_enabled: bool,
     block_size: int,
+    stops: tuple[int | None, ...] = (),
 ) -> int:
     """Size the prefill loops give the next chunk: the step, clamped to the next block boundary."""
     next_n = min(step_size, remaining)
@@ -2613,6 +2615,9 @@ def _expected_chunk_len(
         delta = ((kv_total // block_size) + 1) * block_size - kv_total
         if delta > 0:
             next_n = min(next_n, delta)
+    for stop_at in stops:
+        if stop_at is not None and kv_total < stop_at:
+            next_n = min(next_n, stop_at - kv_total)
     return max(1, next_n)
 
 
@@ -3215,6 +3220,19 @@ class Scheduler:
         # prefill step changes cache-ON from one forward into multiple forwards.
         self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
         self._qwen4_wide_prefill_step = self._detect_qwen4_wide_prefill_step()
+        self._mistral_offload_step = 0
+        if (
+            self.config.moe_offload_active
+            and getattr(model, "model_type", None) == "mistral_large5"
+        ):
+            from . import settings as _settings
+            from .custom_kernels import nax as _nax
+
+            if (
+                _settings.get_system_memory() >= 64 * 1024**3
+                and _nax.is_nax_available()
+            ):
+                self._mistral_offload_step = 8192
         # A narrow first chunk lets the next chunk's PLE gather overlap GPU
         # work, but with offloaded experts it costs one more full expert stream.
         self._qwen4_wide_first_chunk = bool(self._qwen4_wide_prefill_step) and (
@@ -3462,6 +3480,7 @@ class Scheduler:
         self._draft_prefix_cache: Any | None = None
         # Track active specprefill request for RoPE cleanup
         self._specprefill_active_request_id: str | None = None
+        self._adapter_switch: Any = None
 
         # DEBUG-only prefix-cache divergence probe (issue #1003): recent
         # stored cache sequences, so a miss can be traced to the exact
@@ -4208,8 +4227,13 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
-            arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
+            arrays_floor=max(
+                self._qwen35_prefill_floor,
+                self._qwen4_wide_prefill_step,
+                self._mistral_offload_step if self.config.prefill_speed_priority else 0,
+            ),
         )
+        self._mistral_offload_step = min(self._mistral_offload_step, block_size)
         if block_size != self.config.paged_cache_block_size:
             logger.info(
                 "Paged cache block_size=%s set to %s for the model's cache layers",
@@ -4312,6 +4336,11 @@ class Scheduler:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
+            if model_type == "mistral_large5":
+                from .custom_kernels.nax import is_nax_available
+
+                wide = is_nax_available() and not self.config.moe_offload_active
+                return _MISTRAL5_WIDE_PREFILL_STEP if wide else 0
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
@@ -5397,6 +5426,7 @@ class Scheduler:
             and getattr(self.model, "prefills_last_token", False) is True
             and not (boundary_enabled and (base_size + n_tokens) % block_size == 0)
         )
+        # Prefill tokens[0:N-1] (leave last token for insert()) unless model prefills last token
         prefill_tokens = tokens if whole_prompt else tokens[:-1]
         last_token = tokens[-1:]
         total_length = len(tokens)
@@ -5406,7 +5436,7 @@ class Scheduler:
         # view would split the chunk eval graph across two streams (see the
         # loop comment below).
         with mx.stream(self._stream):
-            input_arr = mx.array(prefill_tokens)[None]  # (1, seq_len)
+            input_arr: Any = mx.array(prefill_tokens)[None]  # (1, seq_len)
         processed_tokens = 0
         uid = self.request_id_to_uid.get(request.request_id)
 
@@ -5423,6 +5453,9 @@ class Scheduler:
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
+        if end_tail and whole_prompt:
+            tail_at, end_tail = base_size + n_tokens - 1, False
+
         Scheduler._announce_first_prefill_chunk(
             self,
             input_arr,
@@ -5431,6 +5464,7 @@ class Scheduler:
             block_size,
             embeds_array,
             prompt_cache,
+            (system_at, tail_at),
         )
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
@@ -5439,9 +5473,6 @@ class Scheduler:
                 cache_tokens=cache_tokens,
                 prompt_cache=prompt_cache,
             )
-
-        if end_tail and whole_prompt:
-            tail_at, end_tail = base_size + n_tokens - 1, False
 
         while input_arr.shape[1] > 0:
             _trace_chunk_start = time.perf_counter()
@@ -5576,10 +5607,13 @@ class Scheduler:
                         model_kwargs["vlm_extra_kwargs"] = _slice_vlm_extra(
                             extra_kwargs, n_to_process
                         )
-                if whole_prompt and n_to_process == remaining:
-                    model_kwargs["logits_to_keep"] = 1
-                elif self._supports_skip_lm_head():
-                    model_kwargs["skip_lm_head"] = True
+                model_kwargs.update(
+                    Scheduler._prefill_forward_kwargs(
+                        self,
+                        n_to_process,
+                        keep_last_logit=whole_prompt and n_to_process == remaining,
+                    )
+                )
                 # Tell gather-ahead models which tokens come next. PLE starts
                 # the next chunk's rows; Engram starts its first table read,
                 # including on the final chunk so it can activate the carry.
@@ -5596,6 +5630,7 @@ class Scheduler:
                             base_size + processed_tokens + n_to_process,
                             boundary_enabled,
                             block_size,
+                            (system_at, tail_at),
                         )
                         if rest > 0
                         else 0
@@ -5622,6 +5657,7 @@ class Scheduler:
                             base_size + after,
                             boundary_enabled,
                             block_size,
+                            (system_at, tail_at),
                         )
                         if rest > 0
                         else 0
@@ -5763,7 +5799,21 @@ class Scheduler:
                 Scheduler._clear_cache(self)
                 raise _PrefillAbortedError(abort_uids, processed_tokens)
 
-            if self._should_clear_after_chunk():
+            if self._should_clear_after_chunk(
+                (
+                    _expected_chunk_len(
+                        self._prefill_step_size_for_progress(processed_tokens, rest),
+                        rest,
+                        base_size + processed_tokens,
+                        boundary_enabled,
+                        block_size,
+                        (system_at, tail_at),
+                    )
+                    if rest > 0
+                    else 0
+                ),
+                base_size + processed_tokens,
+            ):
                 Scheduler._clear_cache(self)
             if vlm_embeds is None:
                 self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
@@ -7476,6 +7526,19 @@ class Scheduler:
             self._prefill_transient_tracker.samples_for(gathered_core),
         )
 
+    def _prefill_forward_kwargs(self, n: int, *, keep_last_logit: bool = False) -> dict:
+        kwargs: dict[str, Any] = {}
+        if keep_last_logit:
+            kwargs["logits_to_keep"] = 1
+        elif self._supports_skip_lm_head():
+            kwargs["skip_lm_head"] = True
+        if (
+            getattr(self, "_mistral_offload_step", 0)
+            and n > self.config.prefill_step_size
+        ):
+            kwargs["expert_batch_step"] = self.config.prefill_step_size
+        return kwargs
+
     def _supports_skip_lm_head(self) -> bool:
         """Whether prefill can omit the vocabulary projection.
 
@@ -7858,7 +7921,19 @@ class Scheduler:
                 ),
             )
 
-    def _should_clear_after_chunk(self) -> bool:
+    def _next_chunk_fits_beside_pool(self, next_tokens: int, kv_len: int) -> bool:
+        if (
+            next_tokens <= 0
+            or getattr(self.model, "bounds_prefill_pool", False) is not True
+        ):
+            return False
+        current = self._current_usage_bytes()
+        if 0 < self._memory_limit_bytes < current:
+            return False
+        target = Scheduler._prefill_peak_target(self)
+        return current + self._predicted_chunk_transient(next_tokens, kv_len) <= target
+
+    def _should_clear_after_chunk(self, next_tokens: int = 0, kv_len: int = 0) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.
 
         The flush is process-global (``mx.clear_cache``), so it dumps the
@@ -7869,12 +7944,21 @@ class Scheduler:
         clearing, so guard behavior in the caution zone is unchanged.
         """
         if not self._decode_fairness:
-            return True
+            return not Scheduler._next_chunk_fits_beside_pool(self, next_tokens, kv_len)
         if self._memory_limit_bytes <= 0:
+            return not Scheduler._next_chunk_fits_beside_pool(self, next_tokens, kv_len)
+        if self._current_usage_bytes() >= self._memory_limit_bytes:
             return True
-        return self._current_usage_bytes() >= self._memory_limit_bytes
+        if (
+            not self._decode_contention()
+            and getattr(self.model, "bounds_prefill_pool", False) is True
+        ):
+            return not Scheduler._next_chunk_fits_beside_pool(self, next_tokens, kv_len)
+        return False
 
-    def _should_clear_prompt_pool(self, prompt_tokens: int) -> bool:
+    def _should_clear_prompt_pool(
+        self, prompt_tokens: int, next_tokens: int = 0, kv_len: int = 0
+    ) -> bool:
         limit = self._memory_limit_bytes
         if (
             prompt_tokens <= self.config.prefill_step_size
@@ -7882,7 +7966,7 @@ class Scheduler:
             and (limit <= 0 or self._current_usage_bytes() < limit)
         ):
             return False
-        return self._should_clear_after_chunk()
+        return self._should_clear_after_chunk(next_tokens, kv_len)
 
     def _prefill_step_size_for_progress(
         self, processed_tokens: int, remaining_tokens: int
@@ -7926,6 +8010,11 @@ class Scheduler:
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
+            if (
+                getattr(self, "_mistral_offload_step", 0)
+                and self._prefill_speed_priority
+            ):
+                size = max(size, self._mistral_offload_step)
             wide = getattr(self, "_qwen4_wide_prefill_step", 0)
             if wide and (
                 processed_tokens > 0 or getattr(self, "_qwen4_wide_first_chunk", False)
@@ -8031,7 +8120,14 @@ class Scheduler:
         return state
 
     def _announce_first_prefill_chunk(
-        self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None
+        self,
+        tokens,
+        base_size,
+        boundary_enabled,
+        block_size,
+        embeds_array,
+        cache=None,
+        stops=(),
     ) -> None:
         """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
         prefetch = getattr(self.model, "prefetch_ple", None)
@@ -8049,6 +8145,7 @@ class Scheduler:
             base_size,
             boundary_enabled,
             block_size,
+            stops,
         )
         if prefetch is not None:
             prefetch(tokens[:, :first_n], tokens[:, :0])
@@ -8327,6 +8424,7 @@ class Scheduler:
             state.base_size + processed,
             state.boundary_enabled,
             state.block_size,
+            (state.system_at, state.tail_at),
         )
 
     def _step_prefill_chunk(self, state: _PrefillState) -> bool:
@@ -8396,6 +8494,7 @@ class Scheduler:
                         state.block_size,
                         None,
                         state.cache,
+                        (state.system_at, state.tail_at),
                     )
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
@@ -8446,6 +8545,12 @@ class Scheduler:
         gathered_core = qwen4_route(n)
         unthrottled = n
         if guarded:
+            if getattr(
+                self.model, "bounds_prefill_pool", False
+            ) is True and not Scheduler._next_chunk_fits_beside_pool(
+                self, n, cache_tokens
+            ):
+                Scheduler._clear_cache(self)
             n = self._adaptive_chunk_size(
                 n,
                 request_id=state.request.request_id,
@@ -8575,7 +8680,15 @@ class Scheduler:
             loop_label="chunked_step" if len(plans) == 1 else "packed_step",
         )
 
-        if self._should_clear_prompt_pool(total_tokens):
+        state = head.state
+        next_tokens = (
+            Scheduler._next_prefill_chunk_len(self, state, 0)
+            if len(plans) == 1 and state.tokens_remaining.shape[1] > 0
+            else 0
+        )
+        if self._should_clear_prompt_pool(
+            total_tokens, next_tokens, state.base_size + state.tokens_processed
+        ):
             Scheduler._clear_cache(self)
         chunk_dt = time.perf_counter() - head.started
         for plan, before in zip(plans, processed_before):
@@ -8689,9 +8802,7 @@ class Scheduler:
             )
         state.request.text_positions_proven = True
         prefill_model = getattr(self.model, "_omlx_prefill", self.model)
-        chunk_kwargs = {}
-        if self._supports_skip_lm_head():
-            chunk_kwargs["skip_lm_head"] = True
+        chunk_kwargs = Scheduler._prefill_forward_kwargs(self, n)
         if _takes_next_prefill_tokens(prefill_model):
             chunk_kwargs["next_prefill_tokens"] = (
                 Scheduler._next_prefill_chunk_len(self, state, n)
@@ -9833,13 +9944,15 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                optional_thinking = (
-                    getattr(
-                        sampling_params.compiled_grammar,
-                        "_omlx_thinking_phase_optional",
-                        False,
-                    )
-                    is True
+                parser_factory = getattr(self, "_output_parser_factory", None)
+                optional_thinking = getattr(
+                    sampling_params.compiled_grammar,
+                    "_omlx_thinking_phase_optional",
+                    False,
+                ) is True or (
+                    parser_factory is not None
+                    and parser_factory.thinking_optional
+                    and (not getattr(request, "needs_think_prefix", False))
                 )
                 start_in_thinking = (
                     bool(getattr(request, "needs_think_prefix", False))
@@ -15077,6 +15190,43 @@ class Scheduler:
                 )
             )
 
+    def set_adapter_switch(self, switch: Any) -> None:
+        """Attach the engine's lazy AdapterSwitch to this scheduler."""
+        self._adapter_switch = switch
+        setter = getattr(switch, "set_active_adapter_provider", None)
+        if callable(setter):
+            setter(self._active_adapter_paths)
+
+    def _active_adapter_paths(self) -> tuple[str, ...]:
+        """Return adapter paths referenced by running or prefilling requests."""
+        paths: list[str] = []
+        running = getattr(self, "running", None) or {}
+        running_values = running.values() if isinstance(running, dict) else running
+        for request in list(running_values):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        for request in list(getattr(self, "prefilling", None) or ()):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        return tuple(paths)
+
+    def _active_batch_adapter(self) -> tuple[bool, str | None]:
+        """Return ``(has_active, adapter_path)`` for currently running or prefilling requests."""
+        if self.running:
+            first = next(iter(self.running.values()))
+            return True, getattr(first, "lora_adapter", None)
+        if self.prefilling:
+            return True, getattr(self.prefilling[0], "lora_adapter", None)
+        return False, None
+
+    def _select_adapter_for(self, adapter_path: str | None) -> None:
+        """Activate ``adapter_path`` (or base when None) on the attached AdapterSwitch."""
+        switch = getattr(self, "_adapter_switch", None)
+        if switch is not None:
+            switch.select(adapter_path)
+
     def _schedule_waiting(
         self,
     ) -> tuple[list["Request"], list[RequestOutput]]:
@@ -15102,6 +15252,8 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
+        # Track LoRA adapter homogeneity: all requests in one batch must use the same adapter
+        batch_adapter_set, batch_adapter = self._active_batch_adapter()
 
         while (
             self.waiting
@@ -15219,6 +15371,9 @@ class Scheduler:
             ) and not Scheduler._promote_past_deferred_head(self):
                 break
             request = self.waiting[0]
+            req_adapter = getattr(request, "lora_adapter", None)
+            if batch_adapter_set and req_adapter != batch_adapter:
+                break
             if Scheduler._publish_live_prefix(self, request):
                 break
 
@@ -15426,6 +15581,22 @@ class Scheduler:
                     )
                 )
                 continue
+
+            # LoRA adapter homogeneity: all requests in one batch must use the
+            # same adapter (or all use the base model). Latch and select only
+            # after admission, SpecPrefill, and VLM rejection checks so a
+            # rejected request never pins the batch adapter.
+            request_adapter = getattr(request, "lora_adapter", None)
+            if batch_adapter_set and request_adapter != batch_adapter:
+                self.waiting.appendleft(request)
+                logger.debug(
+                    f"Deferring request {request.request_id} to next batch "
+                    f"(adapter mismatch: batch={batch_adapter!r}, request={request_adapter!r})"
+                )
+                break
+            batch_adapter_set = True
+            batch_adapter = request_adapter
+            self._select_adapter_for(batch_adapter)
 
             # SpecPrefill: replace tokens with selected subset and pre-fill
             # cache via sparse_prefill before inserting into BatchGenerator.
@@ -17696,6 +17867,9 @@ class Scheduler:
             chunked_scheduled: list[Request] = []
             chunked_rejected: list[RequestOutput] = []
             if self.prefilling and prefill_gate_open:
+                self._select_adapter_for(
+                    getattr(self.prefilling[0], "lora_adapter", None)
+                )
                 self._advance_chunked_prefills(
                     chunked_scheduled, chunked_rejected, first=short_first
                 )
@@ -17733,6 +17907,9 @@ class Scheduler:
             if (
                 self.batch_generator is not None or self._vlm_mtp_active
             ) and self.running:
+                self._select_adapter_for(
+                    getattr(next(iter(self.running.values())), "lora_adapter", None)
+                )
                 if self._moe_offload_slots_released:
                     self._moe_offload_slots_released = False
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))

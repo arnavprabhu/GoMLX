@@ -51,6 +51,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
+from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -58,6 +59,7 @@ from ..model_settings import (
     ane_prefill_fraction,
     ced_prefill_on,
     is_qwen4_exp_model_type,
+    oq_a8_model_supported,
     specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
@@ -96,6 +98,7 @@ from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
+    GlimmerVideoProcessor,
     VideoInfo,
     attach_native_video_processor,
     estimate_native_video_tokens,
@@ -262,7 +265,11 @@ OCR_EXTRA_STOP_SEQUENCES: List[str] = [
 VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
-_TEXT_ONLY_MODEL_NAMES = {"flint": "Flint", "ernie5_5_moe": "ERNIE 5.5"}
+_TEXT_ONLY_MODEL_NAMES = {
+    "flint": "Flint",
+    "kolibri1": "Kolibri-1",
+    "ernie5_5_moe": "ERNIE 5.5",
+}
 QWEN4_EXP_MODEL_TYPE = "qwen4_exp"
 MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
@@ -1620,8 +1627,10 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
+_PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
+
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2312,6 +2321,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        pack_head=True,
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
@@ -2368,6 +2378,16 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
+                    if model_type == "muse_glimmer":
+                        from ..patches.muse_glimmer_loading import (
+                            is_text_only_export,
+                            load_text_only,
+                        )
+
+                        if getattr(
+                            self._model_settings, "skip_vision_encoder", False
+                        ) or is_text_only_export(self._model_name):
+                            return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
@@ -2565,6 +2585,18 @@ class VLMBatchedEngine(_BatchedEngineBase):
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
+        packs_own_kv = (
+            self.model_type == "mistral_large5"
+            and getattr(self._model_settings, "turboquant_kv_enabled", False)
+            and self._model_settings.turboquant_kv_scheme == "affine8"
+        )
+        if packs_own_kv:
+            self._vlm_model.language_model.configure_kv_affine8(True)
+            logger.info(
+                "KV cache compression enabled for Mistral Large 5: "
+                "sparse-attention K/V cached as 8-bit rows"
+            )
+
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
@@ -2614,6 +2646,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
             offload_rest,
             tq_warn_glm5=True,
             tq_log_label="KV cache compression enabled for VLM",
+            packs_own_kv=packs_own_kv,
         )
         # DeepSeek V4.1 keeps its expert banks outside ExpertCache; give them
         # the same sized release/restore hooks so a long prefill can borrow
@@ -2696,7 +2729,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
                     logger.debug("%s patch not applied", label, exc_info=True)
 
         a8_on = a8_prefill_on(self._model_settings)
-        if a8_on and oqh:
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+            a8_on = False
+        elif a8_on and oqh:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
             a8_on = False
         if a8_on and self.model_type in MINIMAX_M3_MODEL_TYPES:
@@ -2706,6 +2745,15 @@ class VLMBatchedEngine(_BatchedEngineBase):
             )
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
+        elif a8_on and self.model_type == "mistral_large5":
+            from ..patches.mistral_large5 import a8 as mistral_large5_a8
+
+            tagged = mistral_large5_a8.tag(
+                self._vlm_model,
+                int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),
+            )
+            if tagged:
+                logger.info("Mistral Large 5 A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type != "deepseek_v41":
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
@@ -2985,6 +3033,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
             str(getattr(processor, name, None))
             for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels")
         )
+        if isinstance(processor, GlimmerVideoProcessor):
+            sampling += ":glimmer:" + processor.cache_key
         return hashlib.sha256(
             f"video:{sampling}:{','.join(video_hashes)}".encode()
         ).hexdigest()
@@ -3501,10 +3551,27 @@ class VLMBatchedEngine(_BatchedEngineBase):
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        if (
+            model_type == "mistral_large5"
+            and model is not None
+            and self._vision_cache is not None
+        ):
+            image_sizes = extra_model_inputs["image_sizes"]
+            features = list(cached_per_image)
+            for i, cached in enumerate(cached_per_image):
+                if cached is None:
+                    [features[i]] = model.encode_images(
+                        pixel_values[i : i + 1], image_sizes[i : i + 1]
+                    )
+                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+            combined = mx.concatenate(features, axis=0)
+            if self._vision_features_match_image_tokens(combined, image_token_count):
+                return combined
+            return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
+            model_type not in _PER_IMAGE_VISION_MODELS
             or grid_thw is None
             or pixel_values is None
             or not hasattr(pixel_values, "shape")
@@ -4089,7 +4156,10 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 field="messages",
             )
         if (
-            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
+            (
+                is_qwen4_exp_model_type(model_type)
+                or model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
@@ -4263,6 +4333,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
+        if videos and model_type == "muse_glimmer" and self._processor is not None:
+            prompt, pixels, grids = self._processor.video_processor.prepare(
+                prompt, [Path(path) for path in videos]
+            )
+            inputs = prepare_inputs(self._processor, prompts=[prompt])
+            inputs["pixel_values_videos"] = mx.array(pixels)
+            inputs["video_grid_thw"] = mx.array(grids)
         if num_audios == 0 and num_videos == 0:
             fast = self._try_build_cached_vision_inputs(
                 prompt, images, image_digests=image_digests

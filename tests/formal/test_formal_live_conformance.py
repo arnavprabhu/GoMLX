@@ -7092,8 +7092,10 @@ def test_live_inv_ds41_01_ced_tail_window_reach_coverage():
         ced_prefill=True,
     )
     tail = cfg.ced_tail()
-    assert tail == (nl - mid) * (ws - 1) + 1
-    assert tail > ws
+    expected_depth = (nl - 1 - mid) | 1
+    assert tail == expected_depth * (ws - 1) + 1
+    assert cfg.ced_span(tail) >= (nl - mid) * (ws - 1) + 1
+    assert cfg.ced_span(tail) > ws
 
 
 def test_live_inv_ds41_02_v5_replay_span_divisibility_and_bounds():
@@ -10269,6 +10271,79 @@ def test_live_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation
     assert _fused_swiglu_symbol(4, dual=False) != _fused_swiglu_symbol(4, dual=True)
 
 
+def test_live_inv_ml5_04_open_think_respects_turn_boundary() -> None:
+    """Live conformance for INV-ML5-04: prompt_opens_thinking respects Mistral 5 turn boundaries."""
+    from omlx.api.thinking import final_turn_start, prompt_opens_thinking
+
+    class _Tok:
+        think_start_id = 35
+        think_end_id = 36
+        _vocab = {"[THINK]": 35, "[/THINK]": 36, "[/INST]": 4, "[/TOOL_RESULTS]": 9}
+
+        def convert_tokens_to_ids(self, token: str) -> int | None:
+            return self._vocab.get(token)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [self._vocab.get(w, 100) for w in text.split()]
+
+    tok = _Tok()
+    prior_only = "[THINK] stale [/INST] hello"
+    prior_ids = tok.encode(prior_only)
+    assert final_turn_start(tok, prior_ids) is not None
+    assert prompt_opens_thinking(tok, prior_only, prior_ids)[0] is False
+
+    current_open = "hi [/INST] [THINK] active"
+    current_ids = tok.encode(current_open)
+    assert prompt_opens_thinking(tok, current_open, current_ids)[0] is True
+
+
+def test_live_inv_ml5_05_kv_affine8_row_width_alignment_and_compression() -> None:
+    """Live conformance for INV-ML5-05: kv_affine8.row_width strictly compresses BF16 rows."""
+    from omlx.patches.mistral_large5.kv_affine8 import GROUP, pack, row_width
+
+    assert GROUP == 64
+    for head_dim in (64, 128, 256, 512):
+        packed = row_width(head_dim)
+        assert packed == head_dim + 4 * (head_dim // GROUP)
+        assert packed < 2 * head_dim
+    sample = mx.zeros((1, 2, 64), dtype=mx.bfloat16)
+    assert pack(sample).shape[-1] == row_width(64)
+
+
+def test_live_inv_ml5_06_compact_restore_workspace_gating() -> None:
+    """Live conformance for INV-ML5-06: compact.RESTORE_MIN_TOKENS gates restore workspace."""
+    from omlx.patches.mistral_large5.compact import RESTORE_MIN_TOKENS, _use_qmv
+
+    assert RESTORE_MIN_TOKENS == 29960
+    assert _use_qmv(1, 16) is True
+    assert _use_qmv(RESTORE_MIN_TOKENS, 16) is False
+
+
+def test_live_inv_ml5_07_mtp_verify_window_and_copy_budget_bound() -> None:
+    """Live conformance for INV-ML5-07: _max_verify_rows and _draft_candidates_kwargs read target caps."""
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _draft_candidates_kwargs,
+        _max_verify_rows,
+    )
+
+    class _FakeLM:
+        _omlx_mtp_max_verify_rows = 256
+        _omlx_mtp_wide_after_one_window = 1
+
+        def mtp_forward(self) -> None:
+            return None
+
+    def _mark(fn) -> None:
+        fn._omlx_draft_candidates = True
+
+    _mark(_FakeLM.mtp_forward)
+    wrapper = SimpleNamespace(language_model=_FakeLM())
+    assert _max_verify_rows(wrapper) == 256
+    assert _max_verify_rows(wrapper, "_omlx_mtp_wide_after_one_window") == 1
+    assert _draft_candidates_kwargs(wrapper) == {"candidates": True}
+
+
 # ---------------------------------------------------------------------------
 # Qwen4 Phased Port Invariants (INV-Q4-01 .. INV-Q4-08)
 # ---------------------------------------------------------------------------
@@ -11047,6 +11122,141 @@ def test_live_inv_clu_12_quantized_moe_bit_width_smem_bounds():
         assert total_smem <= sm86_limit
 
 
+def test_live_inv_lora_01_multi_adapter_batch_homogeneity():
+    """Live conformance for INV-LORA-01: Scheduler._active_batch_adapter and _select_adapter_for."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.running = {}
+    sched.prefilling = []
+    selected: list[str | None] = []
+    sched._adapter_switch = type(
+        "_SpySwitch", (), {"select": lambda _self, p: selected.append(p)}
+    )()
+
+    assert sched._active_batch_adapter() == (False, None)
+    req_a = Request(
+        request_id="r-a",
+        prompt="a",
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        lora_adapter="/tmp/adapter-a",
+    )
+    sched.running["r-a"] = req_a
+    assert sched._active_batch_adapter() == (True, "/tmp/adapter-a")
+    sched._select_adapter_for("/tmp/adapter-a")
+    assert selected == ["/tmp/adapter-a"]
+
+
+def test_live_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
+    """Live conformance for INV-LORA-02: Request lora_cache_keys isolation and range alignment."""
+    from omlx.request import Request, SamplingParams
+
+    req_a = Request(
+        request_id="r-a",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/a",
+        lora_cache_keys=("lora:aaa",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    req_b = Request(
+        request_id="r-b",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/b",
+        lora_cache_keys=("lora:bbb",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    assert req_a.vlm_extra_keys_for_cache != req_b.vlm_extra_keys_for_cache
+    assert req_a.vlm_extra_key_token_start_for_cache == 0
+    assert req_a.vlm_extra_key_ranges_for_cache == [
+        (0, ("lora:aaa",)),
+        (1, ("lora:aaa", "img:0")),
+    ]
+
+
+def test_live_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation(tmp_path):
+    """Live conformance for INV-LORA-03: AdapterSwitch lazy wrapping and reset_projection_state."""
+    import json
+
+    import mlx.nn as nn
+
+    from omlx.lora_adapters import AdapterSwitch
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            self.resets = 0
+
+        def reset_projection_state(self) -> None:
+            self.resets += 1
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = [_Layer()]
+
+    model = _Model()
+    orig = model.layers[0].self_attn.q_proj
+    adapter_dir = tmp_path / "lora_live"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"lora_parameters": {"rank": 2, "scale": 1.0}})
+    )
+    mx.save_safetensors(
+        str(adapter_dir / "adapters.safetensors"),
+        {
+            "model.layers.0.self_attn.q_proj.lora_a": mx.ones((4, 2)),
+            "model.layers.0.self_attn.q_proj.lora_b": mx.ones((2, 4)),
+        },
+    )
+
+    sw = AdapterSwitch(model)
+    sw.load(str(adapter_dir))
+    assert model.layers[0].self_attn.q_proj is orig
+    assert model.layers[0].resets == 0
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(None)
+    assert model.layers[0].resets == 2
+
+
+def test_live_inv_str_01_unstarted_stream_lease_release():
+    """Live conformance for INV-STR-01: _CleanupStreamingResponse releases unstarted stream leases."""
+    import asyncio
+
+    from omlx.server import _CleanupStreamingResponse
+
+    async def _run() -> None:
+        released = 0
+
+        async def _release() -> None:
+            nonlocal released
+            released += 1
+
+        async def _gen():
+            yield b"x"
+
+        resp = _CleanupStreamingResponse(_gen(), on_unstarted=_release)
+        await resp.cleanup_if_unstarted()
+        await resp.cleanup_if_unstarted()
+        assert released == 1
+
+    asyncio.run(_run())
+
+
 def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
     """INV-Q51 live: _add_normalized preserves finite math and isolates NaN/+Inf/-Inf tokens."""
     from omlx.oq_sensitivity import _add_normalized
@@ -11174,7 +11384,7 @@ def test_live_inv_q56_mistral_large5_quant_override_rules():
 
 
 def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
-    """INV-Q57 live: calibration_bytes handles empty per_block and computes trunk + max block."""
+    """INV-Q57 live: calibration_bytes handles empty per_block and peaks at trunk + max(embed, block)."""
     from omlx.patches.mistral_large5.oq import calibration_bytes
 
     cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
@@ -11201,7 +11411,8 @@ def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety()
         }
     )
     # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
-    assert calibration_bytes(mixed_idx, cfg) == 500 + 1200
+    # The embedding table and the largest block are peak-resident, not summed.
+    assert calibration_bytes(mixed_idx, cfg) == max(500, 1200)
 
 
 def test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():
@@ -11339,3 +11550,41 @@ def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
     obj0 = float(mx.sum(err0 * err0).item())
     obj1 = float(mx.sum(err1 * err1).item())
     assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6
+
+
+def test_live_inv_a31_optional_thinking_budget_channel_guard():
+    """Live conformance for INV-A31: Muse Glimmer OutputParserFactory sets thinking_optional=True."""
+    from omlx.adapter import output_parser
+
+    assert output_parser.OutputParserFactory.thinking_optional is False
+    factory = output_parser.detect_output_parser(
+        "muse-glimmer-live", None, {"model_type": "muse_glimmer"}
+    )
+    assert isinstance(factory, output_parser.OutputParserFactory)
+    assert factory.thinking_optional is True
+    assert factory.thinking_start_text == "=self<|message|>"
+
+
+def test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
+    """Live conformance for INV-Q61: RowLayout.spans/seen and KeptPath enforce bounds and hidden bitmask."""
+    from omlx.patches.mlx_lm_mtp import packed_rows
+
+    req = mx.array([0, 0, 1], dtype=mx.int32)
+    depth = mx.array([0, 1, 0], dtype=mx.int32)
+    layout = packed_rows.RowLayout(req, depth, requests=2, cap=2)
+    layout.hidden = mx.array([0, 0b10, 0], dtype=mx.int32)
+    spans = layout.spans((0, 1), (4, 5), window=3)
+    seen = packed_rows.RowLayout.seen(spans, 8)
+    mx.eval(spans, seen)
+
+    assert spans[0].tolist() == [2, 5, 0, 0]
+    assert spans[1].tolist() == [3, 6, 0, 0b10]
+    assert spans[2].tolist() == [3, 6, 1, 0]
+    # Row 1 has span [3, 6) with bit 1 hidden -> column 4 (6 - 1 - 1) is masked out.
+    assert seen[1].tolist() == [False, False, False, True, False, True, False, False]
+
+    bank = mx.arange(12, dtype=mx.float32).reshape(1, 1, 12, 1)
+    path = packed_rows.KeptPath([0, 2])
+    path.close_up(4, bank)
+    mx.eval(bank)
+    assert bank[0, 0, 4:6, 0].tolist() == [4.0, 6.0]

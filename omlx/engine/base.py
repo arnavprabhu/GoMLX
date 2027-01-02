@@ -1395,6 +1395,11 @@ class _BatchedEngineBase(BaseEngine):
         extra_add_request_kwargs: dict[str, Any] | None = None,
     ) -> AsyncIterator[GenerationOutput]:
         engine = self._engine
+        if "lora_adapter" in kwargs:
+            effective_lora = kwargs.pop("lora_adapter")
+        else:
+            effective_lora = getattr(self._model_settings, "lora_adapter", None)
+        lora_cache_keys = self.lora_cache_keys_for(effective_lora)
         request_id = await engine.add_request(
             prompt=prompt,
             sampling_params=sampling_params,
@@ -1407,6 +1412,8 @@ class _BatchedEngineBase(BaseEngine):
             benchmark_ane_sequence_length=int(
                 kwargs.get("benchmark_ane_sequence_length", 0) or 0
             ),
+            lora_adapter=effective_lora,
+            lora_cache_keys=lora_cache_keys,
             **(extra_add_request_kwargs or {}),
             **specprefill_kwargs,
         )
@@ -1699,15 +1706,48 @@ class _BatchedEngineBase(BaseEngine):
             except Exception:
                 logger.debug("t5 bias free skipped", exc_info=True)
 
+        lora_paths: list[str] = []
+        initial_adapters = getattr(self, "_initial_lora_adapters", None) or ()
+        for candidate in initial_adapters:
+            if candidate and candidate not in lora_paths:
+                lora_paths.append(candidate)
         lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
-            if apply_adapter_fn is None:
-                from ..lora_adapters import apply_adapter as apply_adapter_fn
+        if lora_path and lora_path not in lora_paths:
+            lora_paths.insert(0, lora_path)
 
+        if apply_adapter_fn is not None and lora_path:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_fn, model, lora_path
             )
             logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+        else:
+            from ..lora_adapters import AdapterSwitch
+
+            def _init_adapter_switch() -> tuple[AdapterSwitch, dict[str, str]]:
+                switch = AdapterSwitch(model)
+                failures: dict[str, str] = {}
+                for path in lora_paths:
+                    try:
+                        count = switch.load(path)
+                        logger.info(
+                            "LoRA adapter %s staged lazily (%d projections)",
+                            path,
+                            count,
+                        )
+                    except Exception as exc:
+                        if path == lora_path:
+                            raise
+                        failures[path] = str(exc)
+                        logger.warning(
+                            "Shared LoRA adapter %s failed to load: %s", path, exc
+                        )
+                return switch, failures
+
+            switch, failures = await loop.run_in_executor(
+                get_mlx_executor(), _init_adapter_switch
+            )
+            self._adapter_switch = switch
+            self._adapter_load_failures = failures
 
         if moe_offload_wrapped:
             logger.info(
@@ -1847,6 +1887,85 @@ class _BatchedEngineBase(BaseEngine):
         except Exception:
             logger.debug("GDN prefill patch not applied", exc_info=True)
 
+    @property
+    def adapter_switch(self) -> Any:
+        """The lazy AdapterSwitch managing shared LoRA adapters on this engine."""
+        return getattr(self, "_adapter_switch", None)
+
+    @property
+    def adapter_load_failures(self) -> dict[str, str]:
+        """Per-adapter load failures recorded during lazy staging or sync."""
+        return dict(getattr(self, "_adapter_load_failures", None) or {})
+
+    def _resolve_scheduler(self) -> Any:
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            return scheduler
+        return getattr(
+            getattr(getattr(self, "_engine", None), "engine", None), "scheduler", None
+        )
+
+    def _active_lora_adapter_paths(self) -> tuple[str, ...] | None:
+        """Snapshot adapter paths referenced by active scheduler batches."""
+        scheduler = self._resolve_scheduler()
+        if scheduler is None:
+            return None
+        helper = getattr(scheduler, "_active_adapter_paths", None)
+        if callable(helper):
+            return tuple(helper() or ())
+        paths: list[str] = []
+        running = getattr(scheduler, "running", None) or {}
+        running_values = running.values() if isinstance(running, dict) else running
+        for request in list(running_values):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        for request in list(getattr(scheduler, "prefilling", None) or ()):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        return tuple(paths)
+
+    async def sync_lora_adapters(
+        self, paths: list[str] | tuple[str, ...] | set[str]
+    ) -> dict[str, str]:
+        """Synchronize loaded LoRA adapters on the resident AdapterSwitch without reloading."""
+        switch = getattr(self, "_adapter_switch", None)
+        if switch is None:
+            return {}
+        from omlx.engine_core import get_mlx_executor
+
+        protected = self._active_lora_adapter_paths()
+        from ..lora_adapters import AdapterSwitch
+
+        def _sync() -> dict[str, str]:
+            if isinstance(switch, AdapterSwitch):
+                return switch.sync(list(paths), protected_paths=protected)
+            return dict(switch.sync(list(paths)))
+
+        loop = asyncio.get_running_loop()
+        failures: dict[str, str] = dict(
+            await loop.run_in_executor(get_mlx_executor(), _sync)
+        )
+        self._adapter_load_failures = failures
+        return dict(failures)
+
+    def lora_cache_keys_for(self, adapter_path: str | None) -> tuple[str, ...] | None:
+        """Return cache isolation key tuple for ``adapter_path`` on this engine, or None for base."""
+        if not adapter_path:
+            return None
+        switch = getattr(self, "_adapter_switch", None)
+        if switch is not None:
+            key = switch.cache_key(adapter_path)
+            if key is not None:
+                return (key,)
+        from ..lora_adapters import fingerprint
+
+        try:
+            return (f"lora:{fingerprint(adapter_path)}",)
+        except Exception:
+            return (f"lora:{adapter_path}",)
+
     def _wire_scheduler_offload_and_tq(
         self,
         scheduler: Any,
@@ -1854,6 +1973,7 @@ class _BatchedEngineBase(BaseEngine):
         *,
         tq_warn_glm5: bool = False,
         tq_log_label: str = "KV cache compression enabled",
+        packs_own_kv: bool = False,
     ) -> None:
         offload_stats, offload_release, offload_restore, offload_releasable = (
             offload_hooks
@@ -1862,6 +1982,10 @@ class _BatchedEngineBase(BaseEngine):
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
         scheduler.moe_offload_releasable = offload_releasable
+        if getattr(self, "_adapter_switch", None) is not None and hasattr(
+            scheduler, "set_adapter_switch"
+        ):
+            scheduler.set_adapter_switch(self._adapter_switch)
         if self._model_settings is None:
             return
         tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
@@ -1871,7 +1995,7 @@ class _BatchedEngineBase(BaseEngine):
                 "composite latent/indexer cache; using the native cache layout"
             )
             tq_enabled = False
-        if tq_enabled:
+        if tq_enabled and not packs_own_kv:
             from ..patches.turboquant_attention import apply_turboquant_attention_patch
 
             apply_turboquant_attention_patch()

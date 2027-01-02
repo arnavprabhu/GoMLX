@@ -350,7 +350,13 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
     hidden = text.get("hidden_size")
     if not isinstance(layers, int) or not isinstance(hidden, int):
         return "the model config does not describe decoder layers"
-    if info.num_layers > layers:
+    hybrid_pattern = text.get("hybrid_layer_pattern")
+    max_layers = (
+        max(layers, len(hybrid_pattern))
+        if isinstance(hybrid_pattern, str) and hybrid_pattern
+        else layers
+    )
+    if info.num_layers > max_layers:
         return (
             f"the adapter targets {info.num_layers} decoder layers; "
             f"the model has {layers}"
@@ -425,12 +431,15 @@ def _probe_out_dims(module: nn.Module, in_dims: int, dtype: mx.Dtype) -> int:
     return out.shape[-1]
 
 
-def _target(layer: nn.Module, name: str) -> nn.Module:
+def _target(layer: nn.Module, name: str, *, allow_wrapped: bool = False) -> nn.Module:
     module = dict(layer.named_modules()).get(name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
     if isinstance(module, LoRALinear):
-        raise AdapterError(f"{name} already has an adapter")
+        if allow_wrapped:
+            module = module.base
+        else:
+            raise AdapterError(f"{name} already has an adapter")
     if "Switch" in type(module).__name__ or name.rsplit(".", 1)[-1] in _MOE_PROJECTIONS:
         raise AdapterError(f"{name} is a MoE router or expert, which is not supported")
     if module.children() and not hasattr(module, "input_dims"):
@@ -453,24 +462,250 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def apply_adapter(model: nn.Module, path: str | Path) -> int:
-    """Wrap the projections the adapter targets; return how many were wrapped.
+def _mistral_part_widths(
+    attn: nn.Module, fused_name: str
+) -> tuple[tuple[str, int], ...]:
+    """Return ``((part_name, out_width), ...)`` in fusion order for a Mistral Large 5 projection."""
+    if fused_name == "wqkv_gate":
+        return (
+            ("wq", int(attn.q_dim)),
+            ("wk", int(attn.k_dim)),
+            ("wv", int(attn.v_dim)),
+            ("wo_gate", int(attn.output_dim)),
+        )
+    if fused_name == "w_decay_beta":
+        num_v = int(attn.num_v_heads)
+        num_h = int(attn.num_householder)
+        return (
+            ("w_decay", num_v),
+            ("w_beta", num_v * num_h),
+        )
+    if fused_name == "qkv_proj":
+        return (
+            ("wq", int(attn.q_size)),
+            ("wk", int(attn.k_size)),
+            ("wv", int(attn.v_size)),
+        )
+    raise AdapterError(f"unknown Mistral Large 5 fused projection {fused_name}")
 
-    Every target is checked before any module is replaced, so a refused
-    adapter leaves the model unchanged.
+
+def _from_mistral_release(
+    model: nn.Module,
+    spec: _Spec,
+    pairs: dict[str, dict[str, Any]],
+    weights: dict[str, mx.array],
+    layers: list[nn.Module],
+    *,
+    allow_wrapped: bool = False,
+) -> tuple[
+    list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]],
+    dict[str, dict[str, Any]],
+]:
+    """Map Mistral Large 5 release PEFT sublayer adapters onto fused runtime projections.
+
+    Uses lazy function-scoped imports so startup never imports mistral_large5 patches.
+    Returns ``(plan_entries, remaining_pairs)``.
     """
+    lm = _language_model(model)
+    args = getattr(lm, "args", None) or getattr(lm, "config", None)
+    model_type = getattr(lm, "model_type", None) or getattr(args, "model_type", None)
+    pattern = getattr(args, "hybrid_layer_pattern", None)
+    if model_type != "mistral_large5" and not isinstance(pattern, str):
+        return [], pairs
+
+    from .patches.mistral_large5.config import blocks_of_sublayers
+    from .patches.mistral_large5.release import (
+        FUSED_LINEAR_PART,
+        GDP_LINEAR_FUSIONS,
+        MQA_LINEAR_FUSIONS,
+        rename_module,
+    )
+
+    blocks = (
+        blocks_of_sublayers(pattern) if isinstance(pattern, str) and pattern else None
+    )
+    remaining: dict[str, dict[str, Any]] = {}
+    # Grouped fused parts: {(block_idx, fused_name): [(part_name, module_path, a, b, scale)]}
+    fused_groups: dict[
+        tuple[int, str], list[tuple[str, str, mx.array, mx.array, float]]
+    ] = {}
+    plan: list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]] = []
+
+    for module_path, pair in pairs.items():
+        loc = _location(module_path)
+        if loc is None:
+            remaining[module_path] = pair
+            continue
+        raw_index, name = loc
+        if raw_index is None:
+            remaining[module_path] = pair
+            continue
+        fused_match = FUSED_LINEAR_PART.fullmatch(name)
+        renamed = None if fused_match else rename_module(name)
+        if fused_match is None and renamed is None:
+            remaining[module_path] = pair
+            continue
+        if blocks is not None:
+            if raw_index >= len(blocks):
+                raise AdapterError(
+                    f"the adapter targets Mistral sublayer {raw_index}; "
+                    f"the model has {len(blocks)} sublayers"
+                )
+            block_idx = blocks[raw_index]
+        else:
+            block_idx = raw_index
+        if block_idx >= len(layers):
+            raise AdapterError(
+                f"the adapter targets layer {block_idx}; the model has {len(layers)}"
+            )
+        layer = layers[block_idx]
+        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
+        if spec.format == "peft":
+            b = b.T
+        else:
+            a = a.T
+        scale = _scale_for(spec, module_path, a.shape[0])
+
+        if fused_match is not None:
+            part_name = fused_match.group(1)
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                raise AdapterError(
+                    f"layer {block_idx} has no self_attn for {module_path}"
+                )
+            fusions = (
+                GDP_LINEAR_FUSIONS if hasattr(attn, "wqkv_gate") else MQA_LINEAR_FUSIONS
+            )
+            fused_name = next(
+                (fname for fname, parts in fusions if part_name in parts),
+                None,
+            )
+            if fused_name is None:
+                raise AdapterError(
+                    f"{module_path} targets {part_name}, which does not belong to "
+                    f"layer {block_idx}'s attention type"
+                )
+            fused_groups.setdefault((block_idx, fused_name), []).append(
+                (part_name, module_path, a, b, scale)
+            )
+        else:
+            assert renamed is not None
+            base = _target(layer, renamed, allow_wrapped=allow_wrapped)
+            dtype = _activation_dtype(base)
+            dims = _linear_dims(base) or (
+                a.shape[1],
+                _probe_out_dims(base, a.shape[1], dtype),
+            )
+            if dims != (a.shape[1], b.shape[1]):
+                raise AdapterError(
+                    f"{module_path} is {dims[0]} -> {dims[1]}; the adapter "
+                    f"expects {a.shape[1]} -> {b.shape[1]}"
+                )
+            a_c = mx.contiguous(a.astype(dtype))
+            b_c = mx.contiguous((b * scale).astype(dtype))
+            plan.append((layer, renamed, base, a_c, b_c))
+
+    for (block_idx, fused_name), entries in fused_groups.items():
+        layer = layers[block_idx]
+        attn = layer.self_attn
+        target_name = f"self_attn.{fused_name}"
+        base = _target(layer, target_name, allow_wrapped=allow_wrapped)
+        dtype = _activation_dtype(base)
+        part_widths = _mistral_part_widths(attn, fused_name)
+        expected_total = sum(width for _, width in part_widths)
+        dims = _linear_dims(base) or (
+            entries[0][2].shape[1],
+            _probe_out_dims(base, entries[0][2].shape[1], dtype),
+        )
+        in_dims, out_dims = dims
+        if out_dims != expected_total:
+            raise AdapterError(
+                f"layer {block_idx} {target_name} output width {out_dims} does not "
+                f"match sum of Mistral release parts {expected_total}"
+            )
+        offsets: dict[str, tuple[int, int]] = {}
+        cursor = 0
+        for pname, width in part_widths:
+            offsets[pname] = (cursor, width)
+            cursor += width
+        seen_parts: set[str] = set()
+        a_blocks: list[mx.array] = []
+        b_blocks: list[mx.array] = []
+        for part_name, module_path, a, b, scale in entries:
+            if part_name in seen_parts:
+                raise AdapterError(
+                    f"duplicate Mistral release adapter for layer {block_idx} {part_name}"
+                )
+            seen_parts.add(part_name)
+            start, width = offsets[part_name]
+            if (in_dims, width) != (a.shape[1], b.shape[1]):
+                raise AdapterError(
+                    f"{module_path} is {in_dims} -> {width}; the adapter "
+                    f"expects {a.shape[1]} -> {b.shape[1]}"
+                )
+            a_blocks.append(a.astype(dtype))
+            b_scaled = (b * scale).astype(dtype)
+            rank = b_scaled.shape[0]
+            pieces: list[mx.array] = []
+            if start > 0:
+                pieces.append(mx.zeros((rank, start), dtype=dtype))
+            pieces.append(b_scaled)
+            trailing = out_dims - (start + width)
+            if trailing > 0:
+                pieces.append(mx.zeros((rank, trailing), dtype=dtype))
+            b_blocks.append(mx.concatenate(pieces, axis=1))
+        fused_a = mx.contiguous(mx.concatenate(a_blocks, axis=0))
+        fused_b = mx.contiguous(mx.concatenate(b_blocks, axis=0))
+        plan.append((layer, target_name, base, fused_a, fused_b))
+
+    return plan, remaining
+
+
+def _reset_projection_state(model: nn.Module) -> None:
+    """Invalidate cached/compiled projection state on patched model modules."""
+    for _, mod in model.named_modules():
+        reset = getattr(mod, "reset_projection_state", None)
+        if callable(reset):
+            reset()
+
+
+@dataclass(frozen=True)
+class _LoadedAdapter:
+    path: str
+    signature: str
+    plans: tuple[tuple[nn.Module, str, mx.array, mx.array], ...]
+    sidecars: tuple[tuple[nn.Module, str, mx.array, mx.array], ...]
+
+
+def _plan_adapter(
+    model: nn.Module,
+    path: str | Path,
+    *,
+    allow_wrapped: bool = False,
+) -> tuple[
+    str,
+    list[tuple[nn.Module, str, nn.Module, mx.array, mx.array]],
+    list[tuple[nn.Module, nn.Module, str, mx.array, mx.array]],
+]:
     path = Path(path).expanduser()
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
     spec = _read_spec(path)
-    weights = mx.load(str(spec.weights))
+    loaded_weights = mx.load(str(spec.weights))
+    if not isinstance(loaded_weights, dict):
+        raise AdapterError(f"Expected safetensors weight dictionary in {spec.weights}")
+    weights: dict[str, mx.array] = loaded_weights
     pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
     layers = _decoder_layers(model)
 
-    plan = []
-    sidecars = []
-    for module_path, pair in pairs.items():
-        index, name = _location(module_path)
+    plan, remaining = _from_mistral_release(
+        model, spec, pairs, weights, layers, allow_wrapped=allow_wrapped
+    )
+    sidecars: list[tuple[nn.Module, nn.Module, str, mx.array, mx.array]] = []
+    for module_path, pair in remaining.items():
+        loc = _location(module_path)
+        assert loc is not None
+        index, name = loc
         if index is not None and index >= len(layers):
             raise AdapterError(
                 f"the adapter targets layer {index}; the model has {len(layers)}"
@@ -497,11 +732,17 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         sidecar = inkling is not None and segment != "o_proj"
         target = "attn.o_proj" if inkling is not None else name
         if sidecar:
-            if getattr(inkling, "lora_" + segment, None) is not None:
+            assert inkling is not None and segment is not None
+            if (
+                not allow_wrapped
+                and getattr(inkling, "lora_" + segment, None) is not None
+            ):
                 raise AdapterError(f"{name} already has an adapter")
             base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
+            if isinstance(base, LoRALinear) and allow_wrapped:
+                base = base.base
         else:
-            base = _target(parent, target)
+            base = _target(parent, target, allow_wrapped=allow_wrapped)
         # A as [rank, in] and B as [rank, out], whatever the file stores.
         a, b = weights[pair["a"][0]], weights[pair["b"][0]]
         if spec.format == "peft":
@@ -514,6 +755,7 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             _probe_out_dims(base, a.shape[1], dtype),
         )
         if sidecar:
+            assert inkling is not None and segment is not None
             if segment == "q_proj":
                 dims = (dims[0], inkling.n_heads * inkling.head_dim)
             else:
@@ -527,23 +769,202 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         a = mx.contiguous(a.astype(dtype))
         b = mx.contiguous((b * scale).astype(dtype))
         if sidecar:
+            assert inkling is not None and segment is not None
             sidecars.append((parent, inkling, segment, a, b))
         else:
             plan.append((parent, target, base, a, b))
 
     for layer, attn, *_ in sidecars:
-        if attn.sliding and (
-            type(attn.in_proj) not in (nn.Linear, nn.QuantizedLinear)
-            or any(
+        if attn.sliding:
+            in_proj = attn.in_proj
+            if isinstance(in_proj, LoRALinear) and allow_wrapped:
+                in_proj = in_proj.base
+            if type(in_proj) not in (nn.Linear, nn.QuantizedLinear) or any(
                 planned_layer is layer and planned_name == "attn.in_proj"
                 for planned_layer, planned_name, *_ in plan
-            )
-        ):
-            raise AdapterError(
-                "cannot combine an Inkling attention sidecar with a wrapped in_proj"
-            )
+            ):
+                raise AdapterError(
+                    "cannot combine an Inkling attention sidecar with a wrapped in_proj"
+                )
 
     signature = fingerprint(path)
+    return signature, plan, sidecars
+
+
+class AdapterSwitch:
+    """Lazy multi-LoRA switcher sharing one loaded base model.
+
+    Base requests keep the original load-time packed projections, oQh fused
+    MLPs, and SymBlock fused norms untouched until the first ``select(path)``
+    activates an adapter. Switching back to ``select(None)`` unwraps all
+    projections and restores all released fused classes.
+    """
+
+    def __init__(self, model: nn.Module) -> None:
+        self.model = model
+        self._adapters: dict[str, _LoadedAdapter] = {}
+        self._active: str | None = None
+        self._bases: dict[tuple[int, str], tuple[nn.Module, str, nn.Module]] = {}
+        self._active_sidecars: list[tuple[nn.Module, str]] = []
+        self._released_oqh: list[tuple[nn.Module, type]] = []
+        self._released_sym: list[tuple[nn.Module, type]] = []
+        self._active_adapter_provider: Any = None
+
+    def set_active_adapter_provider(self, provider: Any) -> None:
+        """Register a callback returning adapter paths currently used by active batches."""
+        self._active_adapter_provider = provider
+
+    @staticmethod
+    def _norm(path: str | Path) -> str:
+        return str(Path(path).expanduser())
+
+    @property
+    def active(self) -> str | None:
+        return self._active
+
+    @property
+    def loaded_paths(self) -> tuple[str, ...]:
+        return tuple(self._adapters.keys())
+
+    def has_adapter(self, path: str | Path) -> bool:
+        return self._norm(path) in self._adapters
+
+    def cache_key(self, path: str | Path | None) -> str | None:
+        if not path:
+            return None
+        loaded = self._adapters.get(self._norm(path))
+        return f"lora:{loaded.signature}" if loaded is not None else None
+
+    def load(self, path: str | Path) -> int:
+        """Validate and load adapter weights without mutating base projections."""
+        key = self._norm(path)
+        existing = self._adapters.get(key)
+        if existing is not None:
+            return len(existing.plans) + len(existing.sidecars)
+        signature, plan, sidecars = _plan_adapter(self.model, key, allow_wrapped=True)
+        mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
+        loaded = _LoadedAdapter(
+            path=key,
+            signature=signature,
+            plans=tuple((p, name, a, b) for p, name, _, a, b in plan),
+            sidecars=tuple((attn, seg, a, b) for _, attn, seg, a, b in sidecars),
+        )
+        self._adapters[key] = loaded
+        return len(loaded.plans) + len(loaded.sidecars)
+
+    def unload(self, path: str | Path) -> None:
+        """Remove a loaded adapter, switching back to base first if active."""
+        key = self._norm(path)
+        if self._active == key:
+            self.select(None)
+        self._adapters.pop(key, None)
+
+    def sync(
+        self,
+        paths: list[str] | tuple[str, ...] | set[str],
+        *,
+        protected_paths: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> dict[str, str]:
+        """Synchronize loaded adapters to match ``paths``; return ``{path: error}``.
+
+        Adapters still referenced by active scheduler batches are retained
+        (deferred for a later sync) instead of being unloaded mid-step; the
+        scheduler's next adapter selection restores/removes them when idle.
+        """
+        wanted: dict[str, str] = {}
+        for raw in paths:
+            if raw:
+                wanted[self._norm(raw)] = str(raw)
+        protected: set[str] = set()
+        if protected_paths is not None:
+            for raw in protected_paths:
+                if raw:
+                    protected.add(self._norm(raw))
+        elif self._active_adapter_provider is not None:
+            try:
+                active_paths = self._active_adapter_provider() or ()
+            except Exception:
+                active_paths = ()
+            for raw in active_paths:
+                if raw:
+                    protected.add(self._norm(raw))
+        else:
+            # Direct callers without a scheduler: never tear down the adapter
+            # currently selected on the model.
+            if self._active is not None and self._active not in wanted:
+                protected.add(self._active)
+        for existing in list(self._adapters.keys()):
+            if existing not in wanted and existing not in protected:
+                self.unload(existing)
+        failures: dict[str, str] = {}
+        for norm, raw in wanted.items():
+            if norm in self._adapters:
+                continue
+            try:
+                self.load(norm)
+            except (AdapterError, OSError, ValueError) as exc:
+                failures[raw] = str(exc)
+        return failures
+
+    def _restore_base_modules(self) -> None:
+        for parent, name, orig_base in self._bases.values():
+            parent.update_modules(tree_unflatten([(name, orig_base)]))
+        self._bases.clear()
+        for attn, segment in self._active_sidecars:
+            setattr(attn, "lora_" + segment, None)
+            attn.__dict__.pop("_omlx_lora_signature", None)
+        self._active_sidecars.clear()
+        for mod, cls in self._released_oqh:
+            mod.__class__ = cls
+        self._released_oqh.clear()
+        for mod, cls in self._released_sym:
+            mod.__class__ = cls
+        self._released_sym.clear()
+
+    def select(self, path: str | Path | None) -> None:
+        """Activate ``path`` (or ``None`` for base). No-op when already active."""
+        key = self._norm(path) if path else None
+        if key == self._active:
+            return
+        if key is not None and key not in self._adapters:
+            raise AdapterError(f"LoRA adapter is not loaded: {key}")
+
+        if self._active is not None:
+            self._restore_base_modules()
+
+        if key is not None:
+            loaded = self._adapters[key]
+            for attn, segment, a, b in loaded.sidecars:
+                setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
+                object.__setattr__(attn, "_omlx_lora_signature", loaded.signature)
+                self._active_sidecars.append((attn, segment))
+            for parent, name, a, b in loaded.plans:
+                orig_base = dict(parent.named_modules())[name]
+                self._bases[(id(parent), name)] = (parent, name, orig_base)
+                wrapped = LoRALinear(orig_base, a, b)
+                if name != "lm_head":
+                    object.__setattr__(
+                        wrapped, "_omlx_lora_signature", loaded.signature
+                    )
+                parent.update_modules(tree_unflatten([(name, wrapped)]))
+            from .oqh import runtime as oqh_runtime
+
+            self._released_oqh.extend(oqh_runtime.release_wrapped(self.model))
+            from . import sym_block_int
+
+            self._released_sym.extend(sym_block_int.release_wrapped(self.model))
+
+        _reset_projection_state(self.model)
+        self._active = key
+
+
+def apply_adapter(model: nn.Module, path: str | Path) -> int:
+    """Wrap the projections the adapter targets; return how many were wrapped.
+
+    Every target is checked before any module is replaced, so a refused
+    adapter leaves the model unchanged.
+    """
+    signature, plan, sidecars = _plan_adapter(model, path, allow_wrapped=False)
     for _, attn, segment, a, b in sidecars:
         setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
         object.__setattr__(attn, "_omlx_lora_signature", signature)
@@ -560,5 +981,6 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     from . import sym_block_int
 
     sym_block_int.release_wrapped(model)
+    _reset_projection_state(model)
     mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
     return len(plan) + len(sidecars)
