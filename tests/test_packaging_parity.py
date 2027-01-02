@@ -40,6 +40,10 @@ def _copy_packaging_fixture(tmp_path: Path) -> Path:
         tmp_path / ".github" / "workflows" / "build-dmg.yml",
     )
     shutil.copy2(
+        REPO_ROOT / ".github" / "workflows" / "ci.yml",
+        tmp_path / ".github" / "workflows" / "ci.yml",
+    )
+    shutil.copy2(
         REPO_ROOT / "packaging" / "venvstacks.toml",
         tmp_path / "packaging" / "venvstacks.toml",
     )
@@ -106,6 +110,65 @@ def test_fails_when_build_dmg_hardcodes_nanobind_or_mlx(tmp_path: Path) -> None:
     assert len(errors) == 1
     assert ".github/workflows/build-dmg.yml:" in errors[0]
     assert "hardcoded nanobind/mlx pin" in errors[0]
+
+
+def test_fails_when_ci_hardcodes_uv_pin(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    wf.write_text(
+        wf.read_text(encoding="utf-8") + '\n          pip install "uv==0.13.5"\n',
+        encoding="utf-8",
+    )
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert len(errors) == 1
+    assert ".github/workflows/ci.yml:" in errors[0]
+    assert "hardcoded uv pin" in errors[0]
+
+
+@pytest.mark.parametrize("token", ["pyproject.toml", "dependency-groups"])
+def test_fails_when_ci_omits_pyproject_or_dependency_groups(
+    tmp_path: Path, token: str
+) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    text = wf.read_text(encoding="utf-8")
+    updated = text.replace(token, "removed-reference")
+    assert updated != text
+    wf.write_text(updated, encoding="utf-8")
+
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert errors == [
+        ".github/workflows/ci.yml must read [dependency-groups] from pyproject.toml"
+    ]
+
+
+def test_fails_when_pyproject_dev_group_omits_uv(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    pyproject = repo / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    updated = text.replace('    "uv==0.14.0",\n', "", 1)
+    assert updated != text
+    pyproject.write_text(updated, encoding="utf-8")
+
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert errors == [
+        "pyproject.toml [dependency-groups].dev must declare a uv requirement"
+    ]
+
+
+def test_ci_uv_pin_check_ignores_uvicorn_and_comments(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    wf.write_text(
+        wf.read_text(encoding="utf-8")
+        + '\n          # "uv==0.13.5"\n          echo "uvicorn==0.23.0"\n',
+        encoding="utf-8",
+    )
+    assert checker.check_ci_lint_no_hardcoded_pins(repo) == []
 
 
 def test_fails_when_mlx_audio_commits_diverge(tmp_path: Path) -> None:
