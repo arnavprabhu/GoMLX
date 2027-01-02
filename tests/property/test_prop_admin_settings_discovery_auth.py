@@ -1624,3 +1624,35 @@ def test_mistral_large5_release_rename_module_mapping(
         assert rename_module(f"{src_prefix}{suffix}") == f"{dst_prefix}{suffix}"
     else:
         assert rename_module(src_prefix) == dst_prefix
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    hidden_size=st.sampled_from([128, 256, 512]),
+    vocab_size=st.sampled_from([1024, 4096]),
+)
+def test_kolibri1_discovery_routes_to_mlx_vlm_and_marks_text_only(
+    hidden_size: int,
+    vocab_size: int,
+) -> None:
+    """kolibri1 is routed to mlx-vlm via VLM_NATIVE_TEXT_MODEL_TYPES and marked text-only in VLMBatchedEngine (#6934)."""
+    from omlx.engine.vlm import _TEXT_ONLY_MODEL_NAMES
+    from omlx.model_discovery import VLM_NATIVE_TEXT_MODEL_TYPES, detect_model_type
+
+    assert "kolibri1" in VLM_NATIVE_TEXT_MODEL_TYPES
+    assert "kolibri1" in _TEXT_ONLY_MODEL_NAMES
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="omlx_prop_kolibri1_"))
+    try:
+        (tmp_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "kolibri1",
+                    "hidden_size": hidden_size,
+                    "vocab_size": vocab_size,
+                }
+            )
+        )
+        assert detect_model_type(tmp_dir) == "vlm"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

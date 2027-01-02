@@ -402,6 +402,7 @@ class TestDetectModelType:
         "model_type,architecture",
         [
             ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("kolibri1", "Kolibri1ForCausalLM"),
             ("flint", "FlintForCausalLM"),
             ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
         ],

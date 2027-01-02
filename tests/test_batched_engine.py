@@ -1756,3 +1756,38 @@ class TestBatchedEngineStartupOffload:
         assert init_tids[0] != loop_tid
         assert start_tids == [loop_tid]
         assert max_lag_ms < 50.0, f"Event loop stalled for {max_lag_ms:.1f}ms"
+
+
+class TestBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self):
+        from omlx.engine.batched import BatchedEngine
+        from omlx.model_settings import ModelSettings
+
+        engine = BatchedEngine(
+            model_name="test-model",
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
+        with (
+            patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=(model, object()),
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch(
+                "omlx.engine.batched.ane_prefill_backend",
+                side_effect=InterruptedError,
+            ),
+            patch("omlx.engine_core.get_mlx_executor", return_value=None),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()
