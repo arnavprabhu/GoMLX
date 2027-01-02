@@ -275,14 +275,28 @@ def supports(
     queries: mx.array, keys: mx.array, values: mx.array, topk_idx: mx.array
 ) -> bool:
     """Whether the tensor-unit kernel takes this sparse MQA call."""
+    if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or topk_idx.ndim != 3:
+        return False
     return bool(
         queries.shape[0] == 1
+        and keys.shape[0] == 1
+        and values.shape[0] == 1
+        and topk_idx.shape[0] == 1
         and keys.shape[1] == 1
+        and values.shape[1] == 1
+        and queries.shape[1] > 0
         and queries.shape[1] % HEADS_PER_TILE == 0
+        and queries.shape[2] > 0
+        and keys.shape[2] > 0
+        and keys.shape[2] == values.shape[2]
+        and topk_idx.shape[1] == queries.shape[2]
         and queries.shape[-1] == HEAD_DIM
+        and keys.shape[-1] == HEAD_DIM
         and values.shape[-1] == HEAD_DIM
         and queries.dtype == mx.bfloat16
         and keys.dtype == mx.bfloat16
+        and values.dtype == mx.bfloat16
+        and topk_idx.shape[-1] > 0
         and topk_idx.shape[-1] % 32 == 0
     )
 
