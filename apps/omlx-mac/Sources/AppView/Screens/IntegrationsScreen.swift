@@ -18,9 +18,9 @@ struct IntegrationsScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ErrorBanner(
-                message: vm.lastError,
-                onRetry: { Task { await vm.load(client: services.client) } },
-                onDismiss: { vm.lastError = nil }
+                message: vm.bannerError.displayedError,
+                onRetry: vm.bannerError.canRetry ? { vm.bannerError.retry() } : nil,
+                onDismiss: { vm.bannerError.dismiss() }
             )
             ExternalEnginesSection(vm: vm, client: services.client)
             TransformersEngineSection(vm: vm, client: services.client)

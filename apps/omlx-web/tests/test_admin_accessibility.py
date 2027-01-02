@@ -1093,6 +1093,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('planFitFailure'",
             "ui.status_banner('stagingError'",
             "ui.status_banner('membershipError'",
+            "ui.status_banner('accelerator.running'",
+            "ui.status_banner('accelerator.error'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
@@ -1129,6 +1131,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
             "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\"",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\"",
+            "ui.status_banner('aneTuningForSelectedModel() && aneTuning.error'",
+        ],
+        "omlx_web/templates/dashboard/blocks/_cache_observability.html": [
+            "ui.status_banner('stats.runtime_cache?.ssd_cache_unavailable'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -3409,6 +3417,44 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert "data-lucide=" not in rendered_icon_caller
 
 
+def test_cluster_ane_and_cache_observability_status_banners_render_persistent_live_regions():
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        '    <div x-show="accelerator.running" x-cloak class="mt-4 text-xs text-neutral-500">'
+    ) in rendered_cluster
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="accelerator.error" x-cloak class="mt-4 text-xs text-red-700" x-text="accelerator.error"></div>'
+    ) in rendered_cluster
+
+    rendered_modal = _render_template("dashboard/_modal_model_settings.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\""
+        ' x-cloak class="text-xs text-red-600" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\""
+        ' x-cloak class="text-xs text-amber-700" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="aneTuningForSelectedModel() && aneTuning.error" x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></div>'
+    ) in rendered_modal
+
+    rendered_cache = _render_template("dashboard/blocks/_cache_observability.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="stats.runtime_cache?.ssd_cache_unavailable" x-cloak'
+        ' class="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl flex items-center gap-2">'
+    ) in rendered_cache
+    assert (
+        '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
+    ) in rendered_cache
+
+
 def test_chat_workflows_adopt_shared_focus_helpers():
     """Verify chat recovery banners and dynamic workflows reuse ui.status_banner and omlxRestoreFocus."""
     env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
@@ -3518,3 +3564,57 @@ def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
     assert "#mms-add-kwarg-trigger" in remove_kwarg_body
     assert "#main-content" not in remove_kwarg_body
     assert "buildModelSettingsState" not in remove_kwarg_body
+
+def test_shared_inline_markdown_link_styles_contract():
+    # Shared base rule for inline Markdown links across chat and model cards (WCAG 1.4.1 / G182)
+    base_rule = re.search(
+        r"\.markdown-content a,\s*\.model-card-content a\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert base_rule is not None
+    base_body = base_rule.group(1)
+    assert "color: var(--link-color);" in base_body
+    assert "text-decoration: underline;" in base_body
+    assert "text-underline-offset: 0.15em;" in base_body
+    assert "text-decoration-thickness: 1px;" in base_body
+
+    # Interactive hover/focus-visible feedback thickens underline while keeping global focus ring
+    interactive_rule = re.search(
+        r"\.markdown-content a:hover,\s*\.markdown-content a:focus-visible,\s*"
+        r"\.model-card-content a:hover,\s*\.model-card-content a:focus-visible\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert interactive_rule is not None
+    assert "text-decoration-thickness: 2px;" in interactive_rule.group(1)
+    assert "outline: none" not in interactive_rule.group(1)
+
+    # Linked inline code inherits link color and underline decoration
+    code_rule = re.search(
+        r"\.markdown-content a code,\s*\.model-card-content a code\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert code_rule is not None
+    assert "color: inherit;" in code_rule.group(1)
+    assert "text-decoration: inherit;" in code_rule.group(1)
+
+    dark_code_rule = re.search(
+        r'\[data-theme="dark"\] \.markdown-content a code,\s*'
+        r'\[data-theme="dark"\] \.model-card-content a code\s*\{([^}]*)\}',
+        THEME,
+        re.DOTALL,
+    )
+    assert dark_code_rule is not None
+    assert "color: inherit !important;" in dark_code_rule.group(1)
+
+    # dashboard.css must not duplicate or strip underlines from .model-card-content links
+    assert not re.search(r"\.model-card-content\s+a\b", DASHBOARD)
+
+    # forced-colors block must not disable native system link styling
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_section = THEME[forced_colors_idx:]
+    assert ".markdown-content a" not in forced_colors_section
+    assert ".model-card-content a" not in forced_colors_section

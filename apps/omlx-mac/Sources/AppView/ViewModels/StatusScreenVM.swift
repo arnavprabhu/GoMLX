@@ -5,8 +5,19 @@ import SwiftUI
 final class StatusScreenVM {
     var scope: String = "session"
     var stats: StatsDTO?
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
     private(set) var isConnecting: Bool = true
+    private(set) var isClearingAction: Bool = false
     var metrics = SystemMetricsPoller()
 
     @ObservationIgnored
@@ -77,21 +88,27 @@ final class StatusScreenVM {
     }
 
     func retryNow() async {
-        lastError = nil
+        if bannerError.actionError != nil && bannerError.canRetry {
+            await bannerError.retryAsync()
+            return
+        }
+        bannerError.clearPollError()
         if stats == nil {
             isConnecting = true
         }
         await tick()
     }
 
-    private func tick() async {
+    func tick() async {
         guard let client else { return }
         defer { isConnecting = false }
         do {
             self.stats = try await client.getStats(scope: scope)
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self] in
+                await self?.retryNow()
+            }
         }
     }
 
@@ -99,40 +116,55 @@ final class StatusScreenVM {
     /// values immediately afterwards so the user sees the zeroed state
     /// without waiting for the next poll.
     func clearStats() async {
-        guard let client else { return }
+        guard let client, !isClearingAction else { return }
+        isClearingAction = true
+        defer { isClearingAction = false }
         do {
             if scope == "alltime" {
                 try await client.clearAlltimeStats()
             } else {
                 try await client.clearStats()
             }
+            bannerError.clearActionError()
             await tick()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                await self?.clearStats()
+            }
         }
     }
 
     /// Drop all SSD KV cache files (loaded models + direct disk sweep).
     /// Refreshes stats so the Runtime Cache counters reset to zero.
     func clearSsdCache() async {
-        guard let client else { return }
+        guard let client, !isClearingAction else { return }
+        isClearingAction = true
+        defer { isClearingAction = false }
         do {
             _ = try await client.clearSsdCache()
+            bannerError.clearActionError()
             await tick()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                await self?.clearSsdCache()
+            }
         }
     }
 
     /// Drop the in-memory (hot) KV cache for all loaded models. Subsequent
     /// requests re-fault from SSD or recompute.
     func clearHotCache() async {
-        guard let client else { return }
+        guard let client, !isClearingAction else { return }
+        isClearingAction = true
+        defer { isClearingAction = false }
         do {
             _ = try await client.clearHotCache()
+            bannerError.clearActionError()
             await tick()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self] in
+                await self?.clearHotCache()
+            }
         }
     }
 
