@@ -14727,6 +14727,24 @@ class Scheduler:
     def set_adapter_switch(self, switch: Any) -> None:
         """Attach the engine's lazy AdapterSwitch to this scheduler."""
         self._adapter_switch = switch
+        setter = getattr(switch, "set_active_adapter_provider", None)
+        if callable(setter):
+            setter(self._active_adapter_paths)
+
+    def _active_adapter_paths(self) -> tuple[str, ...]:
+        """Return adapter paths referenced by running or prefilling requests."""
+        paths: list[str] = []
+        running = getattr(self, "running", None) or {}
+        running_values = running.values() if isinstance(running, dict) else running
+        for request in list(running_values):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        for request in list(getattr(self, "prefilling", None) or ()):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        return tuple(paths)
 
     def _active_batch_adapter(self) -> tuple[bool, str | None]:
         """Return ``(has_active, adapter_path)`` for currently running or prefilling requests."""
@@ -14894,10 +14912,6 @@ class Scheduler:
                 break
 
             request = self.waiting.popleft()
-            if not batch_adapter_set:
-                batch_adapter_set = True
-                batch_adapter = req_adapter
-            self._select_adapter_for(batch_adapter)
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -14993,21 +15007,6 @@ class Scheduler:
                 # The offset RoPE would also shift running and prefilling rows.
                 self.waiting.appendleft(request)
                 break
-
-            # Check LoRA adapter homogeneity: requests with different adapters
-            # (or base vs adapter) cannot share a batch on the shared model.
-            request_adapter = getattr(request, "lora_adapter", None)
-            if batch_adapter_set:
-                if request_adapter != batch_adapter:
-                    self.waiting.appendleft(request)
-                    logger.debug(
-                        f"Deferring request {request.request_id} to next batch "
-                        f"(adapter mismatch: batch={batch_adapter!r}, request={request_adapter!r})"
-                    )
-                    break
-            else:
-                batch_adapter_set = True
-                batch_adapter = request_adapter
 
             # Check VLM status homogeneity: VLM and text-only requests use
             # different prefill paths (embeddings vs token IDs)
@@ -15115,6 +15114,22 @@ class Scheduler:
                     )
                 )
                 continue
+
+            # LoRA adapter homogeneity: all requests in one batch must use the
+            # same adapter (or all use the base model). Latch and select only
+            # after admission, SpecPrefill, and VLM rejection checks so a
+            # rejected request never pins the batch adapter.
+            request_adapter = getattr(request, "lora_adapter", None)
+            if batch_adapter_set and request_adapter != batch_adapter:
+                self.waiting.appendleft(request)
+                logger.debug(
+                    f"Deferring request {request.request_id} to next batch "
+                    f"(adapter mismatch: batch={batch_adapter!r}, request={request_adapter!r})"
+                )
+                break
+            batch_adapter_set = True
+            batch_adapter = request_adapter
+            self._select_adapter_for(batch_adapter)
 
             # SpecPrefill: replace tokens with selected subset and pre-fill
             # cache via sparse_prefill before inserting into BatchGenerator.

@@ -808,6 +808,11 @@ class AdapterSwitch:
         self._active_sidecars: list[tuple[nn.Module, str]] = []
         self._released_oqh: list[tuple[nn.Module, type]] = []
         self._released_sym: list[tuple[nn.Module, type]] = []
+        self._active_adapter_provider: Any = None
+
+    def set_active_adapter_provider(self, provider: Any) -> None:
+        """Register a callback returning adapter paths currently used by active batches."""
+        self._active_adapter_provider = provider
 
     @staticmethod
     def _norm(path: str | Path) -> str:
@@ -854,14 +859,42 @@ class AdapterSwitch:
             self.select(None)
         self._adapters.pop(key, None)
 
-    def sync(self, paths: list[str] | tuple[str, ...] | set[str]) -> dict[str, str]:
-        """Synchronize loaded adapters to match ``paths``; return ``{path: error}``."""
+    def sync(
+        self,
+        paths: list[str] | tuple[str, ...] | set[str],
+        *,
+        protected_paths: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> dict[str, str]:
+        """Synchronize loaded adapters to match ``paths``; return ``{path: error}``.
+
+        Adapters still referenced by active scheduler batches are retained
+        (deferred for a later sync) instead of being unloaded mid-step; the
+        scheduler's next adapter selection restores/removes them when idle.
+        """
         wanted: dict[str, str] = {}
         for raw in paths:
             if raw:
                 wanted[self._norm(raw)] = str(raw)
+        protected: set[str] = set()
+        if protected_paths is not None:
+            for raw in protected_paths:
+                if raw:
+                    protected.add(self._norm(raw))
+        elif self._active_adapter_provider is not None:
+            try:
+                active_paths = self._active_adapter_provider() or ()
+            except Exception:
+                active_paths = ()
+            for raw in active_paths:
+                if raw:
+                    protected.add(self._norm(raw))
+        else:
+            # Direct callers without a scheduler: never tear down the adapter
+            # currently selected on the model.
+            if self._active is not None and self._active not in wanted:
+                protected.add(self._active)
         for existing in list(self._adapters.keys()):
-            if existing not in wanted:
+            if existing not in wanted and existing not in protected:
                 self.unload(existing)
         failures: dict[str, str] = {}
         for norm, raw in wanted.items():

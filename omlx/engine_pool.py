@@ -1904,15 +1904,29 @@ class EnginePool:
         ):
             return
         engine = entry.engine
-        if not hasattr(engine, "sync_lora_adapters"):
+        sync_adapters = getattr(engine, "sync_lora_adapters", None)
+        if not callable(sync_adapters):
             return
         desired = self._lora_adapter_set(model_id, runtime_settings)
         if desired == entry._synced_lora_adapters:
             return
-        failures = await engine.sync_lora_adapters(desired)
+        sync_result = sync_adapters(desired)
+        if not inspect.isawaitable(sync_result):
+            return
+        failures = await sync_result
         entry.profile_load_failures = self._map_profile_load_failures(
             model_id, failures
         )
+        switch = getattr(engine, "adapter_switch", None)
+        loaded = getattr(switch, "loaded_paths", None) if switch is not None else None
+        if isinstance(loaded, (tuple, list, set, frozenset)):
+            wanted = {str(Path(path).expanduser()) for path in desired}
+            retained = {str(Path(path).expanduser()) for path in loaded} - wanted
+            if retained:
+                # An active request still pins an adapter that is no longer
+                # desired; retry on the next sync once the batch drains.
+                entry._synced_lora_adapters = None
+                return
         entry._synced_lora_adapters = desired
 
     async def sync_model_lora_adapters(self, model_id: str) -> dict[str, str]:

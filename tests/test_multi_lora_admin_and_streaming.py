@@ -410,3 +410,207 @@ def test_explicit_lora_adapter_null_clears_base_and_case_insensitive_alias(
     base_id, runtime_settings = resolved
     assert base_id == "qwen-base"
     assert runtime_settings.lora_adapter is None
+
+
+@pytest.mark.asyncio
+async def test_sync_lora_adapters_retains_adapter_used_by_active_batches(
+    tmp_path: Path,
+) -> None:
+    from omlx.engine.batched import BatchedEngine
+    from omlx.scheduler import Scheduler
+
+    model = _TinyModel()
+    switch = AdapterSwitch(model)
+    a_dir = _write_test_adapter(
+        tmp_path / "adapter_a",
+        lora_a=mx.ones((4, 2), dtype=mx.float32),
+        lora_b=mx.full((2, 4), 0.5, dtype=mx.float32),
+        scale=1.0,
+    )
+    b_dir = _write_test_adapter(
+        tmp_path / "adapter_b",
+        lora_a=mx.ones((4, 2), dtype=mx.float32),
+        lora_b=mx.full((2, 4), 2.0, dtype=mx.float32),
+        scale=2.0,
+    )
+    switch.load(str(a_dir))
+    switch.load(str(b_dir))
+    switch.select(str(a_dir))
+
+    running_req = Request(
+        request_id="r-a",
+        prompt="a",
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        lora_adapter=str(a_dir),
+    )
+    prefilling_req = Request(
+        request_id="p-a",
+        prompt="a",
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        lora_adapter=str(a_dir),
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.running = {"r-a": running_req}
+    scheduler.prefilling = []
+    scheduler.set_adapter_switch(switch)
+
+    engine = BatchedEngine.__new__(BatchedEngine)
+    engine._adapter_switch = switch
+    engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
+
+    # The adapter referenced by a running batch must survive sync().
+    failures = await engine.sync_lora_adapters([str(b_dir)])
+    assert failures == {}
+    assert switch.has_adapter(str(a_dir))
+    assert switch.has_adapter(str(b_dir))
+    assert switch.active == str(a_dir)
+
+    # The same protection applies to chunked prefills.
+    scheduler.running = {}
+    scheduler.prefilling = [prefilling_req]
+    await engine.sync_lora_adapters([str(b_dir)])
+    assert switch.has_adapter(str(a_dir))
+    assert switch.active == str(a_dir)
+
+    # Once no active batch references it, the next sync drops it.
+    scheduler.prefilling = []
+    await engine.sync_lora_adapters([str(b_dir)])
+    assert not switch.has_adapter(str(a_dir))
+    assert switch.has_adapter(str(b_dir))
+
+
+@pytest.mark.asyncio
+async def test_admin_routes_sync_model_lora_adapters_on_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from omlx.admin import routes as admin_routes
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.model_settings import ModelSettingsManager
+
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("m1", ModelSettings())
+    mgr.save_profile(
+        model_id="m1",
+        name="coding",
+        display_name="Coding",
+        description="",
+        settings={"temperature": 0.1},
+        expose_as_model=True,
+    )
+    pool = EnginePool()
+    pool._entries["m1"] = EngineEntry(
+        model_id="m1",
+        model_path=str(tmp_path),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1,
+    )
+    sync = AsyncMock(return_value={})
+    pool.sync_model_lora_adapters = sync  # type: ignore[method-assign]
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: mgr)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_server_state", lambda: MagicMock())
+
+    await admin_routes.update_model_profile(
+        "m1",
+        "coding",
+        admin_routes.UpdateProfileRequest(display_name="Coding 2"),
+        is_admin=True,
+    )
+    sync.assert_awaited_once_with("m1")
+
+    await admin_routes.delete_model_profile("m1", "coding", is_admin=True)
+    assert sync.await_count == 2
+    assert sync.await_args_list[-1].args == ("m1",)
+
+    await admin_routes.update_model_settings(
+        "m1",
+        admin_routes.ModelSettingsRequest(temperature=0.25),
+        is_admin=True,
+    )
+    assert sync.await_count == 3
+    assert sync.await_args_list[-1].args == ("m1",)
+
+
+def test_schedule_waiting_does_not_latch_adapter_on_rejected_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from itertools import count
+    from unittest.mock import MagicMock, patch
+
+    from omlx.scheduler import (
+        Scheduler,
+        SchedulerConfig,
+        _PreflightRejection,
+    )
+
+    model = MagicMock()
+    model.layers = []
+    del model._omlx_prefill
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            max_num_seqs=8,
+            prefill_step_size=4,
+            chunked_prefill=True,
+            paged_cache_block_size=0,
+        ),
+    )
+    scheduler.batch_generator = MagicMock()
+    uids = count(42)
+    scheduler.batch_generator.insert.side_effect = lambda *a, **k: [next(uids)]
+    scheduler._current_sampler_params = ()
+    scheduler._ensure_batch_generator = MagicMock()
+    scheduler._select_adapter_for = MagicMock()
+    scheduler._preflight_memory_check = lambda req: (
+        _PreflightRejection(message="too large", estimated_bytes=2048, limit_bytes=1024)
+        if req.request_id == "rejected"
+        else None
+    )
+    scheduler._try_schedule_vlm_mtp = MagicMock(return_value=False)
+    scheduler._record_prefix_cache_result = MagicMock()
+    scheduler._dflash_prepare_request = MagicMock()
+    scheduler._stop_sequences_for_insert = MagicMock(return_value=MagicMock())
+    scheduler._dflash_bind_uid = MagicMock()
+
+    rejected = Request(
+        request_id="rejected",
+        prompt=[1],
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        num_prompt_tokens=1,
+        lora_adapter="/tmp/adapter-a",
+    )
+    accepted = Request(
+        request_id="accepted",
+        prompt=[1],
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        num_prompt_tokens=1,
+        lora_adapter="/tmp/adapter-b",
+    )
+    scheduler.waiting.append(rejected)
+    scheduler.waiting.append(accepted)
+    scheduler.requests = {
+        rejected.request_id: rejected,
+        accepted.request_id: accepted,
+    }
+
+    with (
+        patch("omlx.scheduler.mx.stream", nullcontext),
+        patch("omlx.scheduler._block_drafter_for", return_value=None),
+    ):
+        scheduled, rejected_outputs = scheduler._schedule_waiting()
+
+    assert [request.request_id for request in scheduled] == ["accepted"]
+    assert [output.request_id for output in rejected_outputs] == ["rejected"]
+    # A rejected request must not select or latch its adapter for the batch.
+    scheduler._select_adapter_for.assert_called_once_with("/tmp/adapter-b")

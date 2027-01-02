@@ -4171,6 +4171,7 @@ async def update_model_settings(
         model_id, current_settings
     )
     prev_specprefill_draft = specprefill_draft(current_settings)
+    prev_lora_adapter = current_settings.lora_adapter
     is_diffusion_model = _entry_is_diffusion_model(entry)
 
     if "model_alias" in sent:
@@ -4451,6 +4452,7 @@ async def update_model_settings(
     if entry.load_failed and (
         prev_engine_type != entry.engine_type
         or prev_load_signature != current_load_signature
+        or current_settings.lora_adapter != prev_lora_adapter
     ):
         engine_pool._clear_load_failure(entry)
         logger.info(
@@ -4491,6 +4493,9 @@ async def update_model_settings(
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:
                 logger.warning(f"Auto-reload failed for pinned model {model_id}: {e}")
+
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
 
     return {
         "success": True,
@@ -4804,6 +4809,8 @@ async def update_model_profile(
             updated.get("description"),
             request.settings,
         )
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
     return {"profile": updated}
 
 
@@ -4817,6 +4824,9 @@ async def delete_model_profile(
     _require_model(model_id)
     if not mgr.delete_profile(model_id, name):
         raise HTTPException(status_code=404, detail=f"Profile not found: {name}")
+    engine_pool = _get_engine_pool()
+    if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
+        await engine_pool.sync_model_lora_adapters(model_id)
     return {"deleted": True, "name": name}
 
 

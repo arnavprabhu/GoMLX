@@ -1880,6 +1880,35 @@ class _BatchedEngineBase(BaseEngine):
         """Per-adapter load failures recorded during lazy staging or sync."""
         return dict(getattr(self, "_adapter_load_failures", None) or {})
 
+    def _resolve_scheduler(self) -> Any:
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            return scheduler
+        return getattr(
+            getattr(getattr(self, "_engine", None), "engine", None), "scheduler", None
+        )
+
+    def _active_lora_adapter_paths(self) -> tuple[str, ...] | None:
+        """Snapshot adapter paths referenced by active scheduler batches."""
+        scheduler = self._resolve_scheduler()
+        if scheduler is None:
+            return None
+        helper = getattr(scheduler, "_active_adapter_paths", None)
+        if callable(helper):
+            return tuple(helper() or ())
+        paths: list[str] = []
+        running = getattr(scheduler, "running", None) or {}
+        running_values = running.values() if isinstance(running, dict) else running
+        for request in list(running_values):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        for request in list(getattr(scheduler, "prefilling", None) or ()):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        return tuple(paths)
+
     async def sync_lora_adapters(
         self, paths: list[str] | tuple[str, ...] | set[str]
     ) -> dict[str, str]:
@@ -1889,9 +1918,17 @@ class _BatchedEngineBase(BaseEngine):
             return {}
         from omlx.engine_core import get_mlx_executor
 
+        protected = self._active_lora_adapter_paths()
+        from ..lora_adapters import AdapterSwitch
+
+        def _sync() -> dict[str, str]:
+            if isinstance(switch, AdapterSwitch):
+                return switch.sync(list(paths), protected_paths=protected)
+            return switch.sync(list(paths))
+
         loop = asyncio.get_running_loop()
         failures: dict[str, str] = dict(
-            await loop.run_in_executor(get_mlx_executor(), switch.sync, list(paths))
+            await loop.run_in_executor(get_mlx_executor(), _sync)
         )
         self._adapter_load_failures = failures
         return dict(failures)

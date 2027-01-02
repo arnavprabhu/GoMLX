@@ -2003,6 +2003,8 @@ class BlockAwarePrefixCache:
         tokens: list[int],
         cache_data: list[Any],
         model_cache_config: ModelCacheConfig | None = None,
+        *,
+        extra_keys: tuple[Any, ...] | None = None,
     ) -> BlockTable | None:
         """Persist a complete prefix, including its exact terminal boundary.
 
@@ -2043,6 +2045,7 @@ class BlockAwarePrefixCache:
             tokens,
             cache_data,
             model_cache_config=model_cache_config,
+            extra_keys=extra_keys,
             hot_cache_write_back=False,
             _store_exact_terminal=True,
         )
