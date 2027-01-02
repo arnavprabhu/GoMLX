@@ -430,22 +430,17 @@ jobs:
         id: pip-deps
         run: |
           python - <<'PY'
-          import hashlib, os, pathlib, tomllib
+          import hashlib, os, pathlib, re, tomllib
 
           with open("pyproject.toml", "rb") as f:
               groups = tomllib.load(f)["dependency-groups"]
           reqs = sorted(
-              [
-                  "uv==0.13.5",
-                  *(
-                      r
-                      for g in ("dev", "test")
-                      for r in groups[g]
-                      if isinstance(r, str)
-                      and r.split(">")[0].split("<")[0].split("=")[0].strip()
-                      in {"black", "ruff", "mypy", "pytest", "pre-commit"}
-                  ),
-              ]
+              r
+              for g in ("dev", "test")
+              for r in groups[g]
+              if isinstance(r, str)
+              and re.split(r"[<>=!~;\[ ]", r, maxsplit=1)[0].strip().lower()
+              in {"black", "ruff", "mypy", "pytest", "pre-commit", "uv"}
           )
           assert len(reqs) == 6, reqs
           payload = "\n".join(reqs) + "\n"

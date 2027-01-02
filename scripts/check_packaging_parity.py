@@ -24,6 +24,9 @@ from types import ModuleType
 _HARDCODED_WHEEL_PIN_RE = re.compile(
     r"""(?:^|[\s"'=])(?:nanobind|mlx)\s*(?:==|>=|<=|~=|!=|>|<)"""
 )
+_HARDCODED_UV_PIN_RE = re.compile(
+    r"""(?:^|[\s"'=])uv(?:\[[^\]]*\])?\s*(?:==|>=|<=|~=|!=|>|<)"""
+)
 _MLX_AUDIO_GIT_ASSIGN_RE = re.compile(r"^\s*_MLX_AUDIO_GIT\s*=", re.MULTILINE)
 _GIT_URL_RE = re.compile(r"@\s*(git\+https://\S+)")
 _PYTHON_VERSION_RE = re.compile(r"(\d+\.\d+)")
@@ -109,6 +112,43 @@ def check_build_wheels_no_hardcoded_pins(repo_root: Path) -> list[str]:
             errors.append(
                 f"{workflow_rel} must read [build-system].requires from pyproject.toml"
             )
+
+    return errors
+
+
+def check_ci_lint_no_hardcoded_pins(repo_root: Path) -> list[str]:
+    """Verify ci.yml reads uv from pyproject.toml [dependency-groups].dev without hardcoded pins."""
+    errors: list[str] = []
+    workflow_rel = ".github/workflows/ci.yml"
+    workflow_path = repo_root / workflow_rel
+    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+    for lineno, line in enumerate(lines, start=1):
+        code = line.split("#", 1)[0]
+        if _HARDCODED_UV_PIN_RE.search(code):
+            errors.append(
+                f"{workflow_rel}:{lineno}: hardcoded uv pin is not allowed: {line.strip()}"
+            )
+
+    content = "\n".join(lines)
+    if "dependency-groups" not in content or "pyproject.toml" not in content:
+        errors.append(
+            f"{workflow_rel} must read [dependency-groups] from pyproject.toml"
+        )
+
+    pyproject_path = repo_root / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    dep_groups = data.get("dependency-groups", {})
+    dev_deps = dep_groups.get("dev", []) if isinstance(dep_groups, dict) else []
+    has_uv_dep = isinstance(dev_deps, list) and any(
+        isinstance(req, str)
+        and re.split(r"[<>=!~;\[ ]", req, maxsplit=1)[0].strip().lower() == "uv"
+        for req in dev_deps
+    )
+    if not has_uv_dep:
+        errors.append(
+            "pyproject.toml [dependency-groups].dev must declare a uv requirement"
+        )
 
     return errors
 
@@ -447,6 +487,7 @@ def run_checks(repo_root: Path, *, offline: bool = False) -> list[str]:
     errors: list[str] = []
     errors.extend(check_mlx_audio_parity(repo_root))
     errors.extend(check_build_wheels_no_hardcoded_pins(repo_root))
+    errors.extend(check_ci_lint_no_hardcoded_pins(repo_root))
     errors.extend(check_grammar_pin_parity(repo_root))
     render_errors = check_venvstacks_rendering(repo_root)
     errors.extend(render_errors)
