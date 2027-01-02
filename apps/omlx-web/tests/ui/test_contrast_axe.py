@@ -21,6 +21,7 @@ _HARNESS = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_HARNESS)
 
 browser = _HARNESS.browser
+traced_page = _HARNESS.traced_page
 webui_server_url = _HARNESS.webui_server_url
 
 AXE_CONTRAST_OPTIONS = {
@@ -48,8 +49,7 @@ def _assert_no_contrast_violations(page, context_selector: str | None = None) ->
 def test_dashboard_cluster_dark_has_zero_contrast_violations(
     browser, webui_server_url: str
 ):
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 900}) as page:
         page.add_init_script("localStorage.setItem('omlx-chat-theme', 'dark');")
         page.route(
             "**/admin/api/cluster/**",
@@ -83,8 +83,6 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
         page.wait_for_selector("[data-cluster-error]", state="visible", timeout=5000)
         assert page.locator("[data-cluster-error]").is_visible()
         _assert_no_contrast_violations(page, "main")
-    finally:
-        page.close()
 
 
 @pytest.mark.integration
@@ -92,8 +90,7 @@ def test_dashboard_cluster_dark_has_zero_contrast_violations(
 def test_chat_highlighted_code_blocks_meet_contrast(
     browser, webui_server_url: str, theme_mode: str
 ):
-    page = browser.new_page(viewport={"width": 1280, "height": 900})
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 900}) as page:
         page.add_init_script(
             f"localStorage.setItem('omlx-chat-theme', '{theme_mode}');"
         )
@@ -123,8 +120,6 @@ def test_chat_highlighted_code_blocks_meet_contrast(
         )
         page.wait_for_timeout(150)
         _assert_no_contrast_violations(page, "#contrast-probe-code")
-    finally:
-        page.close()
 
 
 @pytest.mark.integration

@@ -23,6 +23,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -90,40 +91,47 @@ from .utils.proc_memory import get_phys_footprint
 logger = logging.getLogger(__name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    'BaseEngine': ('.engine', 'BaseEngine'),
-    'BatchedEngine': ('.engine', 'BatchedEngine'),
-    'DecisionEngine': ('.engine.decision', 'DecisionEngine'),
-    'EXTERNAL_ENGINES': ('.engine.splash', 'EXTERNAL_ENGINES'),
-    'EmbeddingEngine': ('.engine.embedding', 'EmbeddingEngine'),
-    'OCR_MODEL_GENERATION_DEFAULTS': ('.engine.vlm', 'OCR_MODEL_GENERATION_DEFAULTS'),
-    'RerankerEngine': ('.engine.reranker', 'RerankerEngine'),
-    'STSEngine': ('.engine.sts', 'STSEngine'),
-    'STTEngine': ('.engine.stt', 'STTEngine'),
-    'SplashEngine': ('.engine.splash', 'SplashEngine'),
-    'SplashOptions': ('.engine.splash', 'SplashOptions'),
-    'SplashTarget': ('.engine.splash', 'SplashTarget'),
-    'TRANSFORMERS_ENGINE': ('.engine.transformers_engine', 'TRANSFORMERS_ENGINE'),
-    'TTSEngine': ('.engine.tts', 'TTSEngine'),
-    'TransformersLLMEngine': ('.engine.transformers_llm', 'TransformersLLMEngine'),
-    'VLMBatchedEngine': ('.engine.vlm', 'VLMBatchedEngine'),
-    'attach_specprefill_draft': ('.specprefill.draft', 'attach_specprefill_draft'),
-    'bundled_dflash_draft': ('.utils.model_loading', 'bundled_dflash_draft'),
-    'bundled_dspark_path': ('.patches.minimax_m3_dspark', 'bundled_dspark_path'),
-    'context_bytes_per_row': ('.speculative.dflash', 'context_bytes_per_row'),
-    'dflash_batched_supported': ('.utils.model_loading', 'dflash_batched_supported'),
-    'dflash_draft_for': ('.utils.model_loading', 'dflash_draft_for'),
-    'ernie5_5_draft_head_bytes': ('.patches.ernie5_5.loading', 'draft_head_bytes'),
-    'find_splash_binary': ('.engine.splash', 'find_splash_binary'),
-    'lightning_mtp_supported': ('.utils.model_loading', 'lightning_mtp_supported'),
-    'load_dflash_drafter': ('.speculative.dflash', 'load_dflash_drafter'),
-    'load_minimax_dspark_drafter': ('.patches.minimax_m3_dspark', 'load_minimax_dspark_drafter'),
-    'resolve_splash_target': ('.engine.splash', 'resolve_splash_target'),
-    'scan_splash_ssd_cache': ('.engine.splash', 'scan_ssd_cache'),
-    'splash_draft_to_download': ('.engine.splash', 'splash_draft_to_download'),
-    'splash_memory_estimate': ('.engine.splash', 'splash_memory_estimate'),
-    'splash_repo_id': ('.engine.splash', 'splash_repo_id'),
-    'transformers_engine_problem': ('.engine.transformers_engine', 'transformers_engine_problem'),
-    'yarn_factor': ('.patches.qwen35_yarn', 'yarn_factor'),
+    "BaseEngine": (".engine", "BaseEngine"),
+    "BatchedEngine": (".engine", "BatchedEngine"),
+    "DecisionEngine": (".engine.decision", "DecisionEngine"),
+    "EXTERNAL_ENGINES": (".engine.splash", "EXTERNAL_ENGINES"),
+    "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
+    "OCR_MODEL_GENERATION_DEFAULTS": (".engine.vlm", "OCR_MODEL_GENERATION_DEFAULTS"),
+    "RerankerEngine": (".engine.reranker", "RerankerEngine"),
+    "STSEngine": (".engine.sts", "STSEngine"),
+    "STTEngine": (".engine.stt", "STTEngine"),
+    "SplashEngine": (".engine.splash", "SplashEngine"),
+    "SplashOptions": (".engine.splash", "SplashOptions"),
+    "SplashTarget": (".engine.splash", "SplashTarget"),
+    "TRANSFORMERS_ENGINE": (".engine.transformers_engine", "TRANSFORMERS_ENGINE"),
+    "TTSEngine": (".engine.tts", "TTSEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
+    "VLMBatchedEngine": (".engine.vlm", "VLMBatchedEngine"),
+    "attach_specprefill_draft": (".specprefill.draft", "attach_specprefill_draft"),
+    "bundled_dflash_draft": (".utils.model_loading", "bundled_dflash_draft"),
+    "bundled_dspark_path": (".patches.minimax_m3_dspark", "bundled_dspark_path"),
+    "context_bytes_per_row": (".speculative.dflash", "context_bytes_per_row"),
+    "dflash_batched_supported": (".utils.model_loading", "dflash_batched_supported"),
+    "dflash_draft_for": (".utils.model_loading", "dflash_draft_for"),
+    "ernie5_5_draft_head_bytes": (".patches.ernie5_5.loading", "draft_head_bytes"),
+    "EXPERT_STREAM_FAMILIES": (".engine.splash", "EXPERT_STREAM_FAMILIES"),
+    "find_splash_binary": (".engine.splash", "find_splash_binary"),
+    "lightning_mtp_supported": (".utils.model_loading", "lightning_mtp_supported"),
+    "load_dflash_drafter": (".speculative.dflash", "load_dflash_drafter"),
+    "load_minimax_dspark_drafter": (
+        ".patches.minimax_m3_dspark",
+        "load_minimax_dspark_drafter",
+    ),
+    "resolve_splash_target": (".engine.splash", "resolve_splash_target"),
+    "scan_splash_ssd_cache": (".engine.splash", "scan_ssd_cache"),
+    "splash_draft_to_download": (".engine.splash", "splash_draft_to_download"),
+    "splash_memory_estimate": (".engine.splash", "splash_memory_estimate"),
+    "splash_repo_id": (".engine.splash", "splash_repo_id"),
+    "transformers_engine_problem": (
+        ".engine.transformers_engine",
+        "transformers_engine_problem",
+    ),
+    "yarn_factor": (".patches.qwen35_yarn", "yarn_factor"),
 }
 
 
@@ -371,6 +379,49 @@ class _EntryResidencyCache:
     bundled_dflash: str | None = None
 
 
+_REQUEST_UNLOAD_REASON = "request keep_alive=0"
+
+
+class PendingUnloadPriority(IntEnum):
+    """Strict precedence lattice for pending model unloads (lowest to highest)."""
+
+    NONE = 0
+    REQUEST_RESIDENCY = 1  # Per-request keep_alive=0
+    CACHE_MAINTENANCE = 2  # Cache maintenance (e.g. delete Splash SSD cache)
+    MEMORY_PRESSURE = 3  # ProcessMemoryEnforcer eviction / hard memory pressure
+    ADMIN_UNLOAD = 4  # Explicit operator/admin unload or settings-triggered unload
+
+    @classmethod
+    def from_reason(cls, reason: str | None) -> PendingUnloadPriority:
+        """Map a pending-unload reason string to its lattice priority class."""
+        if not reason:
+            return cls.NONE
+        if reason == _REQUEST_UNLOAD_REASON:
+            return cls.REQUEST_RESIDENCY
+        if reason == "delete Splash SSD cache":
+            return cls.CACHE_MAINTENANCE
+        if reason in ("memory pressure eviction", "hard memory pressure"):
+            return cls.MEMORY_PRESSURE
+        if reason in (
+            "manual unload",
+            "manual admin unload",
+            "manual admin unload-all",
+            "settings changed",
+        ) or reason.startswith("manual "):
+            return cls.ADMIN_UNLOAD
+        return cls.CACHE_MAINTENANCE
+
+
+@dataclass(frozen=True)
+class _PendingUnloadMarker:
+    """Single active pending-unload intent within the priority lattice."""
+
+    priority: PendingUnloadPriority
+    reason: str
+    allow_pinned: bool = False
+    abort_requested: bool = False
+
+
 @dataclass
 class EngineEntry:
     """Per-model state in the engine pool."""
@@ -446,6 +497,9 @@ class EngineEntry:
     abort_requested: bool = False  # Set under hard pressure for leased requests
     pending_unload_reason: str | None = None  # Unload as soon as leases/activity drain
     pending_unload_allow_pinned: bool = False  # Explicit unload may override pinning
+    _pending_unload_markers: dict[PendingUnloadPriority, _PendingUnloadMarker] = field(
+        default_factory=dict, repr=False
+    )
     # Requested load-time variant. This deliberately tracks the settings that
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
@@ -2228,9 +2282,7 @@ class EnginePool:
             pending_task = self._pending_unload_tasks.pop(model_id, None)
             if pending_task is not None and not pending_task.done():
                 pending_task.cancel()
-            entry.pending_unload_reason = None
-            entry.pending_unload_allow_pinned = False
-            entry.abort_requested = False
+            self._clear_pending_unload_locked(model_id)
             if entry.engine is None:
                 self._clear_load_failure(entry)
                 return
@@ -2372,6 +2424,15 @@ class EnginePool:
                 tier_target = claude_tier_aliases.get(stripped)
                 if tier_target is not None:
                     return tier_target
+
+        from .api.ollama_utils import ollama_model_id_candidates
+
+        for candidate in ollama_model_id_candidates(model_id_or_alias):
+            if candidate in self._entries:
+                return candidate
+            ci_match = self._case_insensitive_entry_match(candidate)
+            if ci_match is not None:
+                return ci_match
 
         return model_id_or_alias
 
@@ -2732,12 +2793,21 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < _lazy_import("splash_memory_estimate")(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in _lazy_import("EXPERT_STREAM_FAMILIES")
+            and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < _lazy_import("splash_memory_estimate")(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2782,6 +2852,7 @@ class EnginePool:
                 sparse_kv_memory_bytes=int(
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
+                exact_cached_states=integrations.splash_exact_cached_states,
             ),
         )
 
@@ -2845,6 +2916,42 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
+    @staticmethod
+    def _sync_pending_unload_markers_locked(entry: EngineEntry) -> None:
+        """Reconcile legacy direct field assignments with the priority lattice."""
+        if not entry.pending_unload_reason:
+            if entry._pending_unload_markers:
+                entry._pending_unload_markers.clear()
+            return
+        if not entry._pending_unload_markers:
+            priority = PendingUnloadPriority.from_reason(entry.pending_unload_reason)
+            if priority > PendingUnloadPriority.NONE:
+                entry._pending_unload_markers[priority] = _PendingUnloadMarker(
+                    priority=priority,
+                    reason=entry.pending_unload_reason,
+                    allow_pinned=entry.pending_unload_allow_pinned,
+                    abort_requested=entry.abort_requested,
+                )
+
+    @staticmethod
+    def _apply_pending_unload_state_locked(entry: EngineEntry) -> None:
+        """Project the active pending-unload lattice onto EngineEntry fields."""
+        if not entry._pending_unload_markers:
+            entry.pending_unload_reason = None
+            entry.pending_unload_allow_pinned = False
+            entry.abort_requested = False
+            return
+        highest_priority = max(entry._pending_unload_markers)
+        entry.pending_unload_reason = entry._pending_unload_markers[
+            highest_priority
+        ].reason
+        entry.pending_unload_allow_pinned = any(
+            marker.allow_pinned for marker in entry._pending_unload_markers.values()
+        )
+        entry.abort_requested = any(
+            marker.abort_requested for marker in entry._pending_unload_markers.values()
+        )
+
     def _mark_pending_unload_locked(
         self,
         model_id: str,
@@ -2862,6 +2969,11 @@ class EnginePool:
         or claim via ``_claim_pending_unload_locked`` and await ``_unload_engine``
         only after releasing ``self._lock``. Pinning is respected unless an
         explicit caller opts out.
+
+        Pending markers merge monotonically over ``PendingUnloadPriority``:
+        - ``pending_unload_reason`` reflects the highest-priority active class.
+        - ``pending_unload_allow_pinned`` is the logical OR across active classes.
+        - ``abort_requested`` is the logical OR across active abort-owning classes.
         """
         entry = self._entries.get(model_id)
         if (
@@ -2871,10 +2983,76 @@ class EnginePool:
             or (entry.effective_is_pinned and not allow_pinned)
         ):
             return False
-        entry.pending_unload_reason = reason
-        entry.pending_unload_allow_pinned = allow_pinned
-        if abort_requested:
-            entry.abort_requested = True
+        priority = PendingUnloadPriority.from_reason(reason)
+        if priority == PendingUnloadPriority.NONE:
+            return False
+        self._sync_pending_unload_markers_locked(entry)
+        existing = entry._pending_unload_markers.get(priority)
+        if existing is not None:
+            merged_reason = (
+                existing.reason
+                if existing.reason == "hard memory pressure"
+                and reason == "memory pressure eviction"
+                else reason
+            )
+            marker = _PendingUnloadMarker(
+                priority=priority,
+                reason=merged_reason,
+                allow_pinned=existing.allow_pinned or allow_pinned,
+                abort_requested=existing.abort_requested or abort_requested,
+            )
+        else:
+            marker = _PendingUnloadMarker(
+                priority=priority,
+                reason=reason,
+                allow_pinned=allow_pinned,
+                abort_requested=abort_requested,
+            )
+        entry._pending_unload_markers[priority] = marker
+        self._apply_pending_unload_state_locked(entry)
+        return True
+
+    def _clear_pending_unload_locked(
+        self,
+        model_id: str,
+        *,
+        priority: PendingUnloadPriority | None = None,
+        reason: str | None = None,
+    ) -> bool:
+        """Clear pending unload marker(s) for a model while holding ``self._lock``.
+
+        When both ``priority`` and ``reason`` are ``None``, clears all active
+        pending-unload markers. Otherwise removes only the matching class/reason
+        and recomputes ``pending_unload_reason``, ``pending_unload_allow_pinned``,
+        and ``abort_requested`` from remaining active markers.
+        """
+        entry = self._entries.get(model_id)
+        if entry is None:
+            return False
+        self._sync_pending_unload_markers_locked(entry)
+        if priority is None and reason is None:
+            had_any = bool(
+                entry._pending_unload_markers
+                or entry.pending_unload_reason
+                or entry.pending_unload_allow_pinned
+                or entry.abort_requested
+            )
+            entry._pending_unload_markers.clear()
+            self._apply_pending_unload_state_locked(entry)
+            return had_any
+
+        target_priority = (
+            priority
+            if priority is not None
+            else PendingUnloadPriority.from_reason(reason)
+        )
+        existing = entry._pending_unload_markers.get(target_priority)
+        if existing is None:
+            return False
+        if reason is not None and existing.reason != reason:
+            return False
+        del entry._pending_unload_markers[target_priority]
+        self._apply_pending_unload_state_locked(entry)
         return True
 
     def _find_pending_unload_ready_locked(self) -> str | None:
@@ -2913,9 +3091,7 @@ class EnginePool:
             return False
         entry = self._entries[model_id]
         reason = entry.pending_unload_reason
-        entry.pending_unload_reason = None
-        entry.pending_unload_allow_pinned = False
-        entry.abort_requested = False
+        self._clear_pending_unload_locked(model_id)
         logger.warning(
             "Unloading pending model '%s' after activity drained (%s)",
             model_id,
@@ -3671,7 +3847,12 @@ class EnginePool:
             for entry in entries:
                 roots.add(entry.engine.ssd_cache_dir.parent)
                 # The ready-engine fast path bypasses the pool lock.
-                entry.pending_unload_reason = reason
+                self._mark_pending_unload_locked(
+                    entry.model_id,
+                    reason,
+                    abort_requested=False,
+                    allow_pinned=True,
+                )
         try:
             for entry in entries:
                 await self._unload_engine(entry.model_id)
@@ -3682,8 +3863,12 @@ class EnginePool:
         finally:
             async with self._lock:
                 for entry in entries:
-                    if entry.pending_unload_reason == reason:
-                        entry.pending_unload_reason = None
+                    self._clear_pending_unload_locked(
+                        entry.model_id,
+                        reason=reason,
+                    )
+                    if self._can_claim_pending_unload_locked(entry.model_id):
+                        self._schedule_pending_unload_locked(entry.model_id)
 
     async def unload_if_idle_unpinned(self, model_id: str) -> bool:
         """Unload a loaded engine only when it is idle and not pinned."""
@@ -4427,9 +4612,7 @@ class EnginePool:
             entry.engine = None
             entry.last_access = 0.0
             entry.actual_size = None
-            entry.abort_requested = False
-            entry.pending_unload_reason = None
-            entry.pending_unload_allow_pinned = False
+            self._clear_pending_unload_locked(model_id)
             entry.runtime_settings_signature = None
             entry.runtime_ttl_seconds = None
             entry.runtime_ttl_never_expire = False
@@ -5558,7 +5741,7 @@ class EnginePool:
             "profile": deployment.execution.profile,
         }
 
-    _REQUEST_UNLOAD_REASON = "request keep_alive=0"
+    _REQUEST_UNLOAD_REASON = _REQUEST_UNLOAD_REASON
 
     async def apply_request_residency(
         self,
@@ -5578,17 +5761,19 @@ class EnginePool:
             if residency_seconds > 0:
                 entry.runtime_ttl_seconds = residency_seconds
                 entry.runtime_ttl_never_expire = False
-                if entry.pending_unload_reason == self._REQUEST_UNLOAD_REASON:
-                    entry.pending_unload_reason = None
-                    entry.pending_unload_allow_pinned = False
+                self._clear_pending_unload_locked(
+                    model_id,
+                    priority=PendingUnloadPriority.REQUEST_RESIDENCY,
+                )
                 return
 
             if residency_seconds == -1:
                 entry.runtime_ttl_seconds = None
                 entry.runtime_ttl_never_expire = True
-                if entry.pending_unload_reason == self._REQUEST_UNLOAD_REASON:
-                    entry.pending_unload_reason = None
-                    entry.pending_unload_allow_pinned = False
+                self._clear_pending_unload_locked(
+                    model_id,
+                    priority=PendingUnloadPriority.REQUEST_RESIDENCY,
+                )
                 return
 
             if residency_seconds == 0:
