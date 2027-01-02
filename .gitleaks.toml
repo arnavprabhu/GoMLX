@@ -1,0 +1,49 @@
+title = "GoMLX Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow benign CI API smoke-test placeholder key in ci.yml"
+condition = "AND"
+paths = [
+  '''(?:^|/)\.github/workflows/ci\.yml$''',
+]
+regexes = [
+  '''ci-smoke-key''',
+]
+
+[[allowlists]]
+description = "Allow synthetic test API and secret key fixtures in unit tests"
+condition = "AND"
+paths = [
+  '''(?:^|/)tests/test_(?:admin_auth|api_auth|diagnostics)\.py$''',
+  '''(?:^|/)apps/omlx-web/tests/(?:chat_error_cards_ui\.test\.cjs|test_admin_a11y_changes\.py|test_web_ui_contract\.py)$''',
+  '''(?:^|/)apps/omlx-mac/Tests/oMLXTests/(?:LogRecordsTests|SecurityScreenVMTests|WelcomeViewModelTests)\.swift$''',
+]
+regexes = [
+  '''(?:existing-key-123|omlx-secret-123|wrong-key-123|main-key-1234)''',
+  '''(?:initial-key-1234|rotated-key-5678|initial-secret-key-0123456789abcdef|csrf-test-secret-0123456789abcdef)''',
+  '''(?:test-api-key-12345|sk-live-0123456789abcdef)''',
+  '''(?:omlx-jwt-secret-key-888|env-api-key-12345|env-secret-omlx-key-555)''',
+  '''(?:sk-omlx-1234567890abcdef|sk-omlx-sub-1234|sk-omlx-sub-9f2a)''',
+  '''(?:hf_1234567890abcdef123456|sk-1234567890abcdef123456|BSA1234567890abcdef1234|BSAsecretbravekey12345678)''',
+]
+
+[[allowlists]]
+description = "Allow non-secret code identifiers, CSS classes, comments, and benchmark corpus text matching generic-api-key"
+condition = "AND"
+paths = [
+  '''(?:^|/)apps/omlx-web/omlx_web/templates/dashboard/_models\.html$''',
+  '''(?:^|/)omlx/admin/benchmark\.py$''',
+  '''(?:^|/)omlx/admin/bench_corpora/code_mixed\.txt$''',
+  '''(?:^|/)tests/test_(?:benchmark|embedding|mlx_vlm_minimax_m3_compat)\.py$''',
+]
+regexes = [
+  '''bg-neutral-100''',
+  '''activation_fp16''',
+  '''qwen35_ane_prefill''',
+  '''attn\.q_proj\._omlx_a8_plan''',
+  '''L2-normalized\.''',
+  '''this\.newSubKeyVal=====''',
+]

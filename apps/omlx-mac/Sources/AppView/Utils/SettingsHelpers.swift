@@ -8,7 +8,9 @@ protocol SettingsResettable: AnyObject {
     var showResetNotice: Bool { get set }
     var isLoading: Bool { get }
     var isResetting: Bool { get set }
+    var bannerError: BannerErrorState { get }
     var lastError: String? { get set }
+    func resetDefaults(client: OMLXClient) async
 }
 
 extension SettingsResettable {
@@ -20,19 +22,22 @@ extension SettingsResettable {
         guard !isLoading, !isResetting, !showResetNotice else { return }
         isResetting = true
         defer { isResetting = false }
-        let previousError = lastError
+        let previousError = bannerError.snapshot()
         let restore = snapshot()
         do {
             let settings = try await client.getGlobalSettingsDefaults()
             restoreBeforeReset = { [weak self] in
                 restore()
-                self?.lastError = previousError
+                self?.bannerError.restore(previousError)
             }
             apply(settings)
-            lastError = nil
+            bannerError.clearActionError()
             showResetNotice = true
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.resetDefaults(client: client)
+            }
         }
     }
 

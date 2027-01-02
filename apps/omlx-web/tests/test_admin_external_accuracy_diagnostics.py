@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for external accuracy diagnostic UI and exports."""
 
-import json
 import shutil
 import subprocess
 from pathlib import Path

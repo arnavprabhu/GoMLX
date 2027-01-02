@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
+from omlx.api.anthropic_models import MessagesRequest
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
@@ -140,6 +141,35 @@ async def test_text_completion_stream_forwards_transport_request_id():
 
     assert chunks == ["data: [DONE]\n\n"]
     assert engine.kwargs["_request_id"] == "transport-completion-1"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_completes_when_engine_yields_nothing():
+    class Engine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            if False:
+                yield None
+
+    request = MessagesRequest(
+        model="model",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=8,
+    )
+    frames = [
+        frame async for frame in srv.stream_anthropic_messages(Engine(), [], request)
+    ]
+    events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert events[3]["delta"] == {"stop_reason": "end_turn", "stop_sequence": None}
 
 
 class _PrefillingChatEngine:
@@ -1247,6 +1277,21 @@ class TestGetMaxContextWindow:
         self._mount_settings({"llama-3": ModelSettings(max_context_window=8192)})
         assert get_max_context_window("llama-3") == 8192
 
+    def test_unknown_name_uses_fallback_model_window(self):
+        self._mount_pool(
+            {
+                "default-model": self._entry("default-model", 1048576),
+                "other-model": self._entry("other-model", 4096),
+            }
+        )
+        self._state.default_model = "default-model"
+        self._state.global_settings = GlobalSettings()
+        self._state.global_settings.model.model_fallback = True
+        assert get_max_context_window("unknown-model") == 1048576
+        assert get_max_context_window("other-model") == 4096
+        self._state.global_settings.model.model_fallback = False
+        assert get_max_context_window("unknown-model") == 32768
+
     def test_no_model_id_returns_global_default(self):
         """A bare /v1/messages-style call with no model id falls to the default."""
         assert get_max_context_window(None) == 32768
@@ -1374,6 +1419,7 @@ class TestExposedProfileModels:
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
                         {"id": "mistral5", "config_model_type": "mistral_large5"},
+                        {"id": "nano", "config_model_type": "nemochonk"},
                     ]
                 }
 
@@ -1387,6 +1433,7 @@ class TestExposedProfileModels:
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
             "mistral5": ["low", "high", "max"],
+            "nano": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -2195,6 +2242,311 @@ async def test_text_engine_prepares_prompt_off_the_event_loop():
     )
 
     assert prepare_thread != threading.get_ident()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_kind", ["distributed", "transformers", "splash"])
+async def test_prepare_prompt_off_loop_offloads_all_base_engine_subclasses(engine_kind):
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    cls_map = {
+        "distributed": DistributedBatchedEngine,
+        "transformers": TransformersLLMEngine,
+        "splash": SplashEngine,
+    }
+    engine = object.__new__(cls_map[engine_kind])
+
+    prepare_thread = await srv._prepare_prompt_off_loop(
+        engine, lambda _engine: threading.get_ident()
+    )
+
+    assert prepare_thread != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_prepare_prompt_off_loop_keeps_plain_mock_inline():
+    engine = MagicMock()
+
+    prepare_thread = await srv._prepare_prompt_off_loop(
+        engine, lambda _engine: threading.get_ident()
+    )
+
+    assert prepare_thread == threading.get_ident()
+
+
+def test_prepare_chat_prompt_for_request_engine_dispatch():
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    messages = [{"role": "user", "content": "Hello"}]
+
+    tf_engine = object.__new__(TransformersLLMEngine)
+    tf_engine.prepare_chat_prompt = MagicMock(return_value=("prompt", [1, 2, 3]))
+    assert srv._prepare_chat_prompt_for_request(tf_engine, messages) == (
+        3,
+        ("prompt", [1, 2, 3]),
+    )
+    tf_engine.prepare_chat_prompt.assert_called_once_with(messages, None, None, None)
+
+    for cls in (DistributedBatchedEngine, SplashEngine):
+        eng = object.__new__(cls)
+        eng.count_chat_tokens = MagicMock(return_value=9)
+        assert srv._prepare_chat_prompt_for_request(eng, messages) == (9, None)
+        eng.count_chat_tokens.assert_called_once_with(
+            messages, None, chat_template_kwargs=None, is_partial=None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_kind", ["batched", "splash"])
+async def test_prepare_readout_offloads_prompt_preparation(monkeypatch, engine_kind):
+    from omlx.api.decisions_models import DecisionRequest
+    from omlx.engine.splash import SplashEngine
+
+    prepare_threads: list[int] = []
+    loop_thread = threading.get_ident()
+
+    if engine_kind == "batched":
+        engine = object.__new__(BatchedEngine)
+        engine.prepare_chat_prompt = (
+            lambda messages, tools=None, ct=None, is_partial=None: (
+                prepare_threads.append(threading.get_ident())
+                or ("prompt", [1, 2, 3, 4])
+            )
+        )
+    else:
+        engine = object.__new__(SplashEngine)
+        engine.count_chat_tokens = lambda messages, tools=None, **kw: (
+            prepare_threads.append(threading.get_ident()) or 4
+        )
+
+    captured_kwargs: list[dict] = []
+
+    async def fake_decide(eng, req, multimodal, *, prepare=None, require_answer=True):
+        extra = await prepare([{"role": "user", "content": "Q"}])
+        captured_kwargs.append(extra)
+        return {"answers": [], "input_tokens": 4, "cached_tokens": 0}
+
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setattr(srv, "_specprefill_kwargs", lambda *a, **kw: {})
+    monkeypatch.setattr(srv, "_serving_model_id", lambda lease, model: model)
+    monkeypatch.setattr(srv, "_resolve_gpu_power_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(srv, "_raise_if_llm_lease_abort_requested", AsyncMock())
+    orig_lazy = srv._lazy_import
+
+    def _patched_lazy(name):
+        if name == "decide":
+            return fake_decide
+        return orig_lazy(name)
+
+    monkeypatch.setattr(srv, "_lazy_import", _patched_lazy)
+
+    lease = MagicMock()
+    lease.limit_gpu_power = MagicMock()
+    request = DecisionRequest.model_validate(
+        {
+            "model": "test-model",
+            "input": "Hello",
+            "questions": [
+                {"type": "predicate", "name": "ok", "instructions": "Is it ok?"}
+            ],
+        }
+    )
+
+    runner = await srv._chat_model_decisions(request, lease)
+    await runner()
+
+    assert len(prepare_threads) == 1
+    assert prepare_threads[0] != loop_thread
+    if engine_kind == "batched":
+        assert captured_kwargs[0]["_prepared_prompt"] == ("prompt", [1, 2, 3, 4])
+    else:
+        assert "_prepared_prompt" not in captured_kwargs[0]
+
+
+@pytest.mark.parametrize("engine_kind", ["distributed", "transformers", "splash"])
+def test_anthropic_stream_tokenizes_once_off_loop_for_all_engines(
+    monkeypatch, engine_kind
+):
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    encode_threads: list[int] = []
+    loop_threads: list[int] = []
+
+    class _TrackingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            rendered = "canonical prompt"
+            if tokenize:
+                return self.encode(rendered)
+            return rendered
+
+        def encode(self, text, **kwargs):
+            encode_threads.append(threading.get_ident())
+            return [101, 102, 103, 104, 105]
+
+    cls_map = {
+        "distributed": DistributedBatchedEngine,
+        "transformers": TransformersLLMEngine,
+        "splash": SplashEngine,
+    }
+    cls = cls_map[engine_kind]
+    engine = object.__new__(cls)
+    engine._loaded = True
+    engine._tokenizer = _TrackingTokenizer()
+    engine._model_type = None
+    engine._processor = None
+    engine._model_name = "test-model"
+    engine._path = "test-model"
+    engine._enable_thinking = None
+    engine._model_settings = None
+    engine._engine = None
+    engine.start = AsyncMock()
+    engine.preflight_chat = AsyncMock()
+    if cls is not SplashEngine:
+        engine._apply_chat_template = lambda messages, tools=None, **kw: (
+            "canonical prompt"
+        )
+
+    output = GenerationOutput(
+        text="Done.", new_text="Done.", prompt_tokens=5, completion_tokens=1
+    )
+
+    async def stream_chat(**kwargs):
+        yield output
+
+    engine.stream_chat = stream_chat
+
+    async def get_engine(*args, **kwargs):
+        loop_threads.append(threading.get_ident())
+        return engine
+
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", get_engine)
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(encode_threads) == 1
+    assert encode_threads[0] not in loop_threads
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    start = next(event for event in events if event["type"] == "message_start")
+    assert start["message"]["usage"]["input_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_cache_control_and_fallback_offload():
+    encode_threads: list[int] = []
+    loop_thread = threading.get_ident()
+
+    class _TrackingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            return "rendered"
+
+        def encode(self, text, **kwargs):
+            encode_threads.append(threading.get_ident())
+            return [1, 2, 3, 4]
+
+    engine = MagicMock()
+    engine.tokenizer = _TrackingTokenizer()
+    engine.model_type = None
+    output = GenerationOutput(
+        text="Hi", new_text="Hi", prompt_tokens=4, completion_tokens=1, finished=True
+    )
+
+    async def stream_chat(**kwargs):
+        yield output
+
+    engine.stream_chat = stream_chat
+
+    # 1. With cache_control, fallback tokenization is skipped completely.
+    cached_req = srv.AnthropicMessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "stream": True,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "You are helpful.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine, [{"role": "user", "content": "Hello"}], cached_req
+        )
+    ]
+    assert encode_threads == []
+    start_cached = next(
+        json.loads(line.removeprefix("data: "))
+        for chunk in chunks
+        for line in chunk.splitlines()
+        if line.startswith("data: ")
+        and json.loads(line.removeprefix("data: "))["type"] == "message_start"
+    )
+    assert start_cached["message"]["usage"]["input_tokens"] == 0
+
+    # 2. Direct caller without estimated_input_tokens or _prepared_prompt offloads fallback.
+    plain_req = srv.AnthropicMessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine, [{"role": "user", "content": "Hello"}], plain_req
+        )
+    ]
+    assert len(encode_threads) == 1
+    assert encode_threads[0] != loop_thread
+    start_plain = next(
+        json.loads(line.removeprefix("data: "))
+        for chunk in chunks
+        for line in chunk.splitlines()
+        if line.startswith("data: ")
+        and json.loads(line.removeprefix("data: "))["type"] == "message_start"
+    )
+    assert start_plain["message"]["usage"]["input_tokens"] == 4
 
 
 @pytest.fixture
@@ -4263,4 +4615,8 @@ def test_completions_proxy_and_stub_engines_receive_str_prompts(
     assert response.status_code == 200, response.text
     assert submitted_prompts == ["raw string prompt"]
     assert all(isinstance(p, str) for p in submitted_prompts)
-    assert encode_threads == loop_thread_ids
+    if engine_kind == "distributed":
+        assert len(encode_threads) == 1
+        assert encode_threads != loop_thread_ids
+    else:
+        assert encode_threads == loop_thread_ids
