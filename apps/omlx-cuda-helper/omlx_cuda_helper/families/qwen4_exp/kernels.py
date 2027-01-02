@@ -1338,7 +1338,10 @@ def _gather_matches(bits: int) -> bool:
     keys = mx.random.split(mx.random.key(bits), 2)
     dense = 0.05 * mx.random.normal((2, 128, 256), key=keys[0])
     quant = {"group_size": 64, "bits": bits}
-    bank = (*mx.quantize(dense.astype(mx.bfloat16), **quant), quant)
+    bank = (
+        *mx.quantize(dense.astype(mx.bfloat16), group_size=64, bits=bits),
+        quant,
+    )
     x = mx.random.normal((260, 1, 256), key=keys[1]).astype(mx.bfloat16)
     experts = mx.array([0] * 200 + [1] * 60, dtype=mx.uint32)
     try:

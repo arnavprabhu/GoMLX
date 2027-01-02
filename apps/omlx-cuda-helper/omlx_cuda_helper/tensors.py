@@ -131,7 +131,9 @@ def load(model_dir: str | Path, names: list[str]) -> dict[str, mx.array]:
         file = index[name].file
         if file not in shards:
             device = mx.gpu if weights_on_gpu else None
-            shards[file] = mx.load(str(root / file), stream=device)
+            loaded = mx.load(str(root / file), stream=device)
+            assert isinstance(loaded, dict)
+            shards[file] = loaded
         out[name] = shards[file][name]
     return out
 
@@ -177,10 +179,10 @@ class Embedding:
     def __call__(self, tokens: mx.array | np.ndarray) -> mx.array:
         ids = np.asarray(tokens)
         rows = [mx.array(table[ids]).view(dtype) for table, dtype in self._tables]
-        weight, scales, biases = (*rows, None, None)[:3]
-        if scales is None or self._quant is None:
+        weight = rows[0]
+        if len(rows) < 2 or self._quant is None:
             return weight
-        return unpack(weight, scales, biases, self._quant)
+        return unpack(weight, rows[1], rows[2] if len(rows) > 2 else None, self._quant)
 
 
 class Linear:

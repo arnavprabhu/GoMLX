@@ -20,7 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import cycle, islice
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 import numpy as np
@@ -75,7 +75,7 @@ def _read_piece(fd: int, offset: int, target: np.ndarray) -> None:
     skip = offset - start
     needed, got = skip + len(target), 0
     while got < needed:
-        count = os.preadv(fd, [staging[got:]], start + got)
+        count = os.preadv(fd, [memoryview(cast(Any, staging))[got:]], start + got)
         if not count:
             raise OSError(f"short read of {len(target)} bytes at {offset}")
         got += count
@@ -121,9 +121,13 @@ class _Tensor:
     word: int
 
 
+def _flatten(tree: Any) -> list[tuple[str, Any]]:
+    return cast(list[tuple[str, Any]], tree_flatten(tree))
+
+
 def _layout(layer: Any, names: dict[str, str], store: CheckpointExpertStore):
     tensors, words = [], 0
-    for path, array in tree_flatten(layer.parameters()):
+    for path, array in _flatten(layer.parameters()):
         name = names.get(path)
         if name is None or array.nbytes < _MIN_TENSOR_BYTES:
             continue
@@ -141,7 +145,7 @@ def _layout(layer: Any, names: dict[str, str], store: CheckpointExpertStore):
 
 
 def _arrays(tree: Any) -> list[mx.array]:
-    return [leaf for _, leaf in tree_flatten(tree) if isinstance(leaf, mx.array)]
+    return [leaf for _, leaf in _flatten(tree) if isinstance(leaf, mx.array)]
 
 
 class LayerStream:

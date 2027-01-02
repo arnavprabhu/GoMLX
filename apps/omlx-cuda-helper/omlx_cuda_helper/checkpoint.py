@@ -95,7 +95,7 @@ def memory_plan(
 def open_direct(path: str | Path) -> int:
     """A file descriptor whose reads skip the page cache. Offsets, sizes and
     memory of its reads are whole pages."""
-    return os.open(path, os.O_RDONLY | os.O_DIRECT)
+    return os.open(path, os.O_RDONLY | getattr(os, "O_DIRECT", 0))
 
 
 def direct_read_error(folder: Path) -> OSError | None:

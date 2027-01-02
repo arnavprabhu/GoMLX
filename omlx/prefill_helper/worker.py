@@ -443,7 +443,9 @@ def main(argv: list[str] | None = None) -> int:
         args.layers,
         token,
         hello,
-        memory_limit=int(info["max_recommended_working_set_size"] * HAND_BACK_ABOVE),
+        memory_limit=int(
+            int(info["max_recommended_working_set_size"]) * HAND_BACK_ABOVE
+        ),
         stream=stream,
     )
 

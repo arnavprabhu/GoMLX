@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 
@@ -110,11 +110,14 @@ class _Driver:
 
 def _gpu_address(array: mx.array) -> int:
     # mlx: numpy moves an array to managed memory, which kernels read slowly.
-    kernel = mx.fast.cuda_kernel(
-        name="omlx_gpu_address",
-        input_names=["a"],
-        output_names=["p"],
-        source="if (threadIdx.x == 0) p[0] = reinterpret_cast<uint64_t>(a);",
+    kernel = cast(
+        Callable[..., list[mx.array]],
+        mx.fast.cuda_kernel(
+            name="omlx_gpu_address",
+            input_names=["a"],
+            output_names=["p"],
+            source="if (threadIdx.x == 0) p[0] = reinterpret_cast<uint64_t>(a);",
+        ),
     )
     (address,) = kernel(
         inputs=[array],
@@ -123,7 +126,7 @@ def _gpu_address(array: mx.array) -> int:
         output_shapes=[(1,)],
         output_dtypes=[mx.uint64],
     )
-    return int(address.item())
+    return int(cast(int, address.item()))
 
 
 class LayerStream:
