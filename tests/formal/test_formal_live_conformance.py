@@ -10961,6 +10961,141 @@ def test_live_inv_clu_12_quantized_moe_bit_width_smem_bounds():
         assert total_smem <= sm86_limit
 
 
+def test_live_inv_lora_01_multi_adapter_batch_homogeneity():
+    """Live conformance for INV-LORA-01: Scheduler._active_batch_adapter and _select_adapter_for."""
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.running = {}
+    sched.prefilling = []
+    selected: list[str | None] = []
+    sched._adapter_switch = type(
+        "_SpySwitch", (), {"select": lambda _self, p: selected.append(p)}
+    )()
+
+    assert sched._active_batch_adapter() == (False, None)
+    req_a = Request(
+        request_id="r-a",
+        prompt="a",
+        sampling_params=SamplingParams(max_tokens=1),
+        prompt_token_ids=[1],
+        lora_adapter="/tmp/adapter-a",
+    )
+    sched.running["r-a"] = req_a
+    assert sched._active_batch_adapter() == (True, "/tmp/adapter-a")
+    sched._select_adapter_for("/tmp/adapter-a")
+    assert selected == ["/tmp/adapter-a"]
+
+
+def test_live_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
+    """Live conformance for INV-LORA-02: Request lora_cache_keys isolation and range alignment."""
+    from omlx.request import Request, SamplingParams
+
+    req_a = Request(
+        request_id="r-a",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/a",
+        lora_cache_keys=("lora:aaa",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    req_b = Request(
+        request_id="r-b",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=2),
+        prompt_token_ids=[1, 2, 3],
+        lora_adapter="/tmp/b",
+        lora_cache_keys=("lora:bbb",),
+        vlm_image_hash="img:0",
+        vlm_cache_key_start=1,
+        vlm_cache_key_ranges=[(1, "img:0")],
+    )
+    assert req_a.vlm_extra_keys_for_cache != req_b.vlm_extra_keys_for_cache
+    assert req_a.vlm_extra_key_token_start_for_cache == 0
+    assert req_a.vlm_extra_key_ranges_for_cache == [
+        (0, ("lora:aaa",)),
+        (1, ("lora:aaa", "img:0")),
+    ]
+
+
+def test_live_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation(tmp_path):
+    """Live conformance for INV-LORA-03: AdapterSwitch lazy wrapping and reset_projection_state."""
+    import json
+
+    import mlx.nn as nn
+
+    from omlx.lora_adapters import AdapterSwitch
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            self.resets = 0
+
+        def reset_projection_state(self) -> None:
+            self.resets += 1
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = [_Layer()]
+
+    model = _Model()
+    orig = model.layers[0].self_attn.q_proj
+    adapter_dir = tmp_path / "lora_live"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"lora_parameters": {"rank": 2, "scale": 1.0}})
+    )
+    mx.save_safetensors(
+        str(adapter_dir / "adapters.safetensors"),
+        {
+            "model.layers.0.self_attn.q_proj.lora_a": mx.ones((4, 2)),
+            "model.layers.0.self_attn.q_proj.lora_b": mx.ones((2, 4)),
+        },
+    )
+
+    sw = AdapterSwitch(model)
+    sw.load(str(adapter_dir))
+    assert model.layers[0].self_attn.q_proj is orig
+    assert model.layers[0].resets == 0
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(str(adapter_dir))
+    assert model.layers[0].resets == 1
+    sw.select(None)
+    assert model.layers[0].resets == 2
+
+
+def test_live_inv_str_01_unstarted_stream_lease_release():
+    """Live conformance for INV-STR-01: _CleanupStreamingResponse releases unstarted stream leases."""
+    import asyncio
+
+    from omlx.server import _CleanupStreamingResponse
+
+    async def _run() -> None:
+        released = 0
+
+        async def _release() -> None:
+            nonlocal released
+            released += 1
+
+        async def _gen():
+            yield b"x"
+
+        resp = _CleanupStreamingResponse(_gen(), on_unstarted=_release)
+        await resp.cleanup_if_unstarted()
+        await resp.cleanup_if_unstarted()
+        assert released == 1
+
+    asyncio.run(_run())
+
+
 def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
     """INV-Q51 live: _add_normalized preserves finite math and isolates NaN/+Inf/-Inf tokens."""
     from omlx.oq_sensitivity import _add_normalized

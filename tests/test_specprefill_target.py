@@ -64,6 +64,8 @@ class _TieredExactPrefixCache:
         self.tokens: list[int] | None = None
         self.layer_states: list[dict[str, Any]] | None = None
         self.restore_promotions: list[bool] = []
+        self.restore_extra_keys: list[tuple[Any, ...] | None] = []
+        self.store_extra_keys: list[tuple[Any, ...] | None] = []
         # Whether each restore ran inside the target-model stream context.
         self.restore_in_stream: list[bool] = []
         self.trace: dict[str, Any] | None = None
@@ -74,9 +76,11 @@ class _TieredExactPrefixCache:
         tokens: list[int],
         *,
         promote_to_hot_cache: bool,
+        extra_keys: tuple[Any, ...] | None = None,
     ) -> list[Any] | None:
         del request_id
         self.restore_promotions.append(promote_to_hot_cache)
+        self.restore_extra_keys.append(extra_keys)
         if self.trace is not None:
             self.restore_in_stream.append(self.trace["stream_depth"] > 0)
         if tokens != self.tokens or self.layer_states is None:
@@ -94,8 +98,11 @@ class _TieredExactPrefixCache:
         tokens: list[int],
         cache_data: list[dict[str, Any]],
         model_cache_config: Any = None,
+        *,
+        extra_keys: tuple[Any, ...] | None = None,
     ) -> object:
         del request_id, model_cache_config
+        self.store_extra_keys.append(extra_keys)
         self.tokens = list(tokens)
         self.layer_states = cache_data
         return object()
@@ -141,6 +148,7 @@ def _run(
     static_prefix_tokens: list[int] | None = None,
     promote_static_prefix_to_hot_cache: bool = True,
     prepare_prompt_cache: target_workflow.PreparePromptCache | None = None,
+    request_extra_keys: tuple[Any, ...] | None = None,
 ) -> tuple[Any, _Logger, dict[str, Any]]:
     all_tokens = _all_tokens(
         system_token_count,
@@ -244,6 +252,7 @@ def _run(
                 cached_tokens=cached_tokens,
                 num_prompt_tokens=cached_tokens + len(all_tokens),
                 prompt_cache=request_prompt_cache,
+                vlm_extra_keys_for_cache=request_extra_keys,
             ),
             plan=plan,
             all_tokens=all_tokens,
@@ -512,3 +521,20 @@ def test_abort_releases_target_locals_before_propagating():
     assert target_locals["selected_indices"] is None
     assert target_locals["selected_indices_list"] is None
     assert target_locals["selected"] is None
+
+
+def test_static_prefix_restore_passes_lora_extra_keys():
+    exact_prefix_cache = _TieredExactPrefixCache()
+    static_prefix_tokens = list(range(5))
+    _run(
+        system_token_count=5,
+        conversation_token_count=8,
+        selected_indices=[0, 2, 6],
+        exact_prefix_cache=exact_prefix_cache,
+        static_prefix_tokens=static_prefix_tokens,
+        extract_cache_states=_extract_cache_states,
+        request_extra_keys=("lora:abc123",),
+    )
+
+    assert exact_prefix_cache.restore_extra_keys == [("lora:abc123",)]
+    assert exact_prefix_cache.store_extra_keys == [("lora:abc123",)]

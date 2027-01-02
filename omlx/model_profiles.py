@@ -156,6 +156,9 @@ def rename_legacy_fields(data: dict[str, Any]) -> dict[str, Any]:
     return renamed
 
 
+EXPLICIT_NULL_PROFILE_FIELDS: frozenset[str] = frozenset({"lora_adapter"})
+
+
 def _filter_and_sanitize(
     data: dict[str, Any], allowed: frozenset[str]
 ) -> dict[str, Any]:
@@ -164,11 +167,20 @@ def _filter_and_sanitize(
     None and "" are "unset" markers (older clients stored them for cleared
     inputs); under snapshot apply an unset field must be absent, so both are
     dropped on save and when overlaying stored (possibly legacy) records.
+    Fields in ``EXPLICIT_NULL_PROFILE_FIELDS`` (such as ``lora_adapter``)
+    retain an explicit ``None`` so a profile can clear a base model's value.
     """
     data = rename_legacy_fields(data)
-    return {
-        k: v for k, v in data.items() if k in allowed and v is not None and v != ""
-    }
+    filtered: dict[str, Any] = {}
+    for k, v in data.items():
+        if k not in allowed:
+            continue
+        if v is None or v == "":
+            if k in EXPLICIT_NULL_PROFILE_FIELDS:
+                filtered[k] = None
+            continue
+        filtered[k] = v
+    return filtered
 
 
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:

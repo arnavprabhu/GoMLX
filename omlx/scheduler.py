@@ -3313,6 +3313,7 @@ class Scheduler:
         self._draft_prefix_cache: Any | None = None
         # Track active specprefill request for RoPE cleanup
         self._specprefill_active_request_id: str | None = None
+        self._adapter_switch: Any = None
 
         # DEBUG-only prefix-cache divergence probe (issue #1003): recent
         # stored cache sequences, so a miss can be traced to the exact
@@ -14716,6 +14717,43 @@ class Scheduler:
                 )
             )
 
+    def set_adapter_switch(self, switch: Any) -> None:
+        """Attach the engine's lazy AdapterSwitch to this scheduler."""
+        self._adapter_switch = switch
+        setter = getattr(switch, "set_active_adapter_provider", None)
+        if callable(setter):
+            setter(self._active_adapter_paths)
+
+    def _active_adapter_paths(self) -> tuple[str, ...]:
+        """Return adapter paths referenced by running or prefilling requests."""
+        paths: list[str] = []
+        running = getattr(self, "running", None) or {}
+        running_values = running.values() if isinstance(running, dict) else running
+        for request in list(running_values):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        for request in list(getattr(self, "prefilling", None) or ()):
+            path = getattr(request, "lora_adapter", None)
+            if path and path not in paths:
+                paths.append(path)
+        return tuple(paths)
+
+    def _active_batch_adapter(self) -> tuple[bool, str | None]:
+        """Return ``(has_active, adapter_path)`` for currently running or prefilling requests."""
+        if self.running:
+            first = next(iter(self.running.values()))
+            return True, getattr(first, "lora_adapter", None)
+        if self.prefilling:
+            return True, getattr(self.prefilling[0], "lora_adapter", None)
+        return False, None
+
+    def _select_adapter_for(self, adapter_path: str | None) -> None:
+        """Activate ``adapter_path`` (or base when None) on the attached AdapterSwitch."""
+        switch = getattr(self, "_adapter_switch", None)
+        if switch is not None:
+            switch.select(adapter_path)
+
     def _schedule_waiting(
         self,
     ) -> tuple[list["Request"], list[RequestOutput]]:
@@ -14741,6 +14779,8 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
+        # Track LoRA adapter homogeneity: all requests in one batch must use the same adapter
+        batch_adapter_set, batch_adapter = self._active_batch_adapter()
 
         while (
             self.waiting
@@ -14858,6 +14898,9 @@ class Scheduler:
             ) and not Scheduler._promote_past_deferred_head(self):
                 break
             request = self.waiting[0]
+            req_adapter = getattr(request, "lora_adapter", None)
+            if batch_adapter_set and req_adapter != batch_adapter:
+                break
             if Scheduler._publish_live_prefix(self, request):
                 break
 
@@ -15064,6 +15107,22 @@ class Scheduler:
                     )
                 )
                 continue
+
+            # LoRA adapter homogeneity: all requests in one batch must use the
+            # same adapter (or all use the base model). Latch and select only
+            # after admission, SpecPrefill, and VLM rejection checks so a
+            # rejected request never pins the batch adapter.
+            request_adapter = getattr(request, "lora_adapter", None)
+            if batch_adapter_set and request_adapter != batch_adapter:
+                self.waiting.appendleft(request)
+                logger.debug(
+                    f"Deferring request {request.request_id} to next batch "
+                    f"(adapter mismatch: batch={batch_adapter!r}, request={request_adapter!r})"
+                )
+                break
+            batch_adapter_set = True
+            batch_adapter = request_adapter
+            self._select_adapter_for(batch_adapter)
 
             # SpecPrefill: replace tokens with selected subset and pre-fill
             # cache via sparse_prefill before inserting into BatchGenerator.
@@ -17326,6 +17385,9 @@ class Scheduler:
             chunked_scheduled: list[Request] = []
             chunked_rejected: list[RequestOutput] = []
             if self.prefilling and prefill_gate_open:
+                self._select_adapter_for(
+                    getattr(self.prefilling[0], "lora_adapter", None)
+                )
                 self._advance_chunked_prefills(
                     chunked_scheduled, chunked_rejected, first=short_first
                 )
@@ -17364,6 +17426,9 @@ class Scheduler:
             if (
                 self.batch_generator is not None or self._vlm_mtp_active
             ) and self.running:
+                self._select_adapter_for(
+                    getattr(next(iter(self.running.values())), "lora_adapter", None)
+                )
                 if self._moe_offload_slots_released:
                     self._moe_offload_slots_released = False
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
