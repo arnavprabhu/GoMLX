@@ -1,5 +1,7 @@
 """All oQ affine widths use the V4.1 expert execution optimizations."""
 
+import inspect
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -120,4 +122,135 @@ def test_affine_prefill_native_blocks_and_pair(monkeypatch, bits):
     native = projection.project_quantized(x, ids, True)
     np.testing.assert_allclose(
         native.astype(mx.float32), reference.astype(mx.float32), rtol=0.03, atol=0.02
+    )
+
+
+def test_affine_gather_default_variant_is_compiled():
+    assert (
+        inspect.signature(fast.affine_gather_qmm_blocks).parameters["variant"].default
+        == 1
+    )
+    assert (
+        inspect.signature(fast.affine_gather_qmm_pair_concat_blocks)
+        .parameters["variant"]
+        .default
+        == 1
+    )
+
+
+@pytest.mark.parametrize("bad_variant", [0, 3, 4, -1])
+@pytest.mark.skipif(
+    not fast.has_symbol("affine_gather_qmm_blocks"),
+    reason="Requires the native extension",
+)
+def test_affine_gather_rejects_uninstantiated_variants(bad_variant):
+    mx.random.seed(17)
+    x = mx.random.normal((16, 1, 64)).astype(mx.bfloat16)
+    w0, s0, b0 = mx.quantize(
+        (mx.random.normal((2, 64, 64)) * 0.1).astype(mx.bfloat16),
+        group_size=64,
+        bits=4,
+        mode="affine",
+    )
+    w1, s1, b1 = mx.quantize(
+        (mx.random.normal((2, 64, 64)) * 0.1).astype(mx.bfloat16),
+        group_size=64,
+        bits=4,
+        mode="affine",
+    )
+    block_meta = mx.array([[0, 0, 16]], dtype=mx.int32)
+    block_count = mx.array([1], dtype=mx.int32)
+
+    with pytest.raises(
+        ValueError, match="Unsupported DeepSeek affine block-list variant"
+    ):
+        fast.affine_gather_qmm_blocks(
+            x, w0, s0, b0, block_meta, block_count, 64, 4, variant=bad_variant
+        )
+
+    with pytest.raises(
+        ValueError, match="Unsupported DeepSeek affine block-list variant"
+    ):
+        fast.affine_gather_qmm_pair_concat_blocks(
+            x,
+            w0,
+            s0,
+            b0,
+            w1,
+            s1,
+            b1,
+            block_meta,
+            block_count,
+            64,
+            4,
+            variant=bad_variant,
+        )
+
+
+@pytest.mark.skipif(
+    not fast.has_symbol("affine_gather_qmm_blocks"),
+    reason="Requires the native extension",
+)
+def test_affine_gather_default_variant_succeeds():
+    mx.random.seed(19)
+    x = mx.random.normal((16, 1, 64)).astype(mx.bfloat16)
+    ids = mx.zeros((16,), dtype=mx.uint32)
+    w0, s0, b0 = mx.quantize(
+        (mx.random.normal((2, 64, 64)) * 0.1).astype(mx.bfloat16),
+        group_size=64,
+        bits=4,
+        mode="affine",
+    )
+    w1, s1, b1 = mx.quantize(
+        (mx.random.normal((2, 64, 64)) * 0.1).astype(mx.bfloat16),
+        group_size=64,
+        bits=4,
+        mode="affine",
+    )
+    block_meta = mx.array([[0, 0, 16]], dtype=mx.int32)
+    block_count = mx.array([1], dtype=mx.int32)
+
+    out_single = fast.affine_gather_qmm_blocks(
+        x, w0, s0, b0, block_meta, block_count, 64, 4
+    )
+    out_pair = fast.affine_gather_qmm_pair_concat_blocks(
+        x, w0, s0, b0, w1, s1, b1, block_meta, block_count, 64, 4
+    )
+    ref0 = mx.gather_qmm(
+        x,
+        w0,
+        s0,
+        b0,
+        rhs_indices=ids,
+        group_size=64,
+        bits=4,
+        mode="affine",
+        sorted_indices=True,
+    )
+    ref1 = mx.gather_qmm(
+        x,
+        w1,
+        s1,
+        b1,
+        rhs_indices=ids,
+        group_size=64,
+        bits=4,
+        mode="affine",
+        sorted_indices=True,
+    )
+    mx.eval(out_single, out_pair, ref0, ref1)
+    np.testing.assert_allclose(
+        out_single.astype(mx.float32), ref0.astype(mx.float32), rtol=0.03, atol=0.02
+    )
+    np.testing.assert_allclose(
+        out_pair[..., :64].astype(mx.float32),
+        ref0.astype(mx.float32),
+        rtol=0.03,
+        atol=0.02,
+    )
+    np.testing.assert_allclose(
+        out_pair[..., 64:].astype(mx.float32),
+        ref1.astype(mx.float32),
+        rtol=0.03,
+        atol=0.02,
     )

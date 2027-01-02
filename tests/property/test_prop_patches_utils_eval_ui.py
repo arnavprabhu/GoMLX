@@ -41,6 +41,7 @@ from omlx.patches.mlx_vlm_chat_template_sandbox import (
 )
 from omlx.patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
 from omlx.patches.moe_expert_offload import (
+    OffloadAdmissionSummary,
     estimate_offload_admission_bytes,
     release_moe_offload_slots,
     restore_moe_offload_slots,
@@ -308,6 +309,173 @@ def test_moe_offload_release_restore_and_admission_fallback(
 
     # Nonexistent checkpoint safely falls back to full_size
     assert estimate_offload_admission_bytes("/nonexistent/moe/dir", 123_456) == 123_456
+
+
+@given(
+    full_size=st.integers(min_value=-(10**9), max_value=10**12),
+    minimum_experts=st.integers(min_value=0, max_value=16),
+    containers=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=10**11),
+            st.integers(min_value=1, max_value=256),
+        ),
+        min_size=0,
+        max_size=8,
+    ),
+    f1=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    f2=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
+def test_offload_admission_summary_non_negative_and_monotone(
+    full_size: int,
+    minimum_experts: int,
+    containers: list[tuple[int, int]],
+    f1: float,
+    f2: float,
+) -> None:
+    f_low, f_high = (f1, f2) if f1 <= f2 else (f2, f1)
+    summary = OffloadAdmissionSummary(
+        minimum_experts=minimum_experts,
+        containers=tuple(containers),
+    )
+    adm_low = summary.admission_bytes(full_size, resident_fraction=f_low)
+    adm_high = summary.admission_bytes(full_size, resident_fraction=f_high)
+    clamped_full = max(0, full_size)
+
+    assert 0 <= adm_low <= clamped_full
+    assert 0 <= adm_high <= clamped_full
+    assert adm_low <= adm_high
+
+
+@given(
+    non_positive_count=st.integers(min_value=-16, max_value=0),
+    positive_count=st.integers(min_value=1, max_value=256),
+    floor=st.integers(min_value=0, max_value=16),
+    full_bytes=st.integers(min_value=0, max_value=10**12),
+    layer_bytes=st.lists(
+        st.integers(min_value=0, max_value=10**9), min_size=0, max_size=8
+    ),
+    draft_bytes=st.integers(min_value=0, max_value=10**9),
+    f1=st.floats(min_value=1e-6, max_value=1.0, allow_nan=False, allow_infinity=False),
+    f2=st.floats(min_value=1e-6, max_value=1.0, allow_nan=False, allow_infinity=False),
+    mtp_resident=st.booleans(),
+)
+def test_deepseek_v41_expert_savings_summary_zero_count_and_monotonicity(
+    non_positive_count: int,
+    positive_count: int,
+    floor: int,
+    full_bytes: int,
+    layer_bytes: list[int],
+    draft_bytes: int,
+    f1: float,
+    f2: float,
+    mtp_resident: bool,
+) -> None:
+    from omlx.patches.deepseek_v41.moe_offload import ExpertSavingsSummary
+
+    f_low, f_high = (f1, f2) if f1 <= f2 else (f2, f1)
+    empty_or_invalid = ExpertSavingsSummary(
+        count=non_positive_count,
+        floor=floor,
+        full_bytes=full_bytes,
+        layer_bytes=tuple(layer_bytes),
+        draft_bytes=draft_bytes,
+    )
+    assert empty_or_invalid.savings(f_low, mtp_resident=mtp_resident) == 0
+    assert empty_or_invalid.savings(f_high, mtp_resident=mtp_resident) == 0
+
+    valid = ExpertSavingsSummary(
+        count=positive_count,
+        floor=floor,
+        full_bytes=full_bytes,
+        layer_bytes=tuple(layer_bytes),
+        draft_bytes=draft_bytes,
+    )
+    assert valid.savings(f_low, mtp_resident=mtp_resident) >= valid.savings(
+        f_high, mtp_resident=mtp_resident
+    )
+
+
+@given(
+    full_size=st.integers(min_value=0, max_value=10**10),
+    fraction=st.floats(
+        min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    bytes_false=st.integers(min_value=1, max_value=10**9),
+    bytes_true=st.integers(min_value=1, max_value=10**9),
+    bytes_refreshed=st.integers(min_value=1, max_value=10**9),
+    n_experts=st.integers(min_value=8, max_value=64),
+    min_experts=st.integers(min_value=1, max_value=8),
+    lookup_order=st.lists(st.booleans(), min_size=2, max_size=8),
+)
+def test_entry_residency_cache_hit_reuse_key_separation_and_invalidation(
+    full_size: int,
+    fraction: float,
+    bytes_false: int,
+    bytes_true: int,
+    bytes_refreshed: int,
+    n_experts: int,
+    min_experts: int,
+    lookup_order: list[bool],
+) -> None:
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.patches import moe_expert_offload as moe_offload_mod
+
+    entry = EngineEntry(
+        model_id="prop-res-cache",
+        model_path="/tmp/fake/prop-res-cache",
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=full_size,
+    )
+    expected_false = OffloadAdmissionSummary(
+        minimum_experts=min_experts, containers=((bytes_false, n_experts),)
+    )
+    expected_true = OffloadAdmissionSummary(
+        minimum_experts=min_experts, containers=((bytes_true, n_experts),)
+    )
+    expected_refreshed = OffloadAdmissionSummary(
+        minimum_experts=min_experts, containers=((bytes_refreshed, n_experts),)
+    )
+    state = {"refreshed": False}
+    calls: list[bool] = []
+
+    def fake_summarize(_path: str | Path, *, mtp_resident: bool = False):
+        calls.append(bool(mtp_resident))
+        if state["refreshed"]:
+            return expected_refreshed
+        return expected_true if mtp_resident else expected_false
+
+    with patch.object(
+        moe_offload_mod,
+        "summarize_offload_admission",
+        side_effect=fake_summarize,
+    ):
+        for mtp_flag in lookup_order:
+            got = EnginePool._cached_moe_offload_admission_bytes(
+                entry, full_size, fraction, mtp_resident=mtp_flag
+            )
+            want = (expected_true if mtp_flag else expected_false).admission_bytes(
+                full_size, fraction
+            )
+            assert got == want
+            assert got >= 0
+
+        # Each distinct mtp_resident flag in lookup_order is scanned at most once.
+        assert calls.count(False) == (1 if False in lookup_order else 0)
+        assert calls.count(True) == (1 if True in lookup_order else 0)
+
+        # clear_residency_cache() drops cached summaries so the next lookup rescans.
+        state["refreshed"] = True
+        entry.clear_residency_cache()
+        assert entry._residency_cache is None
+
+        refreshed = EnginePool._cached_moe_offload_admission_bytes(
+            entry, full_size, fraction, mtp_resident=False
+        )
+        assert refreshed == expected_refreshed.admission_bytes(full_size, fraction)
+        assert refreshed >= 0
+        assert calls[-1] is False
+        assert len(calls) == len(set(lookup_order)) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -1868,6 +2036,8 @@ def test_ane_causal_pipeline_four_slot_ring_rotation_invariants(
     indexer_budget=st.sampled_from([16, 64, 512, 2048]),
     head_dim=st.sampled_from([64, 128, 256]),
     qsa_layers=st.integers(min_value=1, max_value=8),
+    verify_window=st.integers(min_value=2, max_value=6),
+    oob_slot_seed=st.integers(min_value=0, max_value=15),
 )
 def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     nmax: int,
@@ -1876,19 +2046,77 @@ def test_qwen4_qsa_verify_window_and_pricing_route_invariants(
     indexer_budget: int,
     head_dim: int,
     qsa_layers: int,
+    verify_window: int,
+    oob_slot_seed: int,
 ) -> None:
-    """Qwen4 QSA verify-window selector partitions nmax cleanly, pricing is strictly monotone in bit-width, and route pricing matches the shared predicate."""
+    """Qwen4 QSA verify-window selector partitions nmax cleanly, bounds checks reject empty/OOB windows, pricing is strictly monotone in bit-width, and route pricing matches the shared predicate."""
     import importlib
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from omlx import memory_monitor
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast, qsa_nax
 
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     assert "mlx_vlm.models.qwen4_exp.qsa_verify" in compat._GOMLX_SUBMODULES
     qsa_verify = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_verify")
     assert callable(qsa_verify.long_batch_attention)
+
+    # long_batch_attention must reject window == 0 (ends == []) and OOB ends at any slot 0..window-2 before dispatch.
+    batch = 2
+    pad0 = 4
+    key_len = (qsa_nax.TOPK + 2) * qsa_nax.COMPRESS + pad0
+    valid_end = key_len - pad0
+    oob_end = valid_end + 1
+    oob_slot = oob_slot_seed % (verify_window - 1)
+    n_blocks = (oob_end // qsa_nax.COMPRESS) + 2
+    pooled = mx.zeros((batch, n_blocks, 128), dtype=mx.bfloat16)
+    keys = mx.zeros((batch, 2, key_len, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+    values = mx.zeros((batch, 2, key_len, qsa_nax.HEAD_DIM), dtype=mx.bfloat16)
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("long_batch_attention dispatched despite invalid bounds")
+
+    with (
+        patch.object(qsa_verify, "_select_blocks", side_effect=_forbid),
+        patch.object(qsa_verify, "_attend", side_effect=_forbid),
+        patch.object(qsa_nax, "nax_available", return_value=True),
+    ):
+        assert (
+            qsa_verify.long_batch_attention(
+                mx.zeros((batch, 4, 0, 128), dtype=mx.bfloat16),
+                pooled,
+                mx.zeros((batch, 16, 0, qsa_nax.HEAD_DIM), dtype=mx.bfloat16),
+                keys,
+                values,
+                [0, 0],
+                [],
+                qsa_nax.COMPRESS,
+                qsa_nax.TOPK,
+                1.0,
+            )
+            is None
+        )
+        ends_oob = [valid_end] * (batch * verify_window)
+        ends_oob[oob_slot] = oob_end
+        assert (
+            qsa_verify.long_batch_attention(
+                mx.zeros((batch, 4, verify_window, 128), dtype=mx.bfloat16),
+                pooled,
+                mx.zeros(
+                    (batch, 16, verify_window, qsa_nax.HEAD_DIM), dtype=mx.bfloat16
+                ),
+                keys,
+                values,
+                [pad0, 0],
+                ends_oob,
+                qsa_nax.COMPRESS,
+                qsa_nax.TOPK,
+                1.0,
+            )
+            is None
+        )
 
     threads = qsa_fast._DECODE_SELECT_THREADS
     max_pt = qsa_fast._DECODE_SELECT_MAX_PER_THREAD
@@ -2065,12 +2293,12 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     assert out_ids == inj_ids
 
 
+@profile_settings(ci_max_examples=30, deadline=None)
 @given(
     n_base=st.integers(min_value=1, max_value=6),
     n_mtp=st.integers(min_value=0, max_value=6),
     has_mtp=st.booleans(),
 )
-@settings(max_examples=30, deadline=None)
 def test_prop_drop_unbound_mtp_weights_preserves_bound_and_base_tensors(
     n_base: int, n_mtp: int, has_mtp: bool
 ) -> None:
@@ -2098,11 +2326,11 @@ def test_prop_drop_unbound_mtp_weights_preserves_bound_and_base_tensors(
         assert len(kept) == n_base
 
 
+@profile_settings(ci_max_examples=10, deadline=None)
 @given(
     dual=st.booleans(),
     bits=st.sampled_from([4, 8]),
 )
-@settings(max_examples=10, deadline=None)
 def test_prop_dual_ane_symbol_and_config_invariants(dual: bool, bits: int) -> None:
     """_fused_swiglu_symbol distinguishes dual vs single ANE for every supported bit width."""
     from omlx.patches.qwen35_ane_prefill import _AnePrefillConfig, _fused_swiglu_symbol

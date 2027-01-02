@@ -345,6 +345,38 @@ load_or_compile_ane_model(id model, NSString *identifier, int ane_instance,
   };
 }
 
+struct CompiledAneModel {
+  id model = nil;
+  AneLoadResult load_result;
+};
+
+CompiledAneModel compile_ane_in_memory_model(
+    NSData *mil, NSDictionary *weights,
+    NSDictionary<NSString *, NSData *> *staged_weights, int ane_instance,
+    NSDictionary *execution_options, const char *creation_error,
+    NSString *compile_what, NSString *load_what) {
+  Class descriptor_class = NSClassFromString(@"_ANEInMemoryModelDescriptor");
+  Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+  if (!descriptor_class || !model_class) {
+    throw std::runtime_error(
+        "Required private ANE classes are unavailable.");
+  }
+  id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+      descriptor_class, @selector(modelWithMILText:weights:optionsPlist:), mil,
+      weights, nil);
+  id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+      model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+  if (!model) {
+    throw std::runtime_error(creation_error);
+  }
+  id identifier = ((id (*)(id, SEL))objc_msgSend)(
+      model, @selector(hexStringIdentifier));
+  AneLoadResult load_result = load_or_compile_ane_model(
+      model, identifier, ane_instance, execution_options, mil, staged_weights,
+      compile_what, load_what);
+  return {model, load_result};
+}
+
 NSData *make_blob(const void *bytes, size_t byte_count) {
   const size_t total = 128 + byte_count;
   auto *blob = static_cast<uint8_t *>(calloc(total, 1));
@@ -385,51 +417,62 @@ uint64_t append_blob_chunk(NSMutableData *blob, const void *bytes,
   return chunk_offset;
 }
 
+NSString *mil_program_header() {
+  return @"program(1.3)\n"
+          "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
+          "\"3520.4.1\"}, {\"coremlc-version\", \"3520.5.1\"}})]\n{\n";
+}
+
+NSString *mil_conv_constants() {
+  return @"    string pt = const()[name=string(\"pt\"), "
+          "val=string(\"valid\")];\n"
+          "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
+          "val=tensor<int32, [2]>([1,1])];\n"
+          "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
+          "val=tensor<int32, [4]>([0,0,0,0])];\n"
+          "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
+          "val=tensor<int32, [2]>([1,1])];\n"
+          "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n";
+}
+
+void append_mil_linear_conv_epilogue(NSMutableString *mil, int output_dim,
+                                     int sequence_length) {
+  [mil appendString:mil_conv_constants()];
+  [mil appendFormat:
+           @"    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, "
+            "groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x=x)"
+            "[name=string(\"conv\")];\n"
+            "  } -> (y);\n",
+           output_dim, sequence_length];
+}
+
 NSString *int8_linear_mil(int input_dim, int output_dim, int sequence_length) {
-  return [NSString
-      stringWithFormat:
-          @"program(1.3)\n"
-           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
-           "\"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, "
-           "{\"coremltools-component-milinternal\", \"\"}, "
-           "{\"coremltools-version\", \"9.0\"}})]\n{\n"
-           "  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
-           "    tensor<int8, [%d, %d, 1, 1]> wd = const()[name=string(\"wd\"), "
-           "val=tensor<int8, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight_data.bin\"), offset=uint64(64)))];\n"
-           "    tensor<fp16, [%d, 1, 1, 1]> ws = const()[name=string(\"ws\"), "
-           "val=tensor<fp16, [%d, 1, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight_scale.bin\"), offset=uint64(64)))];\n"
-           "    tensor<fp16, [%d, %d, 1, 1]> w = "
-           "constexpr_blockwise_shift_scale(data=wd, scale=ws)"
-           "[name=string(\"dequant\")];\n"
-           "    string pt = const()[name=string(\"pt\"), "
-           "val=string(\"valid\")];\n"
-           "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
-           "val=tensor<int32, [4]>([0,0,0,0])];\n"
-           "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, groups=gr, "
-           "pad=pd, pad_type=pt, strides=st, weight=w, x=x)"
-           "[name=string(\"conv\")];\n"
-           "  } -> (y);\n}\n",
-          input_dim, sequence_length, output_dim, input_dim, output_dim,
-          input_dim, output_dim, output_dim, output_dim, input_dim, output_dim,
-          sequence_length];
+  NSMutableString *mil =
+      [NSMutableString stringWithString:mil_program_header()];
+  [mil appendFormat:
+           @"  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+            "    tensor<int8, [%d, %d, 1, 1]> wd = const()[name=string(\"wd\"), "
+            "val=tensor<int8, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight_data.bin\"), offset=uint64(64)))];\n"
+            "    tensor<fp16, [%d, 1, 1, 1]> ws = const()[name=string(\"ws\"), "
+            "val=tensor<fp16, [%d, 1, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight_scale.bin\"), offset=uint64(64)))];\n"
+            "    tensor<fp16, [%d, %d, 1, 1]> w = "
+            "constexpr_blockwise_shift_scale(data=wd, scale=ws)"
+            "[name=string(\"dequant\")];\n",
+           input_dim, sequence_length, output_dim, input_dim, output_dim,
+           input_dim, output_dim, output_dim, output_dim, input_dim];
+  append_mil_linear_conv_epilogue(mil, output_dim, sequence_length);
+  [mil appendString:@"}\n"];
+  return mil;
 }
 
 NSString *int8_linear_bank_mil(
     const std::vector<std::pair<int, int>> &shapes,
     const std::vector<std::pair<uint64_t, uint64_t>> &weight_offsets,
     int sequence_length) {
-  NSMutableString *mil = [NSMutableString
-      stringWithString:
-          @"program(1.3)\n"
-           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
-           "\"3520.4.1\"}, {\"coremlc-version\", \"3520.5.1\"}})]\n{\n"];
+  NSMutableString *mil =
+      [NSMutableString stringWithString:mil_program_header()];
   for (size_t index = 0; index < shapes.size(); ++index) {
     const int input_dim = shapes[index].first;
     const int output_dim = shapes[index].second;
@@ -443,111 +486,31 @@ NSString *int8_linear_bank_mil(
               "scale=tensor<fp16, [%d, 1, 1, 1]>(BLOBFILE(path=string("
               "\"@model_path/weights/weight.bin\"), "
               "offset=uint64(%llu))))"
-              "[name=string(\"dequant\")];\n"
-              "    string pt = const()[name=string(\"pt\"), "
-              "val=string(\"valid\")];\n"
-              "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
-              "val=tensor<int32, [2]>([1,1])];\n"
-              "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
-              "val=tensor<int32, [4]>([0,0,0,0])];\n"
-              "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
-              "val=tensor<int32, [2]>([1,1])];\n"
-              "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-              "    tensor<fp16, [1, %d, 1, %d]> y = "
-              "conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, "
-              "strides=st, weight=w, x=x)[name=string(\"conv\")];\n"
-              "  } -> (y);\n",
+              "[name=string(\"dequant\")];\n",
          index, input_dim, sequence_length, output_dim, input_dim, output_dim,
          input_dim,
          static_cast<unsigned long long>(weight_offsets[index].first),
          output_dim,
-         static_cast<unsigned long long>(weight_offsets[index].second),
-         output_dim, sequence_length];
+         static_cast<unsigned long long>(weight_offsets[index].second)];
+    append_mil_linear_conv_epilogue(mil, output_dim, sequence_length);
   }
   [mil appendString:@"}\n"];
   return mil;
 }
 
 NSString *fp16_linear_mil(int input_dim, int output_dim, int sequence_length) {
-  return [NSString
-      stringWithFormat:
-          @"program(1.3)\n"
-           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
-           "\"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, "
-           "{\"coremltools-component-milinternal\", \"\"}, "
-           "{\"coremltools-version\", \"9.0\"}})]\n{\n"
-           "  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
-           "    tensor<fp16, [%d, %d, 1, 1]> w = const()[name=string(\"w\"), "
-           "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight_data.bin\"), offset=uint64(64)))];\n"
-           "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
-           "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
-           "val=tensor<int32, [4]>([0,0,0,0])];\n"
-           "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, groups=gr, "
-           "pad=pd, pad_type=pt, strides=st, weight=w, x=x)"
-           "[name=string(\"conv\")];\n"
-           "  } -> (y);\n}\n",
-          input_dim, sequence_length, output_dim, input_dim, output_dim,
-          input_dim, output_dim, sequence_length];
-}
-
-NSString *fp16_swiglu_down_mil(int input_dim, int hidden_dim, int output_dim,
-                               int sequence_length, uint64_t gate_offset,
-                               uint64_t up_offset, uint64_t down_offset) {
-  return [NSString
-      stringWithFormat:
-          @"program(1.3)\n"
-           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
-           "\"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, "
-           "{\"coremltools-component-milinternal\", \"\"}, "
-           "{\"coremltools-version\", \"9.0\"}})]\n{\n"
-           "  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
-           "    tensor<fp16, [%d, %d, 1, 1]> gw = const()[name=string(\"gw\"), "
-           "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-           "    tensor<fp16, [%d, %d, 1, 1]> uw = const()[name=string(\"uw\"), "
-           "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-           "    tensor<fp16, [%d, %d, 1, 1]> dw = const()[name=string(\"dw\"), "
-           "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-           "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-           "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
-           "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
-           "val=tensor<int32, [4]>([0,0,0,0])];\n"
-           "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
-           "val=tensor<int32, [2]>([1,1])];\n"
-           "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> gate = conv(dilations=dl, "
-           "groups=gr, pad=pd, pad_type=pt, strides=st, weight=gw, x=x)"
-           "[name=string(\"gate\")];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> up = conv(dilations=dl, "
-           "groups=gr, pad=pd, pad_type=pt, strides=st, weight=uw, x=x)"
-           "[name=string(\"up\")];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> silu_out = silu(x=gate)"
-           "[name=string(\"silu\")];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> act = mul(x=silu_out, y=up)"
-           "[name=string(\"swiglu\")];\n"
-           "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, "
-           "groups=gr, pad=pd, pad_type=pt, strides=st, weight=dw, x=act)"
-           "[name=string(\"down\")];\n"
-           "  } -> (y);\n}\n",
-          input_dim, sequence_length,
-          hidden_dim, input_dim, hidden_dim, input_dim,
-          static_cast<unsigned long long>(gate_offset),
-          hidden_dim, input_dim, hidden_dim, input_dim,
-          static_cast<unsigned long long>(up_offset),
-          output_dim, hidden_dim, output_dim, hidden_dim,
-          static_cast<unsigned long long>(down_offset),
-          hidden_dim, sequence_length, hidden_dim, sequence_length,
-          hidden_dim, sequence_length, hidden_dim, sequence_length,
-          output_dim, sequence_length];
+  NSMutableString *mil =
+      [NSMutableString stringWithString:mil_program_header()];
+  [mil appendFormat:
+           @"  func main<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+            "    tensor<fp16, [%d, %d, 1, 1]> w = const()[name=string(\"w\"), "
+            "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight_data.bin\"), offset=uint64(64)))];\n",
+           input_dim, sequence_length, output_dim, input_dim, output_dim,
+           input_dim];
+  append_mil_linear_conv_epilogue(mil, output_dim, sequence_length);
+  [mil appendString:@"}\n"];
+  return mil;
 }
 
 struct SwiGLUDownShape {
@@ -556,58 +519,72 @@ struct SwiGLUDownShape {
   int output_dim;
 };
 
+void append_fp16_swiglu_down_func(NSMutableString *mil, NSString *func_name,
+                                  const SwiGLUDownShape &shape,
+                                  const std::array<uint64_t, 3> &offsets,
+                                  int sequence_length) {
+  [mil appendFormat:
+           @"  func %@<ios18>(tensor<fp16, [1, %d, 1, %d]> x) {\n"
+            "    tensor<fp16, [%d, %d, 1, 1]> gw = const()[name=string(\"gw\"), "
+            "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            "    tensor<fp16, [%d, %d, 1, 1]> uw = const()[name=string(\"uw\"), "
+            "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+            "    tensor<fp16, [%d, %d, 1, 1]> dw = const()[name=string(\"dw\"), "
+            "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+            "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n",
+           func_name, shape.input_dim, sequence_length,
+           shape.hidden_dim, shape.input_dim, shape.hidden_dim, shape.input_dim,
+           static_cast<unsigned long long>(offsets[0]),
+           shape.hidden_dim, shape.input_dim, shape.hidden_dim, shape.input_dim,
+           static_cast<unsigned long long>(offsets[1]),
+           shape.output_dim, shape.hidden_dim, shape.output_dim, shape.hidden_dim,
+           static_cast<unsigned long long>(offsets[2])];
+  [mil appendString:mil_conv_constants()];
+  [mil appendFormat:
+           @"    tensor<fp16, [1, %d, 1, %d]> gate = conv(dilations=dl, "
+            "groups=gr, pad=pd, pad_type=pt, strides=st, weight=gw, x=x)"
+            "[name=string(\"gate\")];\n"
+            "    tensor<fp16, [1, %d, 1, %d]> up = conv(dilations=dl, "
+            "groups=gr, pad=pd, pad_type=pt, strides=st, weight=uw, x=x)"
+            "[name=string(\"up\")];\n"
+            "    tensor<fp16, [1, %d, 1, %d]> silu_out = silu(x=gate)"
+            "[name=string(\"silu\")];\n"
+            "    tensor<fp16, [1, %d, 1, %d]> act = mul(x=silu_out, y=up)"
+            "[name=string(\"swiglu\")];\n"
+            "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, "
+            "groups=gr, pad=pd, pad_type=pt, strides=st, weight=dw, x=act)"
+            "[name=string(\"down\")];\n"
+            "  } -> (y);\n",
+           shape.hidden_dim, sequence_length, shape.hidden_dim, sequence_length,
+           shape.hidden_dim, sequence_length, shape.hidden_dim, sequence_length,
+           shape.output_dim, sequence_length];
+}
+
+NSString *fp16_swiglu_down_mil(int input_dim, int hidden_dim, int output_dim,
+                               int sequence_length, uint64_t gate_offset,
+                               uint64_t up_offset, uint64_t down_offset) {
+  NSMutableString *mil =
+      [NSMutableString stringWithString:mil_program_header()];
+  append_fp16_swiglu_down_func(mil, @"main",
+                               {input_dim, hidden_dim, output_dim},
+                               {gate_offset, up_offset, down_offset},
+                               sequence_length);
+  [mil appendString:@"}\n"];
+  return mil;
+}
+
 NSString *fp16_swiglu_down_bank_mil(
     const std::vector<SwiGLUDownShape> &shapes,
     const std::vector<std::array<uint64_t, 3>> &offsets,
     int sequence_length) {
-  NSMutableString *mil = [NSMutableString
-      stringWithString:
-          @"program(1.3)\n"
-           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
-           "\"3520.4.1\"}, {\"coremlc-version\", \"3520.5.1\"}})]\n{\n"];
+  NSMutableString *mil =
+      [NSMutableString stringWithString:mil_program_header()];
   for (size_t index = 0; index < shapes.size(); ++index) {
-    const auto &shape = shapes[index];
-    const auto &weight_offsets = offsets[index];
-    [mil appendFormat:
-             @"  func procedure%03zu<ios18>(tensor<fp16, [1, %d, 1, %d]> x) "
-              "{\n"
-              "    tensor<fp16, [%d, %d, 1, 1]> gw = const()[name=string("
-              "\"gw\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-              "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-              "    tensor<fp16, [%d, %d, 1, 1]> uw = const()[name=string("
-              "\"uw\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-              "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-              "    tensor<fp16, [%d, %d, 1, 1]> dw = const()[name=string("
-              "\"dw\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
-              "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
-              "    string pt = const()[name=string(\"pt\"), "
-              "val=string(\"valid\")];\n"
-              "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
-              "val=tensor<int32, [2]>([1,1])];\n"
-              "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
-              "val=tensor<int32, [4]>([0,0,0,0])];\n"
-              "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
-              "val=tensor<int32, [2]>([1,1])];\n"
-              "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-              "    tensor<fp16, [1, %d, 1, %d]> gate = conv(dilations=dl, "
-              "groups=gr, pad=pd, pad_type=pt, strides=st, weight=gw, x=x);\n"
-              "    tensor<fp16, [1, %d, 1, %d]> up = conv(dilations=dl, "
-              "groups=gr, pad=pd, pad_type=pt, strides=st, weight=uw, x=x);\n"
-              "    tensor<fp16, [1, %d, 1, %d]> silu_out = silu(x=gate);\n"
-              "    tensor<fp16, [1, %d, 1, %d]> act = mul(x=silu_out, y=up);\n"
-              "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, "
-              "groups=gr, pad=pd, pad_type=pt, strides=st, weight=dw, x=act);\n"
-              "  } -> (y);\n",
-         index, shape.input_dim, sequence_length,
-         shape.hidden_dim, shape.input_dim, shape.hidden_dim, shape.input_dim,
-         static_cast<unsigned long long>(weight_offsets[0]),
-         shape.hidden_dim, shape.input_dim, shape.hidden_dim, shape.input_dim,
-         static_cast<unsigned long long>(weight_offsets[1]),
-         shape.output_dim, shape.hidden_dim, shape.output_dim, shape.hidden_dim,
-         static_cast<unsigned long long>(weight_offsets[2]),
-         shape.hidden_dim, sequence_length, shape.hidden_dim, sequence_length,
-         shape.hidden_dim, sequence_length, shape.hidden_dim, sequence_length,
-         shape.output_dim, sequence_length];
+    NSString *func_name = [NSString stringWithFormat:@"procedure%03zu", index];
+    append_fp16_swiglu_down_func(mil, func_name, shapes[index], offsets[index],
+                                 sequence_length);
   }
   [mil appendString:@"}\n"];
   return mil;
@@ -874,6 +851,18 @@ private:
   std::map<std::tuple<bool, size_t, int>, AneIOSurface> io_surfaces_;
   std::mutex io_surfaces_mutex_;
 };
+
+static std::shared_ptr<SharedAneProgram> compile_shared_ane_program(
+    NSData *mil, NSDictionary *weights,
+    NSDictionary<NSString *, NSData *> *staged_weights, int ane_instance,
+    NSDictionary *execution_options, const char *creation_error,
+    NSString *compile_what, NSString *load_what) {
+  CompiledAneModel compiled = compile_ane_in_memory_model(
+      mil, weights, staged_weights, ane_instance, execution_options,
+      creation_error, compile_what, load_what);
+  return std::make_shared<SharedAneProgram>(
+      compiled.model, compiled.load_result, execution_options);
+}
 
 // Ceiling on every wait for an ANE signal on the live request path. A healthy
 // readiness spin resolves in microseconds (the producer buffer is committed
@@ -1521,35 +1510,19 @@ public:
 private:
   void init_standalone_model(NSData *mil, NSDictionary *weights,
                              NSDictionary *staged_weights, int ane_instance) {
-    Class descriptor_class =
-        NSClassFromString(@"_ANEInMemoryModelDescriptor");
-    Class model_class = NSClassFromString(@"_ANEInMemoryModel");
     Class request_class = NSClassFromString(@"_ANERequest");
     Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
-    if (!descriptor_class || !model_class || !request_class ||
-        !surface_class) {
+    if (!request_class || !surface_class) {
       throw std::runtime_error(
           "Required private ANE classes are unavailable.");
     }
 
-    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-        descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-        mil, weights, nil);
-    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-        model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-    if (!model) {
-      throw std::runtime_error(
-          "Private ANE in-memory model creation failed.");
-    }
-
-    id identifier = ((id (*)(id, SEL))objc_msgSend)(
-        model, @selector(hexStringIdentifier));
-    AneLoadResult load_result = load_or_compile_ane_model(
-        model, identifier, ane_instance, execution_options_, mil,
-        staged_weights, @"ANE", @"ANE model");
-    directory_ = [load_result.staging_directory copy];
-    cache_lock_entry_ = [load_result.cache_lock_entry copy];
-    model_ = [model retain];
+    CompiledAneModel compiled = compile_ane_in_memory_model(
+        mil, weights, staged_weights, ane_instance, execution_options_,
+        "Private ANE in-memory model creation failed.", @"ANE", @"ANE model");
+    directory_ = [compiled.load_result.staging_directory copy];
+    cache_lock_entry_ = [compiled.load_result.cache_lock_entry copy];
+    model_ = [compiled.model retain];
     fw_execution_options_ = ane_fw_execution_options(execution_options_);
     async_state_ = std::make_shared<AneAsyncState>();
 
@@ -1970,27 +1943,10 @@ AneLinearBankBuilder::compile(int ane_instance, int start, int stop) {
           @{ @"offset" : @0, @"data" : weight_blob },
     };
 
-    Class descriptor_class =
-        NSClassFromString(@"_ANEInMemoryModelDescriptor");
-    Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-        descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-        mil, weight_map, nil);
-    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-        model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-    if (!model) {
-      throw std::runtime_error(
-          "Private ANE procedure bank model creation failed.");
-    }
-    id identifier = ((id (*)(id, SEL))objc_msgSend)(
-        model, @selector(hexStringIdentifier));
-    AneLoadResult load_result = load_or_compile_ane_model(
-        model, identifier, ane_instance, execution_options, mil, @{
-          @"weight.bin" : weight_blob,
-        },
+    auto program = compile_shared_ane_program(
+        mil, weight_map, @{@"weight.bin" : weight_blob}, ane_instance,
+        execution_options, "Private ANE procedure bank model creation failed.",
         @"ANE procedure bank", @"ANE procedure bank");
-    auto program = std::make_shared<SharedAneProgram>(model, load_result,
-                                                      execution_options);
     std::vector<std::shared_ptr<AneLinearModel>> result;
     result.reserve(span);
     for (int index = 0; index < span; ++index) {
@@ -2153,19 +2109,11 @@ std::shared_ptr<AneLinearModel> ane_compile_program(
     NSData *mil = [NSData dataWithBytes:mil_source.data() length:mil_source.size()];
     NSData *blob = [NSData dataWithBytes:weight_blob.data<uint8_t>() length:weight_blob.size()];
     NSDictionary *weights = @{@"@model_path/weights/weight.bin" : @{@"offset" : @0, @"data" : blob}};
-    Class descriptors = NSClassFromString(@"_ANEInMemoryModelDescriptor");
-    Class models = NSClassFromString(@"_ANEInMemoryModel");
-    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-        descriptors, @selector(modelWithMILText:weights:optionsPlist:), mil, weights, nil);
-    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-        models, @selector(inMemoryModelWithDescriptor:), descriptor);
-    if (!model) throw std::runtime_error("Generated ANE program creation failed.");
-    id identifier = ((id (*)(id, SEL))objc_msgSend)(model, @selector(hexStringIdentifier));
     NSDictionary *options = ane_execution_options(0);
-    AneLoadResult loaded = load_or_compile_ane_model(
-        model, identifier, 0, options, mil, @{@"weight.bin" : blob},
-        @"K2 ANE program", @"K2 ANE program");
-    auto program = std::make_shared<SharedAneProgram>(model, loaded, options);
+    auto program = compile_shared_ane_program(
+        mil, weights, @{@"weight.bin" : blob}, 0, options,
+        "Generated ANE program creation failed.", @"K2 ANE program",
+        @"K2 ANE program");
     auto impl = std::make_unique<AneLinearModel::Impl>(
         program, input_dim, output_dim, sequence_length, 0);
     impl->weight_bytes_ = weight_blob.size();
@@ -2300,28 +2248,11 @@ AneFusedBankBuilder::compile(int ane_instance, int start, int stop) {
           @{ @"offset" : @0, @"data" : weight_blob },
     };
 
-    Class descriptor_class =
-        NSClassFromString(@"_ANEInMemoryModelDescriptor");
-    Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-        descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-        mil, weight_map, nil);
-    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-        model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-    if (!model) {
-      throw std::runtime_error(
-          "Private ANE SwiGLU/down bank model creation failed.");
-    }
-    id identifier = ((id (*)(id, SEL))objc_msgSend)(
-        model, @selector(hexStringIdentifier));
-    AneLoadResult load_result = load_or_compile_ane_model(
-        model, identifier, ane_instance, execution_options, mil, @{
-          @"weight.bin" : weight_blob,
-        },
+    auto program = compile_shared_ane_program(
+        mil, weight_map, @{@"weight.bin" : weight_blob}, ane_instance,
+        execution_options,
+        "Private ANE SwiGLU/down bank model creation failed.",
         @"ANE SwiGLU/down bank", @"ANE SwiGLU/down bank");
-
-    auto program = std::make_shared<SharedAneProgram>(model, load_result,
-                                                      execution_options);
     std::vector<std::shared_ptr<AneLinearModel>> result;
     result.reserve(shapes.size());
     for (size_t index = 0; index < shapes.size(); ++index) {
@@ -2615,7 +2546,8 @@ void encode_dual_ane_merge_async(
 bool is_valid_q4_weight(const array &weight, const array &scales,
                         const array &biases, Dtype expected_dtype,
                         int input_dim) {
-  return weight.dtype() == mlx::core::uint32 &&
+  return input_dim > 0 && input_dim % 128 == 0 &&
+         weight.dtype() == mlx::core::uint32 &&
          scales.dtype() == expected_dtype &&
          biases.dtype() == expected_dtype && weight.ndim() == 2 &&
          scales.ndim() == 2 && biases.shape() == scales.shape() &&
@@ -3939,6 +3871,198 @@ int append_up_suffix(std::vector<array> &inputs, const array &gpu_weight,
   return 2 * rows;
 }
 
+bool is_valid_hybrid_input(const Stream &stream, const array &x, int variant) {
+  return stream.device != Device::cpu &&
+         (x.dtype() == float16 || x.dtype() == bfloat16) && x.ndim() >= 2 &&
+         x.shape(-1) > 0 && row_contiguous(x) && variant == 8;
+}
+
+bool is_valid_cpu_fp16_matrix(const array &weight) {
+  return weight.dtype() == float16 && weight.ndim() == 2 &&
+         row_contiguous(weight);
+}
+
+bool is_valid_cpu_threads(int cpu_threads) {
+  return cpu_threads >= 0 && cpu_threads <= 64;
+}
+
+bool is_valid_affine_gpu_config(const array &gpu_weight,
+                                const array &gpu_scales,
+                                const array &gpu_biases, Dtype expected_dtype,
+                                int bits, int group_size) {
+  return gpu_weight.dtype() == mlx::core::uint32 && gpu_weight.ndim() == 2 &&
+         row_contiguous(gpu_weight) && gpu_scales.dtype() == expected_dtype &&
+         gpu_biases.dtype() == expected_dtype && gpu_scales.ndim() == 2 &&
+         gpu_biases.shape() == gpu_scales.shape() &&
+         row_contiguous(gpu_scales) && row_contiguous(gpu_biases) &&
+         (bits == 4 || bits == 5 || bits == 6 || bits == 8) &&
+         (group_size == 64 || group_size == 128);
+}
+
+bool is_valid_affine_gpu_shape(const array &gpu_weight,
+                               const array &gpu_scales, int K, int bits,
+                               int group_size) {
+  return K > 0 && K % group_size == 0 &&
+         gpu_weight.shape(1) * 32 == K * bits &&
+         gpu_scales.shape(0) == gpu_weight.shape(0) &&
+         gpu_scales.shape(1) == K / group_size;
+}
+
+bool ane_model_matches(const std::shared_ptr<AneLinearModel> &model, int K,
+                       int M) {
+  return model && K == model->input_dim() && M == model->sequence_length();
+}
+
+struct HybridAffineSpec {
+  int ane_models = 0;
+  bool fuse_swiglu = false;
+  const char *config_error = "";
+  const char *shape_error = "";
+};
+
+struct ValidatedHybridAffine {
+  Stream stream;
+  Shape output_shape;
+  std::vector<array> inputs;
+};
+
+ValidatedHybridAffine validate_hybrid_affine(
+    const HybridAffineSpec &spec, const array &x, const array *cpu_weight,
+    const array &gpu_weight, const array &gpu_scales, const array &gpu_biases,
+    const std::shared_ptr<AneLinearModel> &ane_model0,
+    const std::shared_ptr<AneLinearModel> &ane_model1, int bits, int variant,
+    int group_size, int cpu_threads, const std::optional<array> &up_weight,
+    const std::optional<array> &up_scales,
+    const std::optional<array> &up_biases, StreamOrDevice s) {
+  auto stream = to_stream(s);
+  const bool ane_ok = (spec.ane_models < 1 || ane_model0 != nullptr) &&
+                      (spec.ane_models < 2 || ane_model1 != nullptr);
+  const bool cpu_ok = !cpu_weight || (is_valid_cpu_fp16_matrix(*cpu_weight) &&
+                                      is_valid_cpu_threads(cpu_threads));
+  if (!ane_ok || !is_valid_hybrid_input(stream, x, variant) || !cpu_ok ||
+      !is_valid_affine_gpu_config(gpu_weight, gpu_scales, gpu_biases, x.dtype(),
+                                  bits, group_size)) {
+    throw std::invalid_argument(spec.config_error);
+  }
+
+  const int K = static_cast<int>(x.shape(-1));
+  const int M = static_cast<int>(x.size() / K);
+  const int cpu_n = cpu_weight ? static_cast<int>(cpu_weight->shape(0)) : 0;
+  std::vector<array> inputs;
+  if (spec.ane_models == 0 && cpu_weight) {
+    inputs = {x, *cpu_weight, gpu_weight, gpu_scales, gpu_biases};
+  } else {
+    inputs = {x, gpu_weight, gpu_scales, gpu_biases};
+    if (cpu_weight) {
+      inputs.push_back(*cpu_weight);
+    }
+  }
+  const int gpu_n =
+      spec.fuse_swiglu
+          ? append_up_suffix(inputs, gpu_weight, gpu_scales, gpu_biases,
+                             up_weight, up_scales, up_biases)
+          : static_cast<int>(gpu_weight.shape(0));
+  const int row_align = spec.fuse_swiglu ? 128 : 64;
+
+  int ane_n = 0;
+  bool ane_shape_ok = true;
+  if (spec.ane_models == 0) {
+    ane_shape_ok = M > 0;
+  } else {
+    const auto check_model = [&](const std::shared_ptr<AneLinearModel> &model) {
+      if (!ane_model_matches(model, K, M)) {
+        return false;
+      }
+      const int out_dim = model->output_dim();
+      if (spec.fuse_swiglu && (out_dim <= 0 || out_dim % 2 != 0)) {
+        return false;
+      }
+      ane_n += out_dim;
+      return true;
+    };
+    ane_shape_ok = check_model(ane_model0) &&
+                   (spec.ane_models < 2 || check_model(ane_model1));
+  }
+
+  const bool cpu_shape_ok =
+      !cpu_weight || (cpu_n > 0 && cpu_n % row_align == 0 &&
+                      cpu_weight->shape(1) == K);
+  if (!ane_shape_ok || !cpu_shape_ok || gpu_n <= 0 || gpu_n % row_align != 0 ||
+      !is_valid_affine_gpu_shape(gpu_weight, gpu_scales, K, bits, group_size)) {
+    throw std::invalid_argument(spec.shape_error);
+  }
+
+  Shape output_shape = x.shape();
+  const int total_n = ane_n + cpu_n + gpu_n;
+  output_shape.back() = spec.fuse_swiglu ? total_n / 2 : total_n;
+  return {stream, std::move(output_shape), std::move(inputs)};
+}
+
+struct ValidatedHybridSwiGLUDown {
+  Stream stream;
+  Shape output_shape;
+};
+
+ValidatedHybridSwiGLUDown validate_hybrid_swiglu_down(
+    int ane_models, const array &x, const array *cpu_gate_up_weight,
+    const array *cpu_down_weight, const array &gpu_gate_up_weight,
+    const array &gpu_gate_up_scales, const array &gpu_gate_up_biases,
+    const array &gpu_down_weight, const array &gpu_down_scales,
+    const array &gpu_down_biases,
+    const std::shared_ptr<AneLinearModel> &ane_model0,
+    const std::shared_ptr<AneLinearModel> &ane_model1, int variant,
+    int group_size, int cpu_threads, const char *config_error,
+    const char *shape_error, StreamOrDevice s) {
+  auto stream = to_stream(s);
+  const bool ane_ok = (ane_models < 1 || ane_model0 != nullptr) &&
+                      (ane_models < 2 || ane_model1 != nullptr);
+  const bool has_cpu = cpu_gate_up_weight != nullptr;
+  const bool cpu_ok = !has_cpu ||
+                      (is_valid_cpu_threads(cpu_threads) &&
+                       is_valid_cpu_fp16_matrix(*cpu_gate_up_weight) &&
+                       cpu_down_weight != nullptr &&
+                       is_valid_cpu_fp16_matrix(*cpu_down_weight));
+  if (!ane_ok || !is_valid_hybrid_input(stream, x, variant) ||
+      group_size != 128 || !cpu_ok) {
+    throw std::invalid_argument(config_error);
+  }
+  if (gpu_gate_up_weight.ndim() != 2 || gpu_down_weight.ndim() != 2) {
+    throw std::invalid_argument(shape_error);
+  }
+  const int input_dim = static_cast<int>(x.shape(-1));
+  const int M = static_cast<int>(x.size() / input_dim);
+  const int gate_up_n = static_cast<int>(gpu_gate_up_weight.shape(0));
+  const int gpu_hidden = gate_up_n / 2;
+  const int output_dim = static_cast<int>(gpu_down_weight.shape(0));
+  const auto check_model = [&](const std::shared_ptr<AneLinearModel> &model) {
+    return ane_model_matches(model, input_dim, M) &&
+           output_dim == model->output_dim();
+  };
+  bool cpu_shape_ok = true;
+  if (has_cpu) {
+    const int cpu_gate_up_n = static_cast<int>(cpu_gate_up_weight->shape(0));
+    const int cpu_hidden = cpu_gate_up_n / 2;
+    cpu_shape_ok = cpu_gate_up_n > 0 && cpu_gate_up_n % 128 == 0 &&
+                   cpu_hidden % 64 == 0 &&
+                   cpu_gate_up_weight->shape(1) == input_dim &&
+                   cpu_down_weight->shape(0) == output_dim &&
+                   cpu_down_weight->shape(1) == cpu_hidden;
+  }
+  if (!check_model(ane_model0) ||
+      (ane_models >= 2 && !check_model(ane_model1)) || gate_up_n <= 0 ||
+      gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 || output_dim % 64 != 0 ||
+      !cpu_shape_ok ||
+      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
+                          gpu_gate_up_biases, x.dtype(), input_dim) ||
+      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
+                          x.dtype(), gpu_hidden)) {
+    throw std::invalid_argument(shape_error);
+  }
+  Shape output_shape = x.shape();
+  output_shape.back() = output_dim;
+  return {stream, std::move(output_shape)};
+}
+
 } // namespace
 
 bool ane_hybrid_nax_enabled() { return hybrid_nax_enabled(); }
@@ -3952,38 +4076,18 @@ array cpu_fp16_affine_qmm_t(
     const array &gpu_scales, const array &gpu_biases, int bits, int variant,
     int group_size, int cpu_threads, bool cpu_shared_resource,
     StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || !row_contiguous(gpu_scales) ||
-      !row_contiguous(gpu_biases) || gpu_scales.shape() != gpu_biases.shape() ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported CPU/GPU fp16 hybrid qmm.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  const int gpu_n = static_cast<int>(gpu_weight.shape(0));
-  if (M <= 0 || cpu_n <= 0 || gpu_n <= 0 || cpu_n % 64 || gpu_n % 64 ||
-      cpu_weight.shape(1) != K || gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_n ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("CPU/GPU fp16 hybrid qmm shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = cpu_n + gpu_n;
-  return array(std::move(shape), x.dtype(),
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 0, /* fuse_swiglu */ false,
+       "Unsupported CPU/GPU fp16 hybrid qmm.",
+       "CPU/GPU fp16 hybrid qmm shape mismatch."},
+      x, &cpu_weight, gpu_weight, gpu_scales, gpu_biases, nullptr, nullptr,
+      bits, variant, group_size, cpu_threads, std::nullopt, std::nullopt,
+      std::nullopt, s);
+  return array(std::move(validated.output_shape), x.dtype(),
                std::make_shared<CpuFp16HybridPrimitive>(
-                   stream, bits, variant, group_size, cpu_threads,
+                   validated.stream, bits, variant, group_size, cpu_threads,
                    cpu_shared_resource),
-               std::vector<array>{x, cpu_weight, gpu_weight, gpu_scales,
-                                  gpu_biases});
+               std::move(validated.inputs));
 }
 
 array ane_affine_qmm_t(
@@ -3991,35 +4095,18 @@ array ane_affine_qmm_t(
     const array &gpu_biases, const std::shared_ptr<AneLinearModel> &ane_model,
     int bits, int variant, int group_size, int profile_category,
     StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
-      gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
-      gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8) {
-    throw std::invalid_argument("Unsupported ANE hybrid qmm configuration.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int gpu_n = static_cast<int>(gpu_weight.shape(0));
-  if (K != ane_model->input_dim() || M != ane_model->sequence_length() ||
-      gpu_n <= 0 || gpu_n % 64 != 0 || K % group_size != 0 ||
-      gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_n ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("ANE hybrid qmm shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = ane_model->output_dim() + gpu_n;
-  return array(std::move(shape), x.dtype(),
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 1, /* fuse_swiglu */ false,
+       "Unsupported ANE hybrid qmm configuration.",
+       "ANE hybrid qmm shape mismatch."},
+      x, nullptr, gpu_weight, gpu_scales, gpu_biases, ane_model, nullptr, bits,
+      variant, group_size, /* cpu_threads */ 0, std::nullopt, std::nullopt,
+      std::nullopt, s);
+  return array(std::move(validated.output_shape), x.dtype(),
                std::make_shared<AneHybridQ4Primitive>(
-                   stream, ane_model, bits, variant, group_size,
+                   validated.stream, ane_model, bits, variant, group_size,
                    /* fuse_swiglu */ false, profile_category),
-               std::vector<array>{x, gpu_weight, gpu_scales, gpu_biases});
+               std::move(validated.inputs));
 }
 
 array ane_cpu_fp16_affine_qmm_t(
@@ -4028,41 +4115,20 @@ array ane_cpu_fp16_affine_qmm_t(
     const std::shared_ptr<AneLinearModel> &ane_model, int bits, int variant,
     int group_size, int profile_category, int cpu_threads,
     bool cpu_shared_resource, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() || !row_contiguous(gpu_scales) ||
-      !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported ANE/CPU/GPU affine qmm.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  const int gpu_n = static_cast<int>(gpu_weight.shape(0));
-  if (K != ane_model->input_dim() || M != ane_model->sequence_length() ||
-      cpu_n <= 0 || cpu_n % 64 || gpu_n <= 0 || gpu_n % 64 ||
-      cpu_weight.shape(1) != K || K % group_size != 0 ||
-      gpu_weight.shape(1) * 32 != K * bits || gpu_scales.shape(0) != gpu_n ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("ANE/CPU/GPU affine qmm shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = ane_model->output_dim() + cpu_n + gpu_n;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 1, /* fuse_swiglu */ false,
+       "Unsupported ANE/CPU/GPU affine qmm.",
+       "ANE/CPU/GPU affine qmm shape mismatch."},
+      x, &cpu_weight, gpu_weight, gpu_scales, gpu_biases, ane_model, nullptr,
+      bits, variant, group_size, cpu_threads, std::nullopt, std::nullopt,
+      std::nullopt, s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<AneHybridQ4Primitive>(
-          stream, ane_model, bits, variant, group_size,
+          validated.stream, ane_model, bits, variant, group_size,
           /* fuse_swiglu */ false, profile_category,
           /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource),
-      std::vector<array>{x, gpu_weight, gpu_scales, gpu_biases, cpu_weight});
+      std::move(validated.inputs));
 }
 
 array ane_q4_affine_qmm_t(
@@ -4081,42 +4147,20 @@ array ane_affine_swiglu_t(
     const std::optional<array> &up_weight,
     const std::optional<array> &up_scales,
     const std::optional<array> &up_biases, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
-      gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
-      gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8) {
-    throw std::invalid_argument(
-        "Unsupported ANE hybrid affine SwiGLU configuration.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  std::vector<array> inputs{x, gpu_weight, gpu_scales, gpu_biases};
-  const int gpu_n = append_up_suffix(inputs, gpu_weight, gpu_scales,
-                                     gpu_biases, up_weight, up_scales,
-                                     up_biases);
-  const int ane_n = ane_model->output_dim();
-  if (K != ane_model->input_dim() || M != ane_model->sequence_length() ||
-      ane_n <= 0 || ane_n % 2 != 0 || gpu_n <= 0 || gpu_n % 128 != 0 ||
-      K % group_size != 0 || gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_weight.shape(0) ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("ANE hybrid affine SwiGLU shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = (ane_n + gpu_n) / 2;
-  return array(std::move(shape), x.dtype(),
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 1, /* fuse_swiglu */ true,
+       "Unsupported ANE hybrid affine SwiGLU configuration.",
+       "ANE hybrid affine SwiGLU shape mismatch."},
+      x, nullptr, gpu_weight, gpu_scales, gpu_biases, ane_model, nullptr, bits,
+      variant, group_size, /* cpu_threads */ 0, up_weight, up_scales, up_biases,
+      s);
+  return array(std::move(validated.output_shape), x.dtype(),
                std::make_shared<AneHybridQ4Primitive>(
-                   stream, ane_model, bits, variant, group_size, true,
+                   validated.stream, ane_model, bits, variant, group_size, true,
                    /* profile_category */ -1, /* cpu_fp16 */ false,
                    /* cpu_threads */ 0, /* cpu_shared_resource */ false,
                    /* split_suffix */ bool(up_weight)),
-               std::move(inputs));
+               std::move(validated.inputs));
 }
 
 array ane_cpu_fp16_swiglu_t(
@@ -4127,48 +4171,20 @@ array ane_cpu_fp16_swiglu_t(
     const std::optional<array> &up_weight,
     const std::optional<array> &up_scales,
     const std::optional<array> &up_biases, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() || !row_contiguous(gpu_scales) ||
-      !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported ANE/CPU/GPU SwiGLU.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  std::vector<array> inputs{x, gpu_weight, gpu_scales, gpu_biases,
-                            cpu_weight};
-  const int gpu_n = append_up_suffix(inputs, gpu_weight, gpu_scales,
-                                     gpu_biases, up_weight, up_scales,
-                                     up_biases);
-  const int ane_n = ane_model->output_dim();
-  if (K != ane_model->input_dim() || M != ane_model->sequence_length() ||
-      ane_n <= 0 || ane_n % 2 || cpu_n <= 0 || cpu_n % 128 || gpu_n <= 0 ||
-      gpu_n % 128 || cpu_weight.shape(1) != K || K % group_size != 0 ||
-      gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_weight.shape(0) ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("ANE/CPU/GPU SwiGLU shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = (ane_n + cpu_n + gpu_n) / 2;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 1, /* fuse_swiglu */ true,
+       "Unsupported ANE/CPU/GPU SwiGLU.", "ANE/CPU/GPU SwiGLU shape mismatch."},
+      x, &cpu_weight, gpu_weight, gpu_scales, gpu_biases, ane_model, nullptr,
+      bits, variant, group_size, cpu_threads, up_weight, up_scales, up_biases,
+      s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<AneHybridQ4Primitive>(
-          stream, ane_model, bits, variant, group_size,
+          validated.stream, ane_model, bits, variant, group_size,
           /* fuse_swiglu */ true, /* profile_category */ 0,
           /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource,
           /* split_suffix */ bool(up_weight)),
-      std::move(inputs));
+      std::move(validated.inputs));
 }
 
 array ane_cpu_fp16_q4_swiglu_t(
@@ -4203,39 +4219,19 @@ array ane_dual_affine_qmm_t(
     const std::shared_ptr<AneLinearModel> &ane_model0,
     const std::shared_ptr<AneLinearModel> &ane_model1, int bits, int variant,
     int group_size, int profile_category, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
-      gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
-      gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8) {
-    throw std::invalid_argument(
-        "Unsupported dual ANE hybrid qmm configuration.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int gpu_n = static_cast<int>(gpu_weight.shape(0));
-  if (K != ane_model0->input_dim() || K != ane_model1->input_dim() ||
-      M != ane_model0->sequence_length() ||
-      M != ane_model1->sequence_length() || gpu_n <= 0 || gpu_n % 64 != 0 ||
-      K % group_size != 0 || gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_n ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("Dual ANE hybrid qmm shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() =
-      ane_model0->output_dim() + ane_model1->output_dim() + gpu_n;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 2, /* fuse_swiglu */ false,
+       "Unsupported dual ANE hybrid qmm configuration.",
+       "Dual ANE hybrid qmm shape mismatch."},
+      x, nullptr, gpu_weight, gpu_scales, gpu_biases, ane_model0, ane_model1,
+      bits, variant, group_size, /* cpu_threads */ 0, std::nullopt,
+      std::nullopt, std::nullopt, s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<DualAneHybridPrimitive>(
-          stream, ane_model0, ane_model1, bits, variant, group_size,
+          validated.stream, ane_model0, ane_model1, bits, variant, group_size,
           /* fuse_swiglu */ false, profile_category),
-      std::vector<array>{x, gpu_weight, gpu_scales, gpu_biases});
+      std::move(validated.inputs));
 }
 
 array ane_dual_cpu_fp16_affine_qmm_t(
@@ -4245,43 +4241,20 @@ array ane_dual_cpu_fp16_affine_qmm_t(
     const std::shared_ptr<AneLinearModel> &ane_model1, int bits, int variant,
     int group_size, int profile_category, int cpu_threads,
     bool cpu_shared_resource, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || gpu_scales.shape() != gpu_biases.shape() ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported dual ANE/CPU/GPU affine qmm.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  const int gpu_n = static_cast<int>(gpu_weight.shape(0));
-  if (K != ane_model0->input_dim() || K != ane_model1->input_dim() ||
-      M != ane_model0->sequence_length() || M != ane_model1->sequence_length() ||
-      cpu_n <= 0 || cpu_n % 64 || gpu_n <= 0 || gpu_n % 64 ||
-      cpu_weight.shape(1) != K || K % group_size != 0 ||
-      gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_n ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("Dual ANE/CPU/GPU affine qmm shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = ane_model0->output_dim() + ane_model1->output_dim() +
-                 cpu_n + gpu_n;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 2, /* fuse_swiglu */ false,
+       "Unsupported dual ANE/CPU/GPU affine qmm.",
+       "Dual ANE/CPU/GPU affine qmm shape mismatch."},
+      x, &cpu_weight, gpu_weight, gpu_scales, gpu_biases, ane_model0,
+      ane_model1, bits, variant, group_size, cpu_threads, std::nullopt,
+      std::nullopt, std::nullopt, s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<DualAneHybridPrimitive>(
-          stream, ane_model0, ane_model1, bits, variant, group_size,
+          validated.stream, ane_model0, ane_model1, bits, variant, group_size,
           /* fuse_swiglu */ false, profile_category,
           /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource),
-      std::vector<array>{x, gpu_weight, gpu_scales, gpu_biases, cpu_weight});
+      std::move(validated.inputs));
 }
 
 array ane_dual_cpu_fp16_swiglu_t(
@@ -4293,51 +4266,21 @@ array ane_dual_cpu_fp16_swiglu_t(
     const std::optional<array> &up_weight,
     const std::optional<array> &up_scales,
     const std::optional<array> &up_biases, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || cpu_weight.dtype() != float16 ||
-      cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
-      gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
-      !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64) {
-    throw std::invalid_argument("Unsupported dual ANE/CPU/GPU SwiGLU.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  const int cpu_n = static_cast<int>(cpu_weight.shape(0));
-  std::vector<array> inputs{x, gpu_weight, gpu_scales, gpu_biases,
-                            cpu_weight};
-  const int gpu_n = append_up_suffix(inputs, gpu_weight, gpu_scales,
-                                     gpu_biases, up_weight, up_scales,
-                                     up_biases);
-  const int ane0_n = ane_model0->output_dim();
-  const int ane1_n = ane_model1->output_dim();
-  if (K != ane_model0->input_dim() || K != ane_model1->input_dim() ||
-      M != ane_model0->sequence_length() ||
-      M != ane_model1->sequence_length() || ane0_n <= 0 || ane1_n <= 0 ||
-      ane0_n % 2 || ane1_n % 2 || cpu_n <= 0 || cpu_n % 128 ||
-      gpu_n <= 0 || gpu_n % 128 || cpu_weight.shape(1) != K ||
-      K % group_size != 0 || gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_weight.shape(0) ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument("Dual ANE/CPU/GPU SwiGLU shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = (ane0_n + ane1_n + cpu_n + gpu_n) / 2;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 2, /* fuse_swiglu */ true,
+       "Unsupported dual ANE/CPU/GPU SwiGLU.",
+       "Dual ANE/CPU/GPU SwiGLU shape mismatch."},
+      x, &cpu_weight, gpu_weight, gpu_scales, gpu_biases, ane_model0,
+      ane_model1, bits, variant, group_size, cpu_threads, up_weight, up_scales,
+      up_biases, s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<DualAneHybridPrimitive>(
-          stream, ane_model0, ane_model1, bits, variant, group_size,
+          validated.stream, ane_model0, ane_model1, bits, variant, group_size,
           /* fuse_swiglu */ true, /* profile_category */ 0,
           /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource,
           /* split_suffix */ bool(up_weight)),
-      std::move(inputs));
+      std::move(validated.inputs));
 }
 
 array ane_dual_affine_swiglu_t(
@@ -4349,48 +4292,21 @@ array ane_dual_affine_swiglu_t(
     const std::optional<array> &up_weight,
     const std::optional<array> &up_scales,
     const std::optional<array> &up_biases, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
-      gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
-      gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
-      (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
-      (group_size != 64 && group_size != 128) || variant != 8) {
-    throw std::invalid_argument(
-        "Unsupported dual ANE affine SwiGLU configuration.");
-  }
-  const int K = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / K);
-  std::vector<array> inputs{x, gpu_weight, gpu_scales, gpu_biases};
-  const int gpu_n = append_up_suffix(inputs, gpu_weight, gpu_scales,
-                                     gpu_biases, up_weight, up_scales,
-                                     up_biases);
-  const int ane0_n = ane_model0->output_dim();
-  const int ane1_n = ane_model1->output_dim();
-  if (K != ane_model0->input_dim() ||
-      K != ane_model1->input_dim() || M != ane_model0->sequence_length() ||
-      M != ane_model1->sequence_length() || ane0_n <= 0 || ane1_n <= 0 ||
-      ane0_n % 2 != 0 || ane1_n % 2 != 0 || gpu_n <= 0 ||
-      gpu_n % 128 != 0 || K % group_size != 0 ||
-      gpu_weight.shape(1) * 32 != K * bits ||
-      gpu_scales.shape(0) != gpu_weight.shape(0) ||
-      gpu_scales.shape(1) != K / group_size) {
-    throw std::invalid_argument(
-        "Dual ANE hybrid affine SwiGLU shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = (ane0_n + ane1_n + gpu_n) / 2;
+  auto validated = validate_hybrid_affine(
+      {/* ane_models */ 2, /* fuse_swiglu */ true,
+       "Unsupported dual ANE affine SwiGLU configuration.",
+       "Dual ANE hybrid affine SwiGLU shape mismatch."},
+      x, nullptr, gpu_weight, gpu_scales, gpu_biases, ane_model0, ane_model1,
+      bits, variant, group_size, /* cpu_threads */ 0, up_weight, up_scales,
+      up_biases, s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<DualAneHybridPrimitive>(
-          stream, ane_model0, ane_model1, bits, variant, group_size, true,
-          /* profile_category */ -1, /* cpu_fp16 */ false,
+          validated.stream, ane_model0, ane_model1, bits, variant, group_size,
+          true, /* profile_category */ -1, /* cpu_fp16 */ false,
           /* cpu_threads */ 0, /* cpu_shared_resource */ false,
           /* split_suffix */ bool(up_weight)),
-      std::move(inputs));
+      std::move(validated.inputs));
 }
 
 array ane_dual_q4_swiglu_t(
@@ -4429,35 +4345,17 @@ array ane_q4_swiglu_down_t(
     const array &gpu_down_biases,
     const std::shared_ptr<AneLinearModel> &ane_model, int variant,
     int group_size, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || group_size != 128 || variant != 8) {
-    throw std::invalid_argument(
-        "Unsupported ANE hybrid SwiGLU/down configuration.");
-  }
-  const int input_dim = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / input_dim);
-  const int gate_up_n = static_cast<int>(gpu_gate_up_weight.shape(0));
-  const int gpu_hidden = gate_up_n / 2;
-  const int output_dim = static_cast<int>(gpu_down_weight.shape(0));
-  if (input_dim != ane_model->input_dim() ||
-      output_dim != ane_model->output_dim() ||
-      M != ane_model->sequence_length() || gate_up_n <= 0 ||
-      gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 ||
-      output_dim % 64 != 0 ||
-      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
-                          gpu_gate_up_biases, x.dtype(), input_dim) ||
-      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                          x.dtype(), gpu_hidden)) {
-    throw std::invalid_argument("ANE hybrid SwiGLU/down shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = output_dim;
+  auto validated = validate_hybrid_swiglu_down(
+      /* ane_models */ 1, x, nullptr, nullptr, gpu_gate_up_weight,
+      gpu_gate_up_scales, gpu_gate_up_biases, gpu_down_weight, gpu_down_scales,
+      gpu_down_biases, ane_model, nullptr, variant, group_size,
+      /* cpu_threads */ 0,
+      "Unsupported ANE hybrid SwiGLU/down configuration.",
+      "ANE hybrid SwiGLU/down shape mismatch.", s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<AneHybridQ4SwiGLUDownPrimitive>(
-          stream, ane_model, variant, group_size),
+          validated.stream, ane_model, variant, group_size),
       std::vector<array>{x, gpu_gate_up_weight, gpu_gate_up_scales,
                          gpu_gate_up_biases, gpu_down_weight, gpu_down_scales,
                          gpu_down_biases});
@@ -4471,39 +4369,17 @@ array ane_dual_q4_swiglu_down_t(
     const std::shared_ptr<AneLinearModel> &ane_model0,
     const std::shared_ptr<AneLinearModel> &ane_model1, int variant,
     int group_size, StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || group_size != 128 || variant != 8) {
-    throw std::invalid_argument(
-        "Unsupported dual-ANE hybrid SwiGLU/down configuration.");
-  }
-  const int input_dim = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / input_dim);
-  const int gate_up_n = static_cast<int>(gpu_gate_up_weight.shape(0));
-  const int gpu_hidden = gate_up_n / 2;
-  const int output_dim = static_cast<int>(gpu_down_weight.shape(0));
-  if (input_dim != ane_model0->input_dim() ||
-      input_dim != ane_model1->input_dim() ||
-      output_dim != ane_model0->output_dim() ||
-      output_dim != ane_model1->output_dim() ||
-      M != ane_model0->sequence_length() ||
-      M != ane_model1->sequence_length() || gate_up_n <= 0 ||
-      gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 ||
-      output_dim % 64 != 0 ||
-      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
-                          gpu_gate_up_biases, x.dtype(), input_dim) ||
-      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                          x.dtype(), gpu_hidden)) {
-    throw std::invalid_argument(
-        "Dual-ANE hybrid SwiGLU/down shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = output_dim;
+  auto validated = validate_hybrid_swiglu_down(
+      /* ane_models */ 2, x, nullptr, nullptr, gpu_gate_up_weight,
+      gpu_gate_up_scales, gpu_gate_up_biases, gpu_down_weight, gpu_down_scales,
+      gpu_down_biases, ane_model0, ane_model1, variant, group_size,
+      /* cpu_threads */ 0,
+      "Unsupported dual-ANE hybrid SwiGLU/down configuration.",
+      "Dual-ANE hybrid SwiGLU/down shape mismatch.", s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<AneHybridQ4SwiGLUDownPrimitive>(
-          stream, ane_model0, variant, group_size, ane_model1),
+          validated.stream, ane_model0, variant, group_size, ane_model1),
       std::vector<array>{x, gpu_gate_up_weight, gpu_gate_up_scales,
                          gpu_gate_up_biases, gpu_down_weight, gpu_down_scales,
                          gpu_down_biases});
@@ -4519,50 +4395,17 @@ array ane_dual_cpu_fp16_q4_swiglu_down_t(
     const std::shared_ptr<AneLinearModel> &ane_model1, int variant,
     int group_size, int cpu_threads, bool cpu_shared_resource,
     StreamOrDevice s) {
-  auto stream = to_stream(s);
-  if (!ane_model0 || !ane_model1 || stream.device == Device::cpu ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || x.ndim() < 2 ||
-      !row_contiguous(x) || group_size != 128 || variant != 8 ||
-      cpu_threads < 0 || cpu_threads > 64 ||
-      cpu_gate_up_weight.dtype() != float16 ||
-      cpu_down_weight.dtype() != float16 || cpu_gate_up_weight.ndim() != 2 ||
-      cpu_down_weight.ndim() != 2 || !row_contiguous(cpu_gate_up_weight) ||
-      !row_contiguous(cpu_down_weight)) {
-    throw std::invalid_argument(
-        "Unsupported dual-ANE/CPU fused SwiGLU/down configuration.");
-  }
-  const int input_dim = static_cast<int>(x.shape(-1));
-  const int M = static_cast<int>(x.size() / input_dim);
-  const int gate_up_n = static_cast<int>(gpu_gate_up_weight.shape(0));
-  const int gpu_hidden = gate_up_n / 2;
-  const int cpu_gate_up_n = static_cast<int>(cpu_gate_up_weight.shape(0));
-  const int cpu_hidden = cpu_gate_up_n / 2;
-  const int output_dim = static_cast<int>(gpu_down_weight.shape(0));
-  if (input_dim != ane_model0->input_dim() ||
-      input_dim != ane_model1->input_dim() ||
-      output_dim != ane_model0->output_dim() ||
-      output_dim != ane_model1->output_dim() ||
-      M != ane_model0->sequence_length() ||
-      M != ane_model1->sequence_length() || gate_up_n <= 0 ||
-      gate_up_n % 128 != 0 || gpu_hidden % 128 != 0 ||
-      cpu_gate_up_n <= 0 || cpu_gate_up_n % 128 != 0 ||
-      cpu_hidden % 64 != 0 || output_dim % 64 != 0 ||
-      cpu_gate_up_weight.shape(1) != input_dim ||
-      cpu_down_weight.shape(0) != output_dim ||
-      cpu_down_weight.shape(1) != cpu_hidden ||
-      !is_valid_q4_weight(gpu_gate_up_weight, gpu_gate_up_scales,
-                          gpu_gate_up_biases, x.dtype(), input_dim) ||
-      !is_valid_q4_weight(gpu_down_weight, gpu_down_scales, gpu_down_biases,
-                          x.dtype(), gpu_hidden)) {
-    throw std::invalid_argument(
-        "Dual-ANE/CPU fused SwiGLU/down shape mismatch.");
-  }
-  Shape shape = x.shape();
-  shape.back() = output_dim;
+  auto validated = validate_hybrid_swiglu_down(
+      /* ane_models */ 2, x, &cpu_gate_up_weight, &cpu_down_weight,
+      gpu_gate_up_weight, gpu_gate_up_scales, gpu_gate_up_biases,
+      gpu_down_weight, gpu_down_scales, gpu_down_biases, ane_model0, ane_model1,
+      variant, group_size, cpu_threads,
+      "Unsupported dual-ANE/CPU fused SwiGLU/down configuration.",
+      "Dual-ANE/CPU fused SwiGLU/down shape mismatch.", s);
   return array(
-      std::move(shape), x.dtype(),
+      std::move(validated.output_shape), x.dtype(),
       std::make_shared<AneHybridQ4SwiGLUDownPrimitive>(
-          stream, ane_model0, variant, group_size, ane_model1,
+          validated.stream, ane_model0, variant, group_size, ane_model1,
           /* cpu_fp16 */ true, cpu_threads, cpu_shared_resource),
       std::vector<array>{x, gpu_gate_up_weight, gpu_gate_up_scales,
                          gpu_gate_up_biases, gpu_down_weight, gpu_down_scales,

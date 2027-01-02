@@ -992,22 +992,24 @@ class ProcessMemoryEnforcer:
         Deliberately excludes the dynamic ceiling: that value jitters every
         poll with other-app pressure, and a transient dip must not kill a
         near-complete prefill whose usage actually fits the physical envelope.
-        We use ``min(static_ceiling, metal_cap)`` — exactly the limit
-        ``start()`` arms via ``mx.set_wired_limit`` — so allocating up to it
-        cannot trigger a Metal clamp/panic. The dynamic ceiling still governs
-        chunk-size throttling and admission elsewhere; this is only the
-        last-resort kill threshold.
+        We use ``min(wired_limit_target, metal_cap)`` — matching the wired
+        target ``start()`` arms via ``mx.set_wired_limit`` — so allocating up
+        to it cannot trigger a Metal clamp/panic and custom-tier abort limits
+        respect a positive custom ceiling (falling back to ``static_ceiling``
+        when the custom ceiling is 0 or for non-custom tiers). The dynamic
+        ceiling still governs chunk-size throttling and admission elsewhere;
+        this is only the last-resort kill threshold.
 
         Returns 0 when the guard is disabled (callers treat 0 as "no limit"
         and fall back to the dynamic hard limit).
         """
         if not self._prefill_memory_guard:
             return 0
-        static_ceiling = self._get_static_ceiling()
+        wired_target = self._get_wired_limit_target()
         metal_cap = self._get_effective_metal_cap_bytes()
         if metal_cap > 0:
-            return min(static_ceiling, metal_cap + self._cpu_footprint_bytes())
-        return static_ceiling
+            return min(wired_target, metal_cap + self._cpu_footprint_bytes())
+        return wired_target
 
     def _get_prefill_abort_margin(self) -> float:
         """Tier-specific prediction margin for pre-chunk safety checks."""

@@ -220,7 +220,7 @@ def _takes_simd(cache) -> bool:
 
 
 def _unpacks_lazily(keys: int, dim: int) -> bool:
-    return 2 * keys * dim * mx.float32.size <= _MAX_LAZY_UNPACKED_BYTES
+    return bool(2 * keys * dim * int(mx.float32.size) <= _MAX_LAZY_UNPACKED_BYTES)
 
 
 def _native_attention(

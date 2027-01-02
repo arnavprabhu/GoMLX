@@ -1855,8 +1855,7 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
             assert len(self.mgr.blocks) == self.mgr.max_blocks
             assert all(b.ref_count > 0 for b in self.mgr.blocks if not b.is_null)
             return
-        block.token_count = token_count
-        self.mgr.stats.total_tokens_cached += token_count
+        self.mgr.set_block_token_count(block, token_count)
         if register_hash:
             self.hash_seq += 1
             tokens = [
@@ -1866,6 +1865,14 @@ class PagedCacheManagerStateMachine(RuleBasedStateMachine):
                 self.hash_seq + 3,
             ]
             self.mgr.register_block_hash(block, tokens)
+
+    @rule(
+        idx=st.integers(min_value=0, max_value=7),
+        token_count=st.integers(min_value=0, max_value=4),
+    )
+    def set_token_count(self, idx: int, token_count: int) -> None:
+        if idx < len(self.mgr.blocks):
+            self.mgr.set_block_token_count(self.mgr.blocks[idx], token_count)
 
     @rule(idx=st.integers(min_value=0, max_value=9))
     def increment_ref(self, idx: int) -> None:
@@ -2404,6 +2411,53 @@ def test_qsa_quantized_cache_merge_extract_trim_and_handler_roundtrip(
         assert ext_after.offset == expected_after
 
 
+@profile_settings(ci_max_examples=20, deadline=None)
+@given(
+    bits=st.sampled_from([4, 8]),
+    init_len=st.integers(min_value=1, max_value=24),
+    append_len=st.integers(min_value=1, max_value=16),
+    geometric_growth=st.booleans(),
+)
+def test_quantized_kv_cache_state_setter_restores_offset_and_preserves_prefix(
+    bits: int,
+    init_len: int,
+    append_len: int,
+    geometric_growth: bool,
+) -> None:
+    """QuantizedKVCache.state.setter restores offset from keys[0].shape[2], handles (None, None), and prevents update_and_fetch overwrite."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat.cache import QuantizedKVCache
+
+    mx.random.seed(1000 + bits * 100 + init_len)
+    src = QuantizedKVCache(group_size=64, bits=bits)
+    src.geometric_growth = geometric_growth
+    src.update_and_fetch(
+        mx.random.normal((1, 2, init_len, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, init_len, 64)).astype(mx.bfloat16),
+    )
+    saved = src.state
+
+    dst = QuantizedKVCache(group_size=64, bits=bits)
+    dst.geometric_growth = geometric_growth
+    dst.state = saved
+    assert dst.offset == init_len
+    assert dst._geometric_capacity_managed is False
+
+    k_out, v_out = dst.update_and_fetch(
+        mx.random.normal((1, 2, append_len, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, append_len, 64)).astype(mx.bfloat16),
+    )
+    assert dst.offset == init_len + append_len
+    assert k_out[0].shape[2] == init_len + append_len
+    for saved_k, out_k in zip(saved[0], k_out):
+        assert mx.array_equal(saved_k, out_k[..., :init_len, :]).item()
+    for saved_v, out_v in zip(saved[1], v_out):
+        assert mx.array_equal(saved_v, out_v[..., :init_len, :]).item()
+
+    dst.state = (None, None)
+    assert dst.offset == 0
+    assert dst._geometric_capacity_managed is False
+
+
 @profile_settings(ci_max_examples=25)
 @given(
     self_pid=st.integers(min_value=100, max_value=50000),
@@ -2825,11 +2879,11 @@ def test_prop_read_safetensors_metadata_no_mx_fuzz(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@profile_settings(ci_max_examples=30, deadline=None)
 @given(
     n_leaves=st.integers(min_value=2, max_value=8),
     keep_idx=st.integers(min_value=0, max_value=7),
 )
-@settings(max_examples=30, deadline=None)
 def test_prop_ssd_index_lru_leaf_never_evicts_parent_or_kept(
     n_leaves: int, keep_idx: int
 ) -> None:
@@ -2875,10 +2929,10 @@ def test_prop_ssd_index_lru_leaf_never_evicts_parent_or_kept(
     assert victim.block_hash == leaves[expected_idx]
 
 
+@profile_settings(ci_max_examples=20, deadline=None)
 @given(
     extra=st.integers(min_value=1, max_value=10),
 )
-@settings(max_examples=20, deadline=None)
 def test_prop_tail_index_parent_lru_eviction_keeps_newest_parents(
     extra: int,
 ) -> None:
@@ -2906,12 +2960,12 @@ def test_prop_tail_index_parent_lru_eviction_keeps_newest_parents(
         assert BlockHash(f"p{i:06d}".encode()) in mgr._tail_index
 
 
+@profile_settings(ci_max_examples=40, deadline=None)
 @given(
     tokens=st.lists(st.integers(min_value=0, max_value=5000), min_size=1, max_size=16),
     rev_a=st.text(min_size=1, max_size=12),
     rev_b=st.text(min_size=1, max_size=12),
 )
-@settings(max_examples=40, deadline=None)
 def test_prop_block_hash_cache_revision_isolation(
     tokens: list[int], rev_a: str, rev_b: str
 ) -> None:
@@ -2926,11 +2980,11 @@ def test_prop_block_hash_cache_revision_isolation(
         assert ha != hb
 
 
+@profile_settings(ci_max_examples=15, deadline=None)
 @given(
     prefix_blocks=st.integers(min_value=1, max_value=3),
     suffix_blocks=st.integers(min_value=1, max_value=3),
 )
-@settings(max_examples=15, deadline=None)
 def test_prop_cache_token_start_slice_offset_conservation(
     prefix_blocks: int, suffix_blocks: int
 ) -> None:
