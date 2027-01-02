@@ -24,9 +24,11 @@ import heapq
 import itertools
 import json
 import logging
+import operator
 import os
 import queue
 import shutil
+import sqlite3
 import stat
 import struct
 import threading
@@ -35,7 +37,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -1320,23 +1322,29 @@ class PagedSSDBlockMetadata:
     # Chain parent and tail marker; a tail is found through its parent.
     parent_hash: bytes | None = None
     tail_terminal: bool = False
+    mtime_ns: int = 0
+    ctime_ns: int = 0
+    format_version: str = ""
 
     def __copy__(self) -> PagedSSDBlockMetadata:
         return PagedSSDBlockMetadata(
-            block_hash=self.block_hash,
-            file_path=self.file_path,
-            file_size=self.file_size,
-            token_count=self.token_count,
-            created_at=self.created_at,
-            last_access=self.last_access,
-            num_layers=self.num_layers,
-            model_name=self.model_name,
-            block_size=self.block_size,
-            cache_signature=self.cache_signature,
-            layer_cache_types=self.layer_cache_types,
-            layer_meta_states=self.layer_meta_states,
-            parent_hash=self.parent_hash,
-            tail_terminal=self.tail_terminal,
+            self.block_hash,
+            self.file_path,
+            self.file_size,
+            self.token_count,
+            self.created_at,
+            self.last_access,
+            self.num_layers,
+            self.model_name,
+            self.block_size,
+            self.cache_signature,
+            self.layer_cache_types,
+            self.layer_meta_states,
+            self.parent_hash,
+            self.tail_terminal,
+            self.mtime_ns,
+            self.ctime_ns,
+            self.format_version,
         )
 
     def touch(self) -> None:
@@ -1421,10 +1429,23 @@ class PagedSSDCacheIndex:
         self._max_size: int = max_size_bytes
         self._directory = directory
         self._views: weakref.WeakSet[PagedSSDCacheIndex] = weakref.WeakSet()
+        self._active_scan_evictions: list[set[bytes]] = []
         self._lock = threading.RLock() if directory is None else directory._lock
         if directory is not None:
             with self._lock:
                 directory._views.add(self)
+
+    def register_scan_evictions(self) -> set[bytes]:
+        """Register a set that records hashes removed during an active scan."""
+        evicted: set[bytes] = set()
+        with self._lock:
+            self._active_scan_evictions.append(evicted)
+        return evicted
+
+    def unregister_scan_evictions(self, evicted: set[bytes]) -> None:
+        """Unregister a scan eviction set previously returned by register_scan_evictions."""
+        with self._lock, contextlib.suppress(ValueError):
+            self._active_scan_evictions.remove(evicted)
 
     def add(
         self, metadata: PagedSSDBlockMetadata, *, sync_directory: bool = True
@@ -1453,23 +1474,77 @@ class PagedSSDCacheIndex:
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
             self._total_size += metadata.file_size
+            if self._active_scan_evictions:
+                for evicted_set in self._active_scan_evictions:
+                    evicted_set.discard(metadata.block_hash)
             if sync_directory and self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
                 self._directory.add(copy.copy(metadata))
 
+    def add_batch(
+        self,
+        entries: list[tuple[PagedSSDBlockMetadata, bool]],
+        evicted: set[bytes] | None = None,
+    ) -> int:
+        """Bulk-insert ``(metadata, sync_directory)`` entries under one lock pass.
+
+        Preserves the exact lock ordering (``_directory._lock`` before
+        ``self._lock``) and skips entries whose hash was concurrently evicted
+        while scanning. Returns the number of entries added to ``self``.
+        """
+        if not entries:
+            return 0
+        directory = self._directory
+        added = 0
+        dir_ctx = directory._lock if directory is not None else contextlib.nullcontext()
+        with dir_ctx, self._lock:
+            self_index = self._index
+            self_lru = self._lru
+            self_evictions = self._active_scan_evictions
+            dir_index = directory._index if directory is not None else None
+            dir_lru = directory._lru if directory is not None else None
+            dir_evictions = (
+                directory._active_scan_evictions if directory is not None else None
+            )
+            for metadata, sync_directory in entries:
+                bh = metadata.block_hash
+                if sync_directory and evicted and bh in evicted:
+                    continue
+                if not sync_directory and dir_index is not None and bh not in dir_index:
+                    continue
+                old_meta = self_index.get(bh)
+                if old_meta is not None:
+                    self._total_size -= old_meta.file_size
+                    del self_lru[bh]
+                self_index[bh] = metadata
+                self_lru[bh] = metadata.last_access
+                self._total_size += metadata.file_size
+                if self_evictions:
+                    for evicted_set in self_evictions:
+                        evicted_set.discard(bh)
+                if sync_directory and directory is not None:
+                    assert dir_index is not None and dir_lru is not None
+                    old_dir = dir_index.get(bh)
+                    if old_dir is not None:
+                        directory._total_size -= old_dir.file_size
+                        del dir_lru[bh]
+                    dir_meta = metadata.__copy__()
+                    dir_index[bh] = dir_meta
+                    dir_lru[bh] = dir_meta.last_access
+                    directory._total_size += dir_meta.file_size
+                    if dir_evictions:
+                        for evicted_set in dir_evictions:
+                            evicted_set.discard(bh)
+                added += 1
+        return added
+
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
         with self._lock:
-            self._lru = OrderedDict(
-                sorted(
-                    (
-                        (block_hash, self._index[block_hash].last_access)
-                        for block_hash in self._lru
-                        if block_hash in self._index
-                    ),
-                    key=lambda item: item[1],
-                )
-            )
+            idx = self._index
+            items = [(bh, idx[bh].last_access) for bh in self._lru if bh in idx]
+            items.sort(key=operator.itemgetter(1))
+            self._lru = OrderedDict(items)
 
     def get(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """
@@ -1501,6 +1576,9 @@ class PagedSSDCacheIndex:
             metadata = self._index.pop(block_hash)
             del self._lru[block_hash]
             self._total_size -= metadata.file_size
+            if self._active_scan_evictions:
+                for evicted_set in self._active_scan_evictions:
+                    evicted_set.add(block_hash)
             if self._directory is not None:
                 self._directory.remove(block_hash)
             for view in self._views:
@@ -1615,6 +1693,8 @@ class GDNCheckpointMetadata:
     block_size: int
     created_at: float
     last_access: float
+    mtime_ns: int = 0
+    ctime_ns: int = 0
 
     @property
     def key(self) -> tuple[str, bytes]:
@@ -2016,12 +2096,650 @@ class SharedHotCacheBudget:
             ]
 
 
+_CATALOG_FILENAME = "_cache_index.sqlite3"
+_CATALOG_SCHEMA_VERSION = 1
+
+
+class _SSDCatalog:
+    """Per-directory SQLite WAL metadata catalog for SSD cache blocks and GDN sidecars.
+
+    Persists block and sidecar metadata so warm restarts can reconcile against
+    ``os.scandir()`` stat results without opening or JSON-parsing unchanged
+    ``.safetensors`` headers.
+
+    Locking: ``_pending_lock`` is a leaf lock protecting only the in-memory
+    coalesced mutation queues; ``_db_lock`` serializes SQLite operations and is
+    never acquired while holding ``_pending_lock`` or any manager/index lock.
+    """
+
+    def __init__(self, cache_dir: Path):
+        self._cache_dir = Path(cache_dir)
+        self._db_path = self._cache_dir / _CATALOG_FILENAME
+        self._db_lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
+
+        self._pending_lock = threading.Lock()
+        self._pending_block_upserts: dict[bytes, PagedSSDBlockMetadata] = {}
+        self._pending_block_deletes: set[bytes] = set()
+        self._pending_block_touches: dict[bytes, tuple[float, int | None]] = {}
+        self._pending_sidecar_upserts: dict[
+            tuple[str, bytes], GDNCheckpointMetadata
+        ] = {}
+        self._pending_sidecar_deletes: set[tuple[str, bytes]] = set()
+        self._pending_sidecar_touches: dict[
+            tuple[str, bytes], tuple[float, int | None]
+        ] = {}
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def has_pending(self) -> bool:
+        with self._pending_lock:
+            return bool(
+                self._pending_block_upserts
+                or self._pending_block_deletes
+                or self._pending_block_touches
+                or self._pending_sidecar_upserts
+                or self._pending_sidecar_deletes
+                or self._pending_sidecar_touches
+            )
+
+    def enqueue_block_upsert(self, metadata: PagedSSDBlockMetadata) -> None:
+        bh = metadata.block_hash
+        meta_copy = copy.copy(metadata)
+        with self._pending_lock:
+            self._pending_block_deletes.discard(bh)
+            self._pending_block_touches.pop(bh, None)
+            self._pending_block_upserts[bh] = meta_copy
+
+    def enqueue_block_delete(self, block_hash: bytes) -> None:
+        with self._pending_lock:
+            self._pending_block_upserts.pop(block_hash, None)
+            self._pending_block_touches.pop(block_hash, None)
+            self._pending_block_deletes.add(block_hash)
+
+    def enqueue_block_touch(
+        self,
+        block_hash: bytes,
+        last_access: float,
+        mtime_ns: int | None = None,
+    ) -> None:
+        with self._pending_lock:
+            if block_hash in self._pending_block_deletes:
+                return
+            pending = self._pending_block_upserts.get(block_hash)
+            if pending is not None:
+                pending.last_access = last_access
+                if mtime_ns is not None:
+                    pending.mtime_ns = mtime_ns
+                return
+            prev = self._pending_block_touches.get(block_hash)
+            effective_mtime = (
+                mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            )
+            self._pending_block_touches[block_hash] = (last_access, effective_mtime)
+
+    def enqueue_sidecar_upsert(self, metadata: GDNCheckpointMetadata) -> None:
+        key = metadata.key
+        meta_copy = copy.copy(metadata)
+        with self._pending_lock:
+            self._pending_sidecar_deletes.discard(key)
+            self._pending_sidecar_touches.pop(key, None)
+            self._pending_sidecar_upserts[key] = meta_copy
+
+    def enqueue_sidecar_delete(
+        self, cache_signature_digest: str, source_block_hash: bytes
+    ) -> None:
+        key = (cache_signature_digest, source_block_hash)
+        with self._pending_lock:
+            self._pending_sidecar_upserts.pop(key, None)
+            self._pending_sidecar_touches.pop(key, None)
+            self._pending_sidecar_deletes.add(key)
+
+    def enqueue_sidecar_touch(
+        self,
+        cache_signature_digest: str,
+        source_block_hash: bytes,
+        last_access: float,
+        mtime_ns: int | None = None,
+    ) -> None:
+        key = (cache_signature_digest, source_block_hash)
+        with self._pending_lock:
+            if key in self._pending_sidecar_deletes:
+                return
+            pending = self._pending_sidecar_upserts.get(key)
+            if pending is not None:
+                pending.last_access = last_access
+                if mtime_ns is not None:
+                    pending.mtime_ns = mtime_ns
+                return
+            prev = self._pending_sidecar_touches.get(key)
+            effective_mtime = (
+                mtime_ns if mtime_ns is not None else (prev[1] if prev else None)
+            )
+            self._pending_sidecar_touches[key] = (last_access, effective_mtime)
+
+    def _quarantine_corrupt_locked(self) -> None:
+        """Close and quarantine corrupt SQLite database files."""
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+
+        stamp = f"{time.time_ns()}"
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(f"{self._db_path}{suffix}")
+            if not src.exists():
+                continue
+            dst = Path(f"{self._db_path}.corrupt.{stamp}{suffix}")
+            try:
+                os.replace(src, dst)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    src.unlink()
+
+    def _create_schema_locked(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(f"""
+            CREATE TABLE IF NOT EXISTS blocks (
+                block_hash BLOB PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                ctime_ns INTEGER NOT NULL,
+                token_count INTEGER NOT NULL,
+                num_layers INTEGER NOT NULL,
+                model_name TEXT NOT NULL,
+                block_size INTEGER NOT NULL,
+                cache_signature TEXT NOT NULL,
+                layer_cache_types TEXT,
+                layer_meta_states TEXT,
+                parent_hash BLOB,
+                tail_terminal INTEGER NOT NULL DEFAULT 0,
+                last_access REAL NOT NULL,
+                format_version TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS gdn_sidecars (
+                cache_signature_digest TEXT NOT NULL,
+                source_block_hash BLOB NOT NULL,
+                file_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                ctime_ns INTEGER NOT NULL,
+                token_count INTEGER NOT NULL DEFAULT 0,
+                model_name TEXT NOT NULL DEFAULT '',
+                block_size INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                last_access REAL NOT NULL,
+                PRIMARY KEY (cache_signature_digest, source_block_hash)
+            );
+            PRAGMA user_version = {_CATALOG_SCHEMA_VERSION};
+            """)
+
+    def _open_fresh_locked(self) -> sqlite3.Connection:
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+
+            check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            if not check_row or check_row[0] != "ok":
+                raise sqlite3.DatabaseError(f"SQLite quick_check failed: {check_row!r}")
+
+            version_row = conn.execute("PRAGMA user_version").fetchone()
+            user_version = int(version_row[0]) if version_row else 0
+            if user_version != _CATALOG_SCHEMA_VERSION:
+                conn.executescript(
+                    "DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS gdn_sidecars;"
+                )
+                self._create_schema_locked(conn)
+            else:
+                # Verify expected columns exist.
+                conn.execute(
+                    "SELECT block_hash, file_path, file_size, mtime_ns, ctime_ns, "
+                    "token_count, num_layers, model_name, block_size, cache_signature, "
+                    "layer_cache_types, layer_meta_states, parent_hash, tail_terminal, "
+                    "last_access, format_version FROM blocks LIMIT 0"
+                )
+                conn.execute(
+                    "SELECT cache_signature_digest, source_block_hash, file_path, "
+                    "file_size, mtime_ns, ctime_ns, token_count, model_name, "
+                    "block_size, created_at, last_access FROM gdn_sidecars LIMIT 0"
+                )
+            return conn
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise
+
+    def _ensure_open_locked(self) -> sqlite3.Connection | None:
+        if self._closed:
+            return None
+        if self._conn is not None:
+            return self._conn
+        try:
+            self._conn = self._open_fresh_locked()
+            return self._conn
+        except sqlite3.DatabaseError as e:
+            logger.warning(
+                "Corrupt SSD cache catalog %s (%s); quarantining and rebuilding",
+                self._db_path,
+                e,
+            )
+            self._quarantine_corrupt_locked()
+            try:
+                self._conn = self._open_fresh_locked()
+                return self._conn
+            except Exception as recreate_err:
+                logger.warning(
+                    "Failed to recreate SSD cache catalog %s: %s",
+                    self._db_path,
+                    recreate_err,
+                )
+                return None
+        except Exception as e:
+            logger.warning(
+                "Failed to open SSD cache catalog %s: %s",
+                self._db_path,
+                e,
+            )
+            return None
+
+    def load_all(
+        self,
+    ) -> tuple[
+        dict[bytes, tuple[str, PagedSSDBlockMetadata]],
+        dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]],
+    ]:
+        """Load all block and GDN sidecar metadata rows in one read pass.
+
+        Returns dicts mapping key -> ``(file_path_str, metadata)`` so startup
+        reconciliation can compare ``file_path_str == entry.path`` directly
+        without paying ``Path.__str__()`` overhead on every entry.
+        """
+        blocks: dict[bytes, tuple[str, PagedSSDBlockMetadata]] = {}
+        sidecars: dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] = {}
+        lct_cache: dict[str, list[str]] = {}
+        lms_cache: dict[str, list[tuple]] = {}
+        path_cls = Path
+        meta_cls = PagedSSDBlockMetadata
+        json_loads = json.loads
+        with self._db_lock:
+            conn = self._ensure_open_locked()
+            if conn is None:
+                return blocks, sidecars
+            try:
+                for row in conn.execute(
+                    "SELECT block_hash, file_path, file_size, mtime_ns, ctime_ns, "
+                    "token_count, num_layers, model_name, block_size, cache_signature, "
+                    "layer_cache_types, layer_meta_states, parent_hash, tail_terminal, "
+                    "last_access, format_version FROM blocks"
+                ):
+                    (
+                        bh,
+                        fp,
+                        file_size,
+                        mtime_ns,
+                        ctime_ns,
+                        token_count,
+                        num_layers,
+                        model_name,
+                        block_size,
+                        cache_signature,
+                        lct_json,
+                        lms_json,
+                        parent_hash,
+                        tail_terminal,
+                        last_access,
+                        format_version,
+                    ) = row
+                    try:
+                        if lct_json:
+                            layer_cache_types = lct_cache.get(lct_json)
+                            if layer_cache_types is None:
+                                layer_cache_types = json_loads(lct_json)
+                                lct_cache[lct_json] = layer_cache_types
+                        else:
+                            layer_cache_types = None
+                        if lms_json:
+                            layer_meta_states = lms_cache.get(lms_json)
+                            if layer_meta_states is None:
+                                layer_meta_states = [
+                                    tuple(m) if m else () for m in json_loads(lms_json)
+                                ]
+                                lms_cache[lms_json] = layer_meta_states
+                        else:
+                            layer_meta_states = None
+                    except (ValueError, TypeError):
+                        continue
+                    bh_bytes = bh if type(bh) is bytes else bytes(bh)
+                    meta = meta_cls(
+                        bh_bytes,
+                        path_cls(fp),
+                        file_size,
+                        token_count,
+                        ctime_ns * 1e-9,
+                        last_access,
+                        num_layers,
+                        model_name,
+                        block_size,
+                        cache_signature,
+                        layer_cache_types,
+                        layer_meta_states,
+                        (
+                            (
+                                parent_hash
+                                if type(parent_hash) is bytes
+                                else bytes(parent_hash)
+                            )
+                            if parent_hash is not None
+                            else None
+                        ),
+                        bool(tail_terminal),
+                        mtime_ns,
+                        ctime_ns,
+                        format_version,
+                    )
+                    blocks[bh_bytes] = (fp, meta)
+
+                for row in conn.execute(
+                    "SELECT cache_signature_digest, source_block_hash, file_path, "
+                    "file_size, mtime_ns, ctime_ns, token_count, model_name, "
+                    "block_size, created_at, last_access FROM gdn_sidecars"
+                ):
+                    (
+                        digest,
+                        src_hash,
+                        fp,
+                        file_size,
+                        mtime_ns,
+                        ctime_ns,
+                        token_count,
+                        model_name,
+                        block_size,
+                        created_at,
+                        last_access,
+                    ) = row
+                    src_bytes = src_hash if type(src_hash) is bytes else bytes(src_hash)
+                    sidecar_meta = GDNCheckpointMetadata(
+                        source_block_hash=src_bytes,
+                        cache_signature_digest=digest,
+                        file_path=Path(fp),
+                        file_size=file_size,
+                        token_count=token_count,
+                        model_name=model_name,
+                        block_size=block_size,
+                        created_at=created_at,
+                        last_access=last_access,
+                        mtime_ns=mtime_ns,
+                        ctime_ns=ctime_ns,
+                    )
+                    sidecars[sidecar_meta.key] = (fp, sidecar_meta)
+            except sqlite3.DatabaseError as e:
+                logger.warning(
+                    "Corrupt SSD cache catalog during load (%s); quarantining and rebuilding",
+                    e,
+                )
+                self._quarantine_corrupt_locked()
+                with contextlib.suppress(Exception):
+                    self._conn = self._open_fresh_locked()
+                return {}, {}
+        return blocks, sidecars
+
+    @staticmethod
+    def _block_row(meta: PagedSSDBlockMetadata) -> tuple[Any, ...]:
+        lct_json = (
+            json.dumps(meta.layer_cache_types)
+            if meta.layer_cache_types is not None
+            else None
+        )
+        lms_json = (
+            json.dumps([list(m) if m else [] for m in meta.layer_meta_states])
+            if meta.layer_meta_states is not None
+            else None
+        )
+        ctime_ns = meta.ctime_ns or int(meta.created_at * 1_000_000_000)
+        return (
+            meta.block_hash,
+            str(meta.file_path),
+            int(meta.file_size),
+            int(meta.mtime_ns),
+            int(ctime_ns),
+            int(meta.token_count),
+            int(meta.num_layers),
+            meta.model_name,
+            int(meta.block_size),
+            meta.cache_signature,
+            lct_json,
+            lms_json,
+            meta.parent_hash,
+            1 if meta.tail_terminal else 0,
+            float(meta.last_access),
+            meta.format_version or _CACHE_FORMAT_VERSION,
+        )
+
+    @staticmethod
+    def _sidecar_row(meta: GDNCheckpointMetadata) -> tuple[Any, ...]:
+        ctime_ns = meta.ctime_ns or int(meta.created_at * 1_000_000_000)
+        return (
+            meta.cache_signature_digest,
+            meta.source_block_hash,
+            str(meta.file_path),
+            int(meta.file_size),
+            int(meta.mtime_ns),
+            int(ctime_ns),
+            int(meta.token_count),
+            meta.model_name,
+            int(meta.block_size),
+            float(meta.created_at),
+            float(meta.last_access),
+        )
+
+    def _apply_batch_locked(
+        self,
+        conn: sqlite3.Connection,
+        block_upserts: list[PagedSSDBlockMetadata],
+        block_deletes: list[bytes],
+        block_touches: list[tuple[bytes, float, int | None]],
+        sidecar_upserts: list[GDNCheckpointMetadata],
+        sidecar_deletes: list[tuple[str, bytes]],
+        sidecar_touches: list[tuple[str, bytes, float, int | None]],
+    ) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if block_deletes:
+                conn.executemany(
+                    "DELETE FROM blocks WHERE block_hash = ?",
+                    [(bh,) for bh in block_deletes],
+                )
+            if block_upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO blocks ("
+                    "block_hash, file_path, file_size, mtime_ns, ctime_ns, "
+                    "token_count, num_layers, model_name, block_size, cache_signature, "
+                    "layer_cache_types, layer_meta_states, parent_hash, tail_terminal, "
+                    "last_access, format_version"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [self._block_row(m) for m in block_upserts],
+                )
+            if block_touches:
+                with_mtime = [
+                    (la, mt, bh) for bh, la, mt in block_touches if mt is not None
+                ]
+                without_mtime = [(la, bh) for bh, la, mt in block_touches if mt is None]
+                if with_mtime:
+                    conn.executemany(
+                        "UPDATE blocks SET last_access = ?, mtime_ns = ? WHERE block_hash = ?",
+                        with_mtime,
+                    )
+                if without_mtime:
+                    conn.executemany(
+                        "UPDATE blocks SET last_access = ? WHERE block_hash = ?",
+                        without_mtime,
+                    )
+
+            if sidecar_deletes:
+                conn.executemany(
+                    "DELETE FROM gdn_sidecars "
+                    "WHERE cache_signature_digest = ? AND source_block_hash = ?",
+                    sidecar_deletes,
+                )
+            if sidecar_upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO gdn_sidecars ("
+                    "cache_signature_digest, source_block_hash, file_path, "
+                    "file_size, mtime_ns, ctime_ns, token_count, model_name, "
+                    "block_size, created_at, last_access"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [self._sidecar_row(m) for m in sidecar_upserts],
+                )
+            if sidecar_touches:
+                sc_with_mtime = [
+                    (la, mt, d, h) for d, h, la, mt in sidecar_touches if mt is not None
+                ]
+                sc_without_mtime = [
+                    (la, d, h) for d, h, la, mt in sidecar_touches if mt is None
+                ]
+                if sc_with_mtime:
+                    conn.executemany(
+                        "UPDATE gdn_sidecars SET last_access = ?, mtime_ns = ? "
+                        "WHERE cache_signature_digest = ? AND source_block_hash = ?",
+                        sc_with_mtime,
+                    )
+                if sc_without_mtime:
+                    conn.executemany(
+                        "UPDATE gdn_sidecars SET last_access = ? "
+                        "WHERE cache_signature_digest = ? AND source_block_hash = ?",
+                        sc_without_mtime,
+                    )
+            conn.execute("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+    def apply_reconciliation(
+        self,
+        *,
+        block_upserts: list[PagedSSDBlockMetadata],
+        block_deletes: list[bytes],
+        sidecar_upserts: list[GDNCheckpointMetadata],
+        sidecar_deletes: list[tuple[str, bytes]],
+    ) -> None:
+        """Persist startup reconciliation diffs in a single transaction."""
+        if (
+            not block_upserts
+            and not block_deletes
+            and not sidecar_upserts
+            and not sidecar_deletes
+        ):
+            return
+        with self._db_lock:
+            conn = self._ensure_open_locked()
+            if conn is None:
+                return
+            try:
+                self._apply_batch_locked(
+                    conn,
+                    block_upserts=block_upserts,
+                    block_deletes=block_deletes,
+                    block_touches=[],
+                    sidecar_upserts=sidecar_upserts,
+                    sidecar_deletes=sidecar_deletes,
+                    sidecar_touches=[],
+                )
+            except sqlite3.DatabaseError as e:
+                logger.warning(
+                    "SQLite error during startup catalog reconciliation (%s); recreating",
+                    e,
+                )
+                self._quarantine_corrupt_locked()
+                with contextlib.suppress(Exception):
+                    self._conn = self._open_fresh_locked()
+
+    def flush(self) -> None:
+        """Flush all pending coalesced catalog mutations in one transaction."""
+        with self._pending_lock:
+            if not (
+                self._pending_block_upserts
+                or self._pending_block_deletes
+                or self._pending_block_touches
+                or self._pending_sidecar_upserts
+                or self._pending_sidecar_deletes
+                or self._pending_sidecar_touches
+            ):
+                return
+            block_upserts = list(self._pending_block_upserts.values())
+            block_deletes = list(self._pending_block_deletes)
+            block_touches = [
+                (bh, la, mt) for bh, (la, mt) in self._pending_block_touches.items()
+            ]
+            sidecar_upserts = list(self._pending_sidecar_upserts.values())
+            sidecar_deletes = list(self._pending_sidecar_deletes)
+            sidecar_touches = [
+                (d, h, la, mt)
+                for (d, h), (la, mt) in self._pending_sidecar_touches.items()
+            ]
+            self._pending_block_upserts.clear()
+            self._pending_block_deletes.clear()
+            self._pending_block_touches.clear()
+            self._pending_sidecar_upserts.clear()
+            self._pending_sidecar_deletes.clear()
+            self._pending_sidecar_touches.clear()
+
+        with self._db_lock:
+            conn = self._ensure_open_locked()
+            if conn is None:
+                return
+            try:
+                self._apply_batch_locked(
+                    conn,
+                    block_upserts=block_upserts,
+                    block_deletes=block_deletes,
+                    block_touches=block_touches,
+                    sidecar_upserts=sidecar_upserts,
+                    sidecar_deletes=sidecar_deletes,
+                    sidecar_touches=sidecar_touches,
+                )
+            except sqlite3.DatabaseError as e:
+                logger.warning(
+                    "SQLite error flushing SSD cache catalog (%s); recreating",
+                    e,
+                )
+                self._quarantine_corrupt_locked()
+                with contextlib.suppress(Exception):
+                    self._conn = self._open_fresh_locked()
+
+    def close(self) -> None:
+        self.flush()
+        with self._db_lock:
+            self._closed = True
+            if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
+                self._conn = None
+
+
 class _SSDDirectory:
     """Files in one SSD cache directory, shared by every open manager on it."""
 
-    def __init__(self, max_size_bytes: int):
+    def __init__(self, max_size_bytes: int, cache_dir: Path | None = None):
         self.blocks = PagedSSDCacheIndex(max_size_bytes)
         self.gdn_sidecars = GDNCheckpointIndex(max_size_bytes)
+        self.catalog: _SSDCatalog | None = (
+            _SSDCatalog(Path(cache_dir)) if cache_dir is not None else None
+        )
+        if self.catalog is not None:
+            weakref.finalize(self, self.catalog.close)
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
@@ -2128,12 +2846,18 @@ class PagedSSDCacheManager:
         self._auto_size = auto_size
         self._max_size = max_size_bytes
         # Released in close(), so a directory with no open manager is rescanned.
-        self._ssd_directory: _SSDDirectory | None = _SSDDirectory(max_size_bytes)
+        self._ssd_directory: _SSDDirectory | None = None
         if cache_dir is not None and not hot_cache_only:
+            dir_key = Path(cache_dir)
             with _SSD_DIRECTORIES_LOCK:
-                self._ssd_directory = _SSD_DIRECTORIES.setdefault(
-                    Path(cache_dir), self._ssd_directory
-                )
+                existing_dir = _SSD_DIRECTORIES.get(dir_key)
+                if existing_dir is None:
+                    existing_dir = _SSDDirectory(max_size_bytes, cache_dir=dir_key)
+                    _SSD_DIRECTORIES[dir_key] = existing_dir
+                self._ssd_directory = existing_dir
+        else:
+            self._ssd_directory = _SSDDirectory(max_size_bytes)
+        self._catalog: _SSDCatalog | None = self._ssd_directory.catalog
         self._directory_index = self._ssd_directory.blocks
         # Blocks this manager can read; a view of ``_directory_index``.
         self._index = PagedSSDCacheIndex(max_size_bytes, self._directory_index)
@@ -2744,112 +3468,221 @@ class PagedSSDCacheManager:
     def _scan_existing_files(self) -> None:
         """Scan cache directory for existing files and build the compatible index.
 
+        Reconciles the persisted SQLite WAL metadata catalog against a single
+        ``os.scandir()`` pass across ``SUBDIR_CHARS`` and ``_gdn_sidecars``.
+        Unchanged files (matching ``file_size`` and ``mtime_ns``) reuse catalog
+        metadata without opening or parsing ``.safetensors`` headers.
+
         Only blocks compatible with the currently loaded model/layout are
         indexed. Incompatible blocks are left on disk so a shared SSD cache
         directory can safely serve multiple loaded models without one model's
         startup scan deleting another model's cache.
         """
-        logger.info(f"Scanning SSD cache directory: {self._cache_dir}")
+        cache_dir = self._cache_dir
+        if cache_dir is None:
+            return
+        logger.info(f"Scanning SSD cache directory: {cache_dir}")
 
         scanned = 0
         indexed = 0
+        catalog_hits = 0
         skipped_incompatible = 0
         skipped_incompatible_bytes = 0
         errors = 0
         orphaned_tmp_cleaned = 0
         unreadable_orphans = 0
-        added: list[PagedSSDBlockMetadata] = []
 
-        for subdir in self.SUBDIR_CHARS:
-            subdir_path = self._cache_dir / subdir
-            try:
-                dir_iter = os.scandir(subdir_path)
-            except OSError:
-                continue
-
-            with dir_iter:
-                for entry in dir_iter:
-                    name = entry.name
-                    if not name.endswith(".safetensors"):
-                        continue
-                    scanned += 1
-                    try:
-                        stem = name[:-12]
-                        known: PagedSSDBlockMetadata | None = None
-                        try:
-                            stem_hash = bytes.fromhex(stem)
-                        except ValueError:
-                            stem_hash = None
-                        if stem_hash is not None:
-                            candidate = self._directory_index.get(stem_hash)
-                            if (
-                                candidate is not None
-                                and str(candidate.file_path) == entry.path
-                            ):
-                                known = candidate
-
-                        if known is not None:
-                            metadata = copy.copy(known)
-                            from_disk = False
-                        else:
-                            file_path = Path(entry.path)
-                            disk_metadata = self._read_file_metadata(file_path)
-                            if disk_metadata is None:
-                                # An unreadable tmp file is a torn write. Skip recent
-                                # ones, which another manager may still be writing.
-                                try:
-                                    tmp_is_stale = (
-                                        time.time() - file_path.stat().st_mtime
-                                        > _STALE_TMP_CLEANUP_SECONDS
-                                    )
-                                except OSError:
-                                    tmp_is_stale = False
-                                if (
-                                    "_tmp_" in stem or stem.endswith("_tmp")
-                                ) and tmp_is_stale:
-                                    with contextlib.suppress(OSError):
-                                        file_path.unlink()
-                                    orphaned_tmp_cleaned += 1
-                                else:
-                                    unreadable_orphans += 1
-                                continue
-                            metadata = disk_metadata
-                            known = self._directory_index.get(metadata.block_hash)
-                            if known is not None:
-                                # Another manager's reads are newer than the file mtime.
-                                metadata.last_access = known.last_access
-                            from_disk = known is None
-
-                        if not self._is_compatible_block(metadata):
-                            skipped_incompatible += 1
-                            skipped_incompatible_bytes += metadata.file_size
-                            if from_disk:
-                                self._directory_index.add(metadata)
-                                added.append(metadata)
-                            continue
-                        self._index.add(metadata, sync_directory=from_disk)
-                        if from_disk:
-                            added.append(metadata)
-                        indexed += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to read {entry.path}: {e}")
-                        errors += 1
-
-        sidecars_indexed, sidecars_skipped, sidecars_bytes = (
-            self._scan_existing_gdn_sidecars()
+        catalog_blocks: dict[bytes, tuple[str, PagedSSDBlockMetadata]] = {}
+        catalog_sidecars: dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] = (
+            {}
         )
+        if self._catalog is not None:
+            # Flush any pending writes from another manager sharing this directory
+            # before loading the catalog snapshot.
+            self._catalog.flush()
+            catalog_blocks, catalog_sidecars = self._catalog.load_all()
 
-        # Another manager can evict a file after this scan read its header.
-        for metadata in added:
-            if not metadata.file_path.exists():
-                self._directory_index.remove(metadata.block_hash)
+        seen_block_hashes: set[bytes] = set()
+        catalog_block_upserts: list[PagedSSDBlockMetadata] = []
+        catalog_block_deletes: list[bytes] = []
+        compat_cache: dict[tuple[str, int, int, tuple[str, ...] | None, str], bool] = {}
+        lct_tuple_cache: dict[int, tuple[str, ...]] = {}
+        compatible_batch: list[tuple[PagedSSDBlockMetadata, bool]] = []
+        incompatible_batch: list[tuple[PagedSSDBlockMetadata, bool]] = []
+
+        evicted_during_scan = self._directory_index.register_scan_evictions()
+        dir_index_has_entries = self._directory_index.count > 0
+        _fromhex = bytes.fromhex
+        try:
+            for subdir in self.SUBDIR_CHARS:
+                subdir_path = cache_dir / subdir
+                try:
+                    dir_iter = os.scandir(subdir_path)
+                except OSError:
+                    continue
+
+                with dir_iter:
+                    for entry in dir_iter:
+                        name = entry.name
+                        if not name.endswith(".safetensors"):
+                            continue
+                        scanned += 1
+                        try:
+                            stem = name[:-12]
+                            known: PagedSSDBlockMetadata | None = None
+                            try:
+                                stem_hash = _fromhex(stem)
+                            except ValueError:
+                                stem_hash = None
+                            if dir_index_has_entries and stem_hash is not None:
+                                candidate = self._directory_index.get(stem_hash)
+                                if (
+                                    candidate is not None
+                                    and str(candidate.file_path) == entry.path
+                                ):
+                                    known = candidate
+
+                            if known is not None:
+                                metadata = known.__copy__()
+                                seen_block_hashes.add(metadata.block_hash)
+                                from_disk = False
+                            else:
+                                try:
+                                    entry_stat = entry.stat()
+                                except OSError:
+                                    continue
+
+                                catalog_entry = (
+                                    catalog_blocks.get(stem_hash)
+                                    if stem_hash is not None
+                                    else None
+                                )
+                                if (
+                                    catalog_entry is not None
+                                    and catalog_entry[1].file_size == entry_stat.st_size
+                                    and catalog_entry[1].mtime_ns
+                                    == entry_stat.st_mtime_ns
+                                    and catalog_entry[0] == entry.path
+                                    and catalog_entry[1].format_version
+                                    in _READABLE_CACHE_FORMAT_VERSIONS
+                                ):
+                                    metadata = catalog_entry[1]
+                                    catalog_hits += 1
+                                    seen_block_hashes.add(metadata.block_hash)
+                                    if dir_index_has_entries:
+                                        known = self._directory_index.get(
+                                            metadata.block_hash
+                                        )
+                                        if known is not None:
+                                            metadata.last_access = known.last_access
+                                    from_disk = known is None
+                                else:
+                                    file_path = Path(entry.path)
+                                    disk_metadata = self._read_file_metadata(file_path)
+                                    if disk_metadata is None:
+                                        # An unreadable tmp file is a torn write. Skip recent
+                                        # ones, which another manager may still be writing.
+                                        tmp_is_stale = (
+                                            time.time() - entry_stat.st_mtime
+                                            > _STALE_TMP_CLEANUP_SECONDS
+                                        )
+                                        if (
+                                            "_tmp_" in stem or stem.endswith("_tmp")
+                                        ) and tmp_is_stale:
+                                            with contextlib.suppress(OSError):
+                                                file_path.unlink()
+                                            orphaned_tmp_cleaned += 1
+                                        else:
+                                            unreadable_orphans += 1
+                                        if (
+                                            catalog_entry is not None
+                                            and stem_hash is not None
+                                        ):
+                                            catalog_block_deletes.append(stem_hash)
+                                        continue
+                                    metadata = disk_metadata
+                                    seen_block_hashes.add(metadata.block_hash)
+                                    known = self._directory_index.get(
+                                        metadata.block_hash
+                                    )
+                                    if known is not None:
+                                        # Another manager's reads are newer than the file mtime.
+                                        metadata.last_access = known.last_access
+                                    from_disk = known is None
+                                    catalog_block_upserts.append(metadata)
+
+                            lct = metadata.layer_cache_types
+                            if lct is not None:
+                                lct_id = id(lct)
+                                lct_tuple = lct_tuple_cache.get(lct_id)
+                                if lct_tuple is None:
+                                    lct_tuple = tuple(lct)
+                                    lct_tuple_cache[lct_id] = lct_tuple
+                            else:
+                                lct_tuple = None
+                            compat_key = (
+                                metadata.model_name,
+                                metadata.num_layers,
+                                metadata.block_size,
+                                lct_tuple,
+                                metadata.cache_signature,
+                            )
+                            is_compat = compat_cache.get(compat_key)
+                            if is_compat is None:
+                                is_compat = self._is_compatible_block(metadata)
+                                compat_cache[compat_key] = is_compat
+
+                            if not is_compat:
+                                skipped_incompatible += 1
+                                skipped_incompatible_bytes += metadata.file_size
+                                if from_disk:
+                                    incompatible_batch.append((metadata, True))
+                                continue
+                            compatible_batch.append((metadata, from_disk))
+                        except Exception as e:
+                            logger.warning(f"Failed to read {entry.path}: {e}")
+                            errors += 1
+
+            if incompatible_batch:
+                self._directory_index.add_batch(
+                    incompatible_batch, evicted=evicted_during_scan
+                )
+            if compatible_batch:
+                indexed = self._index.add_batch(
+                    compatible_batch, evicted=evicted_during_scan
+                )
+        finally:
+            self._directory_index.unregister_scan_evictions(evicted_during_scan)
+
+        # Prune catalog block rows whose files no longer exist on disk (unless
+        # concurrently held in _directory_index by another manager's pending write).
+        for bh in catalog_blocks:
+            if bh not in seen_block_hashes and not self._directory_index.contains(bh):
+                catalog_block_deletes.append(bh)
+
+        (
+            sidecars_indexed,
+            sidecars_skipped,
+            sidecars_bytes,
+            catalog_sidecar_upserts,
+            catalog_sidecar_deletes,
+        ) = self._scan_existing_gdn_sidecars(catalog_sidecars)
+
+        if self._catalog is not None:
+            self._catalog.apply_reconciliation(
+                block_upserts=catalog_block_upserts,
+                block_deletes=catalog_block_deletes,
+                sidecar_upserts=catalog_sidecar_upserts,
+                sidecar_deletes=catalog_sidecar_deletes,
+            )
 
         self._directory_index.sort_lru_by_last_access()
         self._gdn_sidecar_index.sort_lru_by_last_access()
 
         log_msg = (
             f"SSD cache scan complete: scanned={scanned}, indexed={indexed}, "
-            f"errors={errors}, total_size={format_bytes(self._tracked_ssd_size())}, "
+            f"catalog_hits={catalog_hits}, errors={errors}, "
+            f"total_size={format_bytes(self._tracked_ssd_size())}, "
             f"gdn_sidecars={sidecars_indexed}"
         )
         if skipped_incompatible > 0:
@@ -2885,64 +3718,127 @@ class PagedSSDCacheManager:
                 format_bytes(self._get_effective_max_size()),
             )
 
-    def _scan_existing_gdn_sidecars(self) -> tuple[int, int, int]:
-        """Index existing sidecars using only path and stat metadata.
+    def _scan_existing_gdn_sidecars(
+        self,
+        catalog_sidecars: (
+            dict[tuple[str, bytes], tuple[str, GDNCheckpointMetadata]] | None
+        ) = None,
+    ) -> tuple[
+        int,
+        int,
+        int,
+        list[GDNCheckpointMetadata],
+        list[tuple[str, bytes]],
+    ]:
+        """Index existing sidecars using only path, stat, and catalog metadata.
 
         The sidecar is an opaque safetensors file.  Startup must not load or
         rewrite it merely to rebuild the LRU index, so the signature digest and
         source hash are recovered from the namespace path and timestamps/sizes
-        are recovered from ``stat``.
+        are recovered from ``stat`` (reusing persisted catalog metadata when
+        ``file_size`` and ``mtime_ns`` match).
         """
+        catalog_sidecars = catalog_sidecars or {}
+        upserts: list[GDNCheckpointMetadata] = []
+        deletes: list[tuple[str, bytes]] = []
         if self._cache_dir is None:
-            return 0, 0, 0
+            return 0, 0, 0, upserts, deletes
         root = self._cache_dir / self._GDN_SIDECAR_DIRNAME
         if root.is_symlink() or not root.is_dir():
-            return 0, 0, 0
+            for key in catalog_sidecars:
+                if not self._gdn_sidecar_index.contains(key[1], key[0]):
+                    deletes.append(key)
+            return 0, 0, 0, upserts, deletes
 
         indexed = 0
         skipped = 0
         total_bytes = 0
-        for signature_dir in root.iterdir():
-            if signature_dir.is_symlink() or not signature_dir.is_dir():
-                continue
-            digest = signature_dir.name
-            if len(digest) != self._GDN_SIGNATURE_DIGEST_LENGTH:
-                skipped += 1
-                continue
-            try:
-                bytes.fromhex(digest)
-            except ValueError:
-                skipped += 1
-                continue
-            for file_path in signature_dir.glob("*.safetensors"):
+        seen_keys: set[tuple[str, bytes]] = set()
+        try:
+            root_iter = os.scandir(root)
+        except OSError:
+            return 0, 0, 0, upserts, deletes
+
+        with root_iter:
+            for sig_entry in root_iter:
                 try:
-                    source_hash = bytes.fromhex(file_path.stem)
-                    if (
-                        not source_hash
-                        or file_path.is_symlink()
-                        or not file_path.is_file()
+                    if sig_entry.is_symlink() or not sig_entry.is_dir(
+                        follow_symlinks=False
                     ):
-                        raise ValueError("invalid sidecar source hash or file")
-                    stat_result = file_path.stat()
-                    metadata = GDNCheckpointMetadata(
-                        source_block_hash=source_hash,
-                        cache_signature_digest=digest,
-                        file_path=file_path,
-                        file_size=stat_result.st_size,
-                        token_count=0,
-                        model_name="",
-                        block_size=0,
-                        created_at=stat_result.st_ctime,
-                        last_access=stat_result.st_mtime,
-                    )
-                    if not self._gdn_sidecar_index.contains(source_hash, digest):
-                        self._gdn_sidecar_index.add(metadata)
-                    indexed += 1
-                    total_bytes += stat_result.st_size
-                except (OSError, ValueError) as e:
+                        continue
+                except OSError:
+                    continue
+                digest = sig_entry.name
+                if len(digest) != self._GDN_SIGNATURE_DIGEST_LENGTH:
                     skipped += 1
-                    logger.debug("Skipping GDN sidecar %s: %s", file_path, e)
-        return indexed, skipped, total_bytes
+                    continue
+                try:
+                    bytes.fromhex(digest)
+                except ValueError:
+                    skipped += 1
+                    continue
+                try:
+                    sig_iter = os.scandir(sig_entry.path)
+                except OSError:
+                    continue
+                with sig_iter:
+                    for file_entry in sig_iter:
+                        name = file_entry.name
+                        if not name.endswith(".safetensors"):
+                            continue
+                        try:
+                            source_hash = bytes.fromhex(name[:-12])
+                            if (
+                                not source_hash
+                                or file_entry.is_symlink()
+                                or not file_entry.is_file(follow_symlinks=False)
+                            ):
+                                raise ValueError("invalid sidecar source hash or file")
+                            stat_result = file_entry.stat(follow_symlinks=False)
+                            key = (digest, source_hash)
+                            seen_keys.add(key)
+                            catalog_entry = catalog_sidecars.get(key)
+                            if (
+                                catalog_entry is not None
+                                and catalog_entry[1].file_size == stat_result.st_size
+                                and catalog_entry[1].mtime_ns == stat_result.st_mtime_ns
+                                and catalog_entry[0] == file_entry.path
+                            ):
+                                metadata = catalog_entry[1]
+                            else:
+                                metadata = GDNCheckpointMetadata(
+                                    source_block_hash=source_hash,
+                                    cache_signature_digest=digest,
+                                    file_path=Path(file_entry.path),
+                                    file_size=stat_result.st_size,
+                                    token_count=0,
+                                    model_name="",
+                                    block_size=0,
+                                    created_at=stat_result.st_ctime,
+                                    last_access=stat_result.st_mtime,
+                                    mtime_ns=stat_result.st_mtime_ns,
+                                    ctime_ns=stat_result.st_ctime_ns,
+                                )
+                                upserts.append(metadata)
+                            if not self._gdn_sidecar_index.contains(
+                                source_hash, digest
+                            ):
+                                self._gdn_sidecar_index.add(metadata)
+                            indexed += 1
+                            total_bytes += stat_result.st_size
+                        except (OSError, ValueError) as e:
+                            skipped += 1
+                            logger.debug(
+                                "Skipping GDN sidecar %s: %s", file_entry.path, e
+                            )
+
+        for key in catalog_sidecars:
+            if key not in seen_keys and not self._gdn_sidecar_index.contains(
+                key[1], key[0]
+            ):
+                deletes.append(key)
+
+        return indexed, skipped, total_bytes, upserts, deletes
 
     def commit_gdn_checkpoint_file(
         self,
@@ -3013,19 +3909,29 @@ class PagedSSDCacheManager:
                     # order from a meaningful mtime rather than stale staging age.
                     with contextlib.suppress(OSError):
                         os.utime(final_path, (committed_at, committed_at))
-                    self._gdn_sidecar_index.add(
-                        GDNCheckpointMetadata(
-                            source_block_hash=source_block_hash,
-                            cache_signature_digest=signature_digest,
-                            file_path=final_path,
-                            file_size=staged_stat.st_size,
-                            token_count=int(token_count),
-                            model_name=model_name,
-                            block_size=int(block_size),
-                            created_at=committed_at,
-                            last_access=committed_at,
-                        )
+                    try:
+                        final_stat = final_path.stat()
+                        final_mtime_ns = final_stat.st_mtime_ns
+                        final_ctime_ns = final_stat.st_ctime_ns
+                    except OSError:
+                        final_mtime_ns = int(committed_at * 1_000_000_000)
+                        final_ctime_ns = final_mtime_ns
+                    sidecar_meta = GDNCheckpointMetadata(
+                        source_block_hash=source_block_hash,
+                        cache_signature_digest=signature_digest,
+                        file_path=final_path,
+                        file_size=staged_stat.st_size,
+                        token_count=int(token_count),
+                        model_name=model_name,
+                        block_size=int(block_size),
+                        created_at=committed_at,
+                        last_access=committed_at,
+                        mtime_ns=final_mtime_ns,
+                        ctime_ns=final_ctime_ns,
                     )
+                    self._gdn_sidecar_index.add(sidecar_meta)
+                    if self._catalog is not None:
+                        self._catalog.enqueue_sidecar_upsert(sidecar_meta)
                     return final_path
                 except OSError:
                     if old is not None and self._is_safe_gdn_sidecar_file(
@@ -3080,6 +3986,10 @@ class PagedSSDCacheManager:
                     self._gdn_sidecar_index.remove(
                         source_block_hash, candidate_digest
                     )
+                    if self._catalog is not None:
+                        self._catalog.enqueue_sidecar_delete(
+                            candidate_digest, source_block_hash
+                        )
                     continue
                 metadata = candidate_metadata
                 signature_digest = candidate_digest
@@ -3099,12 +4009,22 @@ class PagedSSDCacheManager:
                 self._gdn_legacy_fp32_fallbacks += 1
 
             self._gdn_sidecar_index.touch(source_block_hash, signature_digest)
+            touched_mtime_ns: int | None = None
             try:
                 # Persist the LRU touch across manager restarts without
                 # touching the opaque safetensors payload itself.
                 os.utime(metadata.file_path, None)
+                touched_mtime_ns = metadata.file_path.stat().st_mtime_ns
+                metadata.mtime_ns = touched_mtime_ns
             except OSError as e:
                 logger.debug("Failed to persist GDN sidecar LRU touch: %s", e)
+            if self._catalog is not None:
+                self._catalog.enqueue_sidecar_touch(
+                    signature_digest,
+                    source_block_hash,
+                    metadata.last_access,
+                    touched_mtime_ns,
+                )
             return GDNCheckpointLookup(
                 file_path=metadata.file_path,
                 requested_state_dtype=requested_state_dtype,
@@ -3138,6 +4058,10 @@ class PagedSSDCacheManager:
                 self._gdn_sidecar_index.remove(
                     source_block_hash, signature_digest
                 )
+                if self._catalog is not None:
+                    self._catalog.enqueue_sidecar_delete(
+                        signature_digest, source_block_hash
+                    )
             return False
 
     def forget_gdn_checkpoint(
@@ -3166,6 +4090,11 @@ class PagedSSDCacheManager:
                 deleted = self._unlink_gdn_sidecar_file(metadata)
                 if not deleted:
                     self._gdn_sidecar_index.add(metadata)
+                elif self._catalog is not None:
+                    self._catalog.enqueue_sidecar_delete(
+                        metadata.cache_signature_digest,
+                        metadata.source_block_hash,
+                    )
                 return deleted
             except OSError as e:
                 # Restore accounting if the file could not be removed. The
@@ -3596,6 +4525,9 @@ class PagedSSDCacheManager:
                 layer_meta_states=layer_meta_states,
                 parent_hash=bytes.fromhex(parent_hash_hex) if parent_hash_hex else None,
                 tail_terminal=metadata.get("tail_terminal") == "1",
+                mtime_ns=file_stat.st_mtime_ns,
+                ctime_ns=file_stat.st_ctime_ns,
+                format_version=str(cache_version or ""),
             )
         except Exception as e:
             logger.debug(f"Failed to read metadata from {file_path}: {e}")
@@ -3644,6 +4576,8 @@ class PagedSSDCacheManager:
                 )
 
                 renamed = False
+                catalog_meta_to_upsert: PagedSSDBlockMetadata | None = None
+                evicted_during_write = False
                 with self._file_op_lock_for_hash(block_hash), self._write_commit_lock:
                     if self._pending_write_buffer_get(block_hash) is not entry:
                         temp_path.unlink(missing_ok=True)
@@ -3661,6 +4595,37 @@ class PagedSSDCacheManager:
                         with contextlib.suppress(Exception):
                             file_path.unlink()
                         self._directory_index.remove(block_hash)
+                        evicted_during_write = True
+                    else:
+                        try:
+                            file_stat = os.stat(file_path)
+                            mtime_ns = file_stat.st_mtime_ns
+                            ctime_ns = file_stat.st_ctime_ns
+                        except OSError:
+                            now_ns = time.time_ns()
+                            mtime_ns = now_ns
+                            ctime_ns = now_ns
+                        fmt_ver = str(
+                            entry["file_metadata"].get(
+                                "omlx_cache_format_version", _CACHE_FORMAT_VERSION
+                            )
+                        )
+                        idx_meta = self._index.get(block_hash)
+                        if idx_meta is not None:
+                            idx_meta.mtime_ns = mtime_ns
+                            idx_meta.ctime_ns = ctime_ns
+                            idx_meta.format_version = fmt_ver
+                            dir_meta = self._directory_index.get(block_hash)
+                            if dir_meta is not None:
+                                dir_meta.mtime_ns = mtime_ns
+                                dir_meta.ctime_ns = ctime_ns
+                                dir_meta.format_version = fmt_ver
+                            catalog_meta_to_upsert = copy.copy(idx_meta)
+                if self._catalog is not None:
+                    if evicted_during_write:
+                        self._catalog.enqueue_block_delete(block_hash)
+                    elif catalog_meta_to_upsert is not None:
+                        self._catalog.enqueue_block_upsert(catalog_meta_to_upsert)
                 if renamed:
                     if deferred_parent_fsyncs is None:
                         _fsync_parent_dir(file_path)
@@ -3717,6 +4682,8 @@ class PagedSSDCacheManager:
                         self._index.remove(block_hash)
                         with contextlib.suppress(Exception):
                             file_path.unlink(missing_ok=True)
+                        if self._catalog is not None:
+                            self._catalog.enqueue_block_delete(block_hash)
                 return False
 
     @contextlib.contextmanager
@@ -3781,57 +4748,65 @@ class PagedSSDCacheManager:
         standard file I/O operations.
         """
         stop_after_burst = False
-        while not stop_after_burst:
-            if self._writer_shutdown.is_set() and self._write_queue.empty():
-                break
-            item = None
-            try:
-                item = self._write_queue.get(timeout=1.0)
-            except queue.Empty:
-                # Exit if shutdown was requested and queue is empty
-                if self._writer_shutdown.is_set():
+        try:
+            while not stop_after_burst:
+                if self._writer_shutdown.is_set() and self._write_queue.empty():
                     break
-                continue
-
-            if item is None:  # Sentinel for shutdown
-                break
-
-            burst = [item]
-            item = None
-            while True:
+                item = None
                 try:
-                    queued = self._write_queue.get_nowait()
+                    item = self._write_queue.get(timeout=1.0)
                 except queue.Empty:
-                    break
-                if queued is None:  # Sentinel for shutdown
-                    stop_after_burst = True
-                    break
-                burst.append(queued)
+                    if self._catalog is not None and self._catalog.has_pending():
+                        self._catalog.flush()
+                    # Exit if shutdown was requested and queue is empty
+                    if self._writer_shutdown.is_set():
+                        break
+                    continue
 
-            deferred_parent_fsyncs: dict[Path, Path] = {}
-            completed: list[tuple[bytes, dict, bool]] = []
-            block_hash = entry = burst_item = None
-            try:
-                for burst_item in burst:
-                    block_hash, entry = burst_item
-                    ok = self._write_block_file(
-                        block_hash,
-                        entry,
-                        source="background",
-                        deferred_parent_fsyncs=deferred_parent_fsyncs,
-                    )
-                    completed.append((block_hash, entry, ok))
-                burst.clear()
-                for sample_path in deferred_parent_fsyncs.values():
-                    _fsync_parent_dir(sample_path)
-                for block_hash, entry, ok in completed:
-                    self._finish_write(block_hash, entry, ok)
-            finally:
-                # Avoid pinning the last raw tensor-byte batch while the
-                # writer thread blocks waiting for more work.
+                if item is None:  # Sentinel for shutdown
+                    break
+
+                burst = [item]
+                item = None
+                while True:
+                    try:
+                        queued = self._write_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if queued is None:  # Sentinel for shutdown
+                        stop_after_burst = True
+                        break
+                    burst.append(queued)
+
+                deferred_parent_fsyncs: dict[Path, Path] = {}
+                completed: list[tuple[bytes, dict, bool]] = []
                 block_hash = entry = burst_item = None
-                burst.clear()
-                completed.clear()
+                try:
+                    for burst_item in burst:
+                        block_hash, entry = burst_item
+                        ok = self._write_block_file(
+                            block_hash,
+                            entry,
+                            source="background",
+                            deferred_parent_fsyncs=deferred_parent_fsyncs,
+                        )
+                        completed.append((block_hash, entry, ok))
+                    burst.clear()
+                    for sample_path in deferred_parent_fsyncs.values():
+                        _fsync_parent_dir(sample_path)
+                    if self._catalog is not None:
+                        self._catalog.flush()
+                    for block_hash, entry, ok in completed:
+                        self._finish_write(block_hash, entry, ok)
+                finally:
+                    # Avoid pinning the last raw tensor-byte batch while the
+                    # writer thread blocks waiting for more work.
+                    block_hash = entry = burst_item = None
+                    burst.clear()
+                    completed.clear()
+        finally:
+            if self._catalog is not None:
+                self._catalog.flush()
 
     def _serialize_layer_cache_types(self, layer_cache_types: list[str]) -> str:
         key = tuple(layer_cache_types)
@@ -3933,6 +4908,10 @@ class PagedSSDCacheManager:
             and self._is_compatible_block(indexed_metadata)
         ):
             self._index.touch(block_hash)
+            if self._catalog is not None:
+                self._catalog.enqueue_block_touch(
+                    block_hash, indexed_metadata.last_access, None
+                )
             self._stats["hits"] += 1
             return "hit", None
         if indexed_metadata is not None:
@@ -4801,6 +5780,12 @@ class PagedSSDCacheManager:
                     return None, None
                 return None, None
             self._index.touch(block_hash)
+            if self._catalog is not None:
+                touched_meta = self._index.get(block_hash)
+                if touched_meta is not None:
+                    self._catalog.enqueue_block_touch(
+                        block_hash, touched_meta.last_access, None
+                    )
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4824,6 +5809,8 @@ class PagedSSDCacheManager:
         if not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
+            if self._catalog is not None:
+                self._catalog.enqueue_block_delete(block_hash)
             self._stats["misses"] += 1
             return None, None
 
@@ -4832,6 +5819,8 @@ class PagedSSDCacheManager:
                 arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
             except FileNotFoundError:
                 self._index.remove(block_hash)
+                if self._catalog is not None:
+                    self._catalog.enqueue_block_delete(block_hash)
                 self._stats["misses"] += 1
                 return None, None
 
@@ -4841,6 +5830,8 @@ class PagedSSDCacheManager:
                 not in _READABLE_CACHE_FORMAT_VERSIONS
             ):
                 self._index.remove(block_hash)
+                if self._catalog is not None:
+                    self._catalog.enqueue_block_delete(block_hash)
                 self._stats["misses"] += 1
                 return None, None
 
@@ -4873,8 +5864,15 @@ class PagedSSDCacheManager:
             )
 
             self._index.touch(block_hash)
+            touched_mtime_ns: int | None = None
             with contextlib.suppress(OSError):
                 os.utime(file_path, None)
+                touched_mtime_ns = os.stat(file_path).st_mtime_ns
+                block_metadata.mtime_ns = touched_mtime_ns
+            if self._catalog is not None:
+                self._catalog.enqueue_block_touch(
+                    block_hash, block_metadata.last_access, touched_mtime_ns
+                )
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4892,6 +5890,8 @@ class PagedSSDCacheManager:
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
             self._index.remove(block_hash)
+            if self._catalog is not None:
+                self._catalog.enqueue_block_delete(block_hash)
             try:
                 file_path.unlink()
             except Exception as unlink_err:
@@ -5461,7 +6461,10 @@ class PagedSSDCacheManager:
                 return False
             file_path = metadata.file_path
 
-        return self._unlink_block_file_guarded(block_hash, file_path)
+        deleted = self._unlink_block_file_guarded(block_hash, file_path)
+        if deleted and self._catalog is not None:
+            self._catalog.enqueue_block_delete(block_hash)
+        return deleted
 
     # Use at most 99% of available disk space to avoid filling disk completely
     _DISK_SAFE_RATIO = 0.99
@@ -5678,8 +6681,15 @@ class PagedSSDCacheManager:
                     restore_index.add(metadata)
                     self._stats["evict_unlink_failures"] += 1
                     return
+                if self._catalog is not None:
+                    self._catalog.enqueue_sidecar_delete(
+                        metadata.cache_signature_digest,
+                        metadata.source_block_hash,
+                    )
             else:
                 metadata.file_path.unlink(missing_ok=True)
+                if self._catalog is not None:
+                    self._catalog.enqueue_block_delete(metadata.block_hash)
             self._stats["evictions"] += 1
         except OSError as e:
             restore_index = source_index or self._directory_index
@@ -5833,12 +6843,19 @@ class PagedSSDCacheManager:
         for block_hash, file_path in blocks_to_unlink:
             if self._unlink_block_file_guarded(block_hash, file_path):
                 count += 1
+                if self._catalog is not None:
+                    self._catalog.enqueue_block_delete(block_hash)
 
         for sidecar_meta in sidecars_to_unlink:
             restore_sidecar = False
             try:
                 if self._unlink_gdn_sidecar_file(sidecar_meta):
                     count += 1
+                    if self._catalog is not None:
+                        self._catalog.enqueue_sidecar_delete(
+                            sidecar_meta.cache_signature_digest,
+                            sidecar_meta.source_block_hash,
+                        )
                 else:
                     restore_sidecar = True
             except OSError as e:
@@ -5855,6 +6872,9 @@ class PagedSSDCacheManager:
                         sidecar_meta.cache_signature_digest,
                     ):
                         self._gdn_sidecar_index.add(sidecar_meta)
+
+        if self._catalog is not None:
+            self._catalog.flush()
 
         logger.info(f"Cleared SSD cache: deleted {count} files")
         return count
@@ -6093,12 +7113,16 @@ class PagedSSDCacheManager:
                     f"SSD cache writer thread did not stop within {timeout}s"
                 )
 
+        if self._catalog is not None:
+            self._catalog.flush()
+
         # Clear hot cache and pending write buffer
         with self._hot_cache_lock:
             self._hot_cache.clear()
             self._hot_cache_total_bytes = 0
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.forget_owner(self)
+        self._catalog = None
         self._ssd_directory = None
         # A writer that outlived the join still has to commit its queue.
         if not (self._writer_thread and self._writer_thread.is_alive()):

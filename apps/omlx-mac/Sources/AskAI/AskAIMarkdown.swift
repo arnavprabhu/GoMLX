@@ -132,3 +132,12 @@ private struct AskAIBlockquote: View {
         .markdownMargin(top: 0, bottom: 10)
     }
 }
+
+enum AskAIMarkdownParser {
+    /// Parses a Markdown string through `MarkdownUI`/`swift-cmark` and returns
+    /// the rendered plain-text UTF-8 byte count. Used by tests and benchmarks.
+    @MainActor
+    static func renderPlainTextByteCount(_ markdown: String) -> Int {
+        MarkdownContent(markdown).renderPlainText().utf8.count
+    }
+}

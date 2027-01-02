@@ -1506,3 +1506,130 @@ def test_sha_pinning_staged_mode_reads_git_index(tmp_path: Path) -> None:
     assert result_staged.failed
     assert len(result_staged.sha_pinning_violations) == 1
     assert ".pre-commit-config.yaml:3:" in result_staged.sha_pinning_violations[0]
+
+
+def _parse_top_level_concurrency(workflow_text: str) -> dict[str, str]:
+    """Extract key/value pairs from the top-level ``concurrency:`` mapping."""
+    lines = workflow_text.splitlines()
+    in_concurrency = False
+    result: dict[str, str] = {}
+    for line in lines:
+        stripped = line.strip()
+        if not in_concurrency:
+            if line.startswith("concurrency:"):
+                in_concurrency = True
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        key, sep, raw_value = stripped.partition(":")
+        if sep:
+            value = raw_value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            result[key.strip()] = value
+    return result
+
+
+def _eval_ci_group(group_expr: str, ctx: dict[str, str]) -> str:
+    """Evaluate simple ``${{ github.<field> }}`` substitutions in a group string."""
+
+    def _replace(match: re.Match[str]) -> str:
+        expr = match.group(1).strip()
+        assert expr in ctx, f"Unsupported expression in concurrency.group: {expr}"
+        return ctx[expr]
+
+    return re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", _replace, group_expr)
+
+
+def _eval_cancel_in_progress(cancel_expr: str, event_name: str) -> bool:
+    """Evaluate ``cancel-in-progress`` for a given ``github.event_name``."""
+    lowered = cancel_expr.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    match = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", cancel_expr)
+    assert match is not None, f"Unexpected cancel-in-progress value: {cancel_expr}"
+    clauses = [clause.strip() for clause in match.group(1).split("||")]
+    for clause in clauses:
+        eq_match = re.fullmatch(
+            r"github\.event_name\s*==\s*['\"]([^'\"]+)['\"]", clause
+        )
+        assert eq_match is not None, f"Unsupported cancel-in-progress clause: {clause}"
+        if event_name == eq_match.group(1):
+            return True
+    return False
+
+
+def test_ci_workflow_concurrency_cancels_superseded_main_pushes_and_isolates_scheduled() -> (
+    None
+):
+    ci_yml = (_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    concurrency = _parse_top_level_concurrency(ci_yml)
+    assert "group" in concurrency, "ci.yml must define concurrency.group"
+    assert (
+        "cancel-in-progress" in concurrency
+    ), "ci.yml must define concurrency.cancel-in-progress"
+
+    group_expr = concurrency["group"]
+    cancel_expr = concurrency["cancel-in-progress"]
+
+    # Main push runs must share one concurrency group and never fall back to run_id.
+    assert "github.run_id" not in group_expr
+
+    push_run_1 = _eval_ci_group(
+        group_expr,
+        {
+            "github.workflow": "CI",
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+        },
+    )
+    push_run_2 = _eval_ci_group(
+        group_expr,
+        {
+            "github.workflow": "CI",
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+        },
+    )
+    pr_run = _eval_ci_group(
+        group_expr,
+        {
+            "github.workflow": "CI",
+            "github.event_name": "pull_request",
+            "github.ref": "refs/pull/42/merge",
+        },
+    )
+    schedule_run = _eval_ci_group(
+        group_expr,
+        {
+            "github.workflow": "CI",
+            "github.event_name": "schedule",
+            "github.ref": "refs/heads/main",
+        },
+    )
+    dispatch_run = _eval_ci_group(
+        group_expr,
+        {
+            "github.workflow": "CI",
+            "github.event_name": "workflow_dispatch",
+            "github.ref": "refs/heads/main",
+        },
+    )
+
+    assert push_run_1 == push_run_2
+    assert push_run_1 != pr_run
+    assert push_run_1 != schedule_run
+    assert push_run_1 != dispatch_run
+    assert schedule_run != dispatch_run
+
+    # Cancel superseded push and pull_request runs, but preserve schedule and manual runs.
+    assert _eval_cancel_in_progress(cancel_expr, "push") is True
+    assert _eval_cancel_in_progress(cancel_expr, "pull_request") is True
+    assert _eval_cancel_in_progress(cancel_expr, "schedule") is False
+    assert _eval_cancel_in_progress(cancel_expr, "workflow_dispatch") is False

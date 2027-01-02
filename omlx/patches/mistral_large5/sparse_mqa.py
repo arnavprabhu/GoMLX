@@ -11,7 +11,7 @@ from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from . import sparse_mqa_nax
 from .config import TextConfig
-from .kernels import indexer_scores_h4_d128
+from .kernels import indexer_mask_sentinel, indexer_scores_h4_d128
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -101,13 +101,14 @@ class MistralLarge5Indexer(nn.Module):
                 index_fast.is_native_available()
                 and self.index_topk in _NATIVE_TOPK_SIZES
             )
+            out_dtype = q_chunk.dtype if use_native_topk else mx.float32
             return indexer_scores_h4_d128(
                 q_chunk,
                 k,
                 w_chunk,
                 q_offset,
-                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
-                sentinel=-1e30 if use_native_topk else -float("inf"),
+                out_dtype=out_dtype,
+                sentinel=indexer_mask_sentinel(out_dtype),
             )
 
         q_h = q_chunk.transpose(0, 2, 1, 3)
@@ -135,8 +136,12 @@ class MistralLarge5Indexer(nn.Module):
             and self.index_topk in _NATIVE_TOPK_SIZES
             and q_chunk.dtype in (mx.bfloat16, mx.float16)
         ):
-            sentinel = mx.array(-1e30, dtype=mx.float32)
-            scores = mx.where(mx.isfinite(scores), scores, sentinel).astype(
+            finfo = mx.finfo(q_chunk.dtype)
+            lo = mx.array(float(finfo.min), dtype=mx.float32)
+            hi = mx.array(float(finfo.max), dtype=mx.float32)
+            sentinel = mx.array(indexer_mask_sentinel(q_chunk.dtype), dtype=mx.float32)
+            clamped = mx.clip(scores, lo, hi)
+            scores = mx.where(mx.isfinite(scores), clamped, sentinel).astype(
                 q_chunk.dtype
             )
         return scores
@@ -243,8 +248,17 @@ class MistralSparseMQAAttention(nn.Module):
         offset = kv_len - q_len
         q_pos = mx.arange(offset, kv_len, dtype=mx.int32)[None, :, None]
         valid = topk_idx <= q_pos
+        additive_bias: mx.array | None = None
         if isinstance(mask, mx.array) and mask.ndim == 4:
-            valid = valid & mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
+            gathered_mask = mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
+            if mask.dtype == mx.bool_:
+                valid = valid & gathered_mask
+            else:
+                additive_bias = mx.where(
+                    valid,
+                    gathered_mask.astype(mx.float32),
+                    mx.array(-mx.inf, dtype=mx.float32),
+                )
 
         if q_len == 1:
             idx_1 = topk_idx[:, 0, :]
@@ -254,6 +268,14 @@ class MistralSparseMQAAttention(nn.Module):
             v_sel = mx.take_along_axis(values.squeeze(1), idx_1[:, :, None], axis=1)[
                 :, None, :, :
             ]
+            if additive_bias is not None:
+                scores = (
+                    mx.matmul(queries, k_sel.swapaxes(-1, -2)).astype(mx.float32)
+                    * self.scale
+                    + additive_bias[:, None, :, :]
+                )
+                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+                return mx.matmul(probs, v_sel)
             sel_mask = valid[:, None, :, :]
             return mx.fast.scaled_dot_product_attention(
                 queries, k_sel, v_sel, scale=self.scale, mask=sel_mask
@@ -281,6 +303,9 @@ class MistralSparseMQAAttention(nn.Module):
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
+            bias_c = (
+                additive_bias[:, start:end, :] if additive_bias is not None else None
+            )
             if b_idx is None:
                 k_sel = k_flat[0][idx_c]
                 v_sel = v_flat[0][idx_c]
@@ -288,12 +313,15 @@ class MistralSparseMQAAttention(nn.Module):
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]
 
-            if q_len >= _SPARSE_MQA_BATCHED_ROWS:
+            if q_len >= _SPARSE_MQA_BATCHED_ROWS or bias_c is not None:
                 scores = (
                     mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32)
                     * self.scale
                 )
-                scores = mx.where(val_c[:, :, None, :], scores, -mx.inf)
+                if bias_c is not None:
+                    scores = scores + bias_c[:, :, None, :]
+                else:
+                    scores = mx.where(val_c[:, :, None, :], scores, -mx.inf)
                 probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
                 outs.append(mx.matmul(probs, v_sel).transpose(0, 2, 1, 3))
                 continue

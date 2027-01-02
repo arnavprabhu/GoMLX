@@ -135,6 +135,7 @@ def _run_mac_app_gate(
 
 
 class TestMacAppChangeDetector:
+
     @pytest.mark.parametrize(
         "changed_path",
         [
@@ -143,6 +144,7 @@ class TestMacAppChangeDetector:
             "apps/omlx-mac/Tests/oMLXTests/ServerProcessIntegrationTests.swift",
             "apps/omlx-mac/oMLX.xcodeproj/project.pbxproj",
             ".github/workflows/ci.yml",
+            ".github/scripts/summarize_xcresult.py",
         ],
     )
     def test_matches_mac_app_and_workflow_paths(
@@ -249,7 +251,10 @@ class TestMacAppBuildGateWiring:
         assert changes["runs-on"] == "ubuntu-latest"
         assert isinstance(changes["timeout-minutes"], int)
         assert changes["timeout-minutes"] <= 10
-        assert changes["outputs"] == {"mac_app": "${{ steps.detect.outputs.mac_app }}"}
+        assert changes["outputs"] == {
+            "mac_app": "${{ steps.detect.outputs.mac_app }}",
+            "custom_kernels": "${{ steps.detect.outputs.custom_kernels }}",
+        }
         changes_steps = _get_job_steps(changes)
         checkout_with = changes_steps[0].get("with")
         assert isinstance(checkout_with, dict)

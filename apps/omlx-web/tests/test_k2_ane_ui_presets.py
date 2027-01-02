@@ -54,24 +54,26 @@ def test_shared_ane_web_state_preserves_backend_default_and_saved_fraction(
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required")
-    source = (Path(__file__).parents[1] / "omlx_web/static/js/dashboard.js").read_text()
-    method = re.search(
-        r"^            buildModelSettingsState\([^\n]*\) \{.*?^            \},",
-        source,
-        re.M | re.S,
-    ).group()
+    dashboard_path = Path(__file__).parents[1] / "omlx_web/static/js/dashboard.js"
     metadata = _model_options({"config_model_type": model_type}, None)
     saved = {
         "qwen35_ane_prefill_enabled": True,
         "qwen35_ane_prefill_fraction": saved_fraction,
         "qwen35_ane_prefill_shared_fraction": 0,
     }
-    script = (
-        "const OCR_CONFIG_MODEL_TYPES = new Set(); const app = {isDiffusionModel: () => false, buildCtKwargEntries: () => [],"
-        + method
-        + "};"
-    )
-    script += f"console.log(JSON.stringify(app.buildModelSettingsState({json.dumps(metadata)}, {json.dumps(saved)})));"
+    script = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync({json.dumps(str(dashboard_path))}, 'utf8');
+const ctx = vm.createContext({{
+    localStorage: {{ getItem: () => null }},
+    window: {{ t: (key) => key }},
+    console,
+}});
+vm.runInContext(source, ctx);
+const app = vm.runInContext('dashboard()', ctx);
+console.log(JSON.stringify(app.buildModelSettingsState({json.dumps(metadata)}, {json.dumps(saved)})));
+"""
     state = json.loads(subprocess.check_output([node, "-e", script], text=True))
     assert state["qwen35_ane_prefill_enabled"] is True
     assert state["qwen35_ane_prefill_fraction"] == (
