@@ -395,16 +395,16 @@ def _init_temp_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, base_sha
 
 
-def _run_change_detector(
+def _run_change_detector_outputs(
     repo: Path,
     *,
     event_name: str,
     pr_base_sha: str = "",
     push_before_sha: str = "",
-) -> str:
+) -> dict[str, str]:
     workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["custom-kernels"]["steps"]
-    detect_step = next(step for step in steps if step.get("id") == "changes")
+    steps = workflow["jobs"]["changes"]["steps"]
+    detect_step = next(step for step in steps if step.get("id") == "detect")
     output_file = repo / ".github_output"
     output_file.write_text("", encoding="utf-8")
     env = {
@@ -428,7 +428,48 @@ def _run_change_detector(
         if "=" in line:
             key, value = line.split("=", 1)
             outputs[key] = value
-    return outputs["run"]
+    return outputs
+
+
+def _run_change_detector(
+    repo: Path,
+    *,
+    event_name: str,
+    pr_base_sha: str = "",
+    push_before_sha: str = "",
+) -> str:
+    return _run_change_detector_outputs(
+        repo,
+        event_name=event_name,
+        pr_base_sha=pr_base_sha,
+        push_before_sha=push_before_sha,
+    )["custom_kernels"]
+
+
+def _run_custom_kernels_gate(
+    *,
+    changes_result: str,
+    custom_kernels_changed: str,
+    kernels_result: str,
+) -> subprocess.CompletedProcess[str]:
+    workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["custom-kernels"]["steps"]
+    assert len(steps) == 1
+    run_script = steps[0].get("run")
+    assert isinstance(run_script, str)
+    env = {
+        **os.environ,
+        "CHANGES_RESULT": changes_result,
+        "CUSTOM_KERNELS_CHANGED": custom_kernels_changed,
+        "KERNELS_RESULT": kernels_result,
+    }
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", run_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _install_fake_quant_matmul_fast(
@@ -896,7 +937,7 @@ class TestCustomKernelsWorkflow:
 
     def test_custom_kernels_runs_all_native_suites_and_uploads_results(self) -> None:
         ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
-        steps = ci["jobs"]["custom-kernels"]["steps"]
+        steps = ci["jobs"]["custom-kernels-run"]["steps"]
 
         pytest_step = next(
             step
@@ -917,8 +958,7 @@ class TestCustomKernelsWorkflow:
         )
         assert upload_step["with"]["name"] == "custom-kernels-test-results"
         assert upload_step["with"]["path"] == "custom-kernels-test-results.xml"
-        assert "always()" in upload_step["if"]
-        assert "steps.changes.outputs.run == 'true'" in upload_step["if"]
+        assert upload_step["if"] == "always()"
 
     def test_makefile_test_kernels_matches_ci_suite(self) -> None:
         makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
@@ -970,7 +1010,7 @@ class TestCustomKernelsWorkflow:
     def test_custom_kernels_runs_and_verifies_native_property_tests(self) -> None:
         verify = _load_verify_module()
         ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
-        steps = ci["jobs"]["custom-kernels"]["steps"]
+        steps = ci["jobs"]["custom-kernels-run"]["steps"]
         verify_idx = next(
             i
             for i, step in enumerate(steps)
@@ -1011,3 +1051,103 @@ class TestCustomKernelsWorkflow:
             verify.NAX_PROPERTY_TEST,
         }
         assert expected_props <= marked_props, expected_props - marked_props
+
+
+class TestCustomKernelsGateWiring:
+    def test_workflow_jobs_and_shallow_checkout_wiring(self) -> None:
+        ci = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        jobs = ci["jobs"]
+
+        changes = jobs["changes"]
+        assert changes["runs-on"] == "ubuntu-latest"
+        assert isinstance(changes["timeout-minutes"], int)
+        assert changes["timeout-minutes"] <= 10
+        assert changes["outputs"] == {
+            "mac_app": "${{ steps.detect.outputs.mac_app }}",
+            "custom_kernels": "${{ steps.detect.outputs.custom_kernels }}",
+        }
+        assert changes["steps"][0]["with"]["fetch-depth"] == 0
+
+        kernels_run = jobs["custom-kernels-run"]
+        assert kernels_run["runs-on"] == "macos-26"
+        assert kernels_run["needs"] == ["changes"]
+        assert (
+            kernels_run["if"] == "${{ needs.changes.outputs.custom_kernels == 'true' }}"
+        )
+        assert (
+            kernels_run["env"]["DEVELOPER_DIR"]
+            == "/Applications/Xcode_26.5.app/Contents/Developer"
+        )
+        checkout_step = kernels_run["steps"][0]
+        assert checkout_step["uses"].startswith("actions/checkout@")
+        assert "with" not in checkout_step or "fetch-depth" not in checkout_step["with"]
+        for step in kernels_run["steps"]:
+            step_if = step.get("if")
+            if isinstance(step_if, str):
+                assert "steps.changes.outputs.run" not in step_if
+
+        gate = jobs["custom-kernels"]
+        assert gate["runs-on"] == "ubuntu-latest"
+        assert gate["needs"] == ["changes", "custom-kernels-run"]
+        assert gate["if"] == "always()"
+
+        for job_name in ("changes", "custom-kernels-run", "custom-kernels"):
+            for step in jobs[job_name]["steps"]:
+                run_cmd = step.get("run", "")
+                if isinstance(run_cmd, str):
+                    assert "${{" not in run_cmd
+
+    def test_changes_detects_mac_app_and_custom_kernels_independently_and_together(
+        self, tmp_path: Path
+    ) -> None:
+        repo, base_sha = _init_temp_repo(tmp_path)
+
+        app_file = repo / "apps/omlx-mac/Sources/oMLX/Main.swift"
+        app_file.parent.mkdir(parents=True, exist_ok=True)
+        app_file.write_text("struct Main {}\n", encoding="utf-8")
+        _git(repo, "add", "apps/omlx-mac/Sources/oMLX/Main.swift")
+        _git(repo, "commit", "-m", "edit mac app only")
+        assert _run_change_detector_outputs(
+            repo, event_name="pull_request", pr_base_sha=base_sha
+        ) == {"mac_app": "true", "custom_kernels": "false"}
+
+        kernel_file = repo / "omlx/cli.py"
+        kernel_file.parent.mkdir(parents=True, exist_ok=True)
+        kernel_file.write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "omlx/cli.py")
+        _git(repo, "commit", "-m", "edit kernel path too")
+        assert _run_change_detector_outputs(
+            repo, event_name="pull_request", pr_base_sha=base_sha
+        ) == {"mac_app": "true", "custom_kernels": "true"}
+
+    @pytest.mark.parametrize(
+        ("changes_result", "custom_kernels_changed", "kernels_result", "expected_ok"),
+        [
+            ("success", "false", "skipped", True),
+            ("success", "true", "success", True),
+            ("success", "true", "failure", False),
+            ("success", "true", "cancelled", False),
+            ("success", "true", "skipped", False),
+            ("success", "false", "failure", False),
+            ("success", "", "skipped", False),
+            ("failure", "", "skipped", False),
+            ("cancelled", "", "skipped", False),
+        ],
+    )
+    def test_custom_kernels_gate_outcomes(
+        self,
+        changes_result: str,
+        custom_kernels_changed: str,
+        kernels_result: str,
+        expected_ok: bool,
+    ) -> None:
+        proc = _run_custom_kernels_gate(
+            changes_result=changes_result,
+            custom_kernels_changed=custom_kernels_changed,
+            kernels_result=kernels_result,
+        )
+        if expected_ok:
+            assert proc.returncode == 0, proc.stderr or proc.stdout
+        else:
+            assert proc.returncode != 0
+            assert "::error::" in proc.stdout

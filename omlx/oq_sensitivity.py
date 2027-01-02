@@ -583,12 +583,16 @@ def _token_dot(cotangent: mx.array, delta: mx.array | None) -> mx.array:
 
 def _add_normalized(scores: dict, fisher: dict) -> None:
     for group, by_layer in fisher.items():
+        if not by_layer:
+            continue
         stacked = mx.stack(list(by_layer.values()))
+        stacked = mx.where(mx.isfinite(stacked), stacked, mx.zeros_like(stacked))
         total = mx.sqrt(mx.maximum(stacked.sum(axis=0), 1e-30))
         per_layer = (stacked / total).sum(axis=(1, 2)).tolist()
         assert isinstance(per_layer, list)
+        group_scores = scores.setdefault(group, {})
         for layer, value in zip(by_layer, per_layer):
-            scores[group][layer] = scores[group].get(layer, 0.0) + value
+            group_scores[layer] = group_scores.get(layer, 0.0) + value
 
 
 def layer_fisher(
@@ -744,6 +748,8 @@ def streamed_layer_fisher(
     """
     boundaries: dict[int, list[mx.array]] = {}
     hidden = list(inputs)
+    if not hidden:
+        return {}
     for layer, block, run in forward_layers:
         boundaries[layer] = hidden
         with _differentiable(block):
@@ -781,6 +787,8 @@ def streamed_layer_fisher(
                 for group, value in by_group.items():
                     fisher[row].setdefault(group, {})[layer] = value
         del block, run, groups
+    if not fisher:
+        return {}
     scores = {group: dict.fromkeys(layers, 0.0) for group in fisher[0]}
     for row_fisher in fisher:
         _add_normalized(scores, row_fisher)
