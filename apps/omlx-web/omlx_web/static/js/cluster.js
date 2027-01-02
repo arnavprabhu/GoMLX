@@ -1882,6 +1882,14 @@ function clusterWizard() {
                 );
                 if (this.accelerator.nodeId === device.node_id) {
                     this.accelerator.result = result;
+                    if (this.acceleratorReady() && typeof window.omlxAnnounce === 'function') {
+                        window.omlxAnnounce(
+                            window
+                                .t('cluster.accelerator.ready')
+                                .replaceAll('{name}', this.acceleratorName()),
+                            'polite',
+                        );
+                    }
                 }
             } catch (error) {
                 if (this.accelerator.nodeId === device.node_id) {

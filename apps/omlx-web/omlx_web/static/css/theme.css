@@ -440,6 +440,32 @@ select:not([multiple]):not([size]):not(.select-chevron-custom) {
     outline-offset: -2px;
 }
 
+/* === Shared inline Markdown links (WCAG 1.4.1 / G182, 1.4.3, 2.4.7) ===
+   Persistent underlines provide a non-color visual cue at rest across chat
+   messages, thinking blocks, and dashboard model cards. */
+.markdown-content a,
+.model-card-content a {
+    color: var(--link-color);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+    text-decoration-thickness: 1px;
+}
+.markdown-content a:hover,
+.markdown-content a:focus-visible,
+.model-card-content a:hover,
+.model-card-content a:focus-visible {
+    text-decoration-thickness: 2px;
+}
+.markdown-content a code,
+.model-card-content a code {
+    color: inherit;
+    text-decoration: inherit;
+}
+[data-theme="dark"] .markdown-content a code,
+[data-theme="dark"] .model-card-content a code {
+    color: inherit !important;
+}
+
 /* === Shared form controls === */
 input:not([type="range"]):not([type="color"]):not([type="hidden"]):not(.border-0):not([aria-invalid="true"]),
 select:not(.border-0):not([aria-invalid="true"]),
@@ -468,7 +494,9 @@ textarea:not(.bg-neutral-900):not(.border-0):not([aria-invalid="true"]) {
 }
 
 /* === Toggle switches and selected choices (ON state: bg-black) === */
-button.bg-black { background-color: var(--switch-on); }
+button[role="switch"].bg-black { background-color: var(--switch-on); }
+button.bg-black:not([role="switch"]) { background-color: var(--btn-primary); color: var(--btn-primary-text); }
+[data-theme="dark"] button.bg-black:not([role="switch"]).text-white { color: var(--btn-primary-text); }
 button.border-black { border-color: var(--switch-on); }
 button[role="switch"].switch-off,
 button[role="switch"].bg-neutral-200 {

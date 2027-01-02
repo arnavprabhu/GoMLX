@@ -418,6 +418,8 @@
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.max_concurrent": "Одновременные запросы",
   "settings.integrations.splash.max_concurrent_hint": "Сколько запросов каждая модель Splash обрабатывает одновременно. Auto — значение Splash по умолчанию, 4; остальные запросы ждут в очереди Splash. Требуется Splash 1.7.1 или новее; применяется при следующей загрузке модели.",
+  "settings.integrations.splash.exact_cached_states": "Точные кэшированные состояния",
+  "settings.integrations.splash.exact_cached_states_hint": "Восстанавливает кэшированные диалоги бит в бит вместо 8-битных кодов, которые могут менять выбор близких токенов. Каждое кэшированное состояние занимает примерно в четыре раза больше памяти и места на SSD, а промпты, закэшированные до переключения, будут прочитаны заново. Требуется Splash 1.7.0 или новее; применяется при следующей загрузке модели.",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
