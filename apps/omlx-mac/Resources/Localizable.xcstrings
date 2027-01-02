@@ -55537,6 +55537,36 @@
         }
       }
     },
+    "menubar.models.error_prefix.fetch" : {
+      "comment" : "Prefix for a model-list fetch error summary item in the menubar Models submenu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle konnten nicht geladen werden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossibile caricare i modelli"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载模型失败"
+          }
+        }
+      }
+    },
     "menubar.models.fetching" : {
       "comment" : "Disabled placeholder in the Models submenu while the model list is being fetched",
       "extractionState" : "manual",

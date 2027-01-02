@@ -130,7 +130,18 @@ final class ServerProcess: @unchecked Sendable {
     /// responsible for stopping first; we throw if asked to mutate a live
     /// process so a stale resolver / spawn args can never reach a running
     /// uvicorn.
-    enum ReconfigureError: Error { case serverIsLive }
+    enum ReconfigureError: Error, LocalizedError, CustomStringConvertible {
+        case serverIsLive
+
+        var description: String {
+            switch self {
+            case .serverIsLive:
+                return "Cannot reconfigure the server while it is running."
+            }
+        }
+
+        var errorDescription: String? { description }
+    }
     func reconfigure(
         bindAddress: String? = nil, tlsEnabled: Bool? = nil, port: Int? = nil, basePath: URL? = nil
     ) throws {
@@ -176,14 +187,15 @@ final class ServerProcess: @unchecked Sendable {
         bindAddress: String = "127.0.0.1",
         tlsEnabled: Bool = false,
         port: Int = 8000,
-        basePath: URL = ServerProcess.defaultBasePath()
+        basePath: URL = ServerProcess.defaultBasePath(),
+        logURL: URL = ServerProcess.defaultLogURL()
     ) {
         self.runtime  = runtime
         self.bindAddress = bindAddress
         self.tlsEnabled = tlsEnabled
         self.port     = port
         self.basePath = basePath
-        self.logURL   = ServerProcess.defaultLogURL()
+        self.logURL   = logURL
         self.resolver = PortConflictResolver(
             host: AppConfig.connectableHost(for: bindAddress, tlsEnabled: tlsEnabled),
             port: port
@@ -232,14 +244,27 @@ final class ServerProcess: @unchecked Sendable {
         }
 
         // Web settings may have changed since the previous child was launched.
-        let saved = try AppConfig.readSettings(basePath: basePath.path)
+        let saved: AppConfig.ServerSettingsSlice
+        do {
+            saved = try AppConfig.readSettings(basePath: basePath.path)
+        } catch {
+            update(.failed(message: "Failed to read settings: \(error.omlxDescription)"))
+            throw error
+        }
         let env = ProcessInfo.processInfo.environment
         let nextHost = savedBindAddress(saved)
         let nextPort = env["OMLX_PORT"].flatMap(Int.init) ?? saved.port ?? port
         guard (1...65535).contains(nextPort) else {
-            throw StartError.invalidPort
+            let error = StartError.invalidPort
+            update(.failed(message: error.description))
+            throw error
         }
-        try reconfigure(bindAddress: nextHost, tlsEnabled: saved.tlsEnabled ?? false, port: nextPort)
+        do {
+            try reconfigure(bindAddress: nextHost, tlsEnabled: saved.tlsEnabled ?? false, port: nextPort)
+        } catch {
+            update(.failed(message: "Failed to apply server configuration: \(error.omlxDescription)"))
+            throw error
+        }
 
         // Sync probe — fast enough on local connect refused.
         if resolver.isPortInUseSync() {
@@ -369,18 +394,36 @@ final class ServerProcess: @unchecked Sendable {
     // MARK: - Internal — spawn
 
     private func doStart() throws {
-        try ensureDir(basePath)
-        try ensureDir(logURL.deletingLastPathComponent())
+        do {
+            try ensureDir(basePath)
+            try ensureDir(logURL.deletingLastPathComponent())
+        } catch {
+            update(.failed(message: "Failed to prepare server directory: \(error.omlxDescription)"))
+            throw error
+        }
         consecutiveFailures = 0
         lastAuxiliaryHealthyAt = nil
 
         ServerLogRotation.rotateIfNeeded(at: logURL)
 
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        let handle: FileHandle
+        do {
+            if !FileManager.default.fileExists(atPath: logURL.path) {
+                FileManager.default.createFile(atPath: logURL.path, contents: nil)
+            }
+            let opened = try FileHandle(forWritingTo: logURL)
+            do {
+                try opened.seekToEnd()
+            } catch {
+                try? opened.close()
+                throw error
+            }
+            handle = opened
+        } catch {
+            closeLog()
+            update(.failed(message: "Failed to open server log file: \(error.omlxDescription)"))
+            throw error
         }
-        let handle = try FileHandle(forWritingTo: logURL)
-        try handle.seekToEnd()
         logHandle = handle
 
         let proc = Process()
