@@ -128,15 +128,45 @@ Run the checks relevant to your change before opening a PR:
 
 ```bash
 make lint && make format-check && make typecheck && make check-guardrails
+make pre-commit                        # Hygiene, workflow schema, shellcheck, and staged static/governance hooks
 python -m pytest tests/test_<area>.py  # Affected tests
 python -m pytest tests/formal/         # Z3 SMT proofs and live conformance
 python -m pytest tests/property/       # Hypothesis property tests
 python -m pytest                       # Default suite (excludes slow/integration)
 ```
 
+Area-specific and CI parity checks (run when editing matching files; optional tools noted below may require extra local setup):
+
 - **Native kernels (`omlx/custom_kernels/`):** run `make kernels && make test-kernels` (tag new non-NAX native extension tests with `@pytest.mark.native_kernel`, enforced by `tests/test_custom_kernel_ci.py`).
-- **Web UI (`apps/omlx-web/`):** run `make web`, `make lint-js`, `make format-check-js`, `make test-web`, and `make test-web-py`, and attach before/after screenshots.
-- **macOS app (`apps/omlx-mac/`):** run `make app` and attach before/after screenshots.
+- **Web UI (`apps/omlx-web/`):** run `make web`, `make lint-js`, `make format-check-js`, `make test-web`, and `make test-web-py`, and attach before/after screenshots. For browser and accessibility parity, run `make test-web-browser` (requires one-time Playwright setup: `python3 -m pip install --group web-ui && python3 -m playwright install chromium`).
+- **macOS app (`apps/omlx-mac/`):** run `make lint-swift`, `make format-check-swift`, and `make app`, and attach before/after screenshots. To run the macOS app XCTest suite locally with the same flags and `.xcresult` bundle as CI:
+
+  ```bash
+  rm -rf /tmp/oMLX.xcresult
+  xcodebuild \
+    -project apps/omlx-mac/oMLX.xcodeproj \
+    -scheme oMLX \
+    -configuration Debug \
+    -destination 'platform=macOS,arch=arm64' \
+    -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages \
+    -onlyUsePackageVersionsFromResolvedFile \
+    -testLanguage en \
+    -testRegion US \
+    -quiet \
+    -resultBundlePath /tmp/oMLX.xcresult \
+    CODE_SIGNING_ALLOWED=NO \
+    test
+  ```
+
+  Inspect failures with `xcrun xcresulttool get build-results --path /tmp/oMLX.xcresult`, `xcrun xcresulttool get test-results summary --path /tmp/oMLX.xcresult`, or `python3 .github/scripts/summarize_xcresult.py --xcresult /tmp/oMLX.xcresult`.
+- **Packaging & release metadata (`pyproject.toml`, `setup.py`, `RELEASE_VERSION`, etc.):** run `python scripts/check_packaging_parity.py` and `python scripts/check_release_version.py`.
+- **Homebrew formula (`Formula/omlx.rb`):** run `ruby -c Formula/omlx.rb` (requires `ruby`).
+- **CUDA helper Dockerfile (`apps/omlx-cuda-helper/`):** run `docker buildx build --check apps/omlx-cuda-helper` (requires Docker with `buildx`).
+- **Shell scripts (`*.sh`):** run syntax and lint checks across tracked shell scripts (requires `shellcheck`):
+  ```bash
+  git ls-files -z '*.sh' | xargs -0 -n 1 bash -n
+  git ls-files -z '*.sh' | xargs -0 shellcheck
+  ```
 - **Performance PRs:** include before/after numbers from `main` and your branch on the same Mac, model, and settings, plus the exact reproduction command.
 
 ## Scope & Upstream Notes

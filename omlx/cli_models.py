@@ -8,13 +8,16 @@ import json
 import math
 import os
 import re
+import shlex
 import sys
+import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import TypeGuard
+from typing import TextIO, TypeGuard
 from urllib.parse import quote, urlparse
 
 import requests
@@ -61,6 +64,42 @@ class CLIError(Exception):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
+
+
+def print_empty_state(
+    message: str,
+    *,
+    hint: str | None = None,
+    file: TextIO | None = None,
+) -> None:
+    """Print an empty-state status line with an optional next-step hint."""
+    stream = sys.stdout if file is None else file
+    print(message, file=stream)
+    if hint:
+        print(f"Hint: {hint}", file=stream)
+
+
+def confirm_action(
+    prompt: str,
+    *,
+    non_tty_message: str,
+    yes: bool = False,
+) -> tuple[bool, int]:
+    """Prompt for yes/no confirmation on a TTY, or exit 1 with guidance when non-interactive."""
+    if yes:
+        return True, 0
+    if not sys.stdin.isatty():
+        print(non_tty_message, file=sys.stderr)
+        return False, 1
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return False, 0
+    if answer not in ("y", "yes"):
+        print("Aborted.")
+        return False, 0
+    return True, 0
 
 
 def _format_usage_stats(usage: dict, elapsed: float) -> str:
@@ -169,7 +208,15 @@ def _extract_error_detail(resp: requests.Response) -> str:
         if isinstance(detail, str) and detail:
             return detail
         if isinstance(detail, list) and detail:
-            return str(detail[0])
+            first = detail[0]
+            if isinstance(first, dict) and first.get("msg"):
+                loc = first.get("loc")
+                if isinstance(loc, list) and loc:
+                    loc_str = ".".join(str(part) for part in loc if part != "body")
+                    if loc_str:
+                        return f"{loc_str}: {first['msg']}"
+                return str(first["msg"])
+            return str(first)
         err = payload.get("error")
         if isinstance(err, dict) and err.get("message"):
             return str(err["message"])
@@ -210,10 +257,14 @@ def _raise_for_http_error(
         else:
             hint = "Pass --api-key or set OMLX_API_KEY."
         raise CLIError(f"Authentication failed (HTTP 401): {detail}. {hint}")
+    if code == 400:
+        raise CLIError(f"Bad request (HTTP 400): {detail}")
     if code == 404:
         raise CLIError(f"Not found (HTTP 404): {detail}")
     if code == 409:
         raise CLIError(f"Conflict (HTTP 409): {detail}")
+    if code == 422:
+        raise CLIError(f"Validation error (HTTP 422): {detail}")
     if code == 507:
         raise CLIError(f"Insufficient memory (HTTP 507): {detail}")
     raise CLIError(f"Server error (HTTP {code}): {detail}")
@@ -372,6 +423,14 @@ class CLIModelClient:
         thinking: str = "auto",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
+        repetition_penalty: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
+        seed: int | None = None,
+        stop: list[str] | None = None,
         keep_alive: str | int | float | None = None,
         verbose: bool = False,
         response_format: dict[str, object] | None = None,
@@ -390,6 +449,22 @@ class CLIModelClient:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if min_p is not None:
+            payload["min_p"] = min_p
+        if repetition_penalty is not None:
+            payload["repetition_penalty"] = repetition_penalty
+        if presence_penalty is not None:
+            payload["presence_penalty"] = presence_penalty
+        if frequency_penalty is not None:
+            payload["frequency_penalty"] = frequency_penalty
+        if seed is not None:
+            payload["seed"] = seed
+        if stop:
+            payload["stop"] = list(stop)
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
         if verbose:
@@ -1058,8 +1133,6 @@ def _infer_search_format(model: dict, requested_format: str) -> str:
         return "gguf"
     if "mlx" in repo_lower:
         return "mlx"
-    if requested_format in ("mlx", "gguf"):
-        return requested_format
     return "-"
 
 
@@ -1080,7 +1153,7 @@ def _search_hub(
                 "q": query,
                 "sort": sort,
                 "limit": limit,
-                "mlx_only": "true" if model_format == "mlx" else "false",
+                "model_format": model_format,
             },
         )
         return data
@@ -1108,7 +1181,10 @@ def _ls_impl(args) -> int:
 
     models = data.get("models", [])
     if not models:
-        print("No models found.")
+        print_empty_state(
+            "No models found.",
+            hint="Browse models with `omlx recommended` or download one with `omlx pull <repo_id>`.",
+        )
         return 0
 
     if getattr(args, "detailed", False):
@@ -1212,7 +1288,10 @@ def _ps_impl(args) -> int:
     active = data.get("active_models", data)
     models = active.get("models", [])
     if not models:
-        print("No models currently loaded.")
+        print_empty_state(
+            "No models currently loaded.",
+            hint="List local models with `omlx ls` or start one with `omlx run <model_id>`.",
+        )
     else:
         rows = [
             [
@@ -1598,6 +1677,32 @@ def import_command(args) -> int:
 
 
 def _load_impl(args) -> int:
+    profile = getattr(args, "profile", None)
+    template = getattr(args, "template", None)
+    alias_raw = getattr(args, "alias", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if profile is not None and template is not None:
+        raise CLIError(
+            "--profile and --template cannot be combined in the same load command.",
+            exit_code=2,
+        )
+    if profile is not None or template is not None:
+        from .model_profiles import InvalidProfileNameError, validate_profile_name
+
+        target_name = profile if profile is not None else template
+        assert target_name is not None
+        try:
+            validate_profile_name(target_name)
+        except InvalidProfileNameError as exc:
+            raise CLIError(str(exc), exit_code=2) from exc
+
+    alias: str | None = None
+    if alias_raw is not None:
+        alias = alias_raw.strip()
+        if not alias:
+            raise CLIError("--alias cannot be empty.", exit_code=2)
+
     body: dict[str, object] = {}
     context_length = getattr(args, "context_length", None)
     if context_length is not None:
@@ -1623,13 +1728,49 @@ def _load_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
     encoded = quote(args.model_id, safe="")
+
+    if profile is not None:
+        encoded_profile = quote(profile, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profiles/{encoded_profile}/apply",
+        )
+    elif template is not None:
+        encoded_template = quote(template, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profile-templates/{encoded_template}/apply",
+        )
+
+    if alias is not None:
+        client.request_json(
+            "PUT",
+            f"/admin/api/models/{encoded}/settings",
+            json_body={"model_alias": alias},
+        )
+
     _, data = client.request_json(
         "POST",
         f"/admin/api/models/{encoded}/load",
         json_body=body or None,
         timeout=_LOAD_TIMEOUT,
     )
-    print(data.get("message") or f"Loaded {args.model_id}")
+    if as_json:
+        output = dict(data)
+        if profile is not None:
+            output["profile"] = profile
+        if template is not None:
+            output["template"] = template
+        if alias is not None:
+            output["alias"] = alias
+        print(json.dumps(output, indent=2))
+        return 0
+
+    message = data.get("message") or f"Loaded {args.model_id}"
+    if alias is not None:
+        print(f"{message} (alias: {alias})")
+    else:
+        print(message)
     return 0
 
 
@@ -1687,15 +1828,17 @@ def _rm_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    if not getattr(args, "yes", False):
-        try:
-            answer = input(f"Remove model '{args.model_id}'? [y/N]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("\nAborted.")
-            return 0
-        if answer not in ("y", "yes"):
-            print("Aborted.")
-            return 0
+    quoted_id = shlex.quote(args.model_id)
+    confirmed, rc = confirm_action(
+        f"Remove model '{args.model_id}'? [y/N]: ",
+        non_tty_message=(
+            f"Refusing to remove model '{args.model_id}' without confirmation in a non-interactive shell.\n"
+            f"Re-run with: omlx rm {quoted_id} --yes"
+        ),
+        yes=bool(getattr(args, "yes", False)),
+    )
+    if not confirmed:
+        return rc
 
     encoded = quote(args.model_id, safe="")
     _, data = client.request_json("DELETE", f"/admin/api/hf/models/{encoded}")
@@ -1709,21 +1852,33 @@ def rm_command(args) -> int:
 
 
 _REPL_HELP_TEXT = """Available commands:
-  /show                     Show current model and session settings
-  /attach <path>            Attach an image or document to the next message
-  /attach list              List pending attachments
-  /attach clear             Clear pending attachments
-  /set system <prompt>      Set or clear the system prompt
-  /set temperature <float>  Set sampling temperature (or 'default')
-  /set max_tokens <int>     Set max tokens to generate (or 'default')
-  /set thinking <mode>      Set thinking mode (auto, show, hide, off)
-  /set format <mode>        Set output format (text, json, or schema path)
-  /set keep_alive <dur>     Set model keep-alive duration (e.g. 5m, 0, -1, default)
-  /set verbose [on|off]     Toggle token usage and speed stats
-  /clear                    Reset conversation history
-  /help                     Show this help message
-  /bye, /exit, /quit        Exit interactive chat
-  //<text>                  Send a message starting with a literal '/'"""
+  /show                         Show current model and session settings
+  /model [model_id]             Switch active model (or open picker in a TTY)
+  /save [name|path]             Save current chat session as JSON
+  /load <name|path>             Load a saved chat session from JSON
+  /sessions                     List saved sessions in ~/.omlx/sessions/
+  /attach <path>                Attach an image or document to the next message
+  /attach list                  List pending attachments
+  /attach clear                 Clear pending attachments
+  /set system <prompt>          Set or clear the system prompt
+  /set temperature <float>      Set sampling temperature (or 'default')
+  /set max_tokens <int>         Set max tokens to generate (or 'default')
+  /set top_p <float>            Set nucleus sampling top_p (0 < p <= 1, or 'default')
+  /set top_k <int>              Set top_k sampling limit (>= 0, or 'default')
+  /set min_p <float>            Set minimum probability min_p (0 <= p <= 1, or 'default')
+  /set repetition_penalty <f>   Set repetition penalty (> 0, or 'default')
+  /set presence_penalty <f>     Set presence penalty (-2 to 2, or 'default')
+  /set frequency_penalty <f>    Set frequency penalty (-2 to 2, or 'default')
+  /set seed <int>               Set random seed (or 'default')
+  /set stop <seq...>            Set stop sequence(s) or JSON array (or 'default')
+  /set thinking <mode>          Set thinking mode (auto, show, hide, off)
+  /set format <mode>            Set output format (text, json, or schema path)
+  /set keep_alive <dur>         Set model keep-alive duration (e.g. 5m, 0, -1, default)
+  /set verbose [on|off]         Toggle token usage and speed stats
+  /clear                        Reset conversation history
+  /help                         Show this help message
+  /bye, /exit, /quit            Exit interactive chat
+  //<text>                      Send a message starting with a literal '/'"""
 
 _THINKING_MODES = ("auto", "show", "hide", "off")
 _MAX_IMAGE_BYTES = 50 * 1024 * 1024
@@ -2341,10 +2496,667 @@ def _read_repl_input() -> str:
     return "\n".join(lines).strip()
 
 
+_SESSION_SCHEMA_VERSION = 1
+_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_NON_CHAT_MODEL_TYPES = frozenset(
+    {"embedding", "rerank", "audio", "tts", "stt", "whisper", "ocr"}
+)
+
+
+@dataclass
+class _SamplingSettings:
+    temperature: float | None = None
+    max_tokens: int | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    repetition_penalty: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    seed: int | None = None
+    stop: list[str] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "repetition_penalty": self.repetition_penalty,
+            "presence_penalty": self.presence_penalty,
+            "frequency_penalty": self.frequency_penalty,
+            "seed": self.seed,
+            "stop": list(self.stop) if self.stop is not None else None,
+        }
+
+
+@dataclass
+class _LoadedSession:
+    path: Path
+    model_id: str
+    system_prompt: str | None
+    sampling: _SamplingSettings
+    thinking: str
+    format_label: str
+    response_format: dict[str, object] | None
+    keep_alive: str | None
+    messages: list[dict[str, object]]
+
+
+def _parse_finite_float(raw: object, field_name: str) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {field_name}: {raw}.")
+    if isinstance(raw, (int, float, str)):
+        parsed = float(raw)
+    else:
+        raise ValueError(f"Invalid {field_name}: {raw}.")
+    if not math.isfinite(parsed):
+        raise ValueError(f"Invalid {field_name}: {raw}.")
+    return parsed
+
+
+def _parse_strict_int(raw: object, field_name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {field_name}: {raw}.")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        return int(raw)
+    raise ValueError(f"Invalid {field_name}: {raw}.")
+
+
+def _validate_temperature(raw: object) -> float:
+    val = _parse_finite_float(raw, "temperature")
+    if val < 0.0:
+        raise ValueError("Provide a non-negative number or 'default'.")
+    return val
+
+
+def _validate_max_tokens(raw: object) -> int:
+    val = _parse_strict_int(raw, "max_tokens")
+    if val <= 0:
+        raise ValueError("Provide a positive integer or 'default'.")
+    return val
+
+
+def _validate_top_p(raw: object) -> float:
+    val = _parse_finite_float(raw, "top_p")
+    if val <= 0.0 or val > 1.0:
+        raise ValueError("Provide a number in (0, 1] or 'default'.")
+    return val
+
+
+def _validate_top_k(raw: object) -> int:
+    val = _parse_strict_int(raw, "top_k")
+    if val < 0:
+        raise ValueError("Provide a non-negative integer or 'default'.")
+    return val
+
+
+def _validate_min_p(raw: object) -> float:
+    val = _parse_finite_float(raw, "min_p")
+    if val < 0.0 or val > 1.0:
+        raise ValueError("Provide a number in [0, 1] or 'default'.")
+    return val
+
+
+def _validate_repetition_penalty(raw: object) -> float:
+    val = _parse_finite_float(raw, "repetition_penalty")
+    if val <= 0.0:
+        raise ValueError("Provide a positive number or 'default'.")
+    return val
+
+
+def _validate_penalty(raw: object, field_name: str) -> float:
+    val = _parse_finite_float(raw, field_name)
+    if val < -2.0 or val > 2.0:
+        raise ValueError("Provide a number in [-2, 2] or 'default'.")
+    return val
+
+
+def _validate_seed(raw: object) -> int:
+    return _parse_strict_int(raw, "seed")
+
+
+def _validate_stop_list(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        if not raw:
+            raise ValueError("Stop sequences cannot be empty.")
+        return [raw]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("Provide one or more non-empty stop sequences or 'default'.")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError("Each stop sequence must be a non-empty string.")
+        cleaned.append(item)
+    return cleaned
+
+
+def _parse_stop_input(raw: str) -> list[str]:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("Provide one or more stop sequences or 'default'.")
+    if stripped.startswith("["):
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON array for stop: {exc.msg}.") from exc
+        return _validate_stop_list(decoded)
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = [stripped]
+    return _validate_stop_list(tokens)
+
+
+def _sessions_dir() -> Path:
+    return Path(os.path.expanduser("~/.omlx/sessions"))
+
+
+def _is_explicit_session_path(spec: str) -> bool:
+    return (
+        "/" in spec
+        or "\\" in spec
+        or spec.startswith("~")
+        or spec.lower().endswith(".json")
+    )
+
+
+def _resolve_session_path(spec: str) -> Path:
+    cleaned = spec.strip()
+    if not cleaned:
+        raise CLIError("Session name or path cannot be empty.")
+    if _is_explicit_session_path(cleaned):
+        path = Path(os.path.expanduser(cleaned))
+        if path.exists() and path.is_dir():
+            raise CLIError(f"Session path is a directory: {path}")
+        return path
+    if (
+        cleaned in (".", "..")
+        or ".." in cleaned
+        or not _SESSION_NAME_RE.fullmatch(cleaned)
+    ):
+        raise CLIError(
+            f"Invalid session name: '{cleaned}'. "
+            "Use letters, digits, '.', '_', or '-', or pass an explicit file path."
+        )
+    base_dir = _sessions_dir()
+    candidate = base_dir / f"{cleaned}.json"
+    if candidate.resolve().parent != base_dir.resolve():
+        raise CLIError(f"Session name escapes sessions directory: '{cleaned}'.")
+    return candidate
+
+
+def _save_session_file(
+    path: Path,
+    *,
+    model_id: str,
+    system_prompt: str | None,
+    sampling: _SamplingSettings,
+    thinking: str,
+    format_label: str,
+    response_format: dict[str, object] | None,
+    keep_alive: str | None,
+    messages: list[dict[str, object]],
+) -> Path:
+    payload: dict[str, object] = {
+        "version": _SESSION_SCHEMA_VERSION,
+        "saved_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_id": model_id,
+        "system_prompt": system_prompt,
+        "sampling": sampling.to_dict(),
+        "thinking": thinking,
+        "format": {
+            "label": format_label,
+            "response_format": response_format,
+        },
+        "keep_alive": keep_alive,
+        "messages": messages,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise CLIError(
+            f"Failed to create session directory '{path.parent}': {exc}"
+        ) from exc
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        raise CLIError(f"Failed to save session to '{path}': {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+    return path
+
+
+def _load_session_file(spec: str) -> _LoadedSession:
+    path = _resolve_session_path(spec)
+    if not path.exists():
+        raise CLIError(f"Session file not found: {path}")
+    if not path.is_file():
+        raise CLIError(f"Session path is not a file: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CLIError(f"Failed to read session '{path}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise CLIError(f"Invalid session file '{path}': expected a JSON object.")
+
+    version = data.get("version")
+    if version != _SESSION_SCHEMA_VERSION:
+        raise CLIError(
+            f"Unsupported session version {version!r} in '{path}' "
+            f"(expected {_SESSION_SCHEMA_VERSION})."
+        )
+
+    raw_model_id = data.get("model_id")
+    if not isinstance(raw_model_id, str) or not raw_model_id.strip():
+        raise CLIError(f"Invalid session file '{path}': missing 'model_id'.")
+    model_id = raw_model_id.strip()
+
+    raw_system = data.get("system_prompt")
+    if raw_system is not None and not isinstance(raw_system, str):
+        raise CLIError(
+            f"Invalid session file '{path}': 'system_prompt' must be a string or null."
+        )
+    system_prompt = raw_system if raw_system else None
+
+    raw_thinking = data.get("thinking", "auto")
+    if not isinstance(raw_thinking, str) or raw_thinking not in _THINKING_MODES:
+        raise CLIError(
+            f"Invalid session file '{path}': unsupported 'thinking' mode {raw_thinking!r}."
+        )
+    thinking = raw_thinking
+
+    raw_keep_alive = data.get("keep_alive")
+    keep_alive: str | None = None
+    if raw_keep_alive is not None:
+        try:
+            parse_keep_alive(raw_keep_alive, field_name="keep_alive")
+        except ValueError as exc:
+            raise CLIError(f"Invalid session file '{path}': {exc}") from exc
+        keep_alive = (
+            raw_keep_alive.strip()
+            if isinstance(raw_keep_alive, str)
+            else str(raw_keep_alive)
+        )
+
+    raw_format = data.get("format")
+    format_label = "text"
+    response_format: dict[str, object] | None = None
+    if isinstance(raw_format, dict):
+        lbl = raw_format.get("label")
+        rf = raw_format.get("response_format")
+        if isinstance(lbl, str) and lbl:
+            format_label = lbl
+        if rf is not None:
+            if not isinstance(rf, dict):
+                raise CLIError(
+                    f"Invalid session file '{path}': invalid 'format.response_format'."
+                )
+            response_format = dict(rf)
+    elif isinstance(raw_format, str):
+        if raw_format == "json":
+            format_label = "json"
+            response_format = {"type": "json_object"}
+        elif raw_format == "text":
+            format_label = "text"
+            response_format = None
+        else:
+            raise CLIError(
+                f"Invalid session file '{path}': unsupported format {raw_format!r}."
+            )
+    elif raw_format is not None:
+        raise CLIError(f"Invalid session file '{path}': invalid 'format' metadata.")
+
+    raw_sampling = data.get("sampling")
+    if raw_sampling is None:
+        raw_sampling = {}
+    if not isinstance(raw_sampling, dict):
+        raise CLIError(f"Invalid session file '{path}': 'sampling' must be an object.")
+
+    sampling = _SamplingSettings()
+    try:
+        if raw_sampling.get("temperature") is not None:
+            sampling.temperature = _validate_temperature(raw_sampling["temperature"])
+        if raw_sampling.get("max_tokens") is not None:
+            sampling.max_tokens = _validate_max_tokens(raw_sampling["max_tokens"])
+        if raw_sampling.get("top_p") is not None:
+            sampling.top_p = _validate_top_p(raw_sampling["top_p"])
+        if raw_sampling.get("top_k") is not None:
+            sampling.top_k = _validate_top_k(raw_sampling["top_k"])
+        if raw_sampling.get("min_p") is not None:
+            sampling.min_p = _validate_min_p(raw_sampling["min_p"])
+        if raw_sampling.get("repetition_penalty") is not None:
+            sampling.repetition_penalty = _validate_repetition_penalty(
+                raw_sampling["repetition_penalty"]
+            )
+        if raw_sampling.get("presence_penalty") is not None:
+            sampling.presence_penalty = _validate_penalty(
+                raw_sampling["presence_penalty"], "presence_penalty"
+            )
+        if raw_sampling.get("frequency_penalty") is not None:
+            sampling.frequency_penalty = _validate_penalty(
+                raw_sampling["frequency_penalty"], "frequency_penalty"
+            )
+        if raw_sampling.get("seed") is not None:
+            sampling.seed = _validate_seed(raw_sampling["seed"])
+        if raw_sampling.get("stop") is not None:
+            sampling.stop = _validate_stop_list(raw_sampling["stop"])
+    except ValueError as exc:
+        raise CLIError(f"Invalid session file '{path}': {exc}") from exc
+
+    raw_messages = data.get("messages")
+    if not isinstance(raw_messages, list):
+        raise CLIError(f"Invalid session file '{path}': 'messages' must be a list.")
+    messages: list[dict[str, object]] = []
+    for idx, msg in enumerate(raw_messages):
+        if (
+            not isinstance(msg, dict)
+            or not isinstance(msg.get("role"), str)
+            or "content" not in msg
+        ):
+            raise CLIError(
+                f"Invalid session file '{path}': message #{idx + 1} must have 'role' and 'content'."
+            )
+        messages.append(dict(msg))
+
+    if system_prompt is not None:
+        if messages and messages[0].get("role") == "system":
+            messages[0]["content"] = system_prompt
+        else:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+    elif messages and messages[0].get("role") == "system":
+        first_content = messages[0].get("content")
+        if isinstance(first_content, str) and first_content:
+            system_prompt = first_content
+
+    return _LoadedSession(
+        path=path,
+        model_id=model_id,
+        system_prompt=system_prompt,
+        sampling=sampling,
+        thinking=thinking,
+        format_label=format_label,
+        response_format=response_format,
+        keep_alive=keep_alive,
+        messages=messages,
+    )
+
+
+def _list_sessions() -> list[dict[str, object]]:
+    base_dir = _sessions_dir()
+    if not base_dir.is_dir():
+        return []
+    files = sorted(
+        (p for p in base_dir.glob("*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    entries: list[dict[str, object]] = []
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            entries.append(
+                {
+                    "name": path.stem,
+                    "model_id": "(invalid)",
+                    "messages": 0,
+                    "saved_at": "",
+                }
+            )
+            continue
+        if not isinstance(data, dict):
+            entries.append(
+                {
+                    "name": path.stem,
+                    "model_id": "(invalid)",
+                    "messages": 0,
+                    "saved_at": "",
+                }
+            )
+            continue
+        raw_msgs = data.get("messages")
+        msg_count = (
+            sum(
+                1 for m in raw_msgs if isinstance(m, dict) and m.get("role") != "system"
+            )
+            if isinstance(raw_msgs, list)
+            else 0
+        )
+        entries.append(
+            {
+                "name": path.stem,
+                "model_id": str(data.get("model_id") or "(unknown)"),
+                "messages": msg_count,
+                "saved_at": str(data.get("saved_at") or ""),
+            }
+        )
+    return entries
+
+
+def _fetch_chat_models(client: CLIModelClient) -> list[dict]:
+    _, data = client.request_json("GET", "/admin/api/models")
+    models = data.get("models", [])
+    if not isinstance(models, list):
+        return []
+    result: list[dict] = []
+    for m in models:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            continue
+        model_type = m.get("model_type")
+        if isinstance(model_type, str) and model_type.lower() in _NON_CHAT_MODEL_TYPES:
+            continue
+        result.append(m)
+    return result
+
+
+def _select_run_model_curses(
+    ordered: list[dict], *, title: str, current_model_id: str | None = None
+) -> dict | None:
+    import curses
+    import locale
+
+    locale.setlocale(locale.LC_ALL, "")
+    initial_idx = 0
+    if current_model_id:
+        for i, m in enumerate(ordered):
+            if m.get("id") == current_model_id:
+                initial_idx = i
+                break
+
+    chosen: list[dict] = []
+
+    def _picker(stdscr) -> None:
+        curses.curs_set(0)
+        stdscr.keypad(True)
+        idx = initial_idx
+        scroll = 0
+        hint = "↑↓ navigate   PgUp/PgDn page   Enter select   q cancel"
+        while True:
+            max_y, max_x = stdscr.getmaxyx()
+            items_top = 2
+            items_bottom = max(items_top + 1, max_y - 1)
+            visible_count = items_bottom - items_top
+
+            if idx < scroll:
+                scroll = idx
+            elif idx >= scroll + visible_count:
+                scroll = idx - visible_count + 1
+            max_scroll = max(0, len(ordered) - visible_count)
+            scroll = max(0, min(scroll, max_scroll))
+            visible_end = min(len(ordered), scroll + visible_count)
+
+            stdscr.erase()
+            try:
+                stdscr.addstr(0, 1, title[: max(0, max_x - 2)], curses.A_BOLD)
+                for row_offset, i in enumerate(range(scroll, visible_end)):
+                    m = ordered[i]
+                    bullet = "●" if m.get("loaded", False) else "○"
+                    ctx = m.get("max_context_window") or m.get("model_context_length")
+                    ctx_str = (
+                        f"  {ctx // 1000}k" if isinstance(ctx, int) and ctx else ""
+                    )
+                    cur_str = (
+                        "  (current)"
+                        if current_model_id and m["id"] == current_model_id
+                        else ""
+                    )
+                    line = f"  {bullet}  {m['id']}{ctx_str}{cur_str}"[
+                        : max(0, max_x - 4)
+                    ]
+                    attr = curses.A_REVERSE if i == idx else curses.A_NORMAL
+                    stdscr.addstr(items_top + row_offset, 1, line, attr)
+                if scroll > 0:
+                    stdscr.addstr(items_top, max_x - 2, "▲", curses.A_DIM)
+                if visible_end < len(ordered):
+                    stdscr.addstr(items_bottom - 1, max_x - 2, "▼", curses.A_DIM)
+                stdscr.addstr(max_y - 1, 1, hint[: max(0, max_x - 2)], curses.A_DIM)
+            except curses.error:
+                pass
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key in (curses.KEY_UP, ord("k")):
+                idx = (idx - 1) % len(ordered)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                idx = (idx + 1) % len(ordered)
+            elif key == curses.KEY_PPAGE:
+                idx = max(0, idx - max(1, visible_count - 1))
+            elif key == curses.KEY_NPAGE:
+                idx = min(len(ordered) - 1, idx + max(1, visible_count - 1))
+            elif key == curses.KEY_HOME:
+                idx = 0
+            elif key == curses.KEY_END:
+                idx = len(ordered) - 1
+            elif key in (curses.KEY_ENTER, 10, 13):
+                chosen.append(ordered[idx])
+                return
+            elif key in (ord("q"), 27):
+                return
+            elif key == curses.KEY_RESIZE:
+                continue
+
+    curses.wrapper(_picker)
+    return chosen[0] if chosen else None
+
+
+def _select_model_interactive(
+    models: list[dict],
+    *,
+    title: str = "oMLX > Run",
+    current_model_id: str | None = None,
+) -> dict | None:
+    if not models:
+        return None
+    loaded = [m for m in models if m.get("loaded", False)]
+    unloaded = [m for m in models if not m.get("loaded", False)]
+    ordered = loaded + unloaded
+
+    if sys.stdout.isatty() and sys.stdin.isatty():
+        try:
+            return _select_run_model_curses(
+                ordered, title=title, current_model_id=current_model_id
+            )
+        except Exception:
+            pass
+
+    print("Available models:")
+    for i, m in enumerate(ordered, 1):
+        bullet = "●" if m.get("loaded", False) else "○"
+        ctx = m.get("max_context_window") or m.get("model_context_length")
+        ctx_str = f"  [{ctx:,} ctx]" if isinstance(ctx, int) and ctx else ""
+        cur_str = (
+            "  (current)" if current_model_id and m["id"] == current_model_id else ""
+        )
+        print(f"  {i}. {bullet} {m['id']}{ctx_str}{cur_str}")
+    while True:
+        try:
+            choice = input("Select model number (or 'q' to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if choice.lower() in ("q", "quit"):
+            return None
+        try:
+            idx = int(choice) - 1
+        except ValueError:
+            print(f"Please enter 1-{len(ordered)} or 'q'")
+            continue
+        if 0 <= idx < len(ordered):
+            return ordered[idx]
+        print(f"Please enter 1-{len(ordered)} or 'q'")
+
+
 def _run_impl(args, *, poll_interval: float = 0.5) -> int:
-    max_tokens = getattr(args, "max_tokens", None)
-    if max_tokens is not None and max_tokens <= 0:
-        raise CLIError("--max-tokens must be a positive integer.")
+    cli_sampling = _SamplingSettings()
+    try:
+        raw_temperature = getattr(args, "temperature", None)
+        if raw_temperature is not None:
+            cli_sampling.temperature = _validate_temperature(raw_temperature)
+    except ValueError as exc:
+        raise CLIError(f"--temperature: {exc}") from exc
+
+    raw_max_tokens = getattr(args, "max_tokens", None)
+    if raw_max_tokens is not None:
+        try:
+            cli_sampling.max_tokens = _validate_max_tokens(raw_max_tokens)
+        except ValueError as exc:
+            raise CLIError("--max-tokens must be a positive integer.") from exc
+
+    for attr, flag, validator in (
+        ("top_p", "--top-p", _validate_top_p),
+        ("top_k", "--top-k", _validate_top_k),
+        ("min_p", "--min-p", _validate_min_p),
+        ("repetition_penalty", "--repetition-penalty", _validate_repetition_penalty),
+        ("seed", "--seed", _validate_seed),
+    ):
+        raw_val = getattr(args, attr, None)
+        if raw_val is not None:
+            try:
+                setattr(cli_sampling, attr, validator(raw_val))
+            except ValueError as exc:
+                raise CLIError(f"{flag}: {exc}") from exc
+
+    for attr, flag in (
+        ("presence_penalty", "--presence-penalty"),
+        ("frequency_penalty", "--frequency-penalty"),
+    ):
+        raw_val = getattr(args, attr, None)
+        if raw_val is not None:
+            try:
+                setattr(cli_sampling, attr, _validate_penalty(raw_val, attr))
+            except ValueError as exc:
+                raise CLIError(f"{flag}: {exc}") from exc
+
+    raw_stop = getattr(args, "stop", None)
+    if raw_stop is not None:
+        try:
+            cli_sampling.stop = _validate_stop_list(raw_stop)
+        except ValueError as exc:
+            raise CLIError(f"--stop: {exc}") from exc
 
     format_arg = getattr(args, "format", None)
     schema_arg = getattr(args, "schema", None)
@@ -2377,6 +3189,23 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             else str(raw_keep_alive)
         )
 
+    resume_spec = getattr(args, "resume", None)
+    resumed_session: _LoadedSession | None = None
+    if resume_spec:
+        resumed_session = _load_session_file(resume_spec)
+
+    requested_model_id: str | None = getattr(args, "model_id", None)
+    if not requested_model_id and resumed_session is not None:
+        requested_model_id = resumed_session.model_id
+
+    if not requested_model_id and (
+        prompt_arg is not None or not sys.stdin.isatty() or not sys.stdout.isatty()
+    ):
+        raise CLIError(
+            "Model ID is required in non-interactive mode. "
+            "Usage: omlx run <model_id> [prompt]"
+        )
+
     client = CLIModelClient.from_args(args)
     client.check_health()
 
@@ -2386,19 +3215,32 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     flag_quant = getattr(args, "quant", None)
     requested_files = getattr(args, "files", None)
     no_mmproj = bool(getattr(args, "no_mmproj", False))
-    matched_model, rc = _ensure_model_available(
-        client,
-        args.model_id,
-        source=source,
-        token=token,
-        no_pull=no_pull,
-        poll_interval=poll_interval,
-        flag_quant=flag_quant,
-        requested_files=requested_files,
-        no_mmproj=no_mmproj,
-    )
-    if rc != 0 or matched_model is None:
-        return rc
+
+    if requested_model_id:
+        matched_model, rc = _ensure_model_available(
+            client,
+            requested_model_id,
+            source=source,
+            token=token,
+            no_pull=no_pull,
+            poll_interval=poll_interval,
+            flag_quant=flag_quant,
+            requested_files=requested_files,
+            no_mmproj=no_mmproj,
+        )
+        if rc != 0 or matched_model is None:
+            return rc
+    else:
+        available_models = _fetch_chat_models(client)
+        if not available_models:
+            raise CLIError(
+                "No local models available. Pull a model first with `omlx pull <repo_id>`."
+            )
+        selected_model = _select_model_interactive(available_models, title="oMLX > Run")
+        if selected_model is None:
+            print("No model selected.")
+            return 130
+        matched_model = selected_model
 
     model_id = str(matched_model["id"])
     show_loading = bool(matched_model.get("is_loading")) or not bool(
@@ -2406,8 +3248,81 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
     )
     system_prompt = getattr(args, "system", None)
     thinking = getattr(args, "thinking", "auto") or "auto"
-    temperature = getattr(args, "temperature", None)
     verbose = bool(getattr(args, "verbose", False))
+    sampling = _SamplingSettings(
+        temperature=cli_sampling.temperature,
+        max_tokens=cli_sampling.max_tokens,
+        top_p=cli_sampling.top_p,
+        top_k=cli_sampling.top_k,
+        min_p=cli_sampling.min_p,
+        repetition_penalty=cli_sampling.repetition_penalty,
+        presence_penalty=cli_sampling.presence_penalty,
+        frequency_penalty=cli_sampling.frequency_penalty,
+        seed=cli_sampling.seed,
+        stop=list(cli_sampling.stop) if cli_sampling.stop is not None else None,
+    )
+
+    current_session_path: Path | None = None
+    initial_messages: list[dict[str, object]] | None = None
+    if resumed_session is not None:
+        current_session_path = resumed_session.path
+        initial_messages = [dict(m) for m in resumed_session.messages]
+        if system_prompt is None:
+            system_prompt = resumed_session.system_prompt
+        else:
+            if initial_messages and initial_messages[0].get("role") == "system":
+                initial_messages[0]["content"] = system_prompt
+            else:
+                initial_messages.insert(0, {"role": "system", "content": system_prompt})
+        if thinking == "auto" and resumed_session.thinking != "auto":
+            thinking = resumed_session.thinking
+        if keep_alive is None:
+            keep_alive = resumed_session.keep_alive
+        if format_arg is None and schema_arg is None:
+            format_label = resumed_session.format_label
+            response_format = (
+                dict(resumed_session.response_format)
+                if resumed_session.response_format is not None
+                else None
+            )
+        for field_name in (
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
+        ):
+            if getattr(sampling, field_name) is None:
+                setattr(
+                    sampling, field_name, getattr(resumed_session.sampling, field_name)
+                )
+        if sampling.stop is None and resumed_session.sampling.stop is not None:
+            sampling.stop = list(resumed_session.sampling.stop)
+
+    def _stream_turn(turn_messages: list[dict[str, object]]) -> str:
+        return client.stream_chat(
+            model_id,
+            turn_messages,
+            thinking=thinking,
+            temperature=sampling.temperature,
+            max_tokens=sampling.max_tokens,
+            top_p=sampling.top_p,
+            top_k=sampling.top_k,
+            min_p=sampling.min_p,
+            repetition_penalty=sampling.repetition_penalty,
+            presence_penalty=sampling.presence_penalty,
+            frequency_penalty=sampling.frequency_penalty,
+            seed=sampling.seed,
+            stop=sampling.stop,
+            keep_alive=keep_alive,
+            verbose=verbose,
+            response_format=response_format,
+            show_loading=show_loading,
+        )
 
     stdin_text = ""
     if not sys.stdin.isatty():
@@ -2423,32 +3338,32 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
         else:
             user_content = stdin_text
         one_shot_attachments = [*cli_attachments, *inline_one_shot_attachments]
-        messages: list[dict[str, object]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append(_build_user_message(user_content, one_shot_attachments))
-        client.stream_chat(
-            model_id,
-            messages,
-            thinking=thinking,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            keep_alive=keep_alive,
-            verbose=verbose,
-            response_format=response_format,
-            show_loading=show_loading,
+        messages: list[dict[str, object]] = (
+            list(initial_messages)
+            if initial_messages is not None
+            else (
+                [{"role": "system", "content": system_prompt}] if system_prompt else []
+            )
         )
+        messages.append(_build_user_message(user_content, one_shot_attachments))
+        _stream_turn(messages)
         return 0
 
     def _base_messages() -> list[dict[str, object]]:
-        return (
-            [{"role": "system", "content": system_prompt}] if system_prompt else []
-        )
+        return [{"role": "system", "content": system_prompt}] if system_prompt else []
 
-    messages = _base_messages()
+    messages = (
+        list(initial_messages) if initial_messages is not None else _base_messages()
+    )
     pending_attachments: list[_Attachment] = list(cli_attachments)
     for attachment in pending_attachments:
         _confirm_attachment(attachment)
+    if resumed_session is not None:
+        non_sys_count = sum(1 for m in messages if m.get("role") != "system")
+        print(
+            f"Resumed session from {resumed_session.path} "
+            f"({non_sys_count} messages, model: {model_id})."
+        )
     print(f"Interactive chat with {model_id}. Type /help for commands, /exit to quit.")
 
     with _repl_history():
@@ -2477,15 +3392,43 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     print(f"model:       {model_id}")
                     print(f"system:      {system_prompt or '(none)'}")
                     print(
-                        f"temperature: {temperature if temperature is not None else '(default)'}"
+                        f"temperature: {sampling.temperature if sampling.temperature is not None else '(default)'}"
                     )
                     print(f"thinking:    {thinking}")
                     print(
                         f"keep_alive:  {keep_alive if keep_alive is not None else '(default)'}"
                     )
                     print(
-                        f"max_tokens:  {max_tokens if max_tokens is not None else '(default)'}"
+                        f"max_tokens:  {sampling.max_tokens if sampling.max_tokens is not None else '(default)'}"
                     )
+                    print(
+                        f"top_p:       {sampling.top_p if sampling.top_p is not None else '(default)'}"
+                    )
+                    print(
+                        f"top_k:       {sampling.top_k if sampling.top_k is not None else '(default)'}"
+                    )
+                    print(
+                        f"min_p:       {sampling.min_p if sampling.min_p is not None else '(default)'}"
+                    )
+                    print(
+                        "repetition_penalty: "
+                        f"{sampling.repetition_penalty if sampling.repetition_penalty is not None else '(default)'}"
+                    )
+                    print(
+                        "presence_penalty:   "
+                        f"{sampling.presence_penalty if sampling.presence_penalty is not None else '(default)'}"
+                    )
+                    print(
+                        "frequency_penalty:  "
+                        f"{sampling.frequency_penalty if sampling.frequency_penalty is not None else '(default)'}"
+                    )
+                    print(
+                        f"seed:        {sampling.seed if sampling.seed is not None else '(default)'}"
+                    )
+                    stop_label = (
+                        json.dumps(sampling.stop) if sampling.stop else "(default)"
+                    )
+                    print(f"stop:        {stop_label}")
                     print(f"format:      {format_label}")
                     attachments_label = (
                         ", ".join(a.display_name for a in pending_attachments)
@@ -2494,6 +3437,140 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                     )
                     print(f"attachments: {attachments_label}")
                     print(f"verbose:     {'on' if verbose else 'off'}")
+                    continue
+                if user_input == "/sessions":
+                    sessions = _list_sessions()
+                    if not sessions:
+                        print("No saved sessions.")
+                    else:
+                        print("Saved sessions:")
+                        for entry in sessions:
+                            saved_suffix = (
+                                f"  [{entry['saved_at']}]" if entry["saved_at"] else ""
+                            )
+                            print(
+                                f"  {entry['name']}  ({entry['model_id']}, "
+                                f"{entry['messages']} msgs){saved_suffix}"
+                            )
+                    continue
+                if user_input == "/save" or user_input.startswith("/save "):
+                    save_arg = user_input[5:].strip()
+                    try:
+                        if save_arg:
+                            target_path = _resolve_session_path(save_arg)
+                        elif current_session_path is not None:
+                            target_path = current_session_path
+                        else:
+                            default_name = datetime.now(UTC).strftime(
+                                "session-%Y%m%d-%H%M%S"
+                            )
+                            target_path = _resolve_session_path(default_name)
+                        saved_path = _save_session_file(
+                            target_path,
+                            model_id=model_id,
+                            system_prompt=system_prompt,
+                            sampling=sampling,
+                            thinking=thinking,
+                            format_label=format_label,
+                            response_format=response_format,
+                            keep_alive=keep_alive,
+                            messages=messages,
+                        )
+                    except CLIError as exc:
+                        print(f"Error: {exc.message}", file=sys.stderr)
+                        continue
+                    current_session_path = saved_path
+                    print(f"Session saved to {saved_path}")
+                    continue
+                if user_input == "/load" or user_input.startswith("/load "):
+                    load_arg = user_input[5:].strip()
+                    if not load_arg:
+                        print("Usage: /load <name|path>")
+                        continue
+                    try:
+                        loaded_session = _load_session_file(load_arg)
+                        target_model, load_rc = _ensure_model_available(
+                            client,
+                            loaded_session.model_id,
+                            source=source,
+                            token=token,
+                            no_pull=no_pull,
+                            poll_interval=poll_interval,
+                            flag_quant=flag_quant,
+                            requested_files=requested_files,
+                            no_mmproj=no_mmproj,
+                        )
+                    except CLIError as exc:
+                        print(f"Error: {exc.message}", file=sys.stderr)
+                        continue
+                    if load_rc != 0 or target_model is None:
+                        continue
+                    model_id = str(target_model["id"])
+                    show_loading = bool(target_model.get("is_loading")) or not bool(
+                        target_model.get("loaded", False)
+                    )
+                    system_prompt = loaded_session.system_prompt
+                    sampling = loaded_session.sampling
+                    thinking = loaded_session.thinking
+                    format_label = loaded_session.format_label
+                    response_format = loaded_session.response_format
+                    keep_alive = loaded_session.keep_alive
+                    messages = [dict(m) for m in loaded_session.messages]
+                    pending_attachments.clear()
+                    current_session_path = loaded_session.path
+                    non_sys_count = sum(
+                        1 for m in messages if m.get("role") != "system"
+                    )
+                    print(
+                        f"Loaded session from {loaded_session.path} "
+                        f"({non_sys_count} messages, model: {model_id})."
+                    )
+                    continue
+                if user_input == "/model" or user_input.startswith("/model "):
+                    model_arg = user_input[6:].strip()
+                    if model_arg:
+                        try:
+                            target_model, switch_rc = _ensure_model_available(
+                                client,
+                                model_arg,
+                                source=source,
+                                token=token,
+                                no_pull=no_pull,
+                                poll_interval=poll_interval,
+                                flag_quant=flag_quant,
+                                requested_files=requested_files,
+                                no_mmproj=no_mmproj,
+                            )
+                        except CLIError as exc:
+                            print(f"Error: {exc.message}", file=sys.stderr)
+                            continue
+                        if switch_rc != 0 or target_model is None:
+                            continue
+                    else:
+                        if not sys.stdin.isatty() or not sys.stdout.isatty():
+                            print("Usage: /model <model_id>")
+                            continue
+                        try:
+                            available_models = _fetch_chat_models(client)
+                        except CLIError as exc:
+                            print(f"Error: {exc.message}", file=sys.stderr)
+                            continue
+                        if not available_models:
+                            print("No local models available.", file=sys.stderr)
+                            continue
+                        target_model = _select_model_interactive(
+                            available_models,
+                            title="oMLX > Switch Model",
+                            current_model_id=model_id,
+                        )
+                        if target_model is None:
+                            print("Model switch cancelled.")
+                            continue
+                    model_id = str(target_model["id"])
+                    show_loading = bool(target_model.get("is_loading")) or not bool(
+                        target_model.get("loaded", False)
+                    )
+                    print(f"Switched model to {model_id}.")
                     continue
                 if user_input == "/attach" or user_input.startswith("/attach "):
                     attach_arg = user_input[7:].strip()
@@ -2522,7 +3599,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                 if user_input == "/set" or user_input.startswith("/set "):
                     rest = user_input[4:].strip()
                     option, _, value = rest.partition(" ")
-                    option = option.lower()
+                    option = option.lower().replace("-", "_")
                     value = value.strip()
                     if option == "verbose":
                         val_parts = value.split()
@@ -2569,44 +3646,150 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                         if not value:
                             print("Usage: /set temperature <float|default>")
                         elif value.lower() in ("default", "none"):
-                            temperature = None
+                            sampling.temperature = None
                             print("Temperature reset to default.")
                         else:
                             try:
-                                parsed_temp = float(value)
+                                sampling.temperature = _validate_temperature(value)
                             except ValueError:
                                 print(
                                     f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
                                 )
                                 continue
-                            if not math.isfinite(parsed_temp) or parsed_temp < 0.0:
-                                print(
-                                    f"Invalid temperature: {value}. Provide a non-negative number or 'default'."
-                                )
-                                continue
-                            temperature = parsed_temp
-                            print(f"Temperature set to {temperature}.")
+                            print(f"Temperature set to {sampling.temperature}.")
                     elif option == "max_tokens":
                         if not value:
                             print("Usage: /set max_tokens <int|default>")
                         elif value.lower() in ("default", "none"):
-                            max_tokens = None
+                            sampling.max_tokens = None
                             print("Max tokens reset to default.")
                         else:
                             try:
-                                parsed_max_tokens = int(value)
+                                sampling.max_tokens = _validate_max_tokens(value)
                             except ValueError:
                                 print(
                                     f"Invalid max_tokens: {value}. Provide a positive integer or 'default'."
                                 )
                                 continue
-                            if parsed_max_tokens <= 0:
+                            print(f"Max tokens set to {sampling.max_tokens}.")
+                    elif option == "top_p":
+                        if not value:
+                            print("Usage: /set top_p <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.top_p = None
+                            print("top_p reset to default.")
+                        else:
+                            try:
+                                sampling.top_p = _validate_top_p(value)
+                            except ValueError as exc:
+                                print(f"Invalid top_p: {value}. {exc}")
+                                continue
+                            print(f"top_p set to {sampling.top_p}.")
+                    elif option == "top_k":
+                        if not value:
+                            print("Usage: /set top_k <int|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.top_k = None
+                            print("top_k reset to default.")
+                        else:
+                            try:
+                                sampling.top_k = _validate_top_k(value)
+                            except ValueError as exc:
+                                print(f"Invalid top_k: {value}. {exc}")
+                                continue
+                            print(f"top_k set to {sampling.top_k}.")
+                    elif option == "min_p":
+                        if not value:
+                            print("Usage: /set min_p <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.min_p = None
+                            print("min_p reset to default.")
+                        else:
+                            try:
+                                sampling.min_p = _validate_min_p(value)
+                            except ValueError as exc:
+                                print(f"Invalid min_p: {value}. {exc}")
+                                continue
+                            print(f"min_p set to {sampling.min_p}.")
+                    elif option == "repetition_penalty":
+                        if not value:
+                            print("Usage: /set repetition_penalty <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.repetition_penalty = None
+                            print("repetition_penalty reset to default.")
+                        else:
+                            try:
+                                sampling.repetition_penalty = (
+                                    _validate_repetition_penalty(value)
+                                )
+                            except ValueError as exc:
+                                print(f"Invalid repetition_penalty: {value}. {exc}")
+                                continue
+                            print(
+                                f"repetition_penalty set to {sampling.repetition_penalty}."
+                            )
+                    elif option == "presence_penalty":
+                        if not value:
+                            print("Usage: /set presence_penalty <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.presence_penalty = None
+                            print("presence_penalty reset to default.")
+                        else:
+                            try:
+                                sampling.presence_penalty = _validate_penalty(
+                                    value, "presence_penalty"
+                                )
+                            except ValueError as exc:
+                                print(f"Invalid presence_penalty: {value}. {exc}")
+                                continue
+                            print(
+                                f"presence_penalty set to {sampling.presence_penalty}."
+                            )
+                    elif option == "frequency_penalty":
+                        if not value:
+                            print("Usage: /set frequency_penalty <float|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.frequency_penalty = None
+                            print("frequency_penalty reset to default.")
+                        else:
+                            try:
+                                sampling.frequency_penalty = _validate_penalty(
+                                    value, "frequency_penalty"
+                                )
+                            except ValueError as exc:
+                                print(f"Invalid frequency_penalty: {value}. {exc}")
+                                continue
+                            print(
+                                f"frequency_penalty set to {sampling.frequency_penalty}."
+                            )
+                    elif option == "seed":
+                        if not value:
+                            print("Usage: /set seed <int|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.seed = None
+                            print("seed reset to default.")
+                        else:
+                            try:
+                                sampling.seed = _validate_seed(value)
+                            except ValueError:
                                 print(
-                                    f"Invalid max_tokens: {value}. Provide a positive integer or 'default'."
+                                    f"Invalid seed: {value}. Provide an integer or 'default'."
                                 )
                                 continue
-                            max_tokens = parsed_max_tokens
-                            print(f"Max tokens set to {max_tokens}.")
+                            print(f"seed set to {sampling.seed}.")
+                    elif option == "stop":
+                        if not value:
+                            print("Usage: /set stop <seq...|default>")
+                        elif value.lower() in ("default", "none"):
+                            sampling.stop = None
+                            print("stop reset to default.")
+                        else:
+                            try:
+                                sampling.stop = _parse_stop_input(value)
+                            except ValueError as exc:
+                                print(f"Invalid stop: {exc}")
+                                continue
+                            print(f"stop set to {json.dumps(sampling.stop)}.")
                     elif option == "thinking":
                         mode = value.lower()
                         if mode in _THINKING_MODES:
@@ -2617,7 +3800,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                                 f"Invalid thinking mode: {value or '(missing)'}. "
                                 f"Choose from: {', '.join(_THINKING_MODES)}."
                             )
-                    elif option in ("keep_alive", "keep-alive", "keepalive"):
+                    elif option in ("keep_alive", "keepalive"):
                         if not value:
                             print("Usage: /set keep_alive <duration|default>")
                         elif value.lower() in ("default", "none"):
@@ -2644,7 +3827,9 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
                             print("Output format set to json.")
                         else:
                             try:
-                                response_format, format_label = _parse_schema_spec(value)
+                                response_format, format_label = _parse_schema_spec(
+                                    value
+                                )
                             except CLIError as exc:
                                 print(f"Error: {exc.message}", file=sys.stderr)
                                 continue
@@ -2678,17 +3863,7 @@ def _run_impl(args, *, poll_interval: float = 0.5) -> int:
             pending_attachments.clear()
             messages.append(_build_user_message(cleaned_input, turn_attachments))
             try:
-                assistant_reply = client.stream_chat(
-                    model_id,
-                    messages,
-                    thinking=thinking,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    keep_alive=keep_alive,
-                    verbose=verbose,
-                    response_format=response_format,
-                    show_loading=show_loading,
-                )
+                assistant_reply = _stream_turn(messages)
             except KeyboardInterrupt:
                 print()
                 messages.pop()
@@ -2820,6 +3995,7 @@ def _recommended_impl(args) -> int:
         print(f"Free disk: {free_disk_fmt}{disk_suffix}")
 
     if source == "ms":
+        ceiling = _fetch_memory_ceiling(client)
         printed_any = False
         for key, title in (("trending", "Trending"), ("popular", "Popular")):
             items = data.get(key) or []
@@ -2844,6 +4020,7 @@ def _recommended_impl(args) -> int:
                         if _is_non_negative_number(m.get("size")) and m["size"] > 0
                         else "-"
                     ),
+                    _memory_fit_label(m.get("size"), ceiling),
                     m.get("downloads", 0),
                 ]
                 for m in items
@@ -2852,7 +4029,7 @@ def _recommended_impl(args) -> int:
             print(
                 tabulate(
                     rows,
-                    headers=["ID", "PARAMS", "SIZE", "DOWNLOADS"],
+                    headers=["ID", "PARAMS", "SIZE", "FIT", "DOWNLOADS"],
                     tablefmt="plain",
                 )
             )
@@ -2982,10 +4159,12 @@ def _show_impl(args) -> int:
         )
 
     if source == "ms":
+        extra_headers = {"x-ms-token": token} if token else None
         _, info = client.request_json(
             "GET",
             "/admin/api/ms/model-info",
             params={"model_id": model_id},
+            extra_headers=extra_headers,
         )
     else:
         extra_headers = {"x-hf-token": token} if token else None
@@ -3386,6 +4565,13 @@ def _logs_impl(args) -> int:
         if as_json:
             print(json.dumps({"available_files": available}, indent=2))
             return 0
+        if not available:
+            print_empty_state(
+                "No log files found.",
+                hint="Enable file logging or start the server with `omlx serve` to generate logs.",
+                file=sys.stderr,
+            )
+            return 0
         for name in available:
             print(name)
         return 0
@@ -3404,7 +4590,39 @@ def _logs_impl(args) -> int:
         if as_json:
             print(json.dumps(data, indent=2))
             return 0
-        _write_log_text(str(data.get("logs") or ""))
+        content = str(data.get("logs") or "")
+        if not content:
+            raw_total = data.get("total_lines", 0)
+            total_lines = raw_total if isinstance(raw_total, int) else 0
+            available = data.get("available_files") or []
+            log_name = str(data.get("log_file") or log_file or "server.log")
+            if filter_query and total_lines > 0:
+                print_empty_state(
+                    f"No log lines matching '{filter_query}' in {log_name}.",
+                    hint="Try a broader `-q` filter or run `omlx logs` without `-q`.",
+                    file=sys.stderr,
+                )
+            elif total_lines == 0:
+                if not available:
+                    print_empty_state(
+                        "No log files found.",
+                        hint="Enable file logging or start the server with `omlx serve` to generate logs.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print_empty_state(
+                        f"Log file '{log_name}' is empty.",
+                        hint="Run `omlx logs --list-files` to inspect available log files or `omlx logs --follow` to wait for new entries.",
+                        file=sys.stderr,
+                    )
+            else:
+                print_empty_state(
+                    f"No log lines returned from '{log_name}'.",
+                    hint="Run `omlx logs --list-files` to inspect available log files.",
+                    file=sys.stderr,
+                )
+            return 0
+        _write_log_text(content)
         return 0
 
     etag = headers.get("ETag")

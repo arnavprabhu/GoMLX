@@ -32,10 +32,10 @@ final class DTOFixtureTests: XCTestCase {
     }
 
     private func fixture(_ name: String) throws -> Data {
-        let dir = URL(fileURLWithPath: #filePath)
+        let dir = URL(filePath: #filePath, directoryHint: .notDirectory)
             .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-        let url = dir.appendingPathComponent("\(name).json")
+            .appending(path: "Fixtures", directoryHint: .isDirectory)
+        let url = dir.appending(path: "\(name).json", directoryHint: .notDirectory)
         return try Data(contentsOf: url)
     }
 
@@ -307,17 +307,6 @@ final class DTOFixtureTests: XCTestCase {
         // active_models is the structure Status renders; nested fields can
         // be nil but the wrapper must always decode.
         XCTAssertNotNil(stats.activeModels)
-    }
-
-    // MARK: - Server info
-
-    func testServerInfoFixtureDecodes() throws {
-        let data = try fixture("server-info")
-        let info = try Self.makeDecoder().decode(ServerInfoDTO.self, from: data)
-
-        XCTAssertFalse(info.host.isEmpty,
-                       "ServerInfo.host must be present — drives Settings → Listen Address.")
-        XCTAssertGreaterThan(info.port, 0)
     }
 
     // MARK: - Global settings

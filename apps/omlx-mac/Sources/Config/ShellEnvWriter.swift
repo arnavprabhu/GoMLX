@@ -51,9 +51,9 @@ enum ShellEnvWriter {
         )
 
         let bundleCLI = appBundleURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent("omlx-cli")
+            .appending(path: "Contents", directoryHint: .isDirectory)
+            .appending(path: "MacOS", directoryHint: .isDirectory)
+            .appending(path: "omlx-cli", directoryHint: .notDirectory)
         guard FileManager.default.isExecutableFile(atPath: bundleCLI.path) else {
             throw WriterError.cliWrapperNotExecutable(bundleCLI.path)
         }
@@ -66,20 +66,20 @@ enum ShellEnvWriter {
         // reported as "worker runtime is not installed" (#2680). Publish the
         // bundle's plain interpreter under the name discovery looks for.
         let clusterPython = appBundleURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent("omlx-cluster-python")
+            .appending(path: "Contents", directoryHint: .isDirectory)
+            .appending(path: "MacOS", directoryHint: .isDirectory)
+            .appending(path: "omlx-cluster-python", directoryHint: .notDirectory)
         if FileManager.default.isExecutableFile(atPath: clusterPython.path) {
             // Best effort: an older bundle predates this wrapper, and failing
             // to publish it must not stop the CLI shim from installing.
             try? writeLauncherShim(
-                at: shimDir.appendingPathComponent("omlx-cluster-python"),
+                at: shimDir.appending(path: "omlx-cluster-python", directoryHint: .notDirectory),
                 forwardingTo: clusterPython
             )
         }
 
         for dir in publicBinDirs() {
-            let link = dir.appendingPathComponent("omlx")
+            let link = dir.appending(path: "omlx", directoryHint: .notDirectory)
             if isLegacyPublicLink(link) {
                 return .legacyPublicLink(
                     path: link.path,
@@ -97,7 +97,7 @@ enum ShellEnvWriter {
         // dirs directly for a cask link.
         var conflicts: [String] = []
         for dir in publicBinDirs() {
-            let link = dir.appendingPathComponent("omlx")
+            let link = dir.appending(path: "omlx", directoryHint: .notDirectory)
             guard FileManager.default.isExecutableFile(atPath: link.path) else { continue }
             if isAppCLI(link, appCLIs: appCLIs) {
                 return .publicCommandReady(path: link.path)
@@ -116,7 +116,7 @@ enum ShellEnvWriter {
     /// Remove `path` only if it is still a link that an older app version
     /// created. Any other file is left in place.
     static func removeLegacyPublicLink(atPath path: String) throws {
-        let link = URL(fileURLWithPath: path)
+        let link = URL(filePath: path, directoryHint: .notDirectory)
         guard isLegacyPublicLink(link) else { return }
         try FileManager.default.removeItem(at: link)
     }
@@ -164,9 +164,9 @@ enum ShellEnvWriter {
 
     private static func cliShimURL() -> URL {
         home()
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx", directoryHint: .notDirectory)
     }
 
     private static func candidateFiles() -> [URL] {
@@ -174,7 +174,7 @@ enum ShellEnvWriter {
             ".zshrc", ".zprofile", ".zshenv",
             ".bashrc", ".bash_profile", ".profile",
         ]
-        return names.map { home().appendingPathComponent($0) }
+        return names.map { home().appending(path: $0, directoryHint: .notDirectory) }
     }
 
     /// Prefer the rc file matching the user's `$SHELL`. zsh users get
@@ -182,17 +182,17 @@ enum ShellEnvWriter {
     private static func primaryFile() -> URL? {
         let shell = shellOverrideForTests ?? ProcessInfo.processInfo.environment["SHELL"] ?? ""
         if shell.contains("zsh") {
-            return home().appendingPathComponent(".zshrc")
+            return home().appending(path: ".zshrc", directoryHint: .notDirectory)
         }
         if shell.contains("bash") {
             // On macOS, GUI-launched terminals run login shells, so
             // .bash_profile is what gets sourced. Prefer it when it
             // already exists.
-            let profile = home().appendingPathComponent(".bash_profile")
+            let profile = home().appending(path: ".bash_profile", directoryHint: .notDirectory)
             if FileManager.default.fileExists(atPath: profile.path) {
                 return profile
             }
-            return home().appendingPathComponent(".bashrc")
+            return home().appending(path: ".bashrc", directoryHint: .notDirectory)
         }
         return nil
     }
@@ -205,7 +205,7 @@ enum ShellEnvWriter {
 
     private static func publicBinDirs() -> [URL] {
         publicBinDirsOverrideForTests
-            ?? publicBinCandidates.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? publicBinCandidates.map { URL(filePath: $0, directoryHint: .isDirectory) }
     }
 
     /// Older app versions linked `<public bin>/omlx` to the absolute shim
@@ -222,8 +222,8 @@ enum ShellEnvWriter {
     private static func firstCLIPathInCurrentPath() -> URL? {
         let current = getenv("PATH").map { String(cString: $0) } ?? ""
         for part in current.split(separator: ":").map(String.init) {
-            let candidate = URL(fileURLWithPath: part, isDirectory: true)
-                .appendingPathComponent("omlx")
+            let candidate = URL(filePath: part, directoryHint: .isDirectory)
+                .appending(path: "omlx", directoryHint: .notDirectory)
             guard FileManager.default.isExecutableFile(atPath: candidate.path) else {
                 continue
             }
@@ -241,7 +241,7 @@ enum ShellEnvWriter {
 
     private static func cliPathPrefsURL() -> URL {
         cliPathPrefsURLOverrideForTests
-            ?? AppConfig.appSupportURL().appendingPathComponent("cli-path-prefs.json")
+            ?? AppConfig.appSupportURL().appending(path: "cli-path-prefs.json", directoryHint: .notDirectory)
     }
 
     private static func readCLIPathPrefs() -> CLIPathPrefs {

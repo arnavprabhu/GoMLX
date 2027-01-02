@@ -1278,11 +1278,8 @@
   "settings.mcp.empty_unconfigured": "No hay ninguna configuración MCP activa. Introduce la ruta a mcp.json o mcp.yaml y guarda para conectar.",
   "settings.mcp.empty_no_servers": "No hay servidores MCP definidos en el archivo de configuración activo.",
   "settings.mcp.tools_count": "{count} herramientas",
-  "settings.mcp.tools_toggle_label": "{count} herramientas para {server}",
   "settings.mcp.reconnect": "Reconectar",
   "settings.mcp.reconnecting": "Reconectando…",
-  "settings.mcp.reconnect_server_label": "Reconectar {server}",
-  "settings.mcp.reconnecting_server_label": "Reconectando {server}…",
   "settings.mcp.reconnect_success": "Servidor MCP {server} reconectado.",
   "settings.mcp.reconnect_failed": "No se pudo reconectar el servidor MCP.",
   "settings.mcp.state_connected": "Conectado",
@@ -1481,5 +1478,10 @@
   "settings.search.status_many": "{count} ajustes coincidentes.",
   "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
   "settings.search.status_switched_tab": "Cambiado a {tab}.",
-  "settings.search.status_cleared": "Búsqueda borrada."
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "models.search.filter.capabilities_aria": "Filtrar por capacidad",
+  "models.capability.vision": "Visión",
+  "models.capability.tools": "Herramientas",
+  "models.capability.reasoning": "Razonamiento",
+  "models.capability.embedding": "Incrustación"
 }

@@ -1753,9 +1753,17 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\(({.*?})\)\]"
     )
     matched_spans: list = []
-    for match in re.finditer(pattern_with_args, text, re.DOTALL):
+    with_args = re.compile(pattern_with_args, re.DOTALL)
+    pos = 0
+    while (match := with_args.search(text, pos)) is not None:
         name = match.group(1)
         args_str = match.group(2)
+        span = match.span()
+        json_end = _json_value_end(text, match.start(2))
+        if json_end is not None and text.startswith(")]", json_end):
+            args_str = text[match.start(2) : json_end]
+            span = (match.start(), json_end + 2)
+        pos = span[1]
         try:
             arguments = json.loads(args_str)
         except _DEEP_NEST_ERRORS as exc:
@@ -1766,14 +1774,14 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
                 type(exc).__name__,
                 exc,
             )
-            matched_spans.append(match.span())
+            matched_spans.append(span)
             continue
         except (json.JSONDecodeError, ValueError):
             arguments = {"raw": args_str}
         _built = _build_tool_call(name, arguments)
         if _built is not None:
             tool_calls.append(_built)
-        matched_spans.append(match.span())
+        matched_spans.append(span)
 
     # Match without args (model-generated simplified form)
     pattern_no_args = r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\]"
@@ -1799,8 +1807,10 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         return text, None
 
     # Remove all matched spans from text
-    cleaned = re.sub(pattern_with_args, "", text, flags=re.DOTALL)
-    cleaned = re.sub(pattern_no_args, "", cleaned).strip()
+    cleaned = text
+    for start, end in sorted(matched_spans, reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = cleaned.strip()
     return cleaned, tool_calls
 
 
@@ -3621,6 +3631,9 @@ class ToolCallStreamFilter:
             r"^\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)(?:\(({.*?})\))?\]",
             re.DOTALL,
         )
+        self._bracket_args_open_re = re.compile(
+            r"^\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*\(\{"
+        )
         self._after_naked_function = False
         self._buffer = ""
         # First character of every marker family, incl. custom pairs.
@@ -4361,7 +4374,9 @@ class ToolCallStreamFilter:
                 bracket_candidate = text[bracket_idx:]
                 # Hold unresolved bracket prefix until we can classify parseable
                 # envelope vs literal prose.
-                if "]" not in bracket_candidate:
+                if "]" not in bracket_candidate or self._bracket_args_unfinished(
+                    bracket_candidate
+                ):
                     keep = max(keep, len(bracket_candidate))
                     # Do not cap unresolved bracket candidates: capping can leak
                     # raw control markup once the prefix grows past the cap.
@@ -4369,6 +4384,20 @@ class ToolCallStreamFilter:
 
         # Cap retained suffix window to avoid unbounded buffering on malformed text.
         return min(keep, cap)
+
+    def _bracket_args_unfinished(self, candidate: str) -> bool:
+        args = self._bracket_args_open_re.match(candidate)
+        if args is None or len(candidate) > _TOOL_CALL_MAX_BOUNDARY_SCAN:
+            return False
+        try:
+            _, end = _TOOL_CALL_JSON_DECODER.raw_decode(candidate, args.end() - 1)
+        except json.JSONDecodeError as exc:
+            return exc.msg.startswith("Unterminated string") or bool(
+                re.fullmatch(r"[\w.+-]*", candidate[exc.pos :])
+            )
+        except (ValueError, *_DEEP_NEST_ERRORS):
+            return False
+        return ")]".startswith(candidate[end:])
 
     def _should_drop_tail_at_finish(self, tail: str) -> bool:
         """Whether unresolved tail should be suppressed under strict mode."""
@@ -5641,3 +5670,206 @@ def build_json_system_prompt(
         return prompt
 
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolChoicePolicy:
+    """Canonical internal representation of ``tool_choice`` across all text APIs."""
+
+    mode: str = "auto"
+    allowed_names: tuple[str, ...] | None = None
+
+    @property
+    def is_forced(self) -> bool:
+        return self.mode == "required"
+
+    @property
+    def tools_disabled(self) -> bool:
+        return self.mode == "none"
+
+
+def _resolve_tool_choice_name(
+    name: object,
+    *,
+    namespace: object = None,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidRequestError(
+            "tool_choice function name must be a non-empty string.",
+            field="tool_choice",
+        )
+    if isinstance(namespace, str) and namespace.strip() and namespace_aliases:
+        for wire_name, (ns, member_name) in namespace_aliases.items():
+            if ns == namespace and member_name == name:
+                return wire_name
+    return name
+
+
+def _extract_named_function_choice(
+    item: object,
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    if not isinstance(item, Mapping):
+        raise InvalidRequestError(
+            "tool_choice tool entry must be an object.",
+            field="tool_choice",
+        )
+    entry_type = item.get("type")
+    if entry_type != "function":
+        raise InvalidRequestError(
+            f"Unsupported tool_choice tool type: {entry_type!r}.",
+            field="tool_choice",
+        )
+    func = item.get("function")
+    if isinstance(func, Mapping):
+        return _resolve_tool_choice_name(
+            func.get("name"),
+            namespace=func.get("namespace") or item.get("namespace"),
+            namespace_aliases=namespace_aliases,
+        )
+    if api == "responses" or "name" in item:
+        return _resolve_tool_choice_name(
+            item.get("name"),
+            namespace=item.get("namespace"),
+            namespace_aliases=namespace_aliases,
+        )
+    raise InvalidRequestError(
+        "tool_choice function object must include 'function.name'.",
+        field="tool_choice",
+    )
+
+
+def _parse_allowed_tools_choice(
+    obj: Mapping[str, Any],
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> ToolChoicePolicy:
+    nested = obj.get("allowed_tools")
+    spec: Mapping[str, Any] = nested if isinstance(nested, Mapping) else obj
+    mode = spec.get("mode")
+    if mode not in ("auto", "required"):
+        raise InvalidRequestError(
+            "tool_choice allowed_tools 'mode' must be 'auto' or 'required'.",
+            field="tool_choice",
+        )
+    raw_tools = spec.get("tools")
+    if not isinstance(raw_tools, list) or not raw_tools:
+        raise InvalidRequestError(
+            "tool_choice allowed_tools 'tools' must be a non-empty list.",
+            field="tool_choice",
+        )
+    names = tuple(
+        dict.fromkeys(
+            _extract_named_function_choice(
+                entry, api=api, namespace_aliases=namespace_aliases
+            )
+            for entry in raw_tools
+        )
+    )
+    return ToolChoicePolicy(mode=mode, allowed_names=names)
+
+
+def parse_tool_choice(
+    tool_choice: object,
+    *,
+    api: str,
+    namespace_aliases: Mapping[str, tuple[str, str]] | None = None,
+) -> ToolChoicePolicy:
+    """Parse and normalize ``tool_choice`` into a canonical :class:`ToolChoicePolicy`."""
+    if tool_choice is None:
+        return ToolChoicePolicy(mode="auto")
+
+    if api == "anthropic":
+        if isinstance(tool_choice, Mapping):
+            tc_type = tool_choice.get("type")
+            tc_name = tool_choice.get("name")
+        elif hasattr(tool_choice, "type"):
+            tc_type = getattr(tool_choice, "type", None)
+            tc_name = getattr(tool_choice, "name", None)
+        else:
+            raise InvalidRequestError(
+                "Invalid tool_choice format for Anthropic Messages API.",
+                field="tool_choice",
+            )
+        if tc_type == "auto":
+            return ToolChoicePolicy(mode="auto")
+        if tc_type == "none":
+            return ToolChoicePolicy(mode="none")
+        if tc_type == "any":
+            return ToolChoicePolicy(mode="required")
+        if tc_type == "tool":
+            name = _resolve_tool_choice_name(tc_name)
+            return ToolChoicePolicy(mode="required", allowed_names=(name,))
+        raise InvalidRequestError(
+            f"Unsupported Anthropic tool_choice type: {tc_type!r}.",
+            field="tool_choice",
+        )
+
+    if isinstance(tool_choice, str):
+        if tool_choice == "auto":
+            return ToolChoicePolicy(mode="auto")
+        if tool_choice == "none":
+            return ToolChoicePolicy(mode="none")
+        if tool_choice == "required":
+            return ToolChoicePolicy(mode="required")
+        raise InvalidRequestError(
+            f"Unsupported tool_choice value: {tool_choice!r}. "
+            "Expected 'auto', 'none', 'required', or a tool choice object.",
+            field="tool_choice",
+        )
+
+    if isinstance(tool_choice, Mapping):
+        tc_type = tool_choice.get("type")
+        if tc_type == "function":
+            name = _extract_named_function_choice(
+                tool_choice, api=api, namespace_aliases=namespace_aliases
+            )
+            return ToolChoicePolicy(mode="required", allowed_names=(name,))
+        if tc_type == "allowed_tools":
+            return _parse_allowed_tools_choice(
+                tool_choice, api=api, namespace_aliases=namespace_aliases
+            )
+        raise InvalidRequestError(
+            f"Unsupported tool_choice object type: {tc_type!r}.",
+            field="tool_choice",
+        )
+
+    raise InvalidRequestError(
+        "Invalid tool_choice value.",
+        field="tool_choice",
+    )
+
+
+def build_forced_tool_choice_prompt(
+    policy: ToolChoicePolicy,
+    tools: list[dict] | None = None,
+) -> str:
+    """Build a fallback system prompt directive when grammar enforcement is unavailable."""
+    names: list[str] = []
+    if policy.allowed_names:
+        names = list(policy.allowed_names)
+    elif tools:
+        for tool in tools:
+            if isinstance(tool, Mapping):
+                fn = tool.get("function")
+                if isinstance(fn, Mapping) and isinstance(fn.get("name"), str):
+                    names.append(fn["name"])
+    if len(names) == 1:
+        return (
+            f"You must call the tool '{names[0]}' in your response. "
+            "Do not respond with plain text instead of calling this tool."
+        )
+    if names:
+        joined = ", ".join(f"'{name}'" for name in names)
+        return (
+            f"You must call one of the following tools in your response: {joined}. "
+            "Do not respond with plain text instead of calling a tool."
+        )
+    return (
+        "You must call an available tool in your response. "
+        "Do not respond with plain text instead of calling a tool."
+    )

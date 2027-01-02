@@ -1271,11 +1271,8 @@
   "settings.mcp.empty_unconfigured": "Aucune configuration MCP active. Saisissez le chemin vers mcp.json ou mcp.yaml et enregistrez pour vous connecter.",
   "settings.mcp.empty_no_servers": "Aucun serveur MCP n'est défini dans le fichier de configuration actif.",
   "settings.mcp.tools_count": "{count} outils",
-  "settings.mcp.tools_toggle_label": "{count} outils pour {server}",
   "settings.mcp.reconnect": "Reconnecter",
   "settings.mcp.reconnecting": "Reconnexion…",
-  "settings.mcp.reconnect_server_label": "Reconnecter {server}",
-  "settings.mcp.reconnecting_server_label": "Reconnexion à {server}…",
   "settings.mcp.reconnect_success": "Serveur MCP {server} reconnecté.",
   "settings.mcp.reconnect_failed": "Échec de la reconnexion au serveur MCP.",
   "settings.mcp.state_connected": "Connecté",
@@ -1474,5 +1471,10 @@
   "settings.search.status_many": "{count} paramètres correspondants.",
   "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
   "settings.search.status_switched_tab": "Basculé vers {tab}.",
-  "settings.search.status_cleared": "Recherche effacée."
+  "settings.search.status_cleared": "Recherche effacée.",
+  "models.search.filter.capabilities_aria": "Filtrer par capacité",
+  "models.capability.vision": "Vision",
+  "models.capability.tools": "Outils",
+  "models.capability.reasoning": "Raisonnement",
+  "models.capability.embedding": "Plongement"
 }
