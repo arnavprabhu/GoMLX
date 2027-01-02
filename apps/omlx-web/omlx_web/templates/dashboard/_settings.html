@@ -178,7 +178,7 @@
                                     </div>
                                 {% endcall %}
                                 {% set skip_verification_warning %}
-                                    <p class="text-xs text-red-500 mt-0.5"
+                                    <p class="text-xs text-red-600 mt-0.5"
                                        x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
                                 {% endset %}
                                 {{ ui.setting_switch('settings.auth.skip_verification', 'isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification', 'settings.auth.skip_verification_hint', click_expr='if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification', disabled_expr='!isLoopbackBindHost(globalSettings.server.host)', active_class='bg-red-600', focus_ring='focus:ring-red-500', input_id='settings-auth-skip-verification', hint_html=skip_verification_warning) }}
@@ -237,7 +237,7 @@
                                                 <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
                                             </button>
                                         </div>
-                                        {% call ui.status_banner('subKeyError', kind='alert', id_attr='settings-sub-key-error', cls='text-xs text-red-500 mb-2', attrs='x-text="subKeyError"') %}{% endcall %}
+                                        {% call ui.status_banner('subKeyError', kind='alert', id_attr='settings-sub-key-error', cls='text-xs text-red-600 mb-2', attrs='x-text="subKeyError"') %}{% endcall %}
                                         <button type="button" @click="createSubKey()"
                                                 class="px-4 py-1.5 text-xs font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-800 transition-colors">
                                             {{ t('settings.auth.sub_keys_create') }}
@@ -1157,7 +1157,7 @@
                                                    x-text="globalSettings.external_engines.splash.reason"></p>
                                             </div>
                                         </template>
-                                        {% call ui.status_banner('splashPath.error', kind='alert', id_attr='settings-splash-path-error', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="splashPath.error"') %}{% endcall %}
+                                        {% call ui.status_banner('splashPath.error', kind='alert', id_attr='settings-splash-path-error', cls='text-xs text-red-600 mt-1 break-words', attrs='x-text="splashPath.error"') %}{% endcall %}
                                     </div>
                                     <template x-if="globalSettings.external_engines.splash.available && !splashPath.editing">
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1254,7 +1254,7 @@
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.exact_cached_states', 'settings.integrations.splash.exact_cached_states_hint') %}
                                     {{ ui.switch('globalSettings.integrations.splash_exact_cached_states', "updateIntegrationSetting('splash_exact_cached_states', !globalSettings.integrations.splash_exact_cached_states)", id_attr=input_id, aria_labelledby=label_id) }}
                                 {% endcall %}
-                                {% call ui.status_banner('splashOptionsError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-500 break-words border-t border-neutral-100', attrs='x-text="splashOptionsError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
+                                {% call ui.status_banner('splashOptionsError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-600 break-words border-t border-neutral-100', attrs='x-text="splashOptionsError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">
                                     <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.running') }}</label>
                                     <template x-for="m in globalSettings.external_engines.splash.models" :key="m.id">
@@ -1279,7 +1279,7 @@
                                     </div>
                                     {% set transformers_runtime_hint %}
                                         {{ ui.progress_bar('transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : 0', aria_label=t('settings.integrations.transformers.runtime'), valuenow_expr='transformersStatus.runtime.download_bytes > 0 ? Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="transformersStatus.runtime.state === 'installing'") }}
-                                        {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
+                                        {% call ui.status_banner("transformersStatus.runtime.state === 'error'", kind='alert', cls='text-xs text-red-600 mt-1 break-words', attrs='x-text="transformersStatus.runtime.error"') %}{% endcall %}
                                         <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
                                     {% endset %}
                                     {% call ui.setting_row('settings.integrations.transformers.runtime', link_label=False, label_wrap_cls='min-w-0', hint_expr='torchRuntimeText()', hint_html=transformers_runtime_hint) %}
@@ -1299,8 +1299,8 @@
                                     {% set transformers_latest_hint %}
                                         <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
                                         {{ ui.progress_bar('latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : 0', aria_label=t('settings.integrations.transformers.latest'), valuenow_expr='latestTransformers.download_bytes > 0 ? Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) : null', track_cls='mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden', fill_cls='h-full bg-neutral-900 transition-all', show_expr="latestTransformers.state === 'installing'") }}
-                                        {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
-                                        {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-500 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
+                                        {% call ui.status_banner("latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)", kind='alert', cls='text-xs text-red-600 mt-1 break-words', attrs='x-text="latestTransformers.error || latestTransformersPypi?.error"') %}{% endcall %}
+                                        {% call ui.status_banner('latestTransformers.failure', kind='alert', cls='text-xs text-red-600 mt-1 break-words', attrs='x-text="latestTransformers.failure"') %}{% endcall %}
                                         <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
                                     {% endset %}
                                     {% call ui.setting_row('settings.integrations.transformers.latest', link_label=False, label_wrap_cls='min-w-0', badge_key='settings.integrations.transformers.experimental', hint_expr='latestTransformersText()', hint_html=transformers_latest_hint, attrs='x-effect="mainTab === \'settings\' && activeTab === \'integrations\' && loadLatestTransformersPypi()"') %}
@@ -1330,7 +1330,7 @@
                                                 :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                                 class="px-4 py-2 text-sm font-medium border border-amber-300 text-amber-800 rounded-full hover:bg-amber-100 transition-colors disabled:opacity-50 shrink-0">{{ t('settings.server.restart_button') }}</button>
                                     </div>
-                                    {% call ui.status_banner('transformersError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-500 break-words border-t border-neutral-100', attrs='x-text="transformersError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
+                                    {% call ui.status_banner('transformersError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-600 break-words border-t border-neutral-100', attrs='x-text="transformersError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
                                 </div>
                             </div>
                         </div>
@@ -1465,7 +1465,7 @@
                                     </div>
                                 {% endcall %}
                                 {% set websearch_test_banner %}
-                                    {% call ui.status_banner('webSearchTest.message', kind='status', cls='text-xs mt-0.5 break-words', attrs=":class=\"webSearchTest.ok ? 'text-emerald-600' : 'text-red-500'\" x-text=\"webSearchTest.message\"") %}{% endcall %}
+                                    {% call ui.status_banner('webSearchTest.message', kind='status', cls='text-xs mt-0.5 break-words', attrs=":class=\"webSearchTest.ok ? 'text-emerald-600' : 'text-red-600'\" x-text=\"webSearchTest.message\"") %}{% endcall %}
                                 {% endset %}
                                 {% call ui.setting_row('settings.integrations.websearch.test_label', link_label=False, label_wrap_cls='min-w-0', hint_html=websearch_test_banner) %}
                                     <button type="button"

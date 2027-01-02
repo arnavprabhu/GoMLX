@@ -503,7 +503,7 @@ test('loadGenerationDefaults populates defaults, warns on 404, toasts on error, 
     assert.equal(win.location.href, '/admin');
 });
 
-test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelSettingsState(selectedModel, {})', async () => {
+test('loadGenerationDefaults resets all 106 hydrated fields to match buildModelSettingsState(selectedModel, {})', async () => {
     let configPayload = {};
     const { state } = createFixture({
         fetchImpl: async () => ({
@@ -515,7 +515,7 @@ test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelS
 
     // Initial Alpine state should already match buildModelSettingsState(null, {}).
     const initialExpected = state.buildModelSettingsState(null, {});
-    assert.equal(Object.keys(initialExpected).length, 105);
+    assert.equal(Object.keys(initialExpected).length, 106);
     assert.deepEqual(
         JSON.parse(JSON.stringify(state.modelSettings)),
         JSON.parse(JSON.stringify(initialExpected)),
@@ -539,12 +539,13 @@ test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelS
     };
     state.selectedModel = selectedModel;
     const baseline = state.buildModelSettingsState(selectedModel, {});
-    assert.equal(Object.keys(baseline).length, 105);
+    assert.equal(Object.keys(baseline).length, 106);
 
     // Dirty every single field (including previously drifted and omitted fields).
     state.modelSettings = {
         ...baseline,
         model_alias: 'custom-alias',
+        additional_aliases: ['alias-1', 'alias-2'],
         model_type_override: 'vlm',
         max_context_window: 32768,
         max_tokens: 4096,
@@ -631,12 +632,13 @@ test('loadGenerationDefaults resets all 105 hydrated fields to match buildModelS
         embedding_audio_max_seconds: 60,
     };
 
-    // Empty generation_config must reset all 105 fields to match buildModelSettingsState(selectedModel, {}).
+    // Empty generation_config must reset all 106 fields to match buildModelSettingsState(selectedModel, {}).
     await state.loadGenerationDefaults();
     assert.deepEqual(
         JSON.parse(JSON.stringify(state.modelSettings)),
         JSON.parse(JSON.stringify(baseline)),
     );
+    assert.equal(state.modelSettings.additional_aliases.length, 0);
     assert.equal(state.modelSettings.enable_thinking, null);
     assert.equal(state.modelSettings.index_cache_freq, null);
     assert.equal(state.modelSettings.thinking_budget_tokens, null);

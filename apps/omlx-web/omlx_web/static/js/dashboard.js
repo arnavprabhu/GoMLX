@@ -83,6 +83,7 @@
     // preset resets, and generation-default resets all derive from this table.
     const MODEL_SETTINGS_DEFAULTS = Object.freeze({
         model_alias: '',
+        additional_aliases: [],
         model_type_override: '',
         max_context_window: null,
         max_tokens: null,
@@ -272,6 +273,7 @@
         const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
         return {
             ...MODEL_SETTINGS_DEFAULTS,
+            additional_aliases: [...MODEL_SETTINGS_DEFAULTS.additional_aliases],
             temperature: isOcr ? 0.0 : MODEL_SETTINGS_DEFAULTS.temperature,
             thinking_default: model?.thinking_default ?? null,
             qwen4_ple_ssd_offload: model?.qwen4_ple_ssd_offload_forced === true,
@@ -301,6 +303,7 @@
             is_paroquant: model?.is_paroquant === true,
             paroquant_reason: model?.paroquant_reason || '',
             ctKwargEntries: [],
+            additional_aliases: [],
             is_diffusion_model: isDiffusion,
             external_engines: Array.isArray(model?.external_engines) ? [...model.external_engines] : [],
             model_format: model?.model_format || null,
@@ -1147,8 +1150,7 @@
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
-            msAvailable: false,
-            msInitialized: false,
+            msAvailable: null,
             msRepoId: '',
             msToken: '',
             msDownloading: false,
@@ -1560,9 +1562,7 @@
                     if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                         loads.push(this.loadUploadTasks());
                     }
-                    if (this.msInitialized && this.msAvailable) {
-                        loads.push(this.loadMSTasks());
-                    }
+                    loads.push(this.msAvailable ? this.loadMSTasks() : this.initMsDownloader());
                     await Promise.all(loads);
                     const hasActive = this.hfTasks.some(t =>
                         t.status === 'pending' || t.status === 'downloading');
@@ -4186,6 +4186,7 @@
                 const turboBlocked = isDiffusion || base.is_paroquant;
                 const state = {
                     ...base,
+                    additional_aliases: [...(s.additional_aliases || [])],
                     drafter_error: model?.drafter_error || '',
                     profile_load_failures: model?.profile_load_failures || {},
                     temperature: isOcr ? 0.0 : (s.temperature ?? base.temperature),
@@ -5586,6 +5587,7 @@
                 };
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: (ms.additional_aliases || []).map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
@@ -7455,13 +7457,14 @@
 
             formatDurationShort(seconds) {
                 if (seconds == null || !Number.isFinite(seconds)) return '—';
-                if (seconds < 1) return seconds.toFixed(1) + 's';
-                if (seconds < 60) return Math.round(seconds) + 's';
-                const minutes = Math.floor(seconds / 60);
-                const rem = Math.round(seconds % 60);
-                if (minutes < 60) return minutes + 'm ' + rem + 's';
+                if (seconds < 1) return `${seconds.toFixed(1)}s`;
+                const rounded = Math.round(seconds);
+                if (rounded < 60) return `${rounded}s`;
+                const minutes = Math.floor(rounded / 60);
+                const rem = rounded % 60;
+                if (minutes < 60) return `${minutes}m ${rem}s`;
                 const hours = Math.floor(minutes / 60);
-                return hours + 'h ' + (minutes % 60) + 'm';
+                return `${hours}h ${minutes % 60}m`;
             },
 
             formatActivityAge(seconds) {
@@ -12282,11 +12285,21 @@
             },
 
             isHfFileLocked(file) {
-                return file.required || file.local;
+                return file.local || (file.required && file.kind !== 'weights');
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (this.isHfFileLocked(file) || !!this.hfSelectedFiles[file.name]);
+            },
+
+            hfSkipsRequired() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && !file.local && !this.isHfFileSelected(file));
+            },
+
+            hfLacksWeights() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && file.kind === 'weights' && !file.local && !file.outdated);
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -12317,8 +12330,13 @@
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 
-            hfUpdateSize() {
+            hfUpdateNames() {
                 const names = new Set(this.hfModelDetail?.update_files || []);
+                return this.hfSelectedNames().filter(name => names.has(name));
+            },
+
+            hfUpdateSize() {
+                const names = new Set(this.hfUpdateNames());
                 return (this.hfModelDetail?.files || [])
                     .filter(file => names.has(file.name))
                     .reduce((total, file) => total + (file.size || 0), 0);
@@ -12370,21 +12388,17 @@
             // =================================================================
 
             async initMsDownloader() {
-                if (this.msInitialized) return;
-                this.msInitialized = true;
+                if (this.msAvailable !== null) return;
                 try {
                     const response = await fetch('/admin/api/ms/status');
                     if (response.ok) {
                         const data = await response.json();
-                        this.msAvailable = data.available === true;
-                    } else {
-                        this.msAvailable = false;
+                        if (typeof data.available === 'boolean') this.msAvailable = data.available;
                     }
                 } catch (err) {
-                    this.msAvailable = false;
                     console.error('Failed to check MS status:', err);
                 }
-                if (this.msAvailable) {
+                if (this.msAvailable !== false) {
                     await this.loadMSTasks();
                 }
             },

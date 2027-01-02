@@ -217,7 +217,9 @@ def test_empty_thinking_content_is_not_rendered_or_replayed():
     assert "if (!this.hasVisibleThinking(content)) return '';" in renderer
     assert "if (!this.hasVisibleThinking(thinkingContent))" in active_think_tail
     assert "&& this.hasVisibleThinking(stream.streamingThinking)" in stream
-    assert "reasoning_content: this.hasVisibleThinking(stream.streamingThinking)" in stream
+    assert (
+        "reasoning_content: this.hasVisibleThinking(stream.streamingThinking)" in stream
+    )
     assert 'x-if="hasVisibleThinking(msg._thinking)"' in html
     assert 'x-show="hasVisibleThinking(currentStream()?.streamingThinking)"' in html
 
@@ -263,8 +265,7 @@ def test_regeneration_hides_the_turn_until_the_new_variant_lands():
         ).group()
         for name in names
     ]
-    script = (
-        "const app = {" + "\n".join(methods) + "};\n" + """
+    script = "const app = {" + "\n".join(methods) + "};\n" + """
 app.currentChatId = 'c';
 app.messages = [
     {id: 'u0', role: 'user'}, {id: 'a0', role: 'assistant'},
@@ -284,7 +285,6 @@ const landed = visible();
 stream.isStreaming = false;
 console.log(JSON.stringify({during, activeTab, landed, after: visible()}));
 """
-    )
     result = json.loads(subprocess.check_output([node, "-e", script], text=True))
     assert result["during"] == ["u0", "a0", "u1"]
     assert result["activeTab"] is False
@@ -367,8 +367,7 @@ def test_a_new_turn_uses_the_panel_model_and_settings():
         ).group()
         for name in names
     ]
-    script = (
-        "const app = {" + "\n".join(methods) + "};\n" + """
+    script = "const app = {" + "\n".join(methods) + "};\n" + """
 app.resolveGatewayModelId = id => id;
 app.snapshotGenerationSettings = () => ({reasoning_effort: 'max'});
 const messages = [
@@ -383,7 +382,6 @@ console.log(JSON.stringify({
     prompt: app.resolveApiSystemPrompt(messages, 'New.', 2),
 }));
 """
-    )
     result = json.loads(subprocess.check_output([node, "-e", script], text=True))
     assert result == {
         "model": "new",
@@ -484,7 +482,9 @@ def test_chat_settings_are_unified_in_right_drawer():
         "setAllowSvg(!allowSvg)"
     )
 
-    chat_history = _section(chat_tab, "<!-- Chat History -->", "</div>\n\n        </div>")
+    chat_history = _section(
+        chat_tab, "<!-- Chat History -->", "</div>\n\n        </div>"
+    )
     assert 'x-ref="importChatsInput"' in chat_history
     assert '@change="importChats($event)"' in chat_history
     assert '@click="downloadChats()"' in chat_history
@@ -507,8 +507,14 @@ def test_chat_settings_are_unified_in_right_drawer():
     # Every locale distinguishes the right panel toggle tooltip from sidebar Settings.
     for locale_path in I18N_DIR.glob("*.json"):
         translations = json.loads(locale_path.read_text(encoding="utf-8"))
-        assert translations["chat.show_settings_tooltip"] != translations["chat.chat_settings"]
-        assert translations["chat.close_settings_tooltip"] != translations["chat.chat_settings"]
+        assert (
+            translations["chat.show_settings_tooltip"]
+            != translations["chat.chat_settings"]
+        )
+        assert (
+            translations["chat.close_settings_tooltip"]
+            != translations["chat.chat_settings"]
+        )
 
 
 def test_per_chat_menu_exports_markdown_above_rename_and_delete():
@@ -580,3 +586,40 @@ def test_markdown_export_and_shortcut_i18n_keys_resolve_in_every_locale():
         translations = webui._load_locale(locale_path.stem)
         missing = required_keys - translations.keys()
         assert not missing, f"{locale_path.name} is missing {sorted(missing)}"
+
+
+def test_editing_a_message_keeps_its_document():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    source = _template()
+    methods = [
+        start + _section(source, start, end)
+        for start, end in (
+            ("getTextContent(content) {", "normalizeCopyText(text) {"),
+            ("getImageUrls(content) {", "hasStrippedImages(content) {"),
+            ("startEdit(index) {", "// Delete chat"),
+        )
+    ]
+    script = "const app = {" + "\n".join(methods) + "};\n" + """
+const image = {type: 'image_url', image_url: {url: 'data:image/png;base64,x'}};
+const doc = {type: 'file', file: {filename: 'notes.txt', file_data: 'data:,x'}};
+const session = {messages: [
+    {id: 'u0', role: 'user', content: [image, doc, {type: 'text', text: 'old'}]},
+    {id: 'a0', role: 'assistant', content: 'answer'},
+]};
+Object.assign(app, {
+    messages: session.messages, editingIndex: null, editContent: '', editImages: [],
+    isCurrentChatStreaming: () => false, getChatSession: () => session,
+    scheduleEnhanceMessages() {}, scrollToBottom() {}, newMessageId: () => 'u1',
+    _restoreChatFocus() {}, async streamResponse() {},
+});
+app.startEdit(0);
+app.editContent = 'new';
+app.saveEdit(0).then(() => console.log(JSON.stringify(session.messages)));
+"""
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,x"}}
+    doc = {"type": "file", "file": {"filename": "notes.txt", "file_data": "data:,x"}}
+    content = [image, doc, {"type": "text", "text": "new"}]
+    assert result == [{"id": "u1", "role": "user", "content": content}]

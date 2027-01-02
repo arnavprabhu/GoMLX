@@ -31,7 +31,11 @@ try:
 except ImportError:
     HAS_MLX = False
 
-from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..model_discovery import (
+    _decode_hf_cache_model_id,
+    _has_vision_subconfig,
+    model_directory_access_error,
+)
 from ..quant_preflight import format_size, validate_quant_preflight
 from ..utils.proc_memory import release_free_malloc_memory
 from ._path_confinement import (
@@ -295,7 +299,7 @@ class OQManager:
             seen: set[str] = set()
 
             for model_dir in self._model_dirs:
-                if not model_dir.exists():
+                if model_directory_access_error(model_dir) is not None:
                     continue
                 # Hidden entries (.Trashes, .Spotlight-V100, ...) can be
                 # unreadable without Full Disk Access; skip them like

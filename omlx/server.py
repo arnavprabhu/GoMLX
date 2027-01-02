@@ -299,6 +299,7 @@ from .server_metrics import (
     get_server_metrics,
     reset_server_metrics,
 )
+from .settings import create_model_dir
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -3245,23 +3246,17 @@ def init_server(
         _server_state.sampling = SamplingDefaults()
 
     # Normalize model_dirs to list
-    if isinstance(model_dirs, str):
-        dir_list = [model_dirs]
-    else:
-        dir_list = list(model_dirs)
+    dir_list = [model_dirs] if isinstance(model_dirs, str) else list(model_dirs)
     if global_settings and hasattr(global_settings, "get_effective_model_dirs"):
         dir_list = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Create directories if needed
     for md in dir_list:
-        model_path = Path(md)
-        if not model_path.exists():
-            try:
-                model_path.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
-                continue
-            logger.warning(f"Model directory created (empty): {md}")
+        try:
+            if create_model_dir(Path(md)):
+                logger.warning(f"Model directory created (empty): {md}")
+        except OSError as e:
+            logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer
@@ -4758,6 +4753,18 @@ async def _list_visible_models() -> list[ModelInfo]:
                     max_model_len=get_max_context_window(model_id),
                 )
             )
+            extra_ids = [a for a in ms.all_aliases() if a != display_id] if ms else []
+            for extra_id in extra_ids:
+                if ms is not None and ms.is_favorite:
+                    favorite_ids.add(extra_id)
+                models.append(
+                    ModelInfo(
+                        id=extra_id,
+                        owned_by="omlx",
+                        model_type=m.get("model_type"),
+                        max_model_len=get_max_context_window(model_id),
+                    )
+                )
         # Both sets are needed by the exposed-profile and Claude tier-alias
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
@@ -5003,6 +5010,8 @@ async def list_models_status(_: ApiKeyDep):
             base_ms = sm.get_settings(source_model_id)
             if base_ms and base_ms.model_alias and source_model_id == model_id:
                 m["model_alias"] = base_ms.model_alias
+            if base_ms and base_ms.additional_aliases and source_model_id == model_id:
+                m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
         else:
@@ -5036,13 +5045,24 @@ async def retrieve_model(model_id: str, _: InferenceApiKeyDep) -> JSONResponse:
     raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
 
+def _resolve_configured_alias(model_id: str) -> str:
+    if (
+        _server_state.engine_pool is not None
+        and _server_state.engine_pool.get_entry(model_id) is not None
+    ):
+        return model_id
+    if _server_state.settings_manager is None:
+        return model_id
+    return _server_state.settings_manager.get_model_id_for_alias(model_id) or model_id
+
+
 @app.post("/v1/models/{model_id:path}/unload")
 async def unload_model(model_id: str, _: AdminApiKeyDep):
     """Manually unload a model from memory."""
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    resolved_id = resolve_model_id(model_id) or model_id
+    resolved_id = _resolve_configured_alias(model_id)
     entry = _server_state.engine_pool.get_entry(resolved_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
@@ -5091,7 +5111,7 @@ async def load_model_public(
     if _server_state.engine_pool is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    resolved_id = resolve_model_id(model_id) or model_id
+    resolved_id = _resolve_configured_alias(model_id)
     return await load_model_with_overrides(
         engine_pool=_server_state.engine_pool,
         settings_manager=_server_state.settings_manager,
