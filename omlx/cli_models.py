@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import TypeGuard
+from typing import TextIO, TypeGuard
 from urllib.parse import quote, urlparse
 
 import requests
@@ -64,6 +64,42 @@ class CLIError(Exception):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
+
+
+def print_empty_state(
+    message: str,
+    *,
+    hint: str | None = None,
+    file: TextIO | None = None,
+) -> None:
+    """Print an empty-state status line with an optional next-step hint."""
+    stream = sys.stdout if file is None else file
+    print(message, file=stream)
+    if hint:
+        print(f"Hint: {hint}", file=stream)
+
+
+def confirm_action(
+    prompt: str,
+    *,
+    non_tty_message: str,
+    yes: bool = False,
+) -> tuple[bool, int]:
+    """Prompt for yes/no confirmation on a TTY, or exit 1 with guidance when non-interactive."""
+    if yes:
+        return True, 0
+    if not sys.stdin.isatty():
+        print(non_tty_message, file=sys.stderr)
+        return False, 1
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        return False, 0
+    if answer not in ("y", "yes"):
+        print("Aborted.")
+        return False, 0
+    return True, 0
 
 
 def _format_usage_stats(usage: dict, elapsed: float) -> str:
@@ -1147,7 +1183,10 @@ def _ls_impl(args) -> int:
 
     models = data.get("models", [])
     if not models:
-        print("No models found.")
+        print_empty_state(
+            "No models found.",
+            hint="Browse models with `omlx recommended` or download one with `omlx pull <repo_id>`.",
+        )
         return 0
 
     if getattr(args, "detailed", False):
@@ -1251,7 +1290,10 @@ def _ps_impl(args) -> int:
     active = data.get("active_models", data)
     models = active.get("models", [])
     if not models:
-        print("No models currently loaded.")
+        print_empty_state(
+            "No models currently loaded.",
+            hint="List local models with `omlx ls` or start one with `omlx run <model_id>`.",
+        )
     else:
         rows = [
             [
@@ -1788,15 +1830,17 @@ def _rm_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
 
-    if not getattr(args, "yes", False):
-        try:
-            answer = input(f"Remove model '{args.model_id}'? [y/N]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("\nAborted.")
-            return 0
-        if answer not in ("y", "yes"):
-            print("Aborted.")
-            return 0
+    quoted_id = shlex.quote(args.model_id)
+    confirmed, rc = confirm_action(
+        f"Remove model '{args.model_id}'? [y/N]: ",
+        non_tty_message=(
+            f"Refusing to remove model '{args.model_id}' without confirmation in a non-interactive shell.\n"
+            f"Re-run with: omlx rm {quoted_id} --yes"
+        ),
+        yes=bool(getattr(args, "yes", False)),
+    )
+    if not confirmed:
+        return rc
 
     encoded = quote(args.model_id, safe="")
     _, data = client.request_json("DELETE", f"/admin/api/hf/models/{encoded}")
@@ -4519,6 +4563,13 @@ def _logs_impl(args) -> int:
         if as_json:
             print(json.dumps({"available_files": available}, indent=2))
             return 0
+        if not available:
+            print_empty_state(
+                "No log files found.",
+                hint="Enable file logging or start the server with `omlx serve` to generate logs.",
+                file=sys.stderr,
+            )
+            return 0
         for name in available:
             print(name)
         return 0
@@ -4537,7 +4588,39 @@ def _logs_impl(args) -> int:
         if as_json:
             print(json.dumps(data, indent=2))
             return 0
-        _write_log_text(str(data.get("logs") or ""))
+        content = str(data.get("logs") or "")
+        if not content:
+            raw_total = data.get("total_lines", 0)
+            total_lines = raw_total if isinstance(raw_total, int) else 0
+            available = data.get("available_files") or []
+            log_name = str(data.get("log_file") or log_file or "server.log")
+            if filter_query and total_lines > 0:
+                print_empty_state(
+                    f"No log lines matching '{filter_query}' in {log_name}.",
+                    hint="Try a broader `-q` filter or run `omlx logs` without `-q`.",
+                    file=sys.stderr,
+                )
+            elif total_lines == 0:
+                if not available:
+                    print_empty_state(
+                        "No log files found.",
+                        hint="Enable file logging or start the server with `omlx serve` to generate logs.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print_empty_state(
+                        f"Log file '{log_name}' is empty.",
+                        hint="Run `omlx logs --list-files` to inspect available log files or `omlx logs --follow` to wait for new entries.",
+                        file=sys.stderr,
+                    )
+            else:
+                print_empty_state(
+                    f"No log lines returned from '{log_name}'.",
+                    hint="Run `omlx logs --list-files` to inspect available log files.",
+                    file=sys.stderr,
+                )
+            return 0
+        _write_log_text(content)
         return 0
 
     etag = headers.get("ETag")

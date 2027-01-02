@@ -1599,7 +1599,10 @@ class TestLaunchCommandFunction:
             launch_command(args)
 
         assert exc.value.code == 1
-        assert "No models available. Load a model first." in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "No models installed." in out
+        assert "omlx recommended" in out
+        assert "omlx pull" in out
 
     @pytest.mark.parametrize(
         ("cli_host", "env_host", "expected_base_url", "expected_host", "expected_port"),
@@ -4330,6 +4333,44 @@ class TestCLIModelCommandsEndToEnd:
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["active_models"]["total_active_requests"] == 2
 
+    def test_ls_and_ps_empty_states_and_json(self, mock_server, capsys):
+        from omlx.cli_models import ls_command, ps_command
+
+        port, state = mock_server
+        state["models"] = []
+        state["activity_models"] = []
+
+        ls_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ls_command(ls_args) == 0
+        ls_out = capsys.readouterr().out
+        assert "No models found." in ls_out
+        assert "omlx recommended" in ls_out
+        assert "omlx pull <repo_id>" in ls_out
+
+        ls_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ls_command(ls_json_args) == 0
+        assert json.loads(capsys.readouterr().out) == {"models": []}
+
+        ps_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ps_command(ps_args) == 0
+        ps_out = capsys.readouterr().out
+        assert "No models currently loaded." in ps_out
+        assert "omlx ls" in ps_out
+        assert "omlx run <model_id>" in ps_out
+
+        ps_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ps_command(ps_json_args) == 0
+        ps_parsed = json.loads(capsys.readouterr().out)
+        assert ps_parsed["active_models"]["models"] == []
+
     def test_load_unload_url_encoding_and_error_codes(self, mock_server, capsys):
         from omlx.cli_models import load_command, unload_command
 
@@ -4659,16 +4700,56 @@ class TestCLIModelCommandsEndToEnd:
         from omlx.cli_models import rm_command
 
         port, state = mock_server
-        # Declined confirmation does not delete
-        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=False)
-        with patch("builtins.input", return_value="n"):
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=False,
+        )
+
+        # Non-TTY stdin without --yes fails fast with exit code 1 and --yes hint on stderr
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            assert rm_command(args) == 1
+        assert state["deleted_models"] == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "omlx rm Qwen3-8B-4bit --yes" in captured.err
+
+        # Interactive TTY declined confirmation does not delete and returns 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="n"),
+        ):
             assert rm_command(args) == 0
         assert state["deleted_models"] == []
         assert "Aborted" in capsys.readouterr().out
 
-        # --yes bypasses prompt and deletes
-        args_yes = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=True)
-        assert rm_command(args_yes) == 0
+        # Interactive TTY Ctrl+C cancels cleanly with exit code 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+        ):
+            assert rm_command(args) == 0
+        assert state["deleted_models"] == []
+        assert "Aborted" in capsys.readouterr().out
+
+        # --yes bypasses prompt (even on non-TTY) and deletes
+        args_yes = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=True,
+        )
+        with patch("omlx.cli_models.sys.stdin.isatty", return_value=False):
+            assert rm_command(args_yes) == 0
         assert state["deleted_models"] == ["Qwen3-8B-4bit"]
 
     def test_run_one_shot_and_interactive_repl(self, mock_server, capsys):
@@ -9131,6 +9212,97 @@ class TestCLIStatusAndLogs:
             )
             assert rc == 1
             assert "HTTP 404" in capsys.readouterr().err
+
+    def test_logs_empty_states_and_json(self, capsys):
+        from omlx.cli_models import logs_command
+
+        def _base_args(**overrides):
+            defaults = {
+                "host": "127.0.0.1",
+                "port": 8000,
+                "api_key": "",
+                "lines": 100,
+                "file": None,
+                "list_files": False,
+                "filter": None,
+                "json": False,
+                "follow": False,
+                "interval": 1.0,
+            }
+            defaults.update(overrides)
+            return SimpleNamespace(**defaults)
+
+        # 1. Empty --list-files: notice on stderr, clean stdout; --json unchanged
+        resp_no_files = MagicMock(status_code=200, headers={"ETag": '"e0"'})
+        resp_no_files.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": [],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_files):
+            assert logs_command(_base_args(list_files=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+            assert "omlx serve" in captured.err
+
+            assert logs_command(_base_args(list_files=True, json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {"available_files": []}
+
+            # 2. Missing log files (total_lines == 0, available_files == [])
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+
+            # --json stays untouched
+            assert logs_command(_base_args(json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {
+                "logs": "",
+                "total_lines": 0,
+                "log_file": "server.log",
+                "available_files": [],
+            }
+
+        # 3. Empty log file (total_lines == 0, available_files non-empty)
+        resp_empty_file = MagicMock(status_code=200, headers={"ETag": '"e1"'})
+        resp_empty_file.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_empty_file):
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "Log file 'server.log' is empty." in captured.err
+            assert "omlx logs --list-files" in captured.err
+
+        # 4. Zero -q filter matches (total_lines > 0, empty logs)
+        resp_no_match = MagicMock(status_code=200, headers={"ETag": '"e2"'})
+        resp_no_match.json.return_value = {
+            "logs": "",
+            "total_lines": 42,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_match):
+            assert logs_command(_base_args(filter="needle")) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log lines matching 'needle' in server.log." in captured.err
+            assert "omlx logs" in captured.err
+
+            assert logs_command(_base_args(filter="needle", json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out)["total_lines"] == 42
 
     def test_logs_follow_etag_304_growth_rotation_and_interrupt(self, capsys):
         from omlx.cli_models import logs_command

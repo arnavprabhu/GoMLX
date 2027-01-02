@@ -5398,6 +5398,11 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     n_rows, n_groups, gs = 8, 2, 32
     in_dim = n_groups * gs
     w_np = (rng.standard_normal((n_rows, in_dim)) * 0.25).astype(np.float32)
+    # Include an extreme-span float16 row spanning [-65504.0, 65472.0]
+    w_np[-4, : gs // 2] = -65504.0
+    w_np[-4, gs // 2 : gs] = 65472.0
+    w_np[-4, gs : gs + gs // 2] = 65472.0
+    w_np[-4, gs + gs // 2 :] = -65504.0
     # Include a float16 subnormal row that produces -2^-25 candidate scales
     w_np[-3, : gs // 2] = -(2.0**-24)
     w_np[-3, gs // 2 : gs] = -8.0 * (2.0**-24)
@@ -5419,8 +5424,8 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     for bits in (2, 3, 4, 5, 6, 8):
         n_bins = mx.array((1 << bits) - 1, mx.float32)
         s0, b0 = oq._affine_minmax_params(grouped, bits)
-        s0_st = s0.astype(mx.float16).astype(mx.float32)
-        b0_st = b0.astype(mx.float16).astype(mx.float32)
+        s0_st = mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        b0_st = mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
         c0 = mx.clip(mx.round((grouped - b0_st) / s0_st), 0, n_bins)
         err0 = mx.sum(
             imp * (grouped - (c0 * s0_st + b0_st)) ** 2, axis=-1, keepdims=True
@@ -5428,16 +5433,32 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
         s1, b1 = oq._weighted_lsq_refit(grouped, imp, s0, b0, bits, mx.float16)
         c1 = mx.clip(mx.round((grouped - b1) / s1), 0, n_bins)
-        err1 = mx.sum(imp * (grouped - (c1 * s1 + b1)) ** 2, axis=-1, keepdims=True)
-        mx.eval(s1, b1, err0, err1)
+        res1 = grouped - (c1 * s1 + b1)
+        err1 = mx.sum(imp * res1**2, axis=-1, keepdims=True)
+        mx.eval(s1, b1, res1, err0, err1)
 
         assert bool(mx.all(mx.isfinite(s1)).item())
         assert bool(mx.all(mx.isfinite(b1)).item())
+        assert bool(mx.all(mx.isfinite(res1)).item())
         assert bool(mx.all(mx.isfinite(err1)).item())
         assert float(mx.min(mx.abs(s1)).item()) > 0.0
+        assert float(mx.max(mx.abs(s1)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(b1)).item()) <= 65504.0
         assert bool(
             mx.all(mx.where(mx.isfinite(err0), err1 <= err0 + 1e-6, True)).item()
         )
+
+        # End-to-end _weighted_affine_quantize with non-uniform importance
+        packed, scales, biases = oq._weighted_affine_quantize(w, gs, bits, imp_1d)
+        mx.eval(packed, scales, biases)
+        assert tuple(packed.shape) == (n_rows, (in_dim * bits) // 32)
+        assert tuple(scales.shape) == (n_rows, n_groups)
+        assert tuple(biases.shape) == (n_rows, n_groups)
+        assert bool(mx.all(mx.isfinite(scales)).item())
+        assert bool(mx.all(mx.isfinite(biases)).item())
+        assert float(mx.min(mx.abs(scales)).item()) > 0.0
+        assert float(mx.max(mx.abs(scales)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(biases)).item()) <= 65504.0
 
     # Direct underflowing initial scale (-2^-25) must stay finite and non-zero
     sub_grouped = grouped[-3:-2]
@@ -5452,15 +5473,40 @@ def test_live_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
     assert bool(mx.all(mx.isfinite(sub_b1)).item())
     assert float(mx.min(mx.abs(sub_s1)).item()) > 0.0
 
-    # End-to-end _weighted_affine_quantize with non-uniform importance
-    packed, scales, biases = oq._weighted_affine_quantize(w, gs, 4, imp_1d)
-    mx.eval(packed, scales, biases)
-    assert tuple(packed.shape) == (n_rows, (in_dim * 4) // 32)
-    assert tuple(scales.shape) == (n_rows, n_groups)
-    assert tuple(biases.shape) == (n_rows, n_groups)
-    assert bool(mx.all(mx.isfinite(scales)).item())
-    assert bool(mx.all(mx.isfinite(biases)).item())
-    assert float(mx.min(mx.abs(scales)).item()) > 0.0
+    # Direct overflowing 2-bit float32 group [-200000.0, 200000.0] quantized to float16
+    big_np = np.empty((1, n_groups, gs), dtype=np.float32)
+    big_np[0, 0, : gs // 2] = -200000.0
+    big_np[0, 0, gs // 2 :] = 200000.0
+    big_np[0, 1, : gs // 2] = 200000.0
+    big_np[0, 1, gs // 2 :] = -200000.0
+    big_grouped = mx.array(big_np, dtype=mx.float32)
+    big_imp = imp[:1]
+    big_s0 = mx.array([[[133333.33], [-133333.33]]], dtype=mx.float32)
+    big_b0 = mx.array([[[-200000.0], [200000.0]]], dtype=mx.float32)
+    big_s1, big_b1 = oq._weighted_lsq_refit(
+        big_grouped, big_imp, big_s0, big_b0, 2, mx.float16
+    )
+    n_bins_2 = mx.array(3.0, mx.float32)
+    big_s0_st = mx.clip(big_s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    big_b0_st = mx.clip(big_b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+    big_c0 = mx.clip(mx.round((big_grouped - big_b0_st) / big_s0_st), 0, n_bins_2)
+    big_err0 = mx.sum(
+        big_imp * (big_grouped - (big_c0 * big_s0_st + big_b0_st)) ** 2,
+        axis=-1,
+        keepdims=True,
+    )
+    big_c1 = mx.clip(mx.round((big_grouped - big_b1) / big_s1), 0, n_bins_2)
+    big_res1 = big_grouped - (big_c1 * big_s1 + big_b1)
+    big_err1 = mx.sum(big_imp * big_res1**2, axis=-1, keepdims=True)
+    mx.eval(big_s1, big_b1, big_res1, big_err0, big_err1)
+    assert bool(mx.all(mx.isfinite(big_s1)).item())
+    assert bool(mx.all(mx.isfinite(big_b1)).item())
+    assert bool(mx.all(mx.isfinite(big_res1)).item())
+    assert bool(mx.all(mx.isfinite(big_err1)).item())
+    assert float(mx.min(mx.abs(big_s1)).item()) > 0.0
+    assert float(mx.max(mx.abs(big_s1)).item()) <= 65504.0
+    assert float(mx.max(mx.abs(big_b1)).item()) <= 65504.0
+    assert bool(mx.all(big_err1 <= big_err0 + 1e-6).item())
 
 
 def test_live_inv_q29_v4_streaming_key_partition_completeness(tmp_path):
