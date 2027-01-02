@@ -756,15 +756,14 @@
 </div>
 {%- endmacro %}
 
-{#- Accessible live-updates pause/resume toggle and on-demand manual refresh button (WCAG 2.2 SC 2.2.2).
-    Uses a stable accessible name paired with aria-pressed so assistive technologies announce state cleanly. -#}
+{#- Accessible live-updates pause/resume action button and on-demand manual refresh button
+    (WCAG 2.2 SC 2.2.2, SC 2.5.3, SC 4.1.2). Derives its accessible name directly from the
+    visible pause/resume label text rather than a static aria-label or aria-pressed. -#}
 {% macro live_updates_control(paused_expr, toggle_expr, refresh_expr, id_prefix='', refreshing_expr='', cls='inline-flex flex-wrap items-center gap-2', btn_cls='flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-full border transition-colors disabled:opacity-50 disabled:cursor-not-allowed') -%}
 <div class="{{ cls }}" data-live-updates-control{% if id_prefix %} data-live-updates-scope="{{ id_prefix }}"{% endif %}>
     <button type="button"
             {% if id_prefix %}id="{{ id_prefix }}-live-updates-toggle"{% endif %}
             @click="{{ toggle_expr }}"
-            aria-label="{{ t('live_updates.pause_aria_label') }}"
-            :aria-pressed="({{ paused_expr }}) ? 'true' : 'false'"
             :class="({{ paused_expr }}) ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100' : 'border-neutral-200 text-neutral-700 hover:bg-neutral-100'"
             class="{{ btn_cls }}"
             data-live-updates-toggle>

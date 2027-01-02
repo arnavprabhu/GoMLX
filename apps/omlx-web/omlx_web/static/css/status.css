@@ -65,6 +65,16 @@
 .hover\:bg-blue-100:hover { background-color: var(--info-bg-100, rgb(var(--palette-blue-100))); }
 
 /* Stock dark steps that differ from the light palette. */
+[data-theme="dark"] .bg-green-100 { background-color: var(--success-bg-100, rgb(var(--palette-green-500) / 0.2)); }
+[data-theme="dark"] .bg-amber-100 { background-color: var(--warning-bg-100, rgb(var(--palette-amber-500) / 0.2)); }
+[data-theme="dark"] .bg-red-100 { background-color: var(--danger-bg-100, rgb(var(--palette-red-500) / 0.2)); }
+[data-theme="dark"] .bg-blue-100 { background-color: var(--info-bg-100, rgb(var(--palette-blue-500) / 0.2)); }
+[data-theme="dark"] .border-green-100 { border-color: var(--success-bd-100, rgb(var(--palette-green-500) / 0.25)); }
+[data-theme="dark"] .border-red-100 { border-color: var(--danger-bd-100, rgb(var(--palette-red-500) / 0.25)); }
+[data-theme="dark"] .hover\:bg-amber-100:hover { background-color: var(--warning-bg-100, rgb(var(--palette-amber-500) / 0.2)); }
+[data-theme="dark"] .hover\:bg-amber-200:hover { background-color: var(--warning-bg-200, rgb(var(--palette-amber-500) / 0.3)); }
+[data-theme="dark"] .hover\:bg-red-100:hover { background-color: var(--danger-bg-100, rgb(var(--palette-red-500) / 0.2)); }
+[data-theme="dark"] .hover\:bg-blue-100:hover { background-color: var(--info-bg-100, rgb(var(--palette-blue-500) / 0.2)); }
 [data-theme="dark"] .text-green-500 { color: var(--success-fg-500, rgb(var(--palette-green-400))); }
 [data-theme="dark"] .text-green-600 { color: var(--success-fg-600, rgb(var(--palette-green-400))); }
 [data-theme="dark"] .text-green-700 { color: var(--success-fg-700, rgb(var(--palette-green-400))); }

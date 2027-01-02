@@ -2,10 +2,10 @@
   "metadata": {
     "schema_version": 2,
     "total_runtime_invariants": 87,
-    "total_math_api_invariants": 88,
-    "total_quantization_invariants": 58,
+    "total_math_api_invariants": 91,
+    "total_quantization_invariants": 61,
     "total_api_invariants": 30,
-    "total_invariants": 192,
+    "total_invariants": 195,
     "total_speculative_invariants": 17
   },
   "invariants": {
@@ -2215,6 +2215,37 @@
         "supports",
         "HEAD_DIM",
         "HEADS_PER_TILE"
+      ]
+    },
+    "INV-Q58": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_search_wls_scales"
+      ]
+    },
+    "INV-Q59": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_validate_cd_sweep_step",
+        "_run_gpu_cd_refinement"
+      ]
+    },
+    "INV-Q60": {
+      "category": "quantization",
+      "subsystem": "sym_block_int",
+      "proof_node": "tests/formal/test_formal_math_api_invariants.py::test_inv_q60_cpu_cd_nonfinite_d_obj_rejection",
+      "live_test_node": "tests/formal/test_formal_live_conformance.py::test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection",
+      "production_target": "omlx/sym_block_int.py",
+      "production_symbols": [
+        "_hessian_refine_codes"
       ]
     }
   }

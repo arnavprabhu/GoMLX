@@ -493,19 +493,19 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
 
     assert metadata["schema_version"] == 2
     assert metadata["total_runtime_invariants"] == 87
-    assert metadata["total_math_api_invariants"] == 88
-    assert metadata["total_quantization_invariants"] == 58
+    assert metadata["total_math_api_invariants"] == 91
+    assert metadata["total_quantization_invariants"] == 61
     assert metadata["total_api_invariants"] == 30
     assert metadata["total_speculative_invariants"] == 17
-    assert metadata["total_invariants"] == 192
-    assert len(invariants) == 192
+    assert metadata["total_invariants"] == 195
+    assert len(invariants) == 195
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
     assert len(runtime_ids) == 87
-    assert len(quant_ids) == 58
+    assert len(quant_ids) == 61
     assert len(api_ids) == 30
     assert len(spec_ids) == 17
     assert len(runtime_ids) + len(quant_ids) + len(api_ids) + len(spec_ids) == len(
@@ -521,7 +521,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 192
+    assert len(discovered_proof_nodes) == 195
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
     symbol_cache: dict[Path, set[str]] = {}
@@ -587,7 +587,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 192
+    assert len(discovered_proof_nodes) == 195
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes

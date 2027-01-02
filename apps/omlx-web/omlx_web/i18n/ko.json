@@ -494,6 +494,8 @@
   "settings.integrations.splash.max_concurrent_hint": "각 Splash 모델이 동시에 처리하는 요청 수. 자동은 Splash 기본값 4를 사용하며, 초과 요청은 Splash 대기열에서 기다립니다. Splash 1.7.1 이상이 필요하며 다음에 모델을 불러올 때 적용됩니다.",
   "settings.integrations.splash.ane_prefill": "Neural Engine 프리필",
   "settings.integrations.splash.ane_prefill_hint": "더 빠를 때 긴 프롬프트 일부를 Neural Engine에서 처리합니다.",
+  "settings.integrations.splash.exact_cached_states": "정확한 캐시 상태",
+  "settings.integrations.splash.exact_cached_states_hint": "근소한 토큰 선택이 달라질 수 있는 8비트 코드 대신 캐시된 대화를 비트 단위로 복원합니다. 각 캐시 상태는 메모리와 SSD 공간을 약 4배 더 사용하며, 전환 전에 캐시된 프롬프트는 다시 읽습니다. Splash 1.7.0 이상이 필요하며 다음 모델 로드 시 적용됩니다.",
   "settings.integrations.splash.running": "실행 중",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",

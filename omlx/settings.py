@@ -1131,6 +1131,7 @@ class IntegrationSettings:
     splash_sparse_kv_memory_gb: float | None = None  # None = Splash's floor
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
+    splash_exact_cached_states: bool = False
     transformers_engine_enabled: bool = False
     latest_transformers_enabled: bool = False
 
@@ -1168,6 +1169,7 @@ class IntegrationSettings:
             "splash_sparse_kv_memory_gb": self.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
+            "splash_exact_cached_states": self.splash_exact_cached_states,
             "transformers_engine_enabled": self.transformers_engine_enabled,
             "latest_transformers_enabled": self.latest_transformers_enabled,
         }
@@ -1201,9 +1203,7 @@ class IntegrationSettings:
             web_search_ddgs_backends=data.get("web_search_ddgs_backends", ""),
             web_search_max_results=data.get("web_search_max_results", 3),
             web_search_content_mode=data.get("web_search_content_mode", "snippet"),
-            web_search_content_truncate=data.get(
-                "web_search_content_truncate", True
-            ),
+            web_search_content_truncate=data.get("web_search_content_truncate", True),
             web_search_content_max_chars=data.get(
                 "web_search_content_max_chars", 20000
             ),
@@ -1215,6 +1215,7 @@ class IntegrationSettings:
             splash_sparse_kv_memory_gb=data.get("splash_sparse_kv_memory_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
+            splash_exact_cached_states=data.get("splash_exact_cached_states", False),
             transformers_engine_enabled=data.get("transformers_engine_enabled", False),
             latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )

@@ -1251,6 +1251,9 @@
                                 {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.ane_prefill', 'settings.integrations.splash.ane_prefill_hint') %}
                                     {{ ui.switch('globalSettings.integrations.splash_ane_prefill', "updateIntegrationSetting('splash_ane_prefill', !globalSettings.integrations.splash_ane_prefill)", id_attr=input_id, aria_labelledby=label_id) }}
                                 {% endcall %}
+                                {% call(input_id, label_id) ui.setting_row('settings.integrations.splash.exact_cached_states', 'settings.integrations.splash.exact_cached_states_hint') %}
+                                    {{ ui.switch('globalSettings.integrations.splash_exact_cached_states', "updateIntegrationSetting('splash_exact_cached_states', !globalSettings.integrations.splash_exact_cached_states)", id_attr=input_id, aria_labelledby=label_id) }}
+                                {% endcall %}
                                 {% call ui.status_banner('splashOptionsError', kind='alert', cls='px-4 sm:px-6 py-3 text-xs text-red-600 break-words border-t border-neutral-100', attrs='x-text="splashOptionsError"', wrapper_attrs='style="border-top-width: 0;"') %}{% endcall %}
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">
                                     <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.running') }}</label>
