@@ -90,6 +90,63 @@ AUDIT_TARGETS_JS = """() => {
 }"""
 
 
+_API_KEY_STATE = {"key": "test-key"}
+
+SAMPLE_LOG_LINES = [
+    (
+        f"2026-12-10 11:00:{i:02d},123 - omlx.server - INFO - "
+        f"Loaded model mlx-community/Qwen2.5-7B-Instruct-4bit request #{i + 1}"
+    )
+    for i in range(30)
+]
+
+AUDIT_CLIPPING_JS = """(selector) => {
+  const clipped = [];
+  for (const el of document.querySelectorAll(selector)) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    if (rect.right > window.innerWidth + 0.5 || rect.left < -0.5) {
+      clipped.push({
+        reason: 'viewport',
+        id: el.id || '',
+        tag: el.tagName.toLowerCase(),
+        text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 40),
+        left: Math.round(rect.left * 10) / 10,
+        right: Math.round(rect.right * 10) / 10,
+        innerWidth: window.innerWidth,
+      });
+      continue;
+    }
+    let anc = el.parentElement;
+    while (anc && anc !== document.body && anc !== document.documentElement) {
+      const aStyle = window.getComputedStyle(anc);
+      if (aStyle.overflowX === 'hidden' || aStyle.overflowX === 'clip') {
+        const aRect = anc.getBoundingClientRect();
+        if (rect.right > aRect.right + 0.5 || rect.left < aRect.left - 0.5) {
+          clipped.push({
+            reason: 'overflow-hidden-ancestor',
+            id: el.id || '',
+            tag: el.tagName.toLowerCase(),
+            text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 40),
+            left: Math.round(rect.left * 10) / 10,
+            right: Math.round(rect.right * 10) / 10,
+            ancLeft: Math.round(aRect.left * 10) / 10,
+            ancRight: Math.round(aRect.right * 10) / 10,
+          });
+          break;
+        }
+      }
+      anc = anc.parentElement;
+    }
+  }
+  return clipped;
+}"""
+
+
 def _build_stub_app() -> FastAPI:
     app = FastAPI()
 
@@ -102,7 +159,7 @@ def _build_stub_app() -> FastAPI:
             require_admin=_require_admin,
             is_admin=lambda _req: False,
             ui_language=lambda: "en",
-            main_api_key=lambda: "test-key",
+            main_api_key=lambda: _API_KEY_STATE["key"],
             accepts_keyless_api=lambda: True,
         )
     )
@@ -186,6 +243,9 @@ def _build_stub_app() -> FastAPI:
     @app.get("/admin/api/logs")
     async def admin_logs():
         return {
+            "logs": "\n".join(SAMPLE_LOG_LINES),
+            "total_lines": len(SAMPLE_LOG_LINES),
+            "available_files": ["server.log"],
             "entries": [
                 {
                     "id": 1,
@@ -652,7 +712,52 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
 ):
     page = browser.new_page(viewport={"width": 320, "height": 568})
     try:
-        # Dashboard tabs at 320x568
+        # 1. /admin/ in setup mode at 320x568
+        _API_KEY_STATE["key"] = ""
+        try:
+            page.goto(f"{webui_server_url}/admin/", wait_until="domcontentloaded")
+            page.wait_for_function("() => !!document.querySelector('#setup_api_key')")
+            page.wait_for_timeout(150)
+            setup_metrics = page.evaluate("""() => {
+                  const controls = [
+                    document.querySelector('#setup_api_key'),
+                    ...Array.from(document.querySelectorAll('#setup_api_key ~ button, #setup_copy_api_key')),
+                  ].filter(Boolean);
+                  return {
+                    innerWidth: window.innerWidth,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    count: controls.length,
+                    rects: controls.map(el => {
+                      const r = el.getBoundingClientRect();
+                      return {
+                        id: el.id || el.getAttribute('aria-label') || el.tagName,
+                        left: Math.round(r.left * 10) / 10,
+                        right: Math.round(r.right * 10) / 10,
+                        w: Math.round(r.width * 10) / 10,
+                        h: Math.round(r.height * 10) / 10,
+                      };
+                    }),
+                  };
+                }""")
+            assert (
+                setup_metrics["scrollWidth"] <= setup_metrics["innerWidth"]
+            ), f"setup page overflows at 320px: {setup_metrics}"
+            assert (
+                setup_metrics["count"] == 4
+            ), f"expected 4 setup API key controls, got {setup_metrics}"
+            for rect in setup_metrics["rects"]:
+                assert (
+                    rect["right"] <= 320.5 and rect["left"] >= -0.5
+                ), f"setup control overflows 320px viewport: {rect}"
+                assert (
+                    rect["w"] >= 24 and rect["h"] >= 24
+                ), f"setup control undersized at 320px: {rect}"
+            setup_clipped = page.evaluate(AUDIT_CLIPPING_JS, "main input, main button")
+            assert not setup_clipped, f"setup controls clipped: {setup_clipped}"
+        finally:
+            _API_KEY_STATE["key"] = "test-key"
+
+        # 2. Dashboard tabs at 320x568
         page.goto(f"{webui_server_url}/admin/dashboard", wait_until="domcontentloaded")
         page.wait_for_function(
             "() => !!document.querySelector('[x-data]')?._x_dataStack"
@@ -690,6 +795,144 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
               d.showClearHotCacheConfirm = false;
               d.showClearSsdCacheConfirm = false;
             }""")
+
+        # 3. Settings -> Theme tab (Custom Theme Editor) at 320x568
+        page.evaluate("""async () => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              await d.setSettingsTab('theme');
+            }""")
+        page.wait_for_function(
+            "() => document.querySelectorAll('input[id^=\"theme-token-\"]').length >= 46"
+        )
+        page.wait_for_timeout(150)
+        theme_metrics = page.evaluate("""() => {
+              const inputs = Array.from(document.querySelectorAll('input[id^="theme-token-"]'));
+              const labels = Array.from(document.querySelectorAll('.theme-mode-cell__label'));
+              const hiddenHeadCells = Array.from(
+                document.querySelectorAll('.theme-token-row--head > .theme-mode-cell')
+              ).filter(el => window.getComputedStyle(el).display === 'none');
+              return {
+                innerWidth: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                tokenInputCount: inputs.length,
+                visibleModeLabels: labels.filter(el => window.getComputedStyle(el).display !== 'none').length,
+                hiddenHeadCellsCount: hiddenHeadCells.length,
+                maxInputRight: Math.max(...inputs.map(el => el.getBoundingClientRect().right)),
+              };
+            }""")
+        assert (
+            theme_metrics["scrollWidth"] <= theme_metrics["innerWidth"]
+        ), f"settings[theme] overflows at 320px: {theme_metrics}"
+        assert (
+            theme_metrics["tokenInputCount"] == 46
+        ), f"expected 46 theme token inputs (23 light + 23 dark), got {theme_metrics}"
+        assert (
+            theme_metrics["visibleModeLabels"] == 46
+        ), f"expected 46 visible per-cell mode labels at 320px, got {theme_metrics}"
+        assert (
+            theme_metrics["hiddenHeadCellsCount"] > 0
+        ), f"expected two-column mode headers to hide at 320px: {theme_metrics}"
+        assert (
+            theme_metrics["maxInputRight"] <= 320.5
+        ), f"theme token input exceeds 320px: {theme_metrics}"
+        theme_clipped = page.evaluate(
+            AUDIT_CLIPPING_JS,
+            ".theme-editor button, .theme-editor label.theme-swatch, .theme-editor__aside label, input[id^='theme-token-']",
+        )
+        assert not theme_clipped, f"theme editor controls clipped: {theme_clipped}"
+        theme_targets = page.evaluate(AUDIT_TARGETS_JS)
+        visible_undersized = [
+            item
+            for item in theme_targets["undersized"]
+            if "sr-only" not in item["cls"].split()
+        ]
+        assert (
+            not visible_undersized
+        ), f"settings[theme] undersized at 320px: {visible_undersized}"
+
+        # 4. Populated Logs tab at 320x568 + virtual scroll + resize sync
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.mainTab = 'logs';
+            }""")
+        page.wait_for_function("() => document.querySelectorAll('.log-row').length > 0")
+        page.wait_for_timeout(200)
+        log_metrics = page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              const head = document.querySelector('.log-head');
+              const rows = Array.from(document.querySelectorAll('.log-row'));
+              const msgs = Array.from(document.querySelectorAll('.log-message'));
+              return {
+                innerWidth: window.innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                logRowHeight: d.logRowHeight,
+                headScrollWidth: head ? head.scrollWidth : null,
+                headClientWidth: head ? head.clientWidth : null,
+                rowOverflows: rows
+                  .filter(r => r.scrollWidth > r.clientWidth + 1)
+                  .map(r => ({ sw: r.scrollWidth, cw: r.clientWidth })),
+                minMessageWidth: msgs.length
+                  ? Math.min(...msgs.map(m => Math.round(m.getBoundingClientRect().width)))
+                  : 0,
+              };
+            }""")
+        assert (
+            log_metrics["scrollWidth"] <= log_metrics["innerWidth"]
+        ), f"logs overflows at 320px: {log_metrics}"
+        assert (
+            log_metrics["headScrollWidth"] is not None
+            and log_metrics["headScrollWidth"] <= log_metrics["headClientWidth"] + 1
+        ), f".log-head overflows at 320px: {log_metrics}"
+        assert not log_metrics[
+            "rowOverflows"
+        ], f".log-row overflows at 320px: {log_metrics}"
+        assert (
+            log_metrics["minMessageWidth"] >= 120
+        ), f".log-message narrower than 120px at 320px: {log_metrics}"
+        assert (
+            log_metrics["logRowHeight"] == 56
+        ), f"expected logRowHeight=56 at 320px, got {log_metrics}"
+
+        # Scroll vertically and confirm no overlapping rows
+        overlap_check = page.evaluate("""() => {
+              const vp = document.querySelector('.log-viewport');
+              vp.scrollTop = 280;
+              vp.dispatchEvent(new Event('scroll'));
+              return vp.scrollTop;
+            }""")
+        assert overlap_check >= 200
+        page.wait_for_timeout(150)
+        row_rects = page.evaluate("""() => {
+              return Array.from(document.querySelectorAll('.log-row'))
+                .map(r => {
+                  const b = r.getBoundingClientRect();
+                  return { top: Math.round(b.top * 10) / 10, bottom: Math.round(b.bottom * 10) / 10 };
+                })
+                .sort((a, b) => a.top - b.top);
+            }""")
+        assert len(row_rects) >= 4, f"expected >=4 visible log rows, got {row_rects}"
+        for prev, curr in zip(row_rects, row_rects[1:]):
+            assert (
+                prev["bottom"] <= curr["top"] + 0.5
+            ), f"overlapping log rows after scroll: {prev} vs {curr}"
+
+        # Resize across 640px breakpoint and confirm logRowHeight adapts
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.wait_for_timeout(200)
+        desktop_row_height = page.evaluate(
+            "() => document.querySelector('[x-data]')._x_dataStack[0].logRowHeight"
+        )
+        assert (
+            desktop_row_height == 30
+        ), f"expected logRowHeight=30 after resize to 1280px, got {desktop_row_height}"
+        page.set_viewport_size({"width": 320, "height": 568})
+        page.wait_for_timeout(200)
+        mobile_row_height = page.evaluate(
+            "() => document.querySelector('[x-data]')._x_dataStack[0].logRowHeight"
+        )
+        assert (
+            mobile_row_height == 56
+        ), f"expected logRowHeight=56 after resize back to 320px, got {mobile_row_height}"
 
         # Open Model Detail modal at 320x568
         page.evaluate("""() => {
