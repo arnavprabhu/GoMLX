@@ -273,7 +273,7 @@ enum MenubarLog {
     /// Settable so tests can redirect the writer at a temp file instead of
     /// appending to (and trimming) the user's real log.
     static var url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/oMLX/logs/menubar.log")
+        .appending(path: "Library/Application Support/oMLX/logs/menubar.log", directoryHint: .notDirectory)
 
     /// Trim threshold and the tail we keep when we cross it. The file only
     /// takes a handful of lines per launch, so this is a runaway guard
@@ -364,8 +364,9 @@ enum MenubarIconRecovery {
     }
 
     private static let statusKitPlistURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(
-            "Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist"
+        .appending(
+            path: "Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist",
+            directoryHint: .notDirectory
         )
 
     // MARK: - Entry points
@@ -677,11 +678,11 @@ enum MenubarIconRecovery {
         }
 
         let backupDirectory = fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/oMLX/backups")
+            .appending(path: "Library/Application Support/oMLX/backups", directoryHint: .isDirectory)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let backupURL = backupDirectory
-            .appendingPathComponent("statuskit-\(formatter.string(from: Date())).plist")
+            .appending(path: "statuskit-\(formatter.string(from: Date())).plist", directoryHint: .notDirectory)
 
         do {
             try fileManager.createDirectory(
@@ -699,7 +700,7 @@ enum MenubarIconRecovery {
         let fileManager = FileManager.default
         let temporaryURL = statusKitPlistURL
             .deletingLastPathComponent()
-            .appendingPathComponent(statusKitPlistURL.lastPathComponent + ".omlx-tmp")
+            .appending(path: statusKitPlistURL.lastPathComponent + ".omlx-tmp", directoryHint: .notDirectory)
 
         do {
             try data.write(to: temporaryURL, options: [.atomic])
@@ -751,7 +752,7 @@ enum MenubarIconRecovery {
 
     private static func runKillall(_ processName: String) -> Bool {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        process.executableURL = URL(filePath: "/usr/bin/killall", directoryHint: .notDirectory)
         process.arguments = [processName]
 
         do {
