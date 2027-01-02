@@ -21,7 +21,6 @@
     [data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }
     [data-theme="dark"] .text-neutral-700 { color: var(--text-secondary) !important; }
     [data-theme="dark"] h2.text-neutral-900 { color: var(--text-primary) !important; }
-    [data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }
     [data-theme="dark"] button.bg-neutral-900 { background-color: var(--btn-primary) !important; color: var(--btn-primary-text) !important; }
     [data-theme="dark"] button.hover\:bg-neutral-800:hover { background-color: var(--btn-primary-hover) !important; }
     [data-theme="dark"] button.bg-neutral-900 span { color: var(--btn-primary-text) !important; }
@@ -76,7 +75,7 @@
                                 autocomplete='off',
                                 type_expr="showSetupKey ? 'text' : 'password'",
                                 placeholder=t('login.setup.placeholder_new'),
-                                cls='flex-1 basis-full sm:basis-0 px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                                cls='flex-1 basis-full sm:basis-0 px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                                 disabled_expr='loading',
                                 required=True,
                                 invalid_expr="error && errorField === 'setup_api_key'",
@@ -148,7 +147,7 @@
                             autocomplete='off',
                             type_expr="showSetupKey ? 'text' : 'password'",
                             placeholder=t('login.setup.placeholder_confirm'),
-                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                             disabled_expr='loading',
                             required=True,
                             invalid_expr="error && errorField === 'setup_api_key_confirm'",
@@ -235,7 +234,7 @@
                             model_expr='apiKey',
                             autocomplete='current-password',
                             placeholder=t('login.login.placeholder'),
-                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                             disabled_expr='loading',
                             required=True,
                             invalid_expr='error',

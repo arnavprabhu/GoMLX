@@ -3198,17 +3198,27 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 status_toggle = page.locator("#status-live-updates-toggle")
                 status_refresh = page.locator("#status-live-updates-refresh")
                 expect(status_toggle).to_be_visible()
-                expect(status_toggle).to_have_attribute(
-                    "aria-label", "Pause live updates"
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-label", re.compile(".*")
                 )
-                expect(status_toggle).to_have_attribute("aria-pressed", "false")
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
+                expect(status_toggle).to_have_accessible_name("Pause updates")
+                expect(status_toggle).to_have_text("Pause updates", use_inner_text=True)
                 expect(status_refresh).not_to_be_visible()
 
-                # Keyboard focus and activate pause on Status tab
+                # Keyboard focus and activate pause on Status tab via Enter
                 status_toggle.focus()
                 expect(status_toggle).to_be_focused()
                 page.keyboard.press("Enter")
-                expect(status_toggle).to_have_attribute("aria-pressed", "true")
+                expect(status_toggle).to_have_accessible_name("Resume updates")
+                expect(status_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
+                )
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
                 expect(status_refresh).to_be_visible()
                 expect(page.locator("#omlx-sr-polite")).to_have_text(
                     "Live updates paused."
@@ -3252,7 +3262,16 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 cluster_toggle = page.locator("#cluster-live-updates-toggle")
                 cluster_refresh = page.locator("#cluster-live-updates-refresh")
                 expect(cluster_toggle).to_be_visible()
-                expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-label", re.compile(".*")
+                )
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
+                expect(cluster_toggle).to_have_accessible_name("Resume updates")
+                expect(cluster_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
+                )
                 expect(cluster_refresh).to_be_visible()
 
                 after_cluster_open = len(requests_log)
@@ -3277,8 +3296,10 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 # Reload preserves paused state from localStorage and does not start polling
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(600)
-                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-                    "aria-pressed", "true"
+                cluster_toggle = page.locator("#cluster-live-updates-toggle")
+                expect(cluster_toggle).to_have_accessible_name("Resume updates")
+                expect(cluster_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
                 )
                 after_reload = len(requests_log)
                 page.wait_for_timeout(1400)
@@ -3288,10 +3309,16 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                     if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
                 ] == []
 
-                # Resume restores polling and announces politely
-                page.locator("#cluster-live-updates-toggle").click()
-                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-                    "aria-pressed", "false"
+                # Resume via Space restores polling and announces politely
+                cluster_toggle.focus()
+                expect(cluster_toggle).to_be_focused()
+                page.keyboard.press("Space")
+                expect(cluster_toggle).to_have_accessible_name("Pause updates")
+                expect(cluster_toggle).to_have_text(
+                    "Pause updates", use_inner_text=True
+                )
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
                 )
                 expect(page.locator("#omlx-sr-polite")).to_have_text(
                     "Live updates resumed."
@@ -3299,8 +3326,38 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 before_resume_poll = len(requests_log)
                 page.wait_for_timeout(1300)
                 assert "/api/cluster/devices" in requests_log[before_resume_poll:]
+
+                # Verify axe-core reports zero label-content-name-mismatch violations in light and dark themes
+                try:
+                    axe_mod = importlib.import_module(
+                        "axe_playwright_python.sync_playwright"
+                    )
+                except ImportError:
+                    axe_mod = None
+                if axe_mod is not None:
+                    page.locator("#tab-status").click()
+                    page.wait_for_timeout(200)
+                    for theme in ("light", "dark"):
+                        page.evaluate(
+                            "(t) => document.documentElement.setAttribute('data-theme', t)",
+                            theme,
+                        )
+                        axe_results = axe_mod.Axe().run(
+                            page,
+                            options={
+                                "runOnly": {
+                                    "type": "rule",
+                                    "values": ["label-content-name-mismatch"],
+                                }
+                            },
+                        )
+                        assert not axe_results.response.get(
+                            "violations", []
+                        ), f"label-content-name-mismatch violations in {theme}: {axe_results.response.get('violations')}"
         finally:
             browser.close()
+
+
 def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
     """WCAG 2.2 SC 2.4.3: Chat API key verification and banner dismissal never drop focus to body."""
     playwright = pytest.importorskip("playwright.sync_api")
@@ -3454,6 +3511,139 @@ def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
                 assert not errors
         finally:
             browser.close()
+
+
+@pytest.mark.integration
+def test_model_settings_modal_disclosure_keyboard_traversal(keyboard_page):
+    page, expect = keyboard_page
+
+    # Enable Qwen ANE backend so Experimental tab renders ANE Tuning Overrides disclosure.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.models = [{
+            id: 'sample-model',
+            ane_prefill_backend: 'qwen',
+            settings: {},
+        }];
+    }""")
+
+    page.locator('button[\\@click="openModelSettingsFromManager(model.name)"]').click()
+    model = page.get_by_role("dialog", name="sample-model", exact=True)
+    expect(model).to_be_visible()
+
+    # 1. Performance tab: GPU Power Limit guide <details><summary> traversal.
+    model.locator("#ms-tab-performance").click()
+    perf_panel = model.locator("#ms-panel-performance")
+    expect(perf_panel).to_be_visible()
+
+    gpu_details = perf_panel.locator("details").first
+    gpu_summary = gpu_details.locator("summary").first
+    expect(gpu_summary).to_be_visible()
+
+    gpu_summary.focus()
+    expect(gpu_summary).to_be_focused()
+    assert gpu_details.evaluate("el => !el.open")
+
+    # Pressing Tab on the summary advances to the next visible control in DOM order
+    # rather than snapping back to the first modal button.
+    expected_next = model.evaluate("""(dialog) => {
+        const controls = window.getTabbableControls(dialog);
+        const idx = controls.indexOf(document.activeElement);
+        return {
+            idx,
+            nextTag: idx >= 0 && idx + 1 < controls.length ? controls[idx + 1].tagName : null,
+        };
+    }""")
+    assert expected_next["idx"] > 0
+    assert expected_next["nextTag"] is not None
+
+    page.keyboard.press("Tab")
+    after_tab = model.evaluate("""(dialog) => {
+        const controls = window.getTabbableControls(dialog);
+        const summary = dialog.querySelector('#ms-panel-performance details > summary');
+        const summaryIdx = controls.indexOf(summary);
+        return {
+            activeIdx: controls.indexOf(document.activeElement),
+            expectedIdx: summaryIdx + 1,
+        };
+    }""")
+    assert after_tab["activeIdx"] == after_tab["expectedIdx"]
+
+    page.keyboard.press("Shift+Tab")
+    expect(gpu_summary).to_be_focused()
+
+    # Pressing Enter expands the disclosure without losing focus on <summary>.
+    page.keyboard.press("Enter")
+    assert gpu_details.evaluate("el => el.open")
+    expect(gpu_summary).to_be_focused()
+
+    # 2. Experimental tab: ANE Tuning Overrides <details><summary> + 6 conditional checkboxes.
+    model.locator("#ms-tab-experimental").click()
+    exp_panel = model.locator("#ms-panel-experimental")
+    expect(exp_panel).to_be_visible()
+
+    ane_details = exp_panel.locator("details").first
+    ane_summary = ane_details.locator("summary").first
+    expect(ane_summary).to_be_visible()
+    assert ane_details.evaluate("el => !el.open")
+
+    # Collapsed disclosure excludes all descendant checkboxes from getTabbableControls.
+    collapsed_cb_count = model.evaluate("""(dialog) => {
+        const details = dialog.querySelector('#ms-panel-experimental details');
+        const controls = window.getTabbableControls(dialog);
+        return controls.filter(el => el !== details.querySelector('summary') && details.contains(el)).length;
+    }""")
+    assert collapsed_cb_count == 0
+
+    # Set allowCpu=false so dependent checkboxes are disabled, then expand via Space.
+    page.evaluate("""() => {
+        const app = Alpine.$data(document.querySelector('[x-data="dashboard()"]'));
+        app.aneTuningOverrides.allowCpu = false;
+        app.aneTuningOverrides.allowAneGdn = true;
+    }""")
+    ane_summary.focus()
+    expect(ane_summary).to_be_focused()
+    page.keyboard.press("Space")
+    assert ane_details.evaluate("el => el.open")
+    expect(ane_summary).to_be_focused()
+
+    # Only the 2 enabled checkboxes (allowCpu, allowAneGdn) should be visited by Tab.
+    enabled_checkboxes = ane_details.locator('input[type="checkbox"]:enabled')
+    disabled_checkboxes = ane_details.locator('input[type="checkbox"]:disabled')
+    assert enabled_checkboxes.count() == 2
+    assert disabled_checkboxes.count() == 4
+
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(1)).to_be_focused()
+
+    # Shift+Tab reverses the exact order back to <summary>.
+    page.keyboard.press("Shift+Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(ane_summary).to_be_focused()
+
+    # Enabling allowCpu via keyboard Space unlocks all 6 checkboxes for Tab traversal.
+    page.keyboard.press("Tab")
+    expect(enabled_checkboxes.nth(0)).to_be_focused()
+    page.keyboard.press("Space")
+    all_checkboxes = ane_details.locator('input[type="checkbox"]')
+    assert ane_details.locator('input[type="checkbox"]:enabled').count() == 6
+    for idx in range(1, 6):
+        page.keyboard.press("Tab")
+        expect(all_checkboxes.nth(idx)).to_be_focused()
+
+    # Collapsing the disclosure again excludes all descendant checkboxes.
+    ane_summary.focus()
+    page.keyboard.press("Enter")
+    assert ane_details.evaluate("el => !el.open")
+    recollapsed_cb_count = model.evaluate("""(dialog) => {
+        const details = dialog.querySelector('#ms-panel-experimental details');
+        const controls = window.getTabbableControls(dialog);
+        return controls.filter(el => el !== details.querySelector('summary') && details.contains(el)).length;
+    }""")
+    assert recollapsed_cb_count == 0
 
 
 def test_chat_five_workflows_keyboard_focus_restoration():

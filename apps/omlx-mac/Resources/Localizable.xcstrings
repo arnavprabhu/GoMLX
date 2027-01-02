@@ -16159,6 +16159,66 @@
         }
       }
     },
+    "integrations.splash.exact_cached_states" : {
+      "comment" : "Row label for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exakte gecachte Zustände"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exact Cached States"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stati in cache esatti"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精确缓存状态"
+          }
+        }
+      }
+    },
+    "integrations.splash.exact_cached_states.sub" : {
+      "comment" : "Sublabel for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stellt gecachte Unterhaltungen Bit für Bit wieder her statt aus 8-Bit-Codes. Jeder gecachte Zustand braucht etwa viermal so viel Arbeitsspeicher und SSD-Platz. Benötigt Splash 1.7.0 oder neuer und gilt ab dem nächsten Laden des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restore cached conversations bit for bit instead of from 8-bit codes. Each cached state takes about four times the memory and SSD space. Needs Splash 1.7.0 or later and applies the next time the model loads."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina le conversazioni in cache bit per bit anziché da codici a 8 bit. Ogni stato in cache occupa circa quattro volte la memoria e lo spazio SSD. Richiede Splash 1.7.0 o successivo e si applica al prossimo caricamento del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "逐位还原缓存的对话，而不是从 8 位编码还原。每个缓存状态占用的内存和 SSD 空间约为原来的四倍。需要 Splash 1.7.0 或更高版本，并在下次加载模型时生效。"
+          }
+        }
+      }
+    },
     "integrations.splash.kv_format" : {
       "comment" : "Row label for the Splash KV cache format",
       "extractionState" : "manual",
@@ -55563,6 +55623,186 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "加载模型失败"
+          }
+        }
+      }
+    },
+    "menubar.models.error_prefix.favorite" : {
+      "comment" : "Prefix for a favorite toggle error summary item in the menubar model submenu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorit fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorite failed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiornamento preferiti non riuscito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收藏失败"
+          }
+        }
+      }
+    },
+    "menubar.models.error_prefix.load" : {
+      "comment" : "Prefix for a load error summary item in the menubar model submenu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Load failed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caricamento non riuscito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载失败"
+          }
+        }
+      }
+    },
+    "menubar.models.error_prefix.remove" : {
+      "comment" : "Prefix for a model removal error summary item in the menubar model submenu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove failed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimozione non riuscita"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除失败"
+          }
+        }
+      }
+    },
+    "menubar.models.error_prefix.unload" : {
+      "comment" : "Prefix for an unload error summary item in the menubar model submenu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entladen fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unload failed"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rilascio non riuscito"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "卸载失败"
+          }
+        }
+      }
+    },
+    "menubar.models.retry_load" : {
+      "comment" : "Menu item to retry a failed model load from the menubar",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden erneut versuchen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry Load"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riprova caricamento"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试加载"
+          }
+        }
+      }
+    },
+    "menubar.models.retry_unload" : {
+      "comment" : "Menu item to retry a failed model unload from the menubar",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entladen erneut versuchen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry Unload"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riprova rilascio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试卸载"
           }
         }
       }
