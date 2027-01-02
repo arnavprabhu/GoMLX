@@ -253,7 +253,7 @@ final class MenubarControllerPortTests: XCTestCase {
     /// read `.port` / `.host` after `reconfigure`.
     private func makeRuntime() -> PythonRuntime {
         PythonRuntime(
-            executable: URL(fileURLWithPath: "/usr/bin/true"),
+            executable: URL(filePath: "/usr/bin/true", directoryHint: .notDirectory),
             homebrewPaths: [],
             pythonPath: [],
             pythonHome: nil,
@@ -915,5 +915,150 @@ final class MenubarControllerPortTests: XCTestCase {
         XCTAssertEqual(comps.queryItems?.first { $0.name == "code" }?.value, "one-time-code")
         XCTAssertEqual(comps.queryItems?.first { $0.name == "redirect" }?.value, redirect)
         XCTAssertNil(comps.queryItems?.first { $0.name == "key" })
+    }
+
+    // MARK: - port-conflict alert recovery
+
+    func testPortConflictAlertPlanOffersOpenSettingsForNonOMLXOrUnknownPID() {
+        let nonOMLX = MenubarController.portConflictAlertPlan(
+            for: PortConflict(pid: 4242, isOMLX: false)
+        )
+        XCTAssertFalse(nonOMLX.canAct)
+        XCTAssertTrue(nonOMLX.showsOpenSettings)
+
+        let omlxWithoutPID = MenubarController.portConflictAlertPlan(
+            for: PortConflict(pid: nil, isOMLX: true)
+        )
+        XCTAssertFalse(omlxWithoutPID.canAct)
+        XCTAssertTrue(omlxWithoutPID.showsOpenSettings)
+
+        let omlxWithPID = MenubarController.portConflictAlertPlan(
+            for: PortConflict(pid: 4242, isOMLX: true)
+        )
+        XCTAssertTrue(omlxWithPID.canAct)
+        XCTAssertFalse(omlxWithPID.showsOpenSettings)
+    }
+
+    func testPortConflictAlertActionHandlesNonOMLXOpenSettingsAndDismissReset() {
+        let openSettings = MenubarController.portConflictAlertAction(
+            canAct: false,
+            response: .alertFirstButtonReturn
+        )
+        XCTAssertEqual(openSettings.action, .openSettings)
+        XCTAssertTrue(openSettings.shouldResetConflictKey)
+
+        let okDismiss = MenubarController.portConflictAlertAction(
+            canAct: false,
+            response: .alertSecondButtonReturn
+        )
+        XCTAssertEqual(okDismiss.action, .dismiss)
+        XCTAssertTrue(okDismiss.shouldResetConflictKey)
+
+        let takeOver = MenubarController.portConflictAlertAction(
+            canAct: true,
+            response: .alertFirstButtonReturn
+        )
+        XCTAssertEqual(takeOver.action, .takeOver)
+        XCTAssertFalse(takeOver.shouldResetConflictKey)
+
+        let stopIt = MenubarController.portConflictAlertAction(
+            canAct: true,
+            response: .alertSecondButtonReturn
+        )
+        XCTAssertEqual(stopIt.action, .stopExternal)
+        XCTAssertFalse(stopIt.shouldResetConflictKey)
+
+        let cancel = MenubarController.portConflictAlertAction(
+            canAct: true,
+            response: .alertThirdButtonReturn
+        )
+        XCTAssertEqual(cancel.action, .dismiss)
+        XCTAssertTrue(cancel.shouldResetConflictKey)
+    }
+
+    // MARK: - ServerProcess pre-spawn failure state transitions
+
+    func testServerStartInvalidPortTransitionsToFailedAndRethrows() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oMLX-port-invalid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempBase) }
+
+        let server = ServerProcess(runtime: makeRuntime(), port: 0, basePath: tempBase)
+        XCTAssertThrowsError(try server.start()) { error in
+            guard case ServerProcess.StartError.invalidPort = error else {
+                return XCTFail("Expected StartError.invalidPort, got \(error)")
+            }
+        }
+        XCTAssertEqual(
+            server.state,
+            .failed(message: ServerProcess.StartError.invalidPort.description)
+        )
+    }
+
+    func testServerStartMalformedSettingsTransitionsToFailedAndRethrows() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oMLX-settings-bad-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempBase) }
+
+        let settingsURL = tempBase.appendingPathComponent("settings.json")
+        try Data("{not valid json".utf8).write(to: settingsURL)
+
+        let server = ServerProcess(runtime: makeRuntime(), port: 18777, basePath: tempBase)
+        XCTAssertThrowsError(try server.start())
+        if case .failed(let message) = server.state {
+            XCTAssertTrue(message.hasPrefix("Failed to read settings:"), "Unexpected message: \(message)")
+        } else {
+            XCTFail("Expected .failed state, got \(server.state)")
+        }
+    }
+
+    func testServerStartUnwritableLogPathTransitionsToFailedAndRethrows() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oMLX-log-bad-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempBase) }
+
+        // Place a regular file where the log directory is expected so ensureDir fails.
+        let blockingFile = tempBase.appendingPathComponent("logs-blocker")
+        try Data("x".utf8).write(to: blockingFile)
+        let badLogURL = blockingFile.appendingPathComponent("server.log")
+
+        let server = ServerProcess(
+            runtime: makeRuntime(),
+            port: 18778,
+            basePath: tempBase,
+            logURL: badLogURL
+        )
+        XCTAssertThrowsError(try server.start())
+        if case .failed(let message) = server.state {
+            XCTAssertTrue(
+                message.hasPrefix("Failed to prepare server directory:"),
+                "Unexpected message: \(message)"
+            )
+        } else {
+            XCTFail("Expected .failed state, got \(server.state)")
+        }
+    }
+
+    func testServerForceRestartInvalidPortTransitionsToFailedAndRethrows() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oMLX-restart-invalid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tempBase) }
+
+        let server = ServerProcess(runtime: makeRuntime(), port: 0, basePath: tempBase)
+        do {
+            _ = try await server.forceRestart()
+            XCTFail("Expected forceRestart() to throw StartError.invalidPort")
+        } catch ServerProcess.StartError.invalidPort {
+            XCTAssertEqual(
+                server.state,
+                .failed(message: ServerProcess.StartError.invalidPort.description)
+            )
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 }

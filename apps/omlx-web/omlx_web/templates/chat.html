@@ -751,36 +751,51 @@
         display: inline-flex;
         align-items: center;
         width: 2rem;
-        height: 1.125rem;
+        height: 1.5rem;
+        min-width: 1.5rem;
+        min-height: 1.5rem;
         flex-shrink: 0;
         border: none;
         border-radius: 9999px;
         padding: 0;
         cursor: pointer;
+        background: transparent;
+    }
+
+    .svg-allow-switch::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 50%;
+        height: 1.125rem;
+        transform: translateY(-50%);
+        border-radius: 9999px;
         background: var(--switch-off-track);
         box-shadow: inset 0 0 0 1px var(--switch-off-border);
         transition: background-color 0.2s ease, box-shadow 0.2s ease;
     }
 
-    .svg-allow-switch.is-on {
+    .svg-allow-switch.is-on::before {
         background: var(--timeline-accent);
         box-shadow: none;
     }
 
     .svg-allow-switch-knob {
         position: absolute;
-        top: 2px;
+        top: 50%;
         left: 2px;
         width: 0.875rem;
         height: 0.875rem;
         border-radius: 50%;
         background: var(--switch-knob-off);
         box-shadow: 0 1px 2px rgb(var(--palette-black) / 0.15);
+        transform: translateY(-50%);
         transition: transform 0.2s ease, background-color 0.2s ease;
     }
 
     .svg-allow-switch.is-on .svg-allow-switch-knob {
-        transform: translateX(0.875rem);
+        transform: translate(0.875rem, -50%);
         background: var(--switch-knob-on);
     }
 
@@ -1615,7 +1630,13 @@
                     </div>
                 </div>
             {% endcall %}
-            {% call ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
+            {% call ui.status_banner('chatSearchQuery.trim() && chatSearchError', kind='status', cls='mb-2 px-3 py-1.5 rounded-lg border text-xs', attrs='style="background: var(--bg-secondary); border-color: var(--border-normal); color: var(--text-secondary);"') %}
+                <span x-text="chatSearchError"></span>
+            {% endcall %}
+            {% call ui.status_banner('chatSearchQuery.trim() && chatSearchLoading', kind='status', cls='px-3 py-2 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
+                <span x-text="window.t('chat.searching_chats')"></span>
+            {% endcall %}
+            {% call ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0', kind='status', cls='px-3 py-4 text-center text-xs', attrs='style="color: var(--text-tertiary);"') %}
                 <span x-text="window.t('chat.no_chats_match')"></span>
                 "<span x-text="chatSearchQuery"></span>"
             {% endcall %}
@@ -1655,13 +1676,21 @@
                     <template x-if="renamingChatId !== chat.id">
                         <div class="flex items-center gap-1 flex-1 min-w-0">
                             <button type="button" @click="loadChat(chat.id)"
+                                :id="'chat-history-select-' + chat.id"
                                 :aria-current="currentChatId === chat.id ? 'page' : null"
-                                class="flex items-center gap-0 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
-                                <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
-                                    style="color: var(--timeline-accent);"></i>
-                                <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
-                                    :title="displayChatTitle(chat)"
-                                    x-text="displayChatTitle(chat)"></span>
+                                class="flex flex-col flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer rounded">
+                                <span class="flex items-center gap-0 min-w-0 w-full">
+                                    <i x-show="chat.pinned" data-lucide="pin" class="w-3 h-3 flex-shrink-0 mr-1"
+                                        style="color: var(--timeline-accent);"></i>
+                                    <span class="text-sm truncate flex-1" style="color: var(--text-primary);"
+                                        :title="displayChatTitle(chat)"
+                                        x-text="displayChatTitle(chat)"></span>
+                                </span>
+                                <span x-show="chatSearchQuery.trim() && chat.matchSnippet"
+                                    class="text-xs truncate w-full mt-0.5"
+                                    style="color: var(--text-tertiary);"
+                                    :title="chat.matchSnippet || ''"
+                                    x-text="chat.matchSnippet || ''"></span>
                             </button>
                             <button type="button" @click.stop="togglePinChat(chat.id)"
                                 class="min-w-6 min-h-6 flex items-center justify-center p-1 hover:bg-surface-alt rounded transition-opacity"
@@ -1843,6 +1872,7 @@
                                         <i data-lucide="copy" class="w-4 h-4"></i>
                                     </button>
                                     <button type="button" @click="startEdit(index)" class="user-message-action-btn"
+                                        :data-message-edit-trigger="index"
                                         title="{{ t('chat.edit_tooltip') }}" aria-label="{{ t('chat.edit_tooltip') }}">
                                         <i data-lucide="pencil" class="w-4 h-4"></i>
                                     </button>
@@ -2114,6 +2144,7 @@
                                                     class="response-tab-streaming-dot ml-1"
                                                     title="{{ t('chat.generating_tooltip') }}"></span>
                                                 <button type="button" class="response-tab text-xs"
+                                                    :data-variant-tab="variant.id"
                                                     :class="{ 'response-tab--active': isActiveVariantForUser(index, variant.id) }"
                                                     :aria-pressed="isActiveVariantForUser(index, variant.id) ? 'true' : 'false'"
                                                     @click="selectVariant(index, variant.id)"
@@ -2510,7 +2541,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
+                {% call ui.status_banner("apiKeySet && modelsRefreshError && currentModel && modelsLoadState !== 'error'", kind='status', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-surface-alt border border-line text-xs text-fg-secondary', dismiss_expr="modelsRefreshError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']", dismiss_cls='inline-flex items-center justify-center min-w-6 min-h-6 p-1 rounded-lg text-fg-tertiary hover:text-fg hover:bg-surface-muted transition-colors flex-shrink-0') %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" style="color: var(--text-tertiary);" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2525,7 +2556,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput]") %}
+                {% call ui.status_banner("apiKeySet && modelSwitchError && currentModel && modelsLoadState !== 'error'", kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="modelSwitchError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2540,7 +2571,7 @@
                         </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner('chatLoadError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="chatLoadError = ''; chatLoadFailedId = null", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2548,19 +2579,14 @@
                             <span class="opacity-90 truncate" x-text="chatLoadError"></span>
                         </div>
                     </div>
-                    <div class="flex items-center gap-1.5 flex-shrink-0">
-                        <button type="button" x-show="chatLoadFailedId" @click="retryLoadChat()"
+                    <div x-show="chatLoadFailedId" class="flex items-center gap-1.5 flex-shrink-0">
+                        <button type="button" @click="retryLoadChat()"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors">
                             {{ t('chat.error.retry') }}
                         </button>
-                        <button type="button" @click="chatLoadError = ''; chatLoadFailedId = null"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
-                        </button>
                     </div>
                 {% endcall %}
-                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"') %}
+                {% call ui.status_banner('legacyMigrationError', kind='alert', cls='mb-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl border text-xs', attrs='style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);"', dismiss_expr="legacyMigrationError = ''", dismiss_label=t('chat.recovery.dismiss'), dismiss_focus_targets="['#chat-model-picker-trigger', '#chat-attach-trigger', $refs.messageInput, '#main-content']") %}
                     <div class="flex items-center gap-2 min-w-0 flex-1">
                         <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0" aria-hidden="true"></i>
                         <div class="flex flex-wrap sm:flex-nowrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
@@ -2572,11 +2598,6 @@
                         <button type="button" @click="retryLegacyMigration()" :disabled="legacyMigrationRetrying"
                             class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50">
                             {{ t('chat.error.retry') }}
-                        </button>
-                        <button type="button" @click="legacyMigrationError = ''"
-                            class="inline-flex items-center justify-center p-1 rounded-lg hover:bg-surface-muted transition-colors"
-                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
-                            <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i>
                         </button>
                     </div>
                 {% endcall %}
@@ -2613,6 +2634,7 @@
                                     :alt="imagePreviewAlt(img, idx)"
                                     class="h-16 w-16 object-cover rounded-lg border border-line">
                                 <button type="button" @click="removeImage(idx)"
+                                    data-attachment-remove="image"
                                     class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                     :title="window.t('chat.remove_image')"
                                     :aria-label="window.t('chat.remove_image')">
@@ -2644,6 +2666,7 @@
                                     x-text="formatAttachmentSize(doc.size)"></span>
                                 <span x-show="!doc.base64" class="text-caption" style="color: var(--text-tertiary);">...</span>
                                 <button type="button" @click="removeDocument(idx)"
+                                    data-attachment-remove="document"
                                     class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                     :title="window.t('chat.remove_document')"
                                     :aria-label="window.t('chat.remove_document') + ' ' + doc.filename">
@@ -2662,6 +2685,7 @@
                             <span class="truncate max-w-48" x-text="uploadAudio?.filename"></span>
                             <span class="text-caption" style="color: var(--text-tertiary);" x-text="formatAudioSize(uploadAudio?.size)"></span>
                             <button type="button" @click="removeAudio()"
+                                data-attachment-remove="audio"
                                 class="absolute -top-1.5 -right-1.5 w-6 h-6 min-w-6 min-h-6 rounded-full flex items-center justify-center bg-surface-alt border border-line-strong text-fg-tertiary cursor-pointer transition-all opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-muted hover:text-fg"
                                 :title="window.t('chat.remove_audio')"
                                 :aria-label="window.t('chat.remove_audio')">
@@ -3097,7 +3121,7 @@
                 <!-- Profile list -->
                 <div data-prompt-profile-list class="space-y-0.5">
                     <template x-for="p in promptProfiles" :key="p.name">
-                        <div data-prompt-profile-row>
+                        <div data-prompt-profile-row :data-prompt-profile-name="p.name">
                             <!-- Normal row -->
                             <template x-if="!(editingPromptProfileName && activePromptProfile === p.name)">
                                 <div class="flex items-center gap-2 px-3 py-2 rounded-lg group transition-colors"
@@ -3157,7 +3181,7 @@
                                         class="flex-1 min-w-0 px-2 py-1 text-xs border border-line rounded-md bg-surface-muted"
                                         style="color: var(--text-primary);"
                                         placeholder="{{ t('chat.profile_name_placeholder') }}"
-                                        autofocus>
+                                        x-init="$nextTick(() => { $el.focus(); $el.select(); })">
                                     <button type="button" @click.stop="commitRenamingPromptProfile()"
                                         aria-label="{{ t('chat.system_prompt.save') }}"
                                         class="min-w-6 min-h-6 inline-flex items-center justify-center p-1 text-green-600 hover:bg-surface-muted rounded">
@@ -3183,12 +3207,68 @@
                     <span class="flex-1 text-xs font-medium truncate" style="color: var(--text-primary);">{{ t('chat.profile_custom') }}</span>
                 </button>
                 <!-- Add Profile button -->
-                <button @click="addNewPromptProfile()"
+                <button type="button" @click="addNewPromptProfile()"
                     class="w-full flex items-center gap-2 px-3 py-2 mt-2 rounded-lg text-xs transition-colors hover:bg-surface-muted"
                     style="color: var(--text-tertiary);">
                     <i data-lucide="plus" class="w-3.5 h-3.5"></i>
                     <span>{{ t('chat.add_profile') }}</span>
                 </button>
+
+                <!-- Export / Import profiles -->
+                <div class="grid grid-cols-2 gap-1.5 pt-1" data-prompt-profile-io>
+                    <input type="file" accept=".json,application/json" x-ref="importProfilesInput"
+                        aria-label="{{ t('chat.profile_import') }}"
+                        @change="importPromptProfiles($event)" class="hidden">
+                    <button type="button" data-export-profiles-btn @click="exportPromptProfiles()"
+                        class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-line bg-surface-muted hover:bg-surface-alt transition-colors"
+                        style="color: var(--text-primary);">
+                        <i data-lucide="download" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        <span>{{ t('chat.profile_export') }}</span>
+                    </button>
+                    <button type="button" data-import-profiles-btn @click="$refs.importProfilesInput.click()"
+                        class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-line bg-surface-muted hover:bg-surface-alt transition-colors"
+                        style="color: var(--text-primary);">
+                        <i data-lucide="upload" class="w-3.5 h-3.5" style="color: var(--text-tertiary);"></i>
+                        <span>{{ t('chat.profile_import') }}</span>
+                    </button>
+                </div>
+
+                <!-- Profile import validation error -->
+                <div role="alert" aria-live="assertive">
+                    <div x-show="profileImportError" x-cloak data-profile-import-error
+                        class="flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs"
+                        style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                        <span class="break-words min-w-0" x-text="profileImportError"></span>
+                        <button type="button" @click="profileImportError = ''"
+                            class="inline-flex items-center justify-center p-0.5 rounded hover:bg-surface-muted transition-colors flex-shrink-0"
+                            title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                            <i data-lucide="x" class="w-3 h-3" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Legacy profile migration recovery notice -->
+                <div role="alert" aria-live="assertive">
+                    <div x-show="profileMigrationError" x-cloak data-profile-migration-error
+                        class="space-y-1.5 px-2.5 py-2 rounded-lg border text-xs"
+                        style="background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger-text);">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="font-semibold">{{ t('chat.profile_migration_failed_title') }}</div>
+                                <div class="opacity-90 break-words" x-text="profileMigrationError"></div>
+                            </div>
+                            <button type="button" @click="profileMigrationError = ''"
+                                class="inline-flex items-center justify-center p-0.5 rounded hover:bg-surface-muted transition-colors flex-shrink-0"
+                                title="{{ t('chat.recovery.dismiss') }}" aria-label="{{ t('chat.recovery.dismiss') }}">
+                                <i data-lucide="x" class="w-3 h-3" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        <button type="button" @click="retryPromptProfileMigration()" :disabled="profileMigrationRetrying"
+                            class="inline-flex items-center justify-center bg-surface text-fg border border-line hover:bg-surface-muted rounded-md px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50">
+                            {{ t('chat.error.retry') }}
+                        </button>
+                    </div>
+                </div>
 
                 <!-- Prompt textarea -->
                 <div class="space-y-1">
@@ -3654,6 +3734,13 @@
                 }
             })(),
             chatSearchQuery: '',
+            chatSearchResults: null,
+            chatSearchLoading: false,
+            chatSearchError: '',
+            _chatSearchTimer: null,
+            _chatSearchAbortController: null,
+            _chatSearchRequestId: 0,
+            _chatSearchLastQuery: '',
             showShortcutsHelp: false,
             activeTheme: 'light', // Will be updated by applyTheme
             systemThemeListener: null,
@@ -3753,6 +3840,10 @@
             editingPromptProfileName: false,
             newProfileNameDraft: '',
             profileDeleteConfirm: null,
+            profileMigrationError: '',
+            profileMigrationRetrying: false,
+            profileImportError: '',
+            _pendingProfileCreate: null,
 
             // MODEL SETTINGS Section State (shared prompt profiles from PROFILE tab)
             TOOL_TIMEOUT_MS: 30000,      // Per-tool execution timeout (ms)
@@ -5288,6 +5379,13 @@
                     thinkBlockIndex: 0,
                     activeThinkId: null,
                     activeThinkStart: -1,
+                    scanner: this._createMarkdownScannerState(0),
+                    openBlockType: null,
+                    openBlockStart: -1,
+                    openBlockStableIndex: -1,
+                    openBlockAppendedOffset: -1,
+                    openBlockEl: null,
+                    openBlockTextEl: null,
                 };
             },
 
@@ -5616,10 +5714,11 @@
         const urlModel = new URLSearchParams(window.location?.search || '').get('model');
         this.requestedModelFromUrl = urlModel ? urlModel.trim() || null : null;
 
-        this.loadPromptProfiles();
+        this._ensureSystemDefaultProfile();
         this.resetProfileParamsDraft();
         this.$watch('activePromptProfile', () => this.resetProfileParamsDraft());
         this.$watch('apiKeySet', (v) => { if (!v) this.apiKeyDismissed = false; });
+        this.$watch('chatSearchQuery', (val) => this.handleChatSearchInput(val));
 
                 const serverApiKey = {{ api_key | tojson }};
         const apiKeyConfigured = {{ api_key_configured | default(false) | tojson }};
@@ -5638,6 +5737,7 @@
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
             }
+            await this.loadPromptProfiles();
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -6146,8 +6246,44 @@
         return window.t('chat.image_preview_numbered').replace('{index}', String((idx ?? 0) + 1));
     },
 
+    _restoreChatFocus(candidates) {
+        window.omlxRestoreFocus?.(candidates, {
+            nextTick: typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined,
+        });
+    },
+
+    _restoreAttachmentFocus(kind, removedIndex = 0) {
+        this._restoreChatFocus([
+            () => {
+                const buttons = Array.from(document.querySelectorAll(`[data-attachment-remove="${kind}"]`));
+                if (!buttons.length) return null;
+                const idx = Math.max(0, Math.min(removedIndex, buttons.length - 1));
+                return buttons[idx] || null;
+            },
+            () => {
+                const buttons = Array.from(document.querySelectorAll('[data-attachment-remove]'));
+                return buttons[0] || null;
+            },
+            '#chat-attach-trigger',
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
+    },
+
+    _findMessageActionButtons(startIndex) {
+        const result = [];
+        for (let i = startIndex; i >= 0; i--) {
+            const buttons = document.querySelectorAll(`[data-msg-index="${i}"] button`);
+            if (buttons.length) {
+                result.push(...Array.from(buttons));
+            }
+        }
+        return result;
+    },
+
     removeImage(index) {
         this.uploadImages.splice(index, 1);
+        this._restoreAttachmentFocus('image', index);
     },
 
     handleDocumentSelect(event) {
@@ -6367,6 +6503,7 @@
 
     removeDocument(index) {
         this.uploadDocuments.splice(index, 1);
+        this._restoreAttachmentFocus('document', index);
     },
 
     isSupportedAudioFile(file) {
@@ -6388,6 +6525,7 @@
 
     removeAudio() {
         this.uploadAudio = null;
+        this._restoreAttachmentFocus('audio', 0);
     },
 
     handleAudioSelect(event) {
@@ -6773,6 +6911,7 @@
                     this.$refs.messageInput.focus?.();
                 }
             });
+            await this.loadPromptProfiles();
             await this.loadChatHistory();
             this.fetchMcpTools();
         }
@@ -7265,43 +7404,260 @@
                 (this.profileParamsDraft[key] ?? null) !== (params[key] ?? null));
     },
 
-    loadPromptProfiles() {
-        try {
-            const raw = localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY);
-            if (raw) {
-                this.promptProfiles = JSON.parse(raw);
-            } else {
-                // Migrate from old single-default format
-                const oldDefault = localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY);
-                if (oldDefault) {
-                    this.promptProfiles = [{ name: 'System Default', content: oldDefault }];
-                    this._persistPromptProfiles();
-                    localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
-                }
-            }
-            // Ensure System Default profile always exists
-            if (!this.promptProfiles.some(p => p.name === 'System Default')) {
-                this.promptProfiles.unshift({ name: 'System Default', content: '' });
-                this._persistPromptProfiles();
-            }
-            // Apply System Default profile's prompt if none set
-            if (!this.systemPrompt) {
-                const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
-                if (sysDefault) {
-                    this.systemPrompt = sysDefault.content;
-                    this.activePromptProfile = 'System Default';
-                    if (sysDefault.structuredOutput) {
-                        this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+    _ensureSystemDefaultProfile() {
+        if (!Array.isArray(this.promptProfiles)) {
+            this.promptProfiles = [];
+        }
+        if (!this.promptProfiles.some(p => p && p.name === 'System Default')) {
+            this.promptProfiles.unshift({ name: 'System Default', content: '', params: {} });
+        }
+    },
+
+    async _readProfileErrorDetail(resp, fallback) {
+        if (resp && [400, 404, 409, 413, 503].includes(resp.status) && typeof resp.json === 'function') {
+            try {
+                const payload = await resp.json();
+                if (typeof payload?.detail === 'string') {
+                    const cleaned = payload.detail.trim();
+                    if (cleaned && cleaned.length <= 240 && !/(Traceback\b|File\s+"|\/(?:Users|home|var|tmp|etc|opt|app)\/|[A-Za-z]:\\)/.test(cleaned)) {
+                        return cleaned;
                     }
                 }
+            } catch {}
+        }
+        return fallback;
+    },
+
+    _applyDefaultPromptProfileIfEmpty() {
+        if (!this.systemPrompt && !this.activePromptProfile) {
+            const sysDefault = this.promptProfiles.find(p => p.name === 'System Default');
+            if (sysDefault) {
+                this.systemPrompt = sysDefault.content || '';
+                this.activePromptProfile = 'System Default';
+                if (sysDefault.structuredOutput) {
+                    this.applyStructuredOutputSettings(sysDefault.structuredOutput);
+                }
             }
-        } catch (e) {
-            this.promptProfiles = [];
+        }
+    },
+
+    async loadPromptProfiles() {
+        this._ensureSystemDefaultProfile();
+
+        // Fallback for unit-test harnesses without fetch
+        if (typeof fetch !== 'function') {
+            try {
+                const raw = localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY);
+                if (raw) {
+                    this.promptProfiles = JSON.parse(raw);
+                } else {
+                    const oldDefault = localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY);
+                    if (oldDefault) {
+                        this.promptProfiles = [{ name: 'System Default', content: oldDefault }];
+                        this._persistPromptProfiles();
+                        localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                    }
+                }
+                this._ensureSystemDefaultProfile();
+                this._applyDefaultPromptProfileIfEmpty();
+            } catch (e) {
+                this.promptProfiles = [{ name: 'System Default', content: '', params: {} }];
+            }
+            return;
+        }
+
+        this.profileMigrationError = '';
+        let serverProfiles = null;
+
+        // One-time migration of legacy localStorage prompt profiles to server SQLite.
+        const legacyRaw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(PROMPT_PROFILES_STORAGE_KEY)
+            : null;
+        const legacySingleDefault = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(SYSTEM_PROMPT_STORAGE_KEY)
+            : null;
+        if (legacyRaw || legacySingleDefault) {
+            try {
+                let legacyEntries = [];
+                if (legacyRaw) {
+                    const parsed = JSON.parse(legacyRaw);
+                    if (Array.isArray(parsed)) {
+                        legacyEntries = parsed.filter(p => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim());
+                    }
+                } else if (legacySingleDefault) {
+                    legacyEntries = [{ name: 'System Default', content: legacySingleDefault, params: {} }];
+                }
+
+                if (legacyEntries.length) {
+                    const migrateResp = await fetch('/admin/api/prompt-profiles/import', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ profiles: legacyEntries, only_missing: true }),
+                    });
+                    if (migrateResp.ok) {
+                        const migrateData = await migrateResp.json();
+                        if (Array.isArray(migrateData?.profiles)) {
+                            serverProfiles = migrateData.profiles;
+                        }
+                        localStorage.removeItem(PROMPT_PROFILES_STORAGE_KEY);
+                        localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                        this.profileMigrationError = '';
+                    } else {
+                        const fallbackMsg = typeof window !== 'undefined'
+                            ? window.t('chat.profile_migration_failed_description')
+                            : 'Browser-saved prompt profiles were kept locally so you can retry migrating them.';
+                        this.profileMigrationError = await this._readProfileErrorDetail(migrateResp, fallbackMsg);
+                    }
+                } else {
+                    localStorage.removeItem(PROMPT_PROFILES_STORAGE_KEY);
+                    localStorage.removeItem(SYSTEM_PROMPT_STORAGE_KEY);
+                }
+            } catch (e) {
+                console.error('Failed to migrate localStorage prompt profiles:', e);
+                this.profileMigrationError = typeof window !== 'undefined'
+                    ? window.t('chat.profile_migration_failed_description')
+                    : 'Browser-saved prompt profiles were kept locally so you can retry migrating them.';
+            }
+        }
+
+        if (!serverProfiles) {
+            try {
+                const resp = await fetch('/admin/api/prompt-profiles', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (resp.ok) {
+                    const payload = await resp.json();
+                    if (Array.isArray(payload?.profiles)) {
+                        serverProfiles = payload.profiles;
+                    }
+                }
+            } catch (e) {
+                console.error('Failed to load prompt profiles from server:', e);
+            }
+        }
+
+        if (Array.isArray(serverProfiles)) {
+            this.promptProfiles = serverProfiles;
+        }
+        this._ensureSystemDefaultProfile();
+
+        // Reconcile activePromptProfile with loaded server profiles
+        const activeSession = this.currentChatId ? this.getChatSession(this.currentChatId, false) : null;
+        if (activeSession?.activeProfile && this.promptProfiles.some(p => p.name === activeSession.activeProfile)) {
+            this.activePromptProfile = activeSession.activeProfile;
+        } else if (this.activePromptProfile && !this.promptProfiles.some(p => p.name === this.activePromptProfile)) {
+            this.activePromptProfile = null;
+        }
+        this._applyDefaultPromptProfileIfEmpty();
+        this.resetProfileParamsDraft();
+    },
+
+    async retryPromptProfileMigration() {
+        if (this.profileMigrationRetrying) return;
+        this.profileMigrationRetrying = true;
+        try {
+            await this.loadPromptProfiles();
+        } finally {
+            this.profileMigrationRetrying = false;
         }
     },
 
     _persistPromptProfiles() {
         localStorage.setItem(PROMPT_PROFILES_STORAGE_KEY, JSON.stringify(this.promptProfiles));
+    },
+
+    async exportPromptProfiles() {
+        try {
+            let profiles = null;
+            if (typeof fetch === 'function') {
+                const resp = await fetch('/admin/api/prompt-profiles/export', {
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok) {
+                    throw new Error(`Export failed (${resp.status})`);
+                }
+                profiles = await resp.json();
+            } else {
+                profiles = this.promptProfiles || [];
+            }
+            const json = JSON.stringify(profiles, null, 2);
+            const blob = new Blob([json], { type: 'application/json' });
+            this.downloadBlob(blob, 'omlx-prompt-profiles.json');
+        } catch (e) {
+            console.error('Failed to export prompt profiles:', e);
+            if (typeof window !== 'undefined') {
+                window.omlxToast?.('error', window.t('chat.profile_export_failed'));
+            }
+        }
+    },
+
+    importPromptProfiles(event) {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        this.profileImportError = '';
+        const invalidMsg = typeof window !== 'undefined'
+            ? window.t('chat.profile_import_invalid')
+            : 'Invalid prompt profiles JSON file.';
+        const reader = new FileReader();
+        reader.onload = async (e) => {
+            let parsed;
+            try {
+                parsed = JSON.parse(e.target.result);
+            } catch {
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+                return;
+            }
+            const profilesPayload = Array.isArray(parsed)
+                ? parsed
+                : (parsed && typeof parsed === 'object' && Array.isArray(parsed.profiles) ? parsed.profiles : null);
+            if (!profilesPayload || !profilesPayload.length) {
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+                return;
+            }
+            try {
+                const resp = await fetch('/admin/api/prompt-profiles/import', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        profiles: profilesPayload,
+                        only_missing: false,
+                    }),
+                });
+                if (!resp.ok) {
+                    const detail = await this._readProfileErrorDetail(resp, invalidMsg);
+                    this.profileImportError = detail;
+                    window.omlxToast?.('error', detail);
+                    return;
+                }
+                const data = await resp.json();
+                if (Array.isArray(data?.profiles)) {
+                    this.promptProfiles = data.profiles;
+                    this._ensureSystemDefaultProfile();
+                    this.resetProfileParamsDraft();
+                }
+                this.profileImportError = '';
+                window.omlxToast?.(
+                    'success',
+                    window.t('chat.profile_import_success').replace('{count}', data?.imported ?? 0)
+                );
+            } catch (err) {
+                console.error('Failed to import prompt profiles:', err);
+                this.profileImportError = invalidMsg;
+                window.omlxToast?.('error', invalidMsg);
+            }
+        };
+        reader.onerror = () => {
+            this.profileImportError = invalidMsg;
+            window.omlxToast?.('error', invalidMsg);
+        };
+        reader.readAsText(file);
     },
 
     selectPromptProfile(name) {
@@ -7328,49 +7684,133 @@
         }
     },
 
-    savePromptProfile() {
+    async savePromptProfile() {
         if (!this.activePromptProfile) return;
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const profile = this.promptProfiles.find(p => p.name === this.activePromptProfile);
-        if (profile) {
-            profile.content = this.systemPrompt;
-            if (profile.name !== 'System Default') {
-                profile.params = Object.fromEntries(
-                    Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
-                );
+        if (!profile) return;
+
+        const prevContent = profile.content;
+        const prevParams = profile.params;
+        const prevStructured = profile.structuredOutput;
+
+        profile.content = this.systemPrompt;
+        if (profile.name !== 'System Default') {
+            profile.params = Object.fromEntries(
+                Object.entries(this.profileParamsDraft).filter(([, v]) => v != null)
+            );
+        }
+        const structured = this.captureStructuredOutputSettings();
+        if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
+            delete profile.structuredOutput;
+        } else {
+            profile.structuredOutput = structured;
+        }
+
+        if (typeof fetch === 'function') {
+            try {
+                const payload = {
+                    name: profile.name,
+                    content: profile.content,
+                    params: profile.params || {},
+                    structuredOutput: profile.structuredOutput ?? null,
+                };
+                const resp = await fetch(`/admin/api/prompt-profiles/${encodeURIComponent(profile.name)}`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(payload),
+                });
+                if (!resp.ok) {
+                    throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                }
+                const saved = await resp.json();
+                if (saved && typeof saved === 'object') {
+                    Object.assign(profile, saved);
+                    if (!saved.structuredOutput) delete profile.structuredOutput;
+                }
+            } catch (e) {
+                console.error('Failed to save prompt profile:', e);
+                profile.content = prevContent;
+                profile.params = prevParams;
+                if (prevStructured !== undefined) {
+                    profile.structuredOutput = prevStructured;
+                } else {
+                    delete profile.structuredOutput;
+                }
+                window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                return;
             }
-            const structured = this.captureStructuredOutputSettings();
-            if (structured.mode === 'text' && !structured.schemaText && structured.name === 'response' && structured.strict === true) {
-                delete profile.structuredOutput;
-            } else {
-                profile.structuredOutput = structured;
-            }
+        } else {
             this._persistPromptProfiles();
-            this.promptDirty = false;
-            // Sync to session
-            const session = this.getChatSession(this.currentChatId, true);
-            if (session) {
-                session.systemPrompt = this.systemPrompt;
-                session.activeProfile = this.activePromptProfile;
-            }
-            if (window.omlxAnnounce) {
-                window.omlxAnnounce(
-                    window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
-                    'polite'
-                );
-            }
+        }
+
+        this.promptDirty = false;
+        // Sync to session
+        const session = this.getChatSession(this.currentChatId, true);
+        if (session) {
+            session.systemPrompt = this.systemPrompt;
+            session.activeProfile = this.activePromptProfile;
+        }
+        if (window.omlxAnnounce) {
+            window.omlxAnnounce(
+                window.t('chat.status.prompt_profile_saved').replace('{name}', profile.name),
+                'polite'
+            );
         }
     },
 
-    deletePromptProfile(name) {
+    async deletePromptProfile(name) {
         if (name === 'System Default') return;
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const deletedIndex = this.promptProfiles.findIndex(p => p.name === name);
         const listEl = document.activeElement?.closest?.('[data-prompt-profile-list]')
             || document.querySelector('[data-prompt-profile-list]');
-        this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+
+        if (typeof fetch === 'function') {
+            try {
+                const resp = await fetch(`/admin/api/prompt-profiles/${encodeURIComponent(name)}`, {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: this.authHeaders(),
+                });
+                if (!resp.ok && resp.status !== 404) {
+                    throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                }
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (Array.isArray(data?.profiles)) {
+                        this.promptProfiles = data.profiles;
+                    } else {
+                        this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+                    }
+                } else {
+                    this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+                }
+            } catch (e) {
+                console.error('Failed to delete prompt profile:', e);
+                this.profileDeleteConfirm = null;
+                window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                return;
+            }
+        } else {
+            this.promptProfiles = this.promptProfiles.filter(p => p.name !== name);
+            this._persistPromptProfiles();
+        }
+
         if (this.activePromptProfile === name) {
             this.activePromptProfile = null;
         }
-        this._persistPromptProfiles();
+        for (const chat of (this.chatHistory || [])) {
+            if (chat && chat.activeProfile === name) chat.activeProfile = null;
+        }
+        for (const session of Object.values(this.chatSessions || {})) {
+            if (session && session.activeProfile === name) session.activeProfile = null;
+        }
         this.profileDeleteConfirm = null;
         if (window.omlxAnnounce) {
             window.omlxAnnounce(
@@ -7392,49 +7832,138 @@
     },
 
     startRenamingPromptProfile() {
-        if (!this.activePromptProfile) return;
+        if (!this.activePromptProfile || this.activePromptProfile === 'System Default') return;
         this.newProfileNameDraft = this.activePromptProfile;
         this.editingPromptProfileName = true;
     },
 
-    commitRenamingPromptProfile() {
+    _restorePromptProfileRowFocus(profileName) {
+        this._restoreChatFocus([
+            () => {
+                const listEl = document.querySelector('[data-prompt-profile-list]');
+                if (!listEl) return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-prompt-profile-row]'));
+                const match = profileName
+                    ? rows.find(row => row.getAttribute?.('data-prompt-profile-name') === profileName)
+                    : null;
+                return (match || rows[0])?.querySelector('button') || null;
+            },
+            () => document.querySelector('[data-prompt-profile-row] button'),
+            '#main-content',
+        ]);
+    },
+
+    async commitRenamingPromptProfile() {
+        if (this._pendingProfileCreate) {
+            await this._pendingProfileCreate;
+        }
         const trimmed = this.newProfileNameDraft.trim();
-        if (!trimmed || !this.activePromptProfile) {
+        const oldName = this.activePromptProfile;
+        if (!trimmed || !oldName || oldName === 'System Default' || trimmed === 'System Default') {
+            this.cancelRenamingPromptProfile();
+            return;
+        }
+        if (trimmed === oldName) {
             this.cancelRenamingPromptProfile();
             return;
         }
         // Check for duplicate name (excluding current)
-        if (this.promptProfiles.some(p => p.name === trimmed && p.name !== this.activePromptProfile)) {
+        if (this.promptProfiles.some(p => p.name === trimmed && p.name !== oldName)) {
             this.cancelRenamingPromptProfile();
             return;
         }
-        const profile = this.promptProfiles.find(p => p.name === this.activePromptProfile);
+        const profile = this.promptProfiles.find(p => p.name === oldName);
         if (profile) {
-            profile.name = trimmed;
-            this._persistPromptProfiles();
+            if (typeof fetch === 'function') {
+                try {
+                    const resp = await fetch('/admin/api/prompt-profiles/rename', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ oldName, newName: trimmed }),
+                    });
+                    if (!resp.ok) {
+                        throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                    }
+                    const data = await resp.json();
+                    profile.name = trimmed;
+                    if (data?.profile?.updatedAt) {
+                        profile.updatedAt = data.profile.updatedAt;
+                    }
+                } catch (e) {
+                    console.error('Failed to rename prompt profile:', e);
+                    window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                    this.cancelRenamingPromptProfile();
+                    return;
+                }
+            } else {
+                profile.name = trimmed;
+                this._persistPromptProfiles();
+            }
             this.activePromptProfile = trimmed;
+            for (const chat of (this.chatHistory || [])) {
+                if (chat && chat.activeProfile === oldName) chat.activeProfile = trimmed;
+            }
+            for (const session of Object.values(this.chatSessions || {})) {
+                if (session && session.activeProfile === oldName) session.activeProfile = trimmed;
+            }
         }
         this.editingPromptProfileName = false;
         this.newProfileNameDraft = '';
+        this._restorePromptProfileRowFocus(this.activePromptProfile);
     },
 
     cancelRenamingPromptProfile() {
+        const targetProfile = this.activePromptProfile;
         this.editingPromptProfileName = false;
         this.newProfileNameDraft = '';
+        this._restorePromptProfileRowFocus(targetProfile);
     },
 
     // ===== PROFILE Tab: Add New Profile =====
 
     addNewPromptProfile() {
-        let baseName = window.t('chat.profile_new_default');
+        const baseName = window.t('chat.profile_new_default');
         let counter = 1;
         let name = baseName;
         while (this.promptProfiles.some(p => p.name === name)) {
             name = `${baseName} (${counter})`;
             counter++;
         }
-        this.promptProfiles.push({ name, content: '', params: {} });
-        this._persistPromptProfiles();
+        const newProfile = { name, content: '', params: {} };
+        this.promptProfiles.push(newProfile);
+        if (typeof fetch === 'function') {
+            this._pendingProfileCreate = (async () => {
+                try {
+                    const resp = await fetch('/admin/api/prompt-profiles', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify(newProfile),
+                    });
+                    if (!resp.ok) {
+                        throw new Error(await this._readProfileErrorDetail(resp, window.t('chat.profile_save_failed')));
+                    }
+                    const created = await resp.json();
+                    if (created && typeof created === 'object') {
+                        Object.assign(newProfile, created);
+                    }
+                } catch (e) {
+                    console.error('Failed to create prompt profile:', e);
+                    this.promptProfiles = this.promptProfiles.filter(p => p !== newProfile);
+                    if (this.activePromptProfile === newProfile.name) {
+                        this.activePromptProfile = 'System Default';
+                        this.editingPromptProfileName = false;
+                        this.newProfileNameDraft = '';
+                    }
+                    window.omlxToast?.('error', e?.message || window.t('chat.profile_save_failed'));
+                } finally {
+                    this._pendingProfileCreate = null;
+                }
+            })();
+        } else {
+            this._persistPromptProfiles();
+        }
         this.activePromptProfile = name;
         this.systemPrompt = '';
         this.applyStructuredOutputSettings(null);
@@ -8250,9 +8779,16 @@
         });
     },
 
-    cancelRenamingChat() {
+    cancelRenamingChat(chatId = null) {
+        const targetChatId = chatId || this.renamingChatId;
         this.renamingChatId = null;
         this.renameDraft = '';
+        if (!targetChatId) return;
+        this._restoreChatFocus([
+            () => document.getElementById('chat-history-select-' + targetChatId),
+            () => document.getElementById('chat-history-menu-trigger-' + targetChatId),
+            '#main-content',
+        ]);
     },
 
     openChatMenu(chatId, button, focusPos = false) {
@@ -8306,7 +8842,7 @@
         chat.title = nextTitle;
         chat.manualTitle = true;
         chat.updatedAt = nextUpdatedAt;
-        this.cancelRenamingChat();
+        this.cancelRenamingChat(chatId);
 
         const shouldSync = !this.isTemporaryChat(chatId)
             && !this.chatHistoryPending
@@ -9568,6 +10104,12 @@
         this.syncFooterStatsFromMessages(session.messages);
         this.saveCurrentChat(this.currentChatId);
         this.scheduleEnhanceMessages();
+        const fallbackIdx = userIdx >= 0 ? userIdx : Math.min(index - 1, session.messages.length - 1);
+        this._restoreChatFocus([
+            () => fallbackIdx >= 0 ? this._findMessageActionButtons(fallbackIdx) : null,
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     async retryFailedMessage(index) {
@@ -9670,13 +10212,24 @@
         const chatId = this.currentChatId;
         session.messages = this.sliceBeforeMessage(session.messages, index);
         if (session.messages.length === 0) {
-            this.deleteChat(chatId, { skipConfirm: true });
+            Promise.resolve(this.deleteChat(chatId, { skipConfirm: true })).then(() => {
+                this._restoreChatFocus([
+                    () => this.$refs?.messageInput,
+                    '#main-content',
+                ]);
+            });
             return;
         }
         this.messages = session.messages;
         this.syncFooterStatsFromMessages(session.messages);
         this.saveCurrentChat(chatId);
         this.scheduleEnhanceMessages();
+        const fallbackIdx = session.messages.length - 1;
+        this._restoreChatFocus([
+            () => this._findMessageActionButtons(fallbackIdx),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     deleteVariant(userIndex, variantId, event) {
@@ -9700,10 +10253,12 @@
 
         const user = session.messages[userIndex];
         const remaining = this.getTurnVariantsAt(session.messages, userIndex);
+        let activeVariantId = null;
         if (remaining.length) {
             const activeId = user._activeVariantId;
             const next = remaining.find(v => v.id === activeId) || remaining[remaining.length - 1];
             user._activeVariantId = next.id;
+            activeVariantId = next.id;
             this.applyVariantStats(next);
         } else {
             delete user._activeVariantId;
@@ -9713,6 +10268,17 @@
         this.messages = session.messages;
         this.saveCurrentChat(this.currentChatId);
         this.scheduleEnhanceMessages();
+        this._restoreChatFocus([
+            () => {
+                if (!activeVariantId) return null;
+                const tabs = Array.from(document.querySelectorAll(`[data-msg-index="${userIndex}"] [data-variant-tab]`));
+                return tabs.find(tab => tab.getAttribute?.('data-variant-tab') === activeVariantId) || null;
+            },
+            () => document.querySelector(`[data-msg-index="${userIndex}"] .response-tab--active`),
+            () => this._findMessageActionButtons(userIndex),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
     _setActiveVariant(session, assistantId, userIndex = null) {
@@ -9910,9 +10476,16 @@
     },
 
     cancelEdit() {
+        const targetIndex = this.editingIndex;
         this.editingIndex = null;
         this.editContent = '';
         this.editImages = [];
+        this._restoreChatFocus([
+            () => targetIndex !== null ? document.querySelector(`[data-msg-index="${targetIndex}"] [data-message-edit-trigger]`) : null,
+            () => targetIndex !== null ? this._findMessageActionButtons(targetIndex) : null,
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
     },
 
             async saveEdit(index) {
@@ -9959,6 +10532,12 @@
         const lastAsstBeforeEdit = [...session.messages.slice(0, index)].reverse().find(m => m.role === 'assistant' && m._ui !== false);
         const editProfile = lastAsstBeforeEdit?._profile ?? this.activePromptProfile ?? null;
         const variantUserIndex = session.messages.length - 1;
+        this._restoreChatFocus([
+            () => document.querySelector(`[data-msg-index="${variantUserIndex}"] [data-message-edit-trigger]`),
+            () => this._findMessageActionButtons(variantUserIndex),
+            () => this.$refs?.messageInput,
+            '#main-content',
+        ]);
         try {
             await this.streamResponse({
                 chatId: this.currentChatId,
@@ -10002,6 +10581,9 @@
 
         const wasCurrent = this.currentChatId === chatId;
         this.chatHistory = this.chatHistory.filter(c => c.id !== chatId);
+        if (Array.isArray(this.chatSearchResults)) {
+            this.chatSearchResults = this.chatSearchResults.filter(c => c.id !== chatId);
+        }
 
         if (!wasCurrent) return true;
 
@@ -10075,6 +10657,10 @@
 
         this.stopAllStreams();
         this.chatHistory = [];
+        this.chatSearchResults = null;
+        this.chatSearchLoading = false;
+        this.chatSearchError = '';
+        this._chatSearchLastQuery = '';
         this.chatSessions = {};
         this.streamSessions = {};
         await this.startNewChat();
@@ -10361,8 +10947,11 @@
 
             if (thinkStart === -1) {
                 const prevStableIndex = renderState.stableIndex;
-                const cutoff = this.findStableRenderCutoff(text, prevStableIndex);
-                const safeCutoff = Math.max(cutoff, prevStableIndex);
+                if (!renderState.scanner) {
+                    renderState.scanner = this._createMarkdownScannerState(prevStableIndex);
+                }
+                const scanState = this._scanMarkdownIncremental(text, prevStableIndex, renderState.scanner);
+                const safeCutoff = Math.max(scanState.lastSafeBoundary, prevStableIndex);
 
                 if (safeCutoff > prevStableIndex) {
                     const delta = text.slice(prevStableIndex, safeCutoff);
@@ -10370,15 +10959,30 @@
                         this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(delta)));
                     }
                     renderState.stableIndex = safeCutoff;
+                    renderState.scanner.baseIndex = safeCutoff;
+                    if (renderState.scanner.lastSafeBoundary < safeCutoff) {
+                        renderState.scanner.lastSafeBoundary = safeCutoff;
+                    }
                 }
 
                 renderState.activeThinkId = null;
                 renderState.activeThinkStart = -1;
-                const tailText = text.slice(renderState.stableIndex);
-                tailRoot.innerHTML = tailText ? DOMPurify.sanitize(marked.parse(tailText)) : '';
+                if (scanState.openBlockType && scanState.openBlockStart >= renderState.stableIndex) {
+                    this._renderOpenBlockTail(tailRoot, text, renderState, scanState);
+                } else {
+                    this._clearOpenBlockTailState(renderState);
+                    const tailText = text.slice(renderState.stableIndex);
+                    if (tailText) {
+                        tailRoot.innerHTML = DOMPurify.sanitize(marked.parse(tailText));
+                    } else if (tailRoot.innerHTML || tailRoot.children.length > 0) {
+                        tailRoot.innerHTML = '';
+                    }
+                }
                 tailHandled = true;
                 break;
             }
+
+            this._clearOpenBlockTailState(renderState);
 
             if (thinkStart > renderState.stableIndex) {
                 const beforeThink = text.slice(renderState.stableIndex, thinkStart);
@@ -10386,6 +10990,13 @@
                     this._appendStableMarkdownChunk(stableRoot, DOMPurify.sanitize(marked.parse(beforeThink)));
                 }
                 renderState.stableIndex = thinkStart;
+                if (renderState.scanner) {
+                    this._resetMarkdownScannerState(
+                        renderState.scanner,
+                        thinkStart,
+                        thinkStart > 0 && text[thinkStart - 1] === '\n'
+                    );
+                }
             }
 
             const closeRegex = /<\/think(?:\s+data-elapsed="(\d+)")?>/g;
@@ -10405,6 +11016,13 @@
                     this._appendStableMarkdownChunk(stableRoot, thinkingHtml);
                 }
                 renderState.stableIndex = closeMatch.index + closeMatch[0].length;
+                if (renderState.scanner) {
+                    this._resetMarkdownScannerState(
+                        renderState.scanner,
+                        renderState.stableIndex,
+                        renderState.stableIndex > 0 && text[renderState.stableIndex - 1] === '\n'
+                    );
+                }
                 renderState.activeThinkId = null;
                 renderState.activeThinkStart = -1;
                 continue;
@@ -10419,7 +11037,10 @@
         if (!tailHandled) {
             renderState.activeThinkId = null;
             renderState.activeThinkStart = -1;
-            tailRoot.innerHTML = '';
+            this._clearOpenBlockTailState(renderState);
+            if (tailRoot.innerHTML || tailRoot.children.length > 0) {
+                tailRoot.innerHTML = '';
+            }
         }
 
         renderState.lastRenderedLength = text.length;
@@ -10500,6 +11121,82 @@
         this._resetRenderStateCursors(renderState);
     },
 
+    _clearOpenBlockTailState(renderState) {
+        if (!renderState) return;
+        renderState.openBlockType = null;
+        renderState.openBlockStart = -1;
+        renderState.openBlockStableIndex = -1;
+        renderState.openBlockAppendedOffset = -1;
+        renderState.openBlockEl = null;
+        renderState.openBlockTextEl = null;
+    },
+
+    _renderOpenBlockTail(tailRoot, text, renderState, scanState) {
+        const blockType = scanState.openBlockType;
+        const blockStart = scanState.openBlockStart;
+        const delimiterEnd = scanState.openBlockDelimiterEnd;
+        const stableIndex = renderState.stableIndex;
+
+        const isSameActiveBlock = renderState.openBlockType === blockType
+            && renderState.openBlockStart === blockStart
+            && renderState.openBlockStableIndex === stableIndex
+            && renderState.openBlockEl
+            && renderState.openBlockEl.parentElement === tailRoot
+            && renderState.openBlockTextEl
+            && renderState.openBlockAppendedOffset <= text.length;
+
+        if (!isSameActiveBlock) {
+            tailRoot.innerHTML = '';
+            const leadingProse = text.slice(stableIndex, blockStart);
+            if (leadingProse.trim()) {
+                const prefixEl = document.createElement('div');
+                prefixEl.setAttribute('data-streaming-open-prefix', 'true');
+                prefixEl.innerHTML = DOMPurify.sanitize(marked.parse(leadingProse));
+                tailRoot.appendChild(prefixEl);
+            }
+
+            const preEl = document.createElement('pre');
+            preEl.setAttribute('data-streaming-open-block', blockType === 'fence' ? 'code' : 'math');
+            const codeEl = document.createElement('code');
+            preEl.appendChild(codeEl);
+            tailRoot.appendChild(preEl);
+
+            renderState.openBlockType = blockType;
+            renderState.openBlockStart = blockStart;
+            renderState.openBlockStableIndex = stableIndex;
+            renderState.openBlockAppendedOffset = -1;
+            renderState.openBlockEl = preEl;
+            renderState.openBlockTextEl = codeEl;
+        }
+
+        let bodyStart = blockStart;
+        if (blockType === 'fence') {
+            const newlineIdx = text.indexOf('\n', delimiterEnd);
+            if (newlineIdx === -1) {
+                return;
+            }
+            bodyStart = newlineIdx + 1;
+        }
+
+        const appendFrom = renderState.openBlockAppendedOffset >= bodyStart
+            ? renderState.openBlockAppendedOffset
+            : bodyStart;
+        if (appendFrom >= text.length) {
+            renderState.openBlockAppendedOffset = Math.max(renderState.openBlockAppendedOffset, bodyStart);
+            return;
+        }
+
+        const delta = text.slice(appendFrom);
+        if (delta) {
+            if (typeof document.createTextNode === 'function') {
+                renderState.openBlockTextEl.appendChild(document.createTextNode(delta));
+            } else {
+                renderState.openBlockTextEl.textContent += delta;
+            }
+        }
+        renderState.openBlockAppendedOffset = text.length;
+    },
+
     _resetRenderStateCursors(renderState, { bumpEpoch = false } = {}) {
         if (!renderState) return;
         renderState.stableIndex = 0;
@@ -10507,6 +11204,12 @@
         renderState.thinkBlockIndex = 0;
         renderState.activeThinkId = null;
         renderState.activeThinkStart = -1;
+        if (!renderState.scanner) {
+            renderState.scanner = this._createMarkdownScannerState(0);
+        } else {
+            this._resetMarkdownScannerState(renderState.scanner, 0, false);
+        }
+        this._clearOpenBlockTailState(renderState);
         if (bumpEpoch) {
             renderState.renderEpoch = (renderState.renderEpoch || 0) + 1;
         }
@@ -10767,23 +11470,161 @@
         return Math.min(100, Math.round((used / win) * 100));
     },
 
-    filteredChatHistory() {
-        const q = (this.chatSearchQuery || '').trim().toLowerCase();
-        let list = this.chatHistory;
-        if (q) {
-            list = list.filter(chat => {
-                if ((chat.title || '').toLowerCase().includes(q)) return true;
-                const session = this.getChatSession(chat.id, false);
-                const msgs = (session?.messages) || chat.messages || [];
-                return msgs.some(msg => {
-                    const c = msg?.content;
-                    if (typeof c === 'string') return c.toLowerCase().includes(q);
-                    if (Array.isArray(c)) return c.some(p => (p?.text || '').toLowerCase().includes(q));
-                    return false;
-                });
-            });
+    handleChatSearchInput(rawValue = this.chatSearchQuery) {
+        clearTimeout(this._chatSearchTimer);
+        this._chatSearchTimer = null;
+        if (this._chatSearchAbortController) {
+            this._chatSearchAbortController.abort();
+            this._chatSearchAbortController = null;
         }
-        return list;
+        const requestId = ++this._chatSearchRequestId;
+        const query = String(rawValue ?? '').trim();
+        if (!query) {
+            this.chatSearchResults = null;
+            this.chatSearchLoading = false;
+            this.chatSearchError = '';
+            this._chatSearchLastQuery = '';
+            return;
+        }
+        if (typeof fetch !== 'function') {
+            this.chatSearchResults = null;
+            this.chatSearchLoading = false;
+            this.chatSearchError = '';
+            return;
+        }
+        this.chatSearchLoading = true;
+        this.chatSearchError = '';
+        this._chatSearchTimer = setTimeout(() => {
+            this._chatSearchTimer = null;
+            this.performServerChatSearch(query, requestId);
+        }, 200);
+    },
+
+    async performServerChatSearch(query, requestId) {
+        if (requestId !== this._chatSearchRequestId) return;
+        if ((this.chatSearchQuery || '').trim() !== query) return;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._chatSearchAbortController = controller;
+        const fallbackNotice = typeof window !== 'undefined'
+            ? window.t('chat.search_fallback_notice')
+            : 'Server search unavailable; showing local matches.';
+        try {
+            const resp = await fetch(`/admin/api/chats/search?q=${encodeURIComponent(query)}&limit=50`, {
+                credentials: 'same-origin',
+                headers: this.authHeaders(),
+                signal: controller ? controller.signal : undefined,
+            });
+            if (requestId !== this._chatSearchRequestId) return;
+            if (!resp.ok) {
+                this.chatSearchResults = null;
+                this._chatSearchLastQuery = '';
+                this.chatSearchError = fallbackNotice;
+                return;
+            }
+            const payload = await resp.json();
+            if (requestId !== this._chatSearchRequestId) return;
+            this.chatSearchResults = Array.isArray(payload?.chats) ? payload.chats : [];
+            this._chatSearchLastQuery = query;
+            this.chatSearchError = '';
+        } catch (err) {
+            if (err?.name === 'AbortError' || requestId !== this._chatSearchRequestId) return;
+            this.chatSearchResults = null;
+            this._chatSearchLastQuery = '';
+            this.chatSearchError = fallbackNotice;
+        } finally {
+            if (requestId === this._chatSearchRequestId) {
+                if (this._chatSearchAbortController === controller) {
+                    this._chatSearchAbortController = null;
+                }
+                this.chatSearchLoading = false;
+            }
+        }
+    },
+
+    _extractLocalMatchSnippet(chat, qLower) {
+        const session = this.getChatSession(chat.id, false);
+        const msgs = (session?.messages) || chat.messages || [];
+        for (const msg of msgs) {
+            const c = msg?.content;
+            if (typeof c === 'string') {
+                const idx = c.toLowerCase().indexOf(qLower);
+                if (idx !== -1) {
+                    const start = Math.max(0, idx - 32);
+                    const raw = c.slice(start, start + 140).replace(/\s+/g, ' ').trim();
+                    const prefix = start > 0 ? '…' : '';
+                    const suffix = start + 140 < c.length ? '…' : '';
+                    return `${prefix}${raw}${suffix}`;
+                }
+            } else if (Array.isArray(c)) {
+                for (const part of c) {
+                    const text = typeof part?.text === 'string' ? part.text : '';
+                    if (!text) continue;
+                    const idx = text.toLowerCase().indexOf(qLower);
+                    if (idx !== -1) {
+                        const start = Math.max(0, idx - 32);
+                        const raw = text.slice(start, start + 140).replace(/\s+/g, ' ').trim();
+                        const prefix = start > 0 ? '…' : '';
+                        const suffix = start + 140 < text.length ? '…' : '';
+                        return `${prefix}${raw}${suffix}`;
+                    }
+                }
+            }
+        }
+        return '';
+    },
+
+    _localChatMatches(qLower) {
+        const matches = [];
+        for (const chat of this.chatHistory) {
+            const titleHit = (chat.title || '').toLowerCase().includes(qLower);
+            const snippet = this._extractLocalMatchSnippet(chat, qLower);
+            if (titleHit || snippet) {
+                matches.push(snippet ? { ...chat, matchSnippet: snippet } : chat);
+            }
+        }
+        return matches;
+    },
+
+    filteredChatHistory() {
+        const rawQuery = (this.chatSearchQuery || '').trim();
+        if (!rawQuery) {
+            return this.chatHistory;
+        }
+        const qLower = rawQuery.toLowerCase();
+        const localMatches = this._localChatMatches(qLower);
+        if (!Array.isArray(this.chatSearchResults) || this._chatSearchLastQuery !== rawQuery) {
+            return localMatches;
+        }
+
+        const historyById = new Map(this.chatHistory.map(c => [c.id, c]));
+        const merged = [];
+        const seen = new Set();
+
+        for (const serverChat of this.chatSearchResults) {
+            if (!serverChat?.id || seen.has(serverChat.id)) continue;
+            seen.add(serverChat.id);
+            const localMeta = historyById.get(serverChat.id);
+            const base = localMeta ? { ...localMeta } : { ...serverChat };
+            base.matchSnippet = serverChat.matchSnippet || '';
+            merged.push(base);
+        }
+
+        for (const localChat of localMatches) {
+            if (!localChat?.id || seen.has(localChat.id)) continue;
+            seen.add(localChat.id);
+            merged.push(localChat);
+        }
+
+        const pinned = [];
+        const unpinned = [];
+        for (const item of merged) {
+            if (item.pinned) {
+                pinned.push(item);
+            } else {
+                unpinned.push(item);
+            }
+        }
+        return [...pinned, ...unpinned];
     },
 
     refreshCodeBlockButtons() {
@@ -10980,10 +11821,58 @@
         return slashes % 2 === 1;
     },
 
-    findStableRenderCutoff(text, startIndex = 0) {
-        if (!text) return 0;
-        const start = Math.max(0, Math.min(startIndex || 0, text.length));
+    _createMarkdownScannerState(baseIndex = 0) {
+        return {
+            baseIndex,
+            scanIndex: baseIndex,
+            inFence: false,
+            inInlineCode: false,
+            inInlineMath: false,
+            inDisplayMath: false,
+            inParenMath: false,
+            inBracketMath: false,
+            lastSafeBoundary: baseIndex,
+            lastWasNewline: false,
+            openBlockType: null,
+            openBlockStart: -1,
+            openBlockDelimiterEnd: -1,
+        };
+    },
 
+    _resetMarkdownScannerState(scanner, baseIndex = 0, lastWasNewline = false) {
+        if (!scanner) return;
+        scanner.baseIndex = baseIndex;
+        scanner.scanIndex = baseIndex;
+        scanner.inFence = false;
+        scanner.inInlineCode = false;
+        scanner.inInlineMath = false;
+        scanner.inDisplayMath = false;
+        scanner.inParenMath = false;
+        scanner.inBracketMath = false;
+        scanner.lastSafeBoundary = baseIndex;
+        scanner.lastWasNewline = lastWasNewline;
+        scanner.openBlockType = null;
+        scanner.openBlockStart = -1;
+        scanner.openBlockDelimiterEnd = -1;
+    },
+
+    _scanMarkdownIncremental(text, startIndex = 0, scannerState = null) {
+        if (!text) {
+            if (scannerState) {
+                this._resetMarkdownScannerState(scannerState, 0, false);
+            }
+            return this._createMarkdownScannerState(0);
+        }
+
+        const start = Math.max(0, Math.min(startIndex || 0, text.length));
+        const canResume = Boolean(
+            scannerState
+            && scannerState.baseIndex === start
+            && scannerState.scanIndex >= start
+            && scannerState.scanIndex <= text.length
+        );
+
+        let scanStart = start;
         let inFence = false;
         let inInlineCode = false;
         let inInlineMath = false;
@@ -10992,68 +11881,151 @@
         let inBracketMath = false;
         let lastSafeBoundary = start;
         let lastWasNewline = start > 0 && text[start - 1] === '\n';
+        let openBlockType = null;
+        let openBlockStart = -1;
+        let openBlockDelimiterEnd = -1;
 
-        for (let i = start; i < text.length; i++) {
+        if (canResume) {
+            scanStart = scannerState.scanIndex;
+            inFence = scannerState.inFence;
+            inInlineCode = scannerState.inInlineCode;
+            inInlineMath = scannerState.inInlineMath;
+            inDisplayMath = scannerState.inDisplayMath;
+            inParenMath = scannerState.inParenMath;
+            inBracketMath = scannerState.inBracketMath;
+            lastSafeBoundary = Math.max(start, scannerState.lastSafeBoundary);
+            lastWasNewline = scannerState.lastWasNewline;
+            openBlockType = scannerState.openBlockType;
+            openBlockStart = scannerState.openBlockStart;
+            openBlockDelimiterEnd = scannerState.openBlockDelimiterEnd;
+        }
+
+        let committed = null;
+        const snapshotCommitted = (index) => {
+            if (committed !== null) return;
+            committed = {
+                baseIndex: start,
+                scanIndex: index,
+                inFence,
+                inInlineCode,
+                inInlineMath,
+                inDisplayMath,
+                inParenMath,
+                inBracketMath,
+                lastSafeBoundary,
+                lastWasNewline,
+                openBlockType,
+                openBlockStart,
+                openBlockDelimiterEnd,
+            };
+        };
+
+        for (let i = scanStart; i < text.length; i++) {
             const ch = text[i];
-            const nextTwo = text.slice(i, i + 2);
-            const escaped = this._isMarkdownCharEscaped(text, i);
 
-            if (!inInlineMath && !inDisplayMath && !inParenMath && !inBracketMath && ch === '`' && !escaped) {
-                let tickCount = 0;
+            if (ch === '`') {
+                let tickCount = 1;
                 while (i + tickCount < text.length && text[i + tickCount] === '`') tickCount++;
-                if (tickCount >= 3) {
-                    inFence = !inFence;
-                    i += tickCount - 1;
-                    lastWasNewline = false;
-                    continue;
+                if (i + tickCount === text.length) {
+                    snapshotCommitted(i);
                 }
-                if (!inFence && tickCount === 1) {
-                    inInlineCode = !inInlineCode;
-                    lastWasNewline = false;
-                    continue;
+                if (!inInlineMath && !inDisplayMath && !inParenMath && !inBracketMath && !this._isMarkdownCharEscaped(text, i)) {
+                    if (tickCount >= 3) {
+                        if (!inFence) {
+                            inFence = true;
+                            openBlockType = 'fence';
+                            openBlockStart = i;
+                            openBlockDelimiterEnd = i + tickCount;
+                        } else {
+                            inFence = false;
+                            if (openBlockType === 'fence') {
+                                openBlockType = null;
+                                openBlockStart = -1;
+                                openBlockDelimiterEnd = -1;
+                            }
+                        }
+                        i += tickCount - 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
+                    if (!inFence && tickCount === 1) {
+                        inInlineCode = !inInlineCode;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
-            }
+            } else if (ch === '$') {
+                if (i + 1 === text.length) {
+                    snapshotCommitted(i);
+                }
+                if (!inFence && !inInlineCode && !this._isMarkdownCharEscaped(text, i)) {
+                    const isDoubleDollar = i + 1 < text.length && text[i + 1] === '$';
+                    if (!inInlineMath && !inParenMath && !inBracketMath && isDoubleDollar) {
+                        if (!inDisplayMath) {
+                            inDisplayMath = true;
+                            openBlockType = 'displayMath';
+                            openBlockStart = i;
+                            openBlockDelimiterEnd = i + 2;
+                        } else {
+                            inDisplayMath = false;
+                            if (openBlockType === 'displayMath') {
+                                openBlockType = null;
+                                openBlockStart = -1;
+                                openBlockDelimiterEnd = -1;
+                            }
+                        }
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-            if (!inFence && !inInlineCode) {
-                if (!inInlineMath && !inParenMath && !inBracketMath && nextTwo === '$$' && !escaped) {
-                    inDisplayMath = !inDisplayMath;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
+                    if (!inDisplayMath && !inParenMath && !inBracketMath) {
+                        inInlineMath = !inInlineMath;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
-
-                if (!inDisplayMath && !inInlineMath && !inBracketMath && nextTwo === '\\(' && !escaped) {
-                    inParenMath = true;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
+            } else if (ch === '\\') {
+                if (i + 1 === text.length) {
+                    snapshotCommitted(i);
                 }
+                if (!inFence && !inInlineCode && i + 1 < text.length && !this._isMarkdownCharEscaped(text, i)) {
+                    const nextCh = text[i + 1];
+                    if (!inDisplayMath && !inInlineMath && !inBracketMath && nextCh === '(') {
+                        inParenMath = true;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (inParenMath && nextTwo === '\\)' && !escaped) {
-                    inParenMath = false;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
+                    if (inParenMath && nextCh === ')') {
+                        inParenMath = false;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (!inDisplayMath && !inInlineMath && !inParenMath && nextTwo === '\\[' && !escaped) {
-                    inBracketMath = true;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
+                    if (!inDisplayMath && !inInlineMath && !inParenMath && nextCh === '[') {
+                        inBracketMath = true;
+                        openBlockType = 'bracketMath';
+                        openBlockStart = i;
+                        openBlockDelimiterEnd = i + 2;
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
 
-                if (inBracketMath && nextTwo === '\\]' && !escaped) {
-                    inBracketMath = false;
-                    i += 1;
-                    lastWasNewline = false;
-                    continue;
-                }
-
-                if (!inDisplayMath && !inParenMath && !inBracketMath && ch === '$' && !escaped) {
-                    inInlineMath = !inInlineMath;
-                    lastWasNewline = false;
-                    continue;
+                    if (inBracketMath && nextCh === ']') {
+                        inBracketMath = false;
+                        if (openBlockType === 'bracketMath') {
+                            openBlockType = null;
+                            openBlockStart = -1;
+                            openBlockDelimiterEnd = -1;
+                        }
+                        i += 1;
+                        lastWasNewline = false;
+                        continue;
+                    }
                 }
             }
 
@@ -11066,7 +12038,44 @@
             lastWasNewline = ch === '\n';
         }
 
-        return lastSafeBoundary;
+        const currentState = {
+            baseIndex: start,
+            scanIndex: text.length,
+            inFence,
+            inInlineCode,
+            inInlineMath,
+            inDisplayMath,
+            inParenMath,
+            inBracketMath,
+            lastSafeBoundary,
+            lastWasNewline,
+            openBlockType,
+            openBlockStart,
+            openBlockDelimiterEnd,
+        };
+
+        if (scannerState) {
+            const toPersist = committed || currentState;
+            scannerState.baseIndex = toPersist.baseIndex;
+            scannerState.scanIndex = toPersist.scanIndex;
+            scannerState.inFence = toPersist.inFence;
+            scannerState.inInlineCode = toPersist.inInlineCode;
+            scannerState.inInlineMath = toPersist.inInlineMath;
+            scannerState.inDisplayMath = toPersist.inDisplayMath;
+            scannerState.inParenMath = toPersist.inParenMath;
+            scannerState.inBracketMath = toPersist.inBracketMath;
+            scannerState.lastSafeBoundary = toPersist.lastSafeBoundary;
+            scannerState.lastWasNewline = toPersist.lastWasNewline;
+            scannerState.openBlockType = toPersist.openBlockType;
+            scannerState.openBlockStart = toPersist.openBlockStart;
+            scannerState.openBlockDelimiterEnd = toPersist.openBlockDelimiterEnd;
+        }
+
+        return currentState;
+    },
+
+    findStableRenderCutoff(text, startIndex = 0) {
+        return this._scanMarkdownIncremental(text, startIndex, null).lastSafeBoundary;
     },
 
     // Scroll to bottom (respects autoScrollEnabled unless forced)

@@ -54,7 +54,7 @@ struct PythonRuntime {
         var tried: [String] = []
 
         if let override = env["OMLX_PYTHON_OVERRIDE"], !override.isEmpty {
-            let url = URL(fileURLWithPath: override)
+            let url = URL(filePath: override, directoryHint: .notDirectory)
             tried.append(override)
             if FileManager.default.isExecutableFile(atPath: url.path) {
                 return PythonRuntime(
@@ -68,23 +68,23 @@ struct PythonRuntime {
         }
 
         let bundleRoot = Bundle.main.bundleURL
-        let resources = bundleRoot.appendingPathComponent("Contents/Resources")
+        let resources = bundleRoot.appending(path: "Contents/Resources", directoryHint: .isDirectory)
         let pythonRoots = [
-            resources.appendingPathComponent("Python"),
-            bundleRoot.appendingPathComponent("Contents/Python"),
-            bundleRoot.appendingPathComponent("Contents/Frameworks"),
+            resources.appending(path: "Python", directoryHint: .isDirectory),
+            bundleRoot.appending(path: "Contents/Python", directoryHint: .isDirectory),
+            bundleRoot.appending(path: "Contents/Frameworks", directoryHint: .isDirectory),
         ]
 
         for pythonRoot in pythonRoots {
-            let cpython = pythonRoot.appendingPathComponent("cpython-3.11")
-            let bundled = cpython.appendingPathComponent("bin/python3")
+            let cpython = pythonRoot.appending(path: "cpython-3.11", directoryHint: .isDirectory)
+            let bundled = cpython.appending(path: "bin/python3", directoryHint: .notDirectory)
             tried.append(bundled.path)
             guard FileManager.default.isExecutableFile(atPath: bundled.path) else {
                 continue
             }
 
             let mlxFramework = pythonRoot
-                .appendingPathComponent("framework-mlx-base/lib/python3.11/site-packages")
+                .appending(path: "framework-mlx-base/lib/python3.11/site-packages", directoryHint: .isDirectory)
             return PythonRuntime(
                 executable: bundled,
                 homebrewPaths: defaultHomebrewPaths,
