@@ -612,7 +612,7 @@ Object.assign(app, {
     messages: session.messages, editingIndex: null, editContent: '', editImages: [],
     isCurrentChatStreaming: () => false, getChatSession: () => session,
     scheduleEnhanceMessages() {}, scrollToBottom() {}, newMessageId: () => 'u1',
-    async streamResponse() {},
+    _restoreChatFocus() {}, async streamResponse() {},
 });
 app.startEdit(0);
 app.editContent = 'new';
