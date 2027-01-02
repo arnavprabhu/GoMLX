@@ -95,7 +95,7 @@ final class AppUpdater {
     }
 
     private nonisolated static var stagedAppURL: URL {
-        appBundleURL().deletingLastPathComponent().appendingPathComponent(stagedAppName)
+        appBundleURL().deletingLastPathComponent().appending(path: stagedAppName, directoryHint: .isDirectory)
     }
 
     /// Call once on launch.
@@ -103,8 +103,9 @@ final class AppUpdater {
     /// Anything else is the old app left by a swap, or an older pending update.
     static func cleanupStaged(currentVersion: String, keepPending: Bool) {
         UpdateInstaller.cleanupLaunchAgents(
-            in: AppConfig.appSupportURL().appendingPathComponent(
-                UpdateInstaller.jobsDirectoryName
+            in: AppConfig.appSupportURL().appending(
+                path: UpdateInstaller.jobsDirectoryName,
+                directoryHint: .isDirectory
             )
         )
         if keepPending, let staged = stagedVersion(),
@@ -115,7 +116,7 @@ final class AppUpdater {
     }
 
     nonisolated static func stagedVersion() -> String? {
-        let plist = stagedAppURL.appendingPathComponent("Contents/Info.plist")
+        let plist = stagedAppURL.appending(path: "Contents/Info.plist", directoryHint: .notDirectory)
         return NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String
     }
 
@@ -159,7 +160,7 @@ final class AppUpdater {
         onProgress(.starting)
 
         let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-\(UUID().uuidString)")
+            .appending(path: "omlx-update-\(UUID().uuidString)", directoryHint: .isDirectory)
         do {
             try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         } catch {
@@ -173,7 +174,7 @@ final class AppUpdater {
             }
         }
 
-        let dmgPath = tmpDir.appendingPathComponent("oMLX-\(version).dmg")
+        let dmgPath = tmpDir.appending(path: "oMLX-\(version).dmg", directoryHint: .notDirectory)
 
         do {
             try await downloadDMG(to: dmgPath)
@@ -209,7 +210,7 @@ final class AppUpdater {
         if cancelled { return }
         onProgress(.staging)
 
-        let stagedApp = app.deletingLastPathComponent().appendingPathComponent(Self.stagedAppName)
+        let stagedApp = app.deletingLastPathComponent().appending(path: Self.stagedAppName, directoryHint: .isDirectory)
         do {
             try await Task.detached(priority: .utility) {
                 do {
@@ -414,7 +415,7 @@ final class AppUpdater {
     nonisolated static func mountDMG(at dmg: URL) throws -> URL {
         // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
         // macOS 26: diskutil image attach needs the --mountPoint directory to exist
-        let mountDir = dmg.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        let mountDir = dmg.deletingLastPathComponent().appending(path: "mount", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
@@ -459,11 +460,11 @@ final class AppUpdater {
     }
 
     private nonisolated static func findAppInVolume(_ mountPoint: URL) throws -> URL {
-        let preferred = mountPoint.appendingPathComponent("oMLX.app")
+        let preferred = mountPoint.appending(path: "oMLX.app", directoryHint: .isDirectory)
         if FileManager.default.fileExists(atPath: preferred.path) { return preferred }
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: mountPoint.path)) ?? []
         for name in entries where name.hasSuffix(".app") {
-            return mountPoint.appendingPathComponent(name)
+            return mountPoint.appending(path: name, directoryHint: .isDirectory)
         }
         throw UpdateError.appNotFoundInVolume
     }
@@ -506,7 +507,7 @@ final class AppUpdater {
         if swapScheduled { return true }
 
         let app = appBundleURL()
-        let staged = app.deletingLastPathComponent().appendingPathComponent(stagedAppName)
+        let staged = app.deletingLastPathComponent().appending(path: stagedAppName, directoryHint: .isDirectory)
         guard FileManager.default.fileExists(atPath: staged.path) else { return false }
 
         do {
