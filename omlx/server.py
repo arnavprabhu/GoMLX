@@ -6185,6 +6185,7 @@ async def _prepare_structured_output(
     merged_ct_kwargs: dict | None = None,
     reasoning_parser: str | None = None,
     tools=None,
+    is_partial: bool = False,
     tool_choice_policy: ToolChoicePolicy | None = None,
 ) -> tuple[list, object | None, dict | None, str | None, str | None]:
     is_forced_tool = tool_choice_policy is not None and tool_choice_policy.is_forced
@@ -6229,7 +6230,9 @@ async def _prepare_structured_output(
             engine,
             structured_outputs=norm_structured,
             response_format=rf_for_grammar,
-            chat_template_kwargs=merged_ct_kwargs or None,
+            chat_template_kwargs=(
+                {"enable_thinking": False} if is_partial else merged_ct_kwargs or None
+            ),
             reasoning_parser=reasoning_parser,
             tools=tools,
             tool_choice_policy=tool_choice_policy,
@@ -7280,6 +7283,7 @@ async def create_chat_completion(
             merged_ct_kwargs=merged_ct_kwargs,
             reasoning_parser=reasoning_parser,
             tools=tools_for_template,
+            is_partial=is_partial,
             tool_choice_policy=tool_choice_policy,
         )
 
@@ -7721,6 +7725,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "qwen4_exp":
+        return "qwen_3_5"
     return reasoning_parser
 
 

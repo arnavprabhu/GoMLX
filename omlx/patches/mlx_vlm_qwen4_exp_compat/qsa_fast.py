@@ -12,17 +12,21 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
+from typing import cast
 
 import mlx.core as mx
 
-from omlx.patches._shared_metal import build_sdpa_pass2_source
+from omlx.patches._shared_metal import (
+    build_sdpa_pass2_source,
+    get_or_compile_kernel,
+)
 from omlx.patches._shared_metal import gpu_arch_class as _gpu_class
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
 
-from . import qsa_nax
+from . import qsa_nax, qsa_prefill_select, qsa_rows
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -36,6 +40,7 @@ _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
+_GATHER_DEQUANT_KERNELS: dict[str, object] = {}
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1514,6 +1519,8 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
         return None
     if scores.shape[1] < _NATIVE_TOPK_MIN_ROWS:
         return None
+    if scores.shape[2] >= qsa_prefill_select.MIN_BLOCKS:
+        return qsa_prefill_select.topk_indices(scores)
     try:
         from omlx.custom_kernels.sparse_index import fast
 
@@ -1570,6 +1577,27 @@ def _native_sparse_gqa_attention(
     """Consume Qwen's selected rows directly in the exact native GQA kernel."""
 
     global _NATIVE_QSA_MAIN_DISABLED, _NATIVE_QSA_MAIN_PROVEN
+    if (
+        isinstance(keys, mx.array)
+        and queries.dtype == keys.dtype == values.dtype
+        and queries.shape[0] == 1
+        and qsa_rows.takes(
+            queries.shape[1],
+            keys.shape[1],
+            queries.shape[-1],
+            qsa_nax.COMPRESS,
+            queries.dtype,
+        )
+    ):
+        return qsa_rows.attend_blocks(
+            queries,
+            keys,
+            values,
+            mx.contiguous(selected_blocks[0].astype(mx.uint32)),
+            q_offset,
+            queries.shape[-1] ** -0.5,
+            prompt=queries.shape[2] >= _NATIVE_MAIN_MIN_ROWS,
+        )
     if _NATIVE_QSA_MAIN_DISABLED or not _sparse_gqa_shape_ok(
         queries, keys, values, selected_blocks, q_offset, {mx.float16, mx.bfloat16}
     ):
@@ -1734,6 +1762,87 @@ def _validate_qsa_kv(
     return False, int(keys.shape[2])
 
 
+_GATHER_DEQUANT_SOURCE = r"""
+    const int word_idx = int(thread_position_in_grid.x);
+    const int m_idx = int(thread_position_in_grid.y);
+    const int bh = int(thread_position_in_grid.z);
+    const int kvh_count = int(w_shape[1]);
+    const int m_count = int(indices_shape[1]);
+    if (m_idx >= m_count) {
+        return;
+    }
+    const int b_idx = bh / kvh_count;
+    const int kvh = bh - b_idx * kvh_count;
+
+    const int64_t row = int64_t(indices[
+        int64_t(b_idx) * int64_t(indices_strides[0])
+        + int64_t(m_idx) * int64_t(indices_strides[1])
+    ]);
+    const int g = word_idx / (2 * BITS);
+
+    const uint32_t packed = w[
+        int64_t(b_idx) * int64_t(w_strides[0])
+        + int64_t(kvh) * int64_t(w_strides[1])
+        + row * int64_t(w_strides[2])
+        + int64_t(word_idx) * int64_t(w_strides[3])
+    ];
+    const float sc = float(s[
+        int64_t(b_idx) * int64_t(s_strides[0])
+        + int64_t(kvh) * int64_t(s_strides[1])
+        + row * int64_t(s_strides[2])
+        + int64_t(g) * int64_t(s_strides[3])
+    ]);
+    const float bi = float(b[
+        int64_t(b_idx) * int64_t(b_strides[0])
+        + int64_t(kvh) * int64_t(b_strides[1])
+        + row * int64_t(b_strides[2])
+        + int64_t(g) * int64_t(b_strides[3])
+    ]);
+
+    constexpr int per_word = 32 / BITS;
+    constexpr uint32_t mask = (1u << BITS) - 1u;
+    const int64_t out_base = (int64_t(bh) * int64_t(m_count) + int64_t(m_idx)) * 256 + int64_t(word_idx) * per_word;
+    for (int i = 0; i < per_word; ++i) {
+        out[out_base + i] = static_cast<OUT>(float((packed >> (BITS * i)) & mask) * sc + bi);
+    }
+"""
+
+
+def _gather_dequant_affine_kv_rows(
+    kv: tuple[mx.array, mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    w, s, b = kv
+    words = int(w.shape[-1])
+    batch, kv_heads = int(w.shape[0]), int(w.shape[1])
+    flat = mx.contiguous(indices.astype(mx.int32).reshape(batch, -1))
+    m_count = int(flat.shape[1])
+    kernel = get_or_compile_kernel(
+        _GATHER_DEQUANT_KERNELS,
+        name="omlx_qwen4_gather_dequant_affine_kv_rows",
+        input_names=["w", "s", "b", "indices"],
+        output_names=["out"],
+        source=_GATHER_DEQUANT_SOURCE,
+        ensure_row_contiguous=False,
+    )
+    (rows,) = kernel(
+        inputs=[w, s, b, flat],
+        template=[("OUT", out_dtype), ("BITS", words // 8)],
+        grid=(words, m_count, batch * kv_heads),
+        threadgroup=(words, 1, 1),
+        output_shapes=[(batch, kv_heads, m_count, 256)],
+        output_dtypes=[out_dtype],
+    )
+    if indices.ndim == 2:
+        return cast(mx.array, rows)
+    per_query, width = int(indices.shape[1]), int(indices.shape[2])
+    return cast(
+        mx.array,
+        rows.reshape(batch, kv_heads, per_query, width, 256).transpose(0, 2, 1, 3, 4),
+    )
+
+
 def _gather_qsa_kv(
     kv,
     indices: mx.array,
@@ -1744,6 +1853,16 @@ def _gather_qsa_kv(
 ) -> mx.array:
     if not quantized_kv:
         return _gather_kv_rows(kv, indices)
+    if (
+        bits in (4, 8)
+        and group_size == 64
+        and kv[0].ndim == 4
+        and kv[0].shape[-1] == 8 * bits
+        and dtype in (mx.bfloat16, mx.float16)
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    ):
+        return _gather_dequant_affine_kv_rows(kv, indices, out_dtype=dtype)
     gathered = tuple(_gather_kv_rows(part, indices) for part in kv)
     return mx.dequantize(*gathered, group_size=group_size, bits=bits, dtype=dtype)
 
@@ -2056,6 +2175,7 @@ def contiguous_causal_gathered_qsa(
         complete_counts = visible_counts // ratio
 
         if max_blocks:
+            assert pooled is not None
             chunk_index_queries = index_queries[:, start:stop]
             block_scores = _nax_indexer_scores(
                 chunk_index_queries,

@@ -55,6 +55,7 @@ _REMOTE_CODE_METADATA_PATTERNS = [
     "*.jinja",
 ]
 
+
 def ensure_model_code_trusted(
     config: dict[str, Any],
     *,
@@ -230,6 +231,7 @@ def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwar
         trust_remote_code=trust_remote_code,
     )
     from mlx_lm import load
+
     return load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
 
 
@@ -338,7 +340,12 @@ def expand_per_layer_quant_keys(cfg: dict) -> dict:
                     fg = cand.replace(".hc_ffn_", ".ffn_hc.")
                 elif ".self_attn." in cand:
                     head, tail = cand.split(".self_attn.", 1)
-                    if tail.split(".", 1)[0] in ("f_a_proj", "f_b_proj", "A_log", "dt_bias"):
+                    if tail.split(".", 1)[0] in (
+                        "f_a_proj",
+                        "f_b_proj",
+                        "A_log",
+                        "dt_bias",
+                    ):
                         fg = f"{head}.self_attn.forget_gate.{tail}"
                 if fg and fg not in quant and fg not in extras:
                     extras[fg] = val
@@ -1136,6 +1143,13 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            mtp_head_kv_bits=(
+                int(model_settings.turboquant_kv_bits)
+                if model_settings is not None
+                and getattr(model_settings, "turboquant_kv_enabled", False)
+                and model_settings.turboquant_kv_scheme in ("affine4", "affine8")
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":
@@ -1230,9 +1244,7 @@ def maybe_apply_pre_load_patches(
                 # The checkpoint ships one MTP block per draft depth; cap
                 # the chain at the shipped depth (8 on Inkling Small).
                 mtp_cfg = config.get("mtp_config") or {}
-                set_mtp_depth(
-                    int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3
-                )
+                set_mtp_depth(int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3)
             elif model_type == "qwen3_5" and _nax_available():
                 # The M5 packed verify kernels keep a 5-row verify close to
                 # a 4-row one on dense Qwen, so depth 4 pays there.
