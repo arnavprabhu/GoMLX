@@ -1932,7 +1932,7 @@ class _BatchedEngineBase(BaseEngine):
         def _sync() -> dict[str, str]:
             if isinstance(switch, AdapterSwitch):
                 return switch.sync(list(paths), protected_paths=protected)
-            return switch.sync(list(paths))
+            return dict(switch.sync(list(paths)))
 
         loop = asyncio.get_running_loop()
         failures: dict[str, str] = dict(

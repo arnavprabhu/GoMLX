@@ -4825,7 +4825,7 @@ async def delete_model_profile(
     _require_model(model_id)
     if not mgr.delete_profile(model_id, name):
         raise HTTPException(status_code=404, detail=f"Profile not found: {name}")
-    engine_pool = _get_engine_pool()
+    engine_pool = _get_engine_pool() if callable(_get_engine_pool) else None
     if engine_pool is not None and hasattr(engine_pool, "sync_model_lora_adapters"):
         await engine_pool.sync_model_lora_adapters(model_id)
     return {"deleted": True, "name": name}

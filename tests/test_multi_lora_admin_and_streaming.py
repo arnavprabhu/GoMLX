@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -451,12 +452,12 @@ async def test_sync_lora_adapters_retains_adapter_used_by_active_batches(
         prompt_token_ids=[1],
         lora_adapter=str(a_dir),
     )
-    scheduler = Scheduler.__new__(Scheduler)
+    scheduler: Any = Scheduler.__new__(Scheduler)
     scheduler.running = {"r-a": running_req}
-    scheduler.prefilling = []
+    scheduler.prefilling = deque()
     scheduler.set_adapter_switch(switch)
 
-    engine = BatchedEngine.__new__(BatchedEngine)
+    engine: Any = BatchedEngine.__new__(BatchedEngine)
     engine._adapter_switch = switch
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
 
@@ -469,13 +470,13 @@ async def test_sync_lora_adapters_retains_adapter_used_by_active_batches(
 
     # The same protection applies to chunked prefills.
     scheduler.running = {}
-    scheduler.prefilling = [prefilling_req]
+    scheduler.prefilling = deque([prefilling_req])
     await engine.sync_lora_adapters([str(b_dir)])
     assert switch.has_adapter(str(a_dir))
     assert switch.active == str(a_dir)
 
     # Once no active batch references it, the next sync drops it.
-    scheduler.prefilling = []
+    scheduler.prefilling = deque()
     await engine.sync_lora_adapters([str(b_dir)])
     assert not switch.has_adapter(str(a_dir))
     assert switch.has_adapter(str(b_dir))
@@ -501,7 +502,7 @@ async def test_admin_routes_sync_model_lora_adapters_on_changes(
         settings={"temperature": 0.1},
         expose_as_model=True,
     )
-    pool = EnginePool()
+    pool: Any = EnginePool()
     pool._entries["m1"] = EngineEntry(
         model_id="m1",
         model_path=str(tmp_path),
@@ -510,7 +511,7 @@ async def test_admin_routes_sync_model_lora_adapters_on_changes(
         estimated_size=1,
     )
     sync = AsyncMock(return_value={})
-    pool.sync_model_lora_adapters = sync  # type: ignore[method-assign]
+    pool.sync_model_lora_adapters = sync
     monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: mgr)
     monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
     monkeypatch.setattr(admin_routes, "_get_server_state", lambda: MagicMock())
@@ -554,7 +555,7 @@ def test_schedule_waiting_does_not_latch_adapter_on_rejected_request(
     del model._omlx_prefill
     tokenizer = MagicMock()
     tokenizer.eos_token_id = 2
-    scheduler = Scheduler(
+    scheduler: Any = Scheduler(
         model=model,
         tokenizer=tokenizer,
         config=SchedulerConfig(
@@ -568,13 +569,18 @@ def test_schedule_waiting_does_not_latch_adapter_on_rejected_request(
     uids = count(42)
     scheduler.batch_generator.insert.side_effect = lambda *a, **k: [next(uids)]
     scheduler._current_sampler_params = ()
+    select_adapter = MagicMock()
     scheduler._ensure_batch_generator = MagicMock()
-    scheduler._select_adapter_for = MagicMock()
-    scheduler._preflight_memory_check = lambda req: (
-        _PreflightRejection(message="too large", estimated_bytes=2048, limit_bytes=1024)
-        if req.request_id == "rejected"
-        else None
-    )
+    scheduler._select_adapter_for = select_adapter
+
+    def _preflight_memory_check(req: Request) -> _PreflightRejection | None:
+        if req.request_id == "rejected":
+            return _PreflightRejection(
+                message="too large", estimated_bytes=2048, limit_bytes=1024
+            )
+        return None
+
+    scheduler._preflight_memory_check = _preflight_memory_check
     scheduler._try_schedule_vlm_mtp = MagicMock(return_value=False)
     scheduler._record_prefix_cache_result = MagicMock()
     scheduler._dflash_prepare_request = MagicMock()
@@ -613,4 +619,4 @@ def test_schedule_waiting_does_not_latch_adapter_on_rejected_request(
     assert [request.request_id for request in scheduled] == ["accepted"]
     assert [output.request_id for output in rejected_outputs] == ["rejected"]
     # A rejected request must not select or latch its adapter for the batch.
-    scheduler._select_adapter_for.assert_called_once_with("/tmp/adapter-b")
+    select_adapter.assert_called_once_with("/tmp/adapter-b")

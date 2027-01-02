@@ -197,17 +197,19 @@ def run_specprefill_target_prefill(
                         store_kwargs: dict[str, Any] = {
                             "model_cache_config": model_cache_config,
                         }
+                        supports_extra_keys = False
                         try:
                             store_params = inspect.signature(
                                 exact_prefix_cache.store_exact_prefix
                             ).parameters.values()
+                            supports_extra_keys = any(
+                                param.name == "extra_keys"
+                                or param.kind is inspect.Parameter.VAR_KEYWORD
+                                for param in store_params
+                            )
                         except (TypeError, ValueError):
-                            store_params = ()
-                        if any(
-                            param.name == "extra_keys"
-                            or param.kind is inspect.Parameter.VAR_KEYWORD
-                            for param in store_params
-                        ):
+                            pass
+                        if supports_extra_keys:
                             store_kwargs["extra_keys"] = extra_cache_keys
                         exact_prefix_cache.store_exact_prefix(
                             f"{request.request_id}:specprefill-static-store",
