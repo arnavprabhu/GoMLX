@@ -295,8 +295,12 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, str]] = {
     "BatchedEngine": (".engine", "BatchedEngine"),
     "GenerationOutput": (".engine", "GenerationOutput"),
     "VLMBatchedEngine": (".engine", "VLMBatchedEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
     "MINIMAX_M3_MODEL_TYPES": (".engine.vlm", "MINIMAX_M3_MODEL_TYPES"),
-    "_apply_qwen4_moe_reasoning_mode": (".engine.vlm", "_apply_qwen4_moe_reasoning_mode"),
+    "_apply_qwen4_moe_reasoning_mode": (
+        ".engine.vlm",
+        "_apply_qwen4_moe_reasoning_mode",
+    ),
     "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
     "RerankerEngine": (".engine.reranker", "RerankerEngine"),
     "DecisionEngine": (".engine.decision", "DecisionEngine"),
@@ -2757,8 +2761,17 @@ def _prepare_chat_prompt_for_request(
     chat_template_kwargs: dict | None = None,
     is_partial: bool | None = None,
 ) -> tuple[int, tuple[str, list[int]] | None]:
-    # Subclasses (e.g. distributed) have their own prompt handling.
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    # Subclasses (e.g. distributed) have their own prompt handling;
+    # TransformersLLMEngine reuses BatchedEngine's _prepared_prompt for text
+    # requests and replaces it with _ImagePrompt when images are present.
+    engine_type = type(engine)
+    if engine_type in (
+        _lazy_import("BatchedEngine"),
+        _lazy_import("VLMBatchedEngine"),
+    ) or (
+        engine_type.__name__ == "TransformersLLMEngine"
+        and engine_type is _lazy_import("TransformersLLMEngine")
+    ):
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
@@ -2779,11 +2792,11 @@ def _encode_completion_prompt(engine: BaseEngine, prompt: str) -> list[int]:
 
 
 async def _prepare_prompt_off_loop(engine: BaseEngine, prepare, *args, **kwargs):
-    """Call ``prepare(engine, ...)`` in a worker thread for batched engines.
+    """Call ``prepare(engine, ...)`` in a worker thread for BaseEngine instances.
 
     Encoding a long prompt on the event loop stalls every other stream.
     """
-    if type(engine) in (_lazy_import("BatchedEngine"), _lazy_import("VLMBatchedEngine")):
+    if isinstance(engine, _lazy_import("BaseEngine")):
         return await asyncio.to_thread(prepare, engine, *args, **kwargs)
     return prepare(engine, *args, **kwargs)
 
@@ -5215,10 +5228,11 @@ async def _chat_model_decisions(
         engine, request.model, _serving_model_id(lease, request.model)
     )
 
-    def _prepare_readout(messages):
+    async def _prepare_readout(messages):
         try:
-            num_prompt_tokens, prepared = _prepare_chat_prompt_for_request(
+            num_prompt_tokens, prepared = await _prepare_prompt_off_loop(
                 engine,
+                _prepare_chat_prompt_for_request,
                 messages,
                 chat_template_kwargs=_lazy_import("READOUT_TEMPLATE_KWARGS"),
                 is_partial=True,
@@ -9013,6 +9027,7 @@ async def stream_anthropic_messages(
     *,
     route_group: str = "messages",
     anthropic_state: _AnthropicStreamState | None = None,
+    estimated_input_tokens: int | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -9070,36 +9085,53 @@ async def stream_anthropic_messages(
 
         # Calculate input tokens before streaming starts
         # This is needed for message_start event
-        estimated_input_tokens = 0
-        try:
-            prepared = kwargs.get("_prepared_prompt")
-            if prepared is not None:
-                estimated_input_tokens = len(prepared[1])
-            elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
-                # Build the prompt using chat template
-                template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-                if kwargs.get("tools"):
-                    template_kwargs["tools"] = kwargs["tools"]
-                if kwargs.get("chat_template_kwargs"):
-                    from .model_settings import sanitize_chat_template_kwargs
+        message_start_input_tokens = 0
+        if not uses_cache_control:
+            if estimated_input_tokens is not None:
+                message_start_input_tokens = estimated_input_tokens
+            else:
+                try:
+                    prepared = kwargs.get("_prepared_prompt")
+                    if prepared is not None:
+                        message_start_input_tokens = len(prepared[1])
+                    elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
 
-                    template_kwargs.update(
-                        sanitize_chat_template_kwargs(kwargs["chat_template_kwargs"])
-                    )
-                prompt = engine.tokenizer.apply_chat_template(
-                    messages, **template_kwargs
-                )
-                # Tokenize to count
-                tokens = engine.tokenizer.encode(prompt)
-                estimated_input_tokens = len(tokens)
-        except Exception as e:
-            logger.debug(f"Could not estimate input tokens: {e}")
+                        def _estimate_tokens() -> int:
+                            # Build the prompt using chat template
+                            template_kwargs = {
+                                "tokenize": False,
+                                "add_generation_prompt": True,
+                            }
+                            if kwargs.get("tools"):
+                                template_kwargs["tools"] = kwargs["tools"]
+                            if kwargs.get("chat_template_kwargs"):
+                                from .model_settings import (
+                                    sanitize_chat_template_kwargs,
+                                )
+
+                                template_kwargs.update(
+                                    sanitize_chat_template_kwargs(
+                                        kwargs["chat_template_kwargs"]
+                                    )
+                                )
+                            prompt = engine.tokenizer.apply_chat_template(
+                                messages, **template_kwargs
+                            )
+                            # Tokenize to count
+                            tokens = engine.tokenizer.encode(prompt)
+                            return len(tokens)
+
+                        message_start_input_tokens = await asyncio.to_thread(
+                            _estimate_tokens
+                        )
+                except Exception as e:
+                    logger.debug(f"Could not estimate input tokens: {e}")
 
         # 1. Send message_start with estimated input tokens
         yield create_message_start_event(
             message_id=message_id,
             model=request.model,
-            input_tokens=(0 if uses_cache_control else estimated_input_tokens),
+            input_tokens=message_start_input_tokens,
         )
 
         def _emit_thinking_events(text: str):
@@ -9615,6 +9647,7 @@ async def create_anthropic_message(
                         http_request, default="messages"
                     ),
                     anthropic_state=anthropic_state,
+                    estimated_input_tokens=num_prompt_tokens,
                     **chat_kwargs,
                 ),
                 http_request,
