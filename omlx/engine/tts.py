@@ -9,7 +9,6 @@ when mlx-audio is not installed.
 """
 
 import asyncio
-import gc
 import inspect
 import logging
 import re
@@ -22,7 +21,7 @@ import numpy as np
 
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
-from .base import BaseNonStreamingEngine
+from .base import _NonStreamingEngineBase
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +147,7 @@ def _resolve_ref_audio(model: Any, ref_audio: str) -> Any:
     return load_audio(ref_audio, sample_rate=model.sample_rate)
 
 
-class TTSEngine(BaseNonStreamingEngine):
+class TTSEngine(_NonStreamingEngineBase):
     """
     Engine for speech synthesis (Text-to-Speech).
 
@@ -158,6 +157,8 @@ class TTSEngine(BaseNonStreamingEngine):
     Unlike BaseEngine, this doesn't support streaming or chat
     since synthesis is computed in a single forward pass.
     """
+
+    _engine_label = "TTS"
 
     def __init__(self, model_name: str, **kwargs):
         """
@@ -195,11 +196,6 @@ class TTSEngine(BaseNonStreamingEngine):
         audio_array = TTSEngine._audio_to_float32_numpy(audio).flatten()
         audio_array = np.clip(audio_array, -1.0, 1.0)
         return (audio_array * 32767).astype(np.int16).tobytes()
-
-    @property
-    def model_name(self) -> str:
-        """Get the model name."""
-        return self._model_name
 
     def supports_native_tts_streaming(self) -> bool:
         """Return whether the loaded model exposes model-native audio streaming."""
@@ -269,27 +265,14 @@ class TTSEngine(BaseNonStreamingEngine):
         self._model = model
         logger.info(f"TTS engine started: {self._model_name}")
 
-    async def stop(self) -> None:
-        """Stop the engine and cleanup resources."""
-        if self._model is None:
-            return
-
-        logger.info(f"Stopping TTS engine: {self._model_name}")
-        model = self._model
-        self._model = None
-
-        loop = asyncio.get_running_loop()
+    async def _after_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
         from ..engine_core import get_mlx_executor
         from ..patches.mlx_audio_ming3 import release_ming3_state
 
         # MLX compile caches are per thread; free them on the thread that ran them.
         await loop.run_in_executor(get_mlx_executor(), release_ming3_state, model)
-        del model
-        gc.collect()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"TTS engine stopped: {self._model_name}")
 
     def _build_generate_kwargs(
         self,
@@ -601,14 +584,3 @@ class TTSEngine(BaseNonStreamingEngine):
                 chunk_count,
                 total_bytes,
             )
-
-    def get_stats(self) -> Dict[str, Any]:
-        """Get engine statistics."""
-        return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
-        }
-
-    def __repr__(self) -> str:
-        status = "running" if self._model is not None else "stopped"
-        return f"<TTSEngine model={self._model_name} status={status}>"

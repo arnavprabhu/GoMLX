@@ -412,7 +412,10 @@ test('createSubKey validates input, resets form on success, formats errors, and 
     await state.createSubKey();
     assert.equal(state.newSubKeyValue, '');
     assert.equal(state.showNewSubKeyForm, false);
-    assert.equal(reloaded, 1);
+    assert.equal(reloaded, 0);
+    assert.equal(state.globalSettings.auth.sub_keys.length, 1);
+    assert.equal(state.globalSettings.auth.sub_keys[0].key, 'omlx-valid-key');
+    assert.equal(state.globalSettings.auth.sub_keys[0].name, 'CI');
 
     mode = '400';
     state.newSubKeyValue = 'omlx-dup-key';

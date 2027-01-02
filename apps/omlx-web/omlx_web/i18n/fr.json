@@ -1472,6 +1472,11 @@
   "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
   "settings.search.status_switched_tab": "Basculé vers {tab}.",
   "settings.search.status_cleared": "Recherche effacée.",
+  "models.search.filter.capabilities_aria": "Filtrer par capacité",
+  "models.capability.vision": "Vision",
+  "models.capability.tools": "Outils",
+  "models.capability.reasoning": "Raisonnement",
+  "models.capability.embedding": "Plongement",
   "cluster.accelerator.version_update_helper": "Mise à jour de l'assistant requise",
   "modal.model_settings.prefill_helper_update_required": "Mise à jour de l'assistant requise. Cet assistant utilise la version {version} ; cet {product_name} a besoin de la {needed} pour atteindre sa pleine vitesse. Exécutez docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, supprimez le conteneur omlx-helper, puis relancez-le avec la même commande docker run."
 }

@@ -73,7 +73,7 @@ struct PortConflictResolver: Sendable {
     /// output can't be parsed.
     func findOwnerPIDsSync() -> [pid_t] {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        proc.executableURL = URL(filePath: "/usr/sbin/lsof", directoryHint: .notDirectory)
         proc.arguments = ["-ti", ":\(port)", "-sTCP:LISTEN"]
         let pipe = Pipe()
         proc.standardOutput = pipe
