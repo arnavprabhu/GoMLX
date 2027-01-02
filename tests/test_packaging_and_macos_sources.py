@@ -21,8 +21,8 @@ def test_packaging_pyproject_venvstacks_and_formula_consistency() -> None:
 
     deps = pyproject["project"]["dependencies"]
     assert len(deps) > 0
-    assert "mlx==0.32.5" in deps
-    assert "mlx==0.32.5" in pyproject["build-system"]["requires"]
+    assert "mlx==0.33.0" in deps
+    assert "mlx==0.33.0" in pyproject["build-system"]["requires"]
     assert venvstacks["runtimes"][0]["python_implementation"].startswith("cpython@3.11")
     assert "macosx_arm64" in venvstacks["frameworks"][0]["platforms"]
     assert "class Omlx" in formula_text

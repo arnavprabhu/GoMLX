@@ -50,7 +50,17 @@ final class PerformanceScreenVM: SettingsResettable {
     var showResetNotice = false
     private(set) var isLoading = false
     var isResetting = false
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
 
     /// System memory snapshot from GET /admin/api/global-settings. Drives
     /// the effective-ceiling preview under the Memory Guard Tier rows,
@@ -153,6 +163,7 @@ final class PerformanceScreenVM: SettingsResettable {
     }
 
     func load(client: OMLXClient) async {
+        guard !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
         do {
@@ -207,25 +218,29 @@ final class PerformanceScreenVM: SettingsResettable {
                 self.loadedInitialCacheBlocks = cache.initialCacheBlocks
             }
             self.systemInfo = s.system
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(client: client)
+            }
         }
     }
 
     func save(client: OMLXClient) async {
+        guard !isSaving else { return }
         // Validate first so a bad field's error surfaces without sending a
         // partial patch.
         guard let mc = parsedMaxConcurrent, mc > 0 else {
-            self.lastError = String(localized: "performance.error.max_concurrent_invalid",
-                                    defaultValue: "Max Concurrent Requests must be a positive integer.",
-                                    comment: "Performance screen error when max concurrent input is invalid")
+            bannerError.setValidationError(String(localized: "performance.error.max_concurrent_invalid",
+                                                  defaultValue: "Max Concurrent Requests must be a positive integer.",
+                                                  comment: "Performance screen error when max concurrent input is invalid"))
             return
         }
         guard let embeddingBatchSize = parsedEmbeddingBatchSize, embeddingBatchSize > 0 else {
-            self.lastError = String(localized: "performance.error.embedding_batch_size_invalid",
-                                    defaultValue: "Embedding Batch Size must be a positive integer.",
-                                    comment: "Performance screen error when embedding batch size input is invalid")
+            bannerError.setValidationError(String(localized: "performance.error.embedding_batch_size_invalid",
+                                                  defaultValue: "Embedding Batch Size must be a positive integer.",
+                                                  comment: "Performance screen error when embedding batch size input is invalid"))
             return
         }
         // Idle timeout: empty or "0" = explicit null (disable), matching the
@@ -235,9 +250,9 @@ final class PerformanceScreenVM: SettingsResettable {
         var idlePatch: PatchOptionalInt = .null
         if !idleTrimmed.isEmpty {
             guard let n = Int(idleTrimmed) else {
-                self.lastError = String(localized: "performance.error.idle_timeout_invalid",
-                                        defaultValue: "Idle Timeout must be ≥ 60 seconds (or empty/0 to disable).",
-                                        comment: "Performance screen error when idle timeout input is invalid")
+                bannerError.setValidationError(String(localized: "performance.error.idle_timeout_invalid",
+                                                      defaultValue: "Idle Timeout must be ≥ 60 seconds (or empty/0 to disable).",
+                                                      comment: "Performance screen error when idle timeout input is invalid"))
                 return
             }
             if n == 0 {
@@ -245,9 +260,9 @@ final class PerformanceScreenVM: SettingsResettable {
             } else if n >= 60 {
                 idlePatch = .value(n)
             } else {
-                self.lastError = String(localized: "performance.error.idle_timeout_invalid",
-                                        defaultValue: "Idle Timeout must be ≥ 60 seconds (or empty/0 to disable).",
-                                        comment: "Performance screen error when idle timeout input is below 60 seconds")
+                bannerError.setValidationError(String(localized: "performance.error.idle_timeout_invalid",
+                                                      defaultValue: "Idle Timeout must be ≥ 60 seconds (or empty/0 to disable).",
+                                                      comment: "Performance screen error when idle timeout input is below 60 seconds"))
                 return
             }
         }
@@ -256,9 +271,9 @@ final class PerformanceScreenVM: SettingsResettable {
         var initBlocks: Int? = nil
         if !initTrimmed.isEmpty {
             guard let n = Int(initTrimmed), n > 0 else {
-                self.lastError = String(localized: "performance.error.initial_blocks_invalid",
-                                        defaultValue: "Initial Cache Blocks must be a positive integer (or empty).",
-                                        comment: "Performance screen error when initial cache blocks input is invalid")
+                bannerError.setValidationError(String(localized: "performance.error.initial_blocks_invalid",
+                                                      defaultValue: "Initial Cache Blocks must be a positive integer (or empty).",
+                                                      comment: "Performance screen error when initial cache blocks input is invalid"))
                 return
             }
             initBlocks = n
@@ -266,9 +281,9 @@ final class PerformanceScreenVM: SettingsResettable {
         let tier = canonicalMemoryGuardTier(memoryGuardTier)
         let customCeiling = parsedMemoryGuardCustomCeiling
         if prefillMemoryGuard && tier == "custom" && customCeiling <= 0 {
-            self.lastError = String(localized: "performance.error.custom_ceiling_invalid",
-                                    defaultValue: "Custom Ceiling must be greater than 0 GB.",
-                                    comment: "Performance screen error when custom memory guard ceiling is invalid")
+            bannerError.setValidationError(String(localized: "performance.error.custom_ceiling_invalid",
+                                                  defaultValue: "Custom Ceiling must be greater than 0 GB.",
+                                                  comment: "Performance screen error when custom memory guard ceiling is invalid"))
             return
         }
 
@@ -345,9 +360,12 @@ final class PerformanceScreenVM: SettingsResettable {
             self.loadedSsdCacheDir = scd
             self.loadedSsdCacheMaxSize = scm
             if let n = initBlocks { self.loadedInitialCacheBlocks = n }
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.save(client: client)
+            }
         }
     }
 

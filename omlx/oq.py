@@ -2976,6 +2976,11 @@ class _DiscoveredPlan:
             result = mx.moveaxis(arr, expr[1], expr[2])
             mx.eval(result)
             return result
+        if kind == "snap_to_fp8":
+            weight, scale = (self._materialize_expr(child) for child in expr[1:])
+            result = mistral_large5_oq.snap_to_fp8(weight, scale)
+            mx.eval(result)
+            return result
         if kind in ("reshape", "slice", "transpose", "expand_dims", "astype", "mul"):
             result = self._apply_op(self._materialize_expr(expr[2]), expr[:2])
             mx.eval(result)
@@ -4398,6 +4403,7 @@ def _metal_max_buffer_bytes() -> int:
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
+_WEIGHTED_QUANTIZE_CHUNK_ELEMS = 1 << 23
 
 
 class _VirtualTensor(NamedTuple):
@@ -4970,6 +4976,8 @@ def _source_imatrix_signature(
         walk = "glm5_next_hc_moe_lm_head_v4"
     elif mt in _NEMOTRON_H_MODEL_TYPES or (isinstance(llm_cfg, dict) and str(llm_cfg.get("model_type", "")).lower() in _NEMOTRON_H_MODEL_TYPES):
         walk = "nemotron_h_ssm_mask_lm_head_v1"
+    elif root_mt == "muse_glimmer":
+        walk = "muse_glimmer_lm_head_v1"
     else:
         walk = "native_inputs_v1"
 
@@ -5758,6 +5766,8 @@ def _quantize_chunked(w, group_size, bits, mode, importance=None):
     if importance is not None and _importance_is_uniform(importance):
         importance = None
     weighted = importance is not None and mode == "affine"
+    if weighted:
+        max_elems = min(max_elems, _WEIGHTED_QUANTIZE_CHUNK_ELEMS)
     if not isinstance(w, _LazyTensor) and w.size <= max_elems:
         if weighted:
             return _weighted_affine_quantize(w, group_size, bits, importance)
@@ -8167,7 +8177,13 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", "kolibri1", *_HY_V4_MODEL_TYPES):
+    if model_type not in (
+        "glm5_next",
+        "flint",
+        "kolibri1",
+        "muse_glimmer",
+        *_HY_V4_MODEL_TYPES,
+    ):
         return False
     language_model = getattr(model, "language_model", None)
     core = getattr(language_model, "model", None)
@@ -8636,7 +8652,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "muse_glimmer", "flint"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -8675,6 +8691,15 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
     if _is_muse_spark(config):
         return muse_spark_layout.calibration_args(config), muse_spark_layout.calibration_block
     mt = _stream_source_model_type(config)
+    if mt == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import (
+            ModelConfig as GlimmerModelConfig,
+        )
+        from mlx_vlm.models.muse_glimmer.language import (
+            DecoderLayer as GlimmerDecoderLayer,
+        )
+
+        return GlimmerModelConfig.from_dict(config).text_config, GlimmerDecoderLayer
     if is_qwen4_exp_model_type(mt):
         cfg_mod, cfg_cls, lyr_mod, lyr_cls, use_tc = (
             "mlx_vlm.models.qwen4_exp.config", "TextConfig",
@@ -8847,7 +8872,7 @@ def _streamed_embed_weight(source, config: dict):
 def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
     embedded = embed_weight[calib_data]
-    if _stream_source_model_type(config) == "muse_spark":
+    if _stream_source_model_type(config) in ("muse_spark", "muse_glimmer"):
         # Muse Spark normalizes the token embeddings with a scaleless RMSNorm.
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
         embedded = mx.fast.rms_norm(embedded, None, eps)
@@ -9056,6 +9081,8 @@ def _prepare_streamed_walk_inputs(
         "inputs": inputs if embed_inputs else None,
         "mask": masks[0],
         "layer_masks": None,
+        "sample_tokens": calib_data[:1],
+        "sliding_masks": {},
         "position_ids": position_ids,
         "slot_states": (
             (lambda ranges: [position_ids[lo:hi] for lo, hi in ranges])
@@ -9066,12 +9093,34 @@ def _prepare_streamed_walk_inputs(
     }
 
 
+def _streamed_block_mask(block, full_mask, sample_tokens, sliding_masks: dict):
+    if _is_recurrent_layer(block):
+        return None
+    if full_mask is not None and _is_sliding_layer(block, None):
+        window = getattr(block, "sliding_window", None) or getattr(
+            getattr(block, "self_attn", None), "sliding_window", None
+        )
+        if window:
+            mask = sliding_masks.get(window)
+            if mask is None:
+                mask = create_attention_mask(
+                    sample_tokens, None, window_size=window, return_array=True
+                )
+                sliding_masks[window] = mask
+            return mask
+    return full_mask
+
+
 def _streamed_layer_mask(walk: dict[str, Any], layer_idx: int, block):
     if walk.get("block_driven_attention_mask"):
         return None if bool(getattr(block, "is_linear", False)) else walk["mask"]
     layer_masks = walk.get("layer_masks")
     if layer_masks is not None:
         return layer_masks[layer_idx]
+    sample_tokens = walk.get("sample_tokens")
+    sliding_masks = walk.get("sliding_masks")
+    if sample_tokens is not None and sliding_masks is not None:
+        return _streamed_block_mask(block, walk["mask"], sample_tokens, sliding_masks)
     if _is_recurrent_layer(block):
         return None
     return walk["mask"]
@@ -9259,9 +9308,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     collapse = _streamed_hy_v4_hc_head(plan, config) if _is_hy_v4_config(config) else None
     head_weight = plan.pop(head_key)
     norm_weight = plan.pop(norm_key)
-    text_config = config.get("text_config") or config
     hidden_size = int(head_weight.shape[1])
-    norm = nn.RMSNorm(hidden_size, eps=float(text_config.get("rms_norm_eps") or 1e-6))
+    norm = nn.RMSNorm(hidden_size, eps=_stream_final_norm_eps(config))
     norm.weight = norm_weight
     head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
     head.weight = head_weight
@@ -9526,7 +9574,12 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_qwen4_exp or is_glm5_next or is_hy_v4 or model_type == "flint":
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or model_type in ("flint", "muse_glimmer")
+        ):
             if is_qwen4_exp:
                 head_entries = _collect_streamed_qwen4_exp_final(source, config, collector, working)
             else:
@@ -10693,6 +10746,12 @@ class _StreamedHead(nn.Module):
         return self._tail(hidden)
 
 
+def _stream_final_norm_eps(config: dict) -> float:
+    text = config.get("text_config") or config
+    default = 1e-5 if _stream_source_model_type(config) == "muse_glimmer" else 1e-6
+    return float(text.get("rms_norm_eps") or default)
+
+
 def _streamed_output_head(source, config: dict) -> nn.Module:
     model_type = _stream_source_model_type(config)
     if is_qwen4_exp_model_type(model_type):
@@ -10710,8 +10769,18 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
         head_key = _STREAM_EMBED_KEY
     weight = plan.pop(head_key)
     text = config.get("text_config") or config
+    glimmer = None
+    if model_type == "muse_glimmer":
+        from mlx_vlm.models.muse_glimmer.config import ModelConfig
+
+        glimmer = ModelConfig.from_dict(config).text_config
     width = int(weight.shape[1])
-    norm = nn.RMSNorm(width, eps=float(text.get("rms_norm_eps") or 1e-6))
+    eps = (
+        float(glimmer.rms_norm_eps)
+        if glimmer is not None
+        else _stream_final_norm_eps(config)
+    )
+    norm = nn.RMSNorm(width, eps=eps)
     norm.weight = plan.pop(f"{base}model.norm.weight")
     if model_type == "minimax_m3_vl" and text.get("use_gemma_norm", True):
         norm.weight = 1.0 + norm.weight.astype(mx.float32)
@@ -10726,6 +10795,10 @@ def _streamed_output_head(source, config: dict) -> nn.Module:
             hidden = parts["collapse"](hidden)
         elif hidden.ndim == 4:
             hidden = hidden.mean(axis=2)
+        if glimmer is not None:
+            logits = head(norm(hidden)) * glimmer.output_multiplier
+            cap = glimmer.final_logit_softcapping
+            return mx.tanh(logits / cap) * cap
         if not _is_muse_spark(config):
             return head(norm(hidden))
         out = head(norm(hidden).astype(weight.dtype)).astype(mx.float32)

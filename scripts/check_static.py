@@ -477,6 +477,20 @@ def run_black(
             check=False,
         )
         if proc.returncode != 0:
+            if proc.returncode == 1:
+                # Black's --line-ranges can emit false-positive blank-line diffs
+                # at range boundaries (e.g. an added import right before two
+                # blank lines preceding a top-level def/class) even when the
+                # entire file is already canonically formatted.
+                full_proc = subprocess.run(
+                    ["black", *config_args, "--check", "--quiet", "--", rel_path],
+                    cwd=check_root,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if full_proc.returncode == 0:
+                    continue
             failed = True
             if proc.stdout:
                 sys.stdout.write(_normalize_staged_text(proc.stdout, staged_root))

@@ -3198,17 +3198,27 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 status_toggle = page.locator("#status-live-updates-toggle")
                 status_refresh = page.locator("#status-live-updates-refresh")
                 expect(status_toggle).to_be_visible()
-                expect(status_toggle).to_have_attribute(
-                    "aria-label", "Pause live updates"
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-label", re.compile(".*")
                 )
-                expect(status_toggle).to_have_attribute("aria-pressed", "false")
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
+                expect(status_toggle).to_have_accessible_name("Pause updates")
+                expect(status_toggle).to_have_text("Pause updates", use_inner_text=True)
                 expect(status_refresh).not_to_be_visible()
 
-                # Keyboard focus and activate pause on Status tab
+                # Keyboard focus and activate pause on Status tab via Enter
                 status_toggle.focus()
                 expect(status_toggle).to_be_focused()
                 page.keyboard.press("Enter")
-                expect(status_toggle).to_have_attribute("aria-pressed", "true")
+                expect(status_toggle).to_have_accessible_name("Resume updates")
+                expect(status_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
+                )
+                expect(status_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
                 expect(status_refresh).to_be_visible()
                 expect(page.locator("#omlx-sr-polite")).to_have_text(
                     "Live updates paused."
@@ -3252,7 +3262,16 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 cluster_toggle = page.locator("#cluster-live-updates-toggle")
                 cluster_refresh = page.locator("#cluster-live-updates-refresh")
                 expect(cluster_toggle).to_be_visible()
-                expect(cluster_toggle).to_have_attribute("aria-pressed", "true")
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-label", re.compile(".*")
+                )
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
+                )
+                expect(cluster_toggle).to_have_accessible_name("Resume updates")
+                expect(cluster_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
+                )
                 expect(cluster_refresh).to_be_visible()
 
                 after_cluster_open = len(requests_log)
@@ -3277,8 +3296,10 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 # Reload preserves paused state from localStorage and does not start polling
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(600)
-                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-                    "aria-pressed", "true"
+                cluster_toggle = page.locator("#cluster-live-updates-toggle")
+                expect(cluster_toggle).to_have_accessible_name("Resume updates")
+                expect(cluster_toggle).to_have_text(
+                    "Resume updates", use_inner_text=True
                 )
                 after_reload = len(requests_log)
                 page.wait_for_timeout(1400)
@@ -3288,10 +3309,16 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                     if p in ("/api/cluster/devices", "/admin/api/cluster/runtime")
                 ] == []
 
-                # Resume restores polling and announces politely
-                page.locator("#cluster-live-updates-toggle").click()
-                expect(page.locator("#cluster-live-updates-toggle")).to_have_attribute(
-                    "aria-pressed", "false"
+                # Resume via Space restores polling and announces politely
+                cluster_toggle.focus()
+                expect(cluster_toggle).to_be_focused()
+                page.keyboard.press("Space")
+                expect(cluster_toggle).to_have_accessible_name("Pause updates")
+                expect(cluster_toggle).to_have_text(
+                    "Pause updates", use_inner_text=True
+                )
+                expect(cluster_toggle).not_to_have_attribute(
+                    "aria-pressed", re.compile(".*")
                 )
                 expect(page.locator("#omlx-sr-polite")).to_have_text(
                     "Live updates resumed."
@@ -3299,8 +3326,38 @@ def test_live_updates_pause_controller_stops_polling_and_persists_across_reloads
                 before_resume_poll = len(requests_log)
                 page.wait_for_timeout(1300)
                 assert "/api/cluster/devices" in requests_log[before_resume_poll:]
+
+                # Verify axe-core reports zero label-content-name-mismatch violations in light and dark themes
+                try:
+                    axe_mod = importlib.import_module(
+                        "axe_playwright_python.sync_playwright"
+                    )
+                except ImportError:
+                    axe_mod = None
+                if axe_mod is not None:
+                    page.locator("#tab-status").click()
+                    page.wait_for_timeout(200)
+                    for theme in ("light", "dark"):
+                        page.evaluate(
+                            "(t) => document.documentElement.setAttribute('data-theme', t)",
+                            theme,
+                        )
+                        axe_results = axe_mod.Axe().run(
+                            page,
+                            options={
+                                "runOnly": {
+                                    "type": "rule",
+                                    "values": ["label-content-name-mismatch"],
+                                }
+                            },
+                        )
+                        assert not axe_results.response.get(
+                            "violations", []
+                        ), f"label-content-name-mismatch violations in {theme}: {axe_results.response.get('violations')}"
         finally:
             browser.close()
+
+
 def test_chat_api_key_modal_and_recovery_banner_focus_recovery():
     """WCAG 2.2 SC 2.4.3: Chat API key verification and banner dismissal never drop focus to body."""
     playwright = pytest.importorskip("playwright.sync_api")

@@ -10,6 +10,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
+from omlx.cluster.planner import ModelLayout
+from omlx.cluster.registry import configure_cluster_registry
 from omlx.exceptions import ModelBusyError
 
 
@@ -843,6 +845,67 @@ def test_cluster_activation_rolls_back_when_canary_fails(
     if not reload_busy:
         assert pool.entry.engine is None
         assert pool.reloads == 2
+
+
+def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
+    tmp_path, monkeypatch
+):
+    registry = configure_cluster_registry(tmp_path)
+    model_path = tmp_path / "models" / "no-room"
+    model_path.mkdir(parents=True)
+    pool = _install_ready_pool(monkeypatch, model_path)
+
+    async def refuse_load(model_id):
+        from omlx.exceptions import InsufficientMemoryError
+
+        raise InsufficientMemoryError(100, 90, "Not enough memory after eviction")
+
+    accept_load = pool.get_engine
+    pool.get_engine = refuse_load
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=path,
+            fixed_weight_bytes=1,
+            layer_weight_bytes=(10, 10, 10, 10),
+            supports_pipeline=True,
+        ),
+    )
+    monkeypatch.setattr(
+        routes,
+        "preflight_remote_hosts",
+        lambda deployment: [{"rank": 0}, {"rank": 1}],
+    )
+
+    body = {
+        "deployment_id": "no-room",
+        "model_path": str(model_path),
+        "backend": "ring",
+        "auto_tune": False,
+        "nodes": [
+            {"node_id": "large", "capacity_bytes": 100, "reserve_bytes": 10},
+            {"node_id": "small", "capacity_bytes": 60, "reserve_bytes": 10},
+        ],
+        "hosts": [
+            {"node_id": "large", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+            {"node_id": "small", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+        ],
+    }
+    body["approved_placement"] = _approval_for(body)
+    response = _client().post("/admin/api/cluster/deployments", json=body)
+
+    assert response.status_code == 507
+    assert "Not enough memory after eviction" in response.json()["detail"]
+    assert registry.list() == ()
+
+    pool.get_engine = accept_load
+    client = _client()
+    assert client.post("/admin/api/cluster/deployments", json=body).status_code == 200
+    assert client.post("/admin/api/cluster/deployments/no-room/unload").is_success
+    pool.get_engine = refuse_load
+    loaded = client.post("/admin/api/cluster/deployments/no-room/load")
+    assert loaded.status_code == 507
 
 
 def test_cluster_deployment_rejects_unsafe_ssh_target(tmp_path, monkeypatch):
@@ -1685,13 +1748,19 @@ def test_autoconfigure_remote_ssh_calls_scale_linearly_across_full_rdma_mesh(
 def test_autoconfigure_host_reordering_does_not_reprobe_hosts_or_links(monkeypatch):
     hosts = {
         "127.0.0.1": _interfaces(
-            "127.0.0.1", [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)], rdma={"en4", "en5"}
+            "127.0.0.1",
+            [("en4", "10.0.1.1", 30), ("en5", "10.0.2.1", 30)],
+            rdma={"en4", "en5"},
         ),
         "studio.local": _interfaces(
-            "studio.local", [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)], rdma={"en4", "en5"}
+            "studio.local",
+            [("en4", "10.0.1.2", 30), ("en5", "10.0.3.2", 30)],
+            rdma={"en4", "en5"},
         ),
         "mini.local": _interfaces(
-            "mini.local", [("en4", "10.0.2.3", 30), ("en5", "10.0.3.3", 30)], rdma={"en4", "en5"}
+            "mini.local",
+            [("en4", "10.0.2.3", 30), ("en5", "10.0.3.3", 30)],
+            rdma={"en4", "en5"},
         ),
     }
     probe_calls: list[str] = []
@@ -1850,9 +1919,7 @@ def test_autoconfigure_batched_reachability_isolates_unreachable_peer_link(monke
                 results.append({"ok": False, "kind": "ping"})
             else:
                 results.append({"ok": True})
-        return subprocess.CompletedProcess(
-            list(command), 0, json.dumps(results), ""
-        )
+        return subprocess.CompletedProcess(list(command), 0, json.dumps(results), "")
 
     monkeypatch.setattr(transport, "_run_link_command", fake_link_command)
 

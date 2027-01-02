@@ -472,6 +472,7 @@ def test_syntax_highlight_tokens_meet_aa_contrast_on_code_bg():
 def test_login_dark_text_overrides_use_semantic_tokens():
     assert "--palette-zinc-500" not in LOGIN
     assert "--palette-zinc-600" not in LOGIN
+    assert "placeholder-neutral-400" not in LOGIN
     assert (
         '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }'
         in LOGIN
@@ -480,16 +481,60 @@ def test_login_dark_text_overrides_use_semantic_tokens():
         '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }'
         in LOGIN
     )
-    assert (
-        '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
-        in LOGIN
-    )
     dark_tertiary = _css_color(THEME, r'\[data-theme="dark"\]', "--text-tertiary")
     dark_muted = _css_color(THEME, r'\[data-theme="dark"\]', "--text-muted")
     for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
         bg = _css_color(THEME, r'\[data-theme="dark"\]', surface)
         assert _contrast_ratio(dark_tertiary, bg) >= 4.5
         assert _contrast_ratio(dark_muted, bg) >= 4.5
+
+
+def test_global_placeholder_token_and_rule_meet_wcag_aa():
+    assert "--text-placeholder: var(--text-muted);" in THEME
+    assert (
+        ":root input::placeholder,\n"
+        ":root textarea::placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+    assert (
+        ":root input::-moz-placeholder,\n"
+        ":root textarea::-moz-placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+
+    # Verify --text-muted (which --text-placeholder aliases) meets >= 4.5:1 on
+    # primary, secondary, and tertiary surfaces in both light and dark modes.
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        placeholder_fg = _css_color(THEME, selector, "--text-muted")
+        for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
+            bg = _css_color(THEME, selector, surface)
+            ratio = _contrast_ratio(placeholder_fg, bg)
+            assert (
+                ratio >= 4.5
+            ), f"{selector} --text-placeholder ({placeholder_fg}) on {surface} ({bg}) = {ratio:.2f}:1"
+
+    # Zero templates or scripts may apply the failing placeholder-neutral-400 class.
+    for page in PAGES:
+        source = page.read_text(encoding="utf-8")
+        assert (
+            "placeholder-neutral-400" not in source
+        ), f"failing placeholder-neutral-400 utility found in {page.relative_to(ROOT)}"
+
+    # Redundant local overrides removed; component-specific overrides preserved.
+    assert ".settings-rail__search-input::placeholder" not in DASHBOARD
+    assert ".input-container textarea::placeholder" not in CHAT
+    assert (
+        ".theme-editor .theme-mode-cell .theme-hex-input::placeholder { color: var(--theme-cell-placeholder); }"
+        in DASHBOARD
+    )
+    assert (
+        "[data-enhanced-readability] ::placeholder { color: var(--text-primary) !important; opacity: 1 !important; }"
+        in BASE
+    )
 
 
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
@@ -3564,3 +3609,57 @@ def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
     assert "#mms-add-kwarg-trigger" in remove_kwarg_body
     assert "#main-content" not in remove_kwarg_body
     assert "buildModelSettingsState" not in remove_kwarg_body
+
+def test_shared_inline_markdown_link_styles_contract():
+    # Shared base rule for inline Markdown links across chat and model cards (WCAG 1.4.1 / G182)
+    base_rule = re.search(
+        r"\.markdown-content a,\s*\.model-card-content a\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert base_rule is not None
+    base_body = base_rule.group(1)
+    assert "color: var(--link-color);" in base_body
+    assert "text-decoration: underline;" in base_body
+    assert "text-underline-offset: 0.15em;" in base_body
+    assert "text-decoration-thickness: 1px;" in base_body
+
+    # Interactive hover/focus-visible feedback thickens underline while keeping global focus ring
+    interactive_rule = re.search(
+        r"\.markdown-content a:hover,\s*\.markdown-content a:focus-visible,\s*"
+        r"\.model-card-content a:hover,\s*\.model-card-content a:focus-visible\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert interactive_rule is not None
+    assert "text-decoration-thickness: 2px;" in interactive_rule.group(1)
+    assert "outline: none" not in interactive_rule.group(1)
+
+    # Linked inline code inherits link color and underline decoration
+    code_rule = re.search(
+        r"\.markdown-content a code,\s*\.model-card-content a code\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert code_rule is not None
+    assert "color: inherit;" in code_rule.group(1)
+    assert "text-decoration: inherit;" in code_rule.group(1)
+
+    dark_code_rule = re.search(
+        r'\[data-theme="dark"\] \.markdown-content a code,\s*'
+        r'\[data-theme="dark"\] \.model-card-content a code\s*\{([^}]*)\}',
+        THEME,
+        re.DOTALL,
+    )
+    assert dark_code_rule is not None
+    assert "color: inherit !important;" in dark_code_rule.group(1)
+
+    # dashboard.css must not duplicate or strip underlines from .model-card-content links
+    assert not re.search(r"\.model-card-content\s+a\b", DASHBOARD)
+
+    # forced-colors block must not disable native system link styling
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_section = THEME[forced_colors_idx:]
+    assert ".markdown-content a" not in forced_colors_section
+    assert ".model-card-content a" not in forced_colors_section

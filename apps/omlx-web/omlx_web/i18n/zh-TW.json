@@ -420,6 +420,8 @@
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.max_concurrent": "同時請求數",
   "settings.integrations.splash.max_concurrent_hint": "每個 Splash 模型同時處理的請求數。Auto 使用 Splash 預設值 4；其餘請求會在 Splash 的佇列中等待。需要 Splash 1.7.1 或更新版本，並在下次載入模型時生效。",
+  "settings.integrations.splash.exact_cached_states": "精確快取狀態",
+  "settings.integrations.splash.exact_cached_states_hint": "逐位元還原快取對話，而非從 8 位元編碼還原（後者可能影響相近權杖的選擇）。每個快取狀態將佔用約四倍的記憶體與 SSD 空間，切換前已快取的提示詞將會重新讀取。需要 Splash 1.7.0 或更新版本，並於下次載入模型時生效。",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
@@ -814,7 +816,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "可能降低品質",
-  "modal.model_settings.qwen_oq_a8_hint": "在支援的 Qwen、DeepSeek V4.1 與 MiniMax M3 模型上以 INT8 活化值執行預填充。需要 M5 或更新的晶片與原生核心。輸出品質可能改變，且無法與 ANE 預填充同時使用。重新載入模型後生效。",
+  "modal.model_settings.qwen_oq_a8_hint": "在支援的 Qwen、DeepSeek V4.1、MiniMax M3 與 Mistral Large 5 模型上以 INT8 活化值執行預填充。需要 M5 或更新的晶片與原生核心。輸出品質可能改變，且無法與 ANE 預填充同時使用。重新載入模型後生效。",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "可與 Lightning MTP 同時開啟：草稿頭常駐，主幹專家從 SSD 串流載入。不能與 VLM MTP 或 DFlash 同時使用。",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",
   "modal.model_settings.moe_expert_offload_resident_range_error": "請輸入 5 到 95 之間的數值。",
@@ -1663,5 +1665,7 @@
   "settings.search.status_many": "找到 {count} 項符合的設定。",
   "settings.search.status_empty": "找不到符合「{query}」的設定。",
   "settings.search.status_switched_tab": "已切換至{tab}。",
-  "settings.search.status_cleared": "已清除搜尋。"
+  "settings.search.status_cleared": "已清除搜尋。",
+  "cluster.accelerator.version_update_helper": "需要更新輔助裝置",
+  "modal.model_settings.prefill_helper_update_required": "需要更新輔助裝置。此輔助裝置執行 {version}；此 {product_name} 需要 {needed} 才能達到全速。請執行 docker pull ghcr.io/arnavprabhu/omlx-cuda-helper，刪除 omlx-helper 容器，然後用相同的 docker run 指令重新啟動。"
 }

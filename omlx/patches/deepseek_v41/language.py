@@ -1125,6 +1125,9 @@ class Block(nn.Module):
         if layer in c.engram_layer_ids:
             self.engram = Engram(c, list(c.engram_layer_ids).index(layer))
 
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_fused_decode_ok", None)
+
     def sum_ranks(self, x):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
@@ -1513,6 +1516,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 lagged = (h, pre)
         rc[mid].set_pending(None)
         return {i: rows[:, -h.shape[1] :] for i, rows in captured.items()}
+
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_fused_stages", None)
 
     def _stages_decode_fused(self):
         """Whether the fused decode supports the layers of every stage.

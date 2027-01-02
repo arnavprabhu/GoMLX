@@ -58,7 +58,7 @@ def test_settings_templates_route_integrations_transactionally_and_batch_idle_ti
 
     assert "saveIntegrationSettings(" not in settings_html
     assert "saveIntegrationSettings(" not in apps_html
-    assert settings_html.count("updateIntegrationSetting(") == 17
+    assert settings_html.count("updateIntegrationSetting(") == 18
     assert "updateIntegrationSetting('openclaw_tools_profile'" in apps_html
 
     idle_start = settings_html.index("<!-- Idle Timeout -->")

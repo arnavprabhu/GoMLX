@@ -52,6 +52,10 @@ class DecoderLayer(nn.Module):
         if args.engram_layer_ids and layer + 1 in args.engram_layer_ids:
             self.engram_layer = Engram(args, layer + 1)
 
+    def reset_projection_state(self) -> None:
+        object.__setattr__(self, "_verify_moe_graph", None)
+        object.__setattr__(self, "_verify_tail_graph", None)
+
     def _can_compile_moe(self, x):
         mlp = self.mlp
         if not (
@@ -166,6 +170,9 @@ class TextModel(nn.Module):
         self._verify_stack = None
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
+
+    def reset_projection_state(self) -> None:
+        object.__setattr__(self, "_verify_stack", None)
 
     def _masks(self, h, cache):
         masks = {}

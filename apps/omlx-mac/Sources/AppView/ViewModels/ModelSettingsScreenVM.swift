@@ -244,7 +244,17 @@ final class ModelSettingsScreenVM: SettingsBindable {
     /// SpecPrefill / DFlash draft-model dropdowns. Reloaded with `load()`.
     var allModels: [ModelDTO] = []
     var modelID: String = ""
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
     var isImportingMtplxSidecar: Bool = false
 
     // Basic
@@ -983,10 +993,17 @@ final class ModelSettingsScreenVM: SettingsBindable {
             }
             // Reload always re-establishes the baseline.
             resetWorkingBaseline()
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
             if Task.isCancelled { return }
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(
+                    modelID: modelID,
+                    client: client,
+                    preservingEdits: self.hasPendingEdits
+                )
+            }
         }
     }
 
@@ -1003,22 +1020,22 @@ final class ModelSettingsScreenVM: SettingsBindable {
         case .temperature:
             switch SamplingValidator.temperature(temperature) {
             case .success(let v): patch.temperature = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .topP:
             switch SamplingValidator.topP(topP) {
             case .success(let v): patch.topP = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .topK:
             switch SamplingValidator.topK(topK) {
             case .success(let v): patch.topK = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .minP:
             switch SamplingValidator.minP(minP) {
             case .success(let v): patch.minP = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .repetitionPenalty:
             switch SamplingValidator.penalty(repetitionPenalty,
@@ -1026,7 +1043,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                                                           defaultValue: "Repetition Penalty",
                                                           comment: "Field name embedded in validation errors for repetition penalty")) {
             case .success(let v): patch.repetitionPenalty = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .presencePenalty:
             switch SamplingValidator.penalty(presencePenalty,
@@ -1034,7 +1051,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                                                           defaultValue: "Presence Penalty",
                                                           comment: "Field name embedded in validation errors for presence penalty")) {
             case .success(let v): patch.presencePenalty = v
-            case .failure(let e): self.lastError = e.message; return
+            case .failure(let e): bannerError.setValidationError(e.message); return
             }
         case .ttl:                     patch.ttlSeconds = Int(ttlSeconds)
         case .enableThinking:          patch.enableThinking = enableThinking
@@ -1092,7 +1109,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
             } else if let seconds = Double(text), seconds > 0 {
                 patch.embeddingAudioMaxSeconds = seconds
             } else {
-                lastError = "Max audio length must be a positive number of seconds."
+                bannerError.setValidationError("Max audio length must be a positive number of seconds.")
                 return
             }
         case .reasoningParser:
@@ -1120,7 +1137,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         case .a8PrefillEnabled:  patch.a8PrefillEnabled = a8PrefillEnabled
         case .a8PrefillMinTokens:
             guard let value = Int(a8PrefillMinTokens), value >= 1 else {
-                lastError = "A8 minimum prompt tokens must be a positive integer."
+                bannerError.setValidationError("A8 minimum prompt tokens must be a positive integer.")
                 return
             }
             patch.a8PrefillMinTokens = value
@@ -1134,7 +1151,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 sequenceLength: qwen35AnePrefillSequenceLength
             ) {
             case .success(let value): patch.qwen35AnePrefillTailPaddingMinTokens = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillFraction:
             guard validateAneWorkingSettings() else { return }
@@ -1142,7 +1159,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         case .qwen35AnePrefillMaxLayers:
             switch QwenAneSettingsValidator.mlpLayers(qwen35AnePrefillMaxLayers) {
             case .success(let value): patch.qwen35AnePrefillMaxLayers = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillDualAne: patch.qwen35AnePrefillDualAne = qwen35AnePrefillDualAne
         case .qwen35AnePrefillGdn:     patch.qwen35AnePrefillGdn = qwen35AnePrefillGdn
@@ -1152,12 +1169,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuGdnFraction : "0"
             ) {
             case .success(let value): patch.qwen35AnePrefillGdnFraction = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillGdnMaxLayers:
             switch QwenAneSettingsValidator.gdnLayers(qwen35AnePrefillGdnMaxLayers) {
             case .success(let value): patch.qwen35AnePrefillGdnMaxLayers = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillCpuEnabled:
             patch.qwen35AnePrefillCpuEnabled = qwen35AnePrefillCpuEnabled
@@ -1167,12 +1184,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 mlpFraction: qwen35AnePrefillFraction
             ) {
             case .success(let value): patch.qwen35AnePrefillCpuFraction = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillCpuDownFraction:
             switch QwenAneSettingsValidator.cpuDownFraction(qwen35AnePrefillCpuDownFraction) {
             case .success(let value): patch.qwen35AnePrefillCpuDownFraction = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillCpuGdnFraction:
             switch QwenAneSettingsValidator.cpuGdnFraction(
@@ -1180,12 +1197,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 gdnFraction: qwen35AnePrefillGdnFraction
             ) {
             case .success(let value): patch.qwen35AnePrefillCpuGdnFraction = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillCpuThreads:
             switch QwenAneSettingsValidator.cpuThreads(qwen35AnePrefillCpuThreads) {
             case .success(let value): patch.qwen35AnePrefillCpuThreads = value
-            case .failure(let error): lastError = error.message; return
+            case .failure(let error): bannerError.setValidationError(error.message); return
             }
         case .qwen35AnePrefillCpuSharedResource:
             patch.qwen35AnePrefillCpuSharedResource = qwen35AnePrefillCpuSharedResource
@@ -1233,11 +1250,19 @@ final class ModelSettingsScreenVM: SettingsBindable {
                     perModelDirtyFields.remove(field)
                 }
             }
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             // Keep pending profile edits; their auto-save reloads afterwards.
-            await reportFailedSave(error, modelID: targetModelID, client: client,
-                                   preservingEdits: true)
+            await reportFailedSave(
+                error,
+                modelID: targetModelID,
+                client: client,
+                preservingEdits: true,
+                retry: { [weak self, weak client] in
+                    guard let self, let client, self.modelID == targetModelID else { return }
+                    await self.save(field, client: client)
+                }
+            )
         }
     }
 
@@ -1257,7 +1282,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
             // The endpoints exist only while the cluster setting is on.
             if modelID == target { prefillHelperAvailable = false }
         } catch {
-            if modelID == target { lastError = String(describing: error) }
+            if modelID == target {
+                bannerError.setActionError(String(describing: error)) { [weak self, weak client] in
+                    guard let self, let client, self.modelID == target else { return }
+                    await self.loadPrefillHelperCandidates(client: client)
+                }
+            }
         }
     }
 
@@ -1277,8 +1307,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
         do {
             let status = try await client.prefillHelperAction(id: target, action: action)
             if modelID == target { prefillHelperStatus = status }
+            bannerError.clearActionError()
         } catch {
-            lastError = String(describing: error)
+            bannerError.setActionError(String(describing: error)) { [weak self, weak client] in
+                guard let self, let client, self.modelID == target else { return }
+                await self.prefillHelperAction(action, client: client)
+            }
         }
     }
 
@@ -1291,12 +1325,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
     func startANETuning(client: OMLXClient) async {
         guard !aneTuningIsRunning else { return }
         guard let sequenceLength = Int(qwen35AnePrefillSequenceLength) else {
-            lastError = "ANE prompt block must be a number."
+            bannerError.setValidationError("ANE prompt block must be a number.")
             return
         }
         aneTuningIsRunning = true
         aneTuningStatus = nil
-        lastError = nil
+        bannerError.clearActionError()
         do {
             let started = try await client.startANETuning(
                 ANETuningStartRequest(
@@ -1325,7 +1359,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                     // Benchmark termination is rendered with its partial
                     // matrix in the tuner row. Reserve lastError for transport
                     // and settings failures so the reason is not duplicated.
-                    lastError = nil
+                    bannerError.clearActionError()
                     break
                 }
                 try await Task.sleep(for: .seconds(1))
@@ -1334,7 +1368,10 @@ final class ModelSettingsScreenVM: SettingsBindable {
             aneTuningIsRunning = false
         } catch {
             aneTuningIsRunning = false
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.startANETuning(client: client)
+            }
         }
     }
 
@@ -1342,8 +1379,12 @@ final class ModelSettingsScreenVM: SettingsBindable {
         guard let tuningID = aneTuningID, aneTuningIsRunning else { return }
         do {
             _ = try await client.cancelANETuning(tuningId: tuningID)
+            bannerError.clearActionError()
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.cancelANETuning(client: client)
+            }
         }
     }
 
@@ -1362,7 +1403,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         if recommendation.backend == "k2" {
             if let fraction = recommendation.sharedFraction { qwen35AnePrefillSharedFraction = String(fraction) }
             refreshProfileDirty()
-            lastError = nil
+            bannerError.clearActionError()
             return
         }
         qwen35AnePrefillTailPaddingMinTokens = String(
@@ -1393,7 +1434,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
             qwen35AnePrefillCpuSharedResource = sharedResource
         }
         refreshProfileDirty()
-        lastError = nil
+        bannerError.clearActionError()
     }
 
     // MARK: - Chat-template kwarg list mutation
@@ -1553,7 +1594,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "mistral_large5" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
@@ -1686,9 +1727,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
 
         do {
             _ = try await client.importMtplxSidecar(id: modelID)
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client, preservingEdits: true)
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.importMtplxSidecar(client: client)
+            }
         }
     }
 
@@ -1923,11 +1968,14 @@ final class ModelSettingsScreenVM: SettingsBindable {
         do {
             applyGenerationDefaults(try await client.getGenerationConfig(id: modelID))
         } catch OMLXClientError.http(let status, _) where status == 404 {
-            lastError = String(localized: "settings.generation.load_defaults.none",
-                               defaultValue: "No config defaults found for this model",
-                               comment: "Error when the model ships no generation defaults to load")
+            bannerError.setValidationError(String(localized: "settings.generation.load_defaults.none",
+                                                  defaultValue: "No config defaults found for this model",
+                                                  comment: "Error when the model ships no generation defaults to load"))
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.loadGenerationDefaults(client: client)
+            }
         }
     }
 
@@ -1945,7 +1993,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
         presencePenalty = ""
         forceSampling = false
         refreshProfileDirty()
-        lastError = nil
+        bannerError.clearActionError()
     }
 
     // MARK: - Working profile dict assembly
@@ -2139,10 +2187,14 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 _ = try await client.applyModelTemplate(id: targetModelID, name: name)
             }
             if modelID == targetModelID {
+                bannerError.clearActionError()
                 await load(modelID: targetModelID, client: client)
             }
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client, self.modelID == targetModelID else { return }
+                await self.applyChip(scope: scope, name: name, client: client)
+            }
         }
     }
 
@@ -2154,9 +2206,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 name: original,
                 body: UpdateTemplateRequest(displayName: renamed)
             )
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client)
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.renameTemplate(from: original, to: renamed, client: client)
+            }
         }
     }
 
@@ -2169,9 +2225,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 name: original,
                 body: UpdateProfileRequest(displayName: renamed)
             )
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client)
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.renameModelProfile(from: original, to: renamed, client: client)
+            }
         }
     }
 
@@ -2185,9 +2245,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 name: name,
                 body: UpdateProfileRequest(exposeAsModel: exposed)
             )
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client)
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.setExposeAsModel(name: name, exposed: exposed, client: client)
+            }
         }
     }
 
@@ -2211,9 +2275,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 )
             }
             _ = try await client.applyModelProfile(id: modelID, name: entry.name)
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client)
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.applyPreset(entry, client: client)
+            }
         }
     }
 
@@ -2226,9 +2294,13 @@ final class ModelSettingsScreenVM: SettingsBindable {
         defer { isApplyingSettings = false }
         do {
             _ = try await client.resetModelSettings(id: modelID)
+            bannerError.clearActionError()
             await load(modelID: modelID, client: client)
         } catch {
-            lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.resetDefaults(client: client)
+            }
         }
     }
 
@@ -2308,7 +2380,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
     func saveWorkingToModel(client: OMLXClient) async {
         let targetModelID = modelID
         if let message = samplingValidationError() {
-            lastError = message
+            bannerError.setValidationError(message)
             return
         }
         guard validateWorkingSettings() else { return }
@@ -2319,23 +2391,40 @@ final class ModelSettingsScreenVM: SettingsBindable {
             // Edits made during the request stay unsaved for the next write.
             loadedSettings = saved
             profileDirty = currentSettingsDict() != saved
+            bannerError.clearActionError()
             await load(modelID: targetModelID, client: client, preservingEdits: true)
         } catch {
-            await reportFailedSave(error, modelID: targetModelID, client: client,
-                                   preservingEdits: false)
+            await reportFailedSave(
+                error,
+                modelID: targetModelID,
+                client: client,
+                preservingEdits: false,
+                retry: { [weak self, weak client] in
+                    guard let self, let client, self.modelID == targetModelID else { return }
+                    await self.saveWorkingToModel(client: client)
+                }
+            )
         }
     }
 
     /// The server validates the whole write before storing any of it, so a
-    /// rejected save leaves the stored values unchanged. Reload them so the
-    /// controls do not keep showing the rejected values.
-    private func reportFailedSave(_ error: Error, modelID targetModelID: String,
-                                  client: OMLXClient, preservingEdits: Bool) async {
+    /// 4xx rejected save leaves the stored values unchanged. Reload them so
+    /// controls do not keep showing rejected values, while 5xx and transport
+    /// errors keep drafts intact for Retry.
+    private func reportFailedSave(
+        _ error: Error,
+        modelID targetModelID: String,
+        client: OMLXClient,
+        preservingEdits: Bool,
+        retry: (@MainActor () async -> Void)? = nil
+    ) async {
         let message = error.omlxDescription
-        if modelID == targetModelID, case .http? = error as? OMLXClientError {
+        if modelID == targetModelID,
+           case .http(let status, _)? = error as? OMLXClientError,
+           status < 500 {
             await load(modelID: targetModelID, client: client, preservingEdits: preservingEdits)
         }
-        lastError = message
+        bannerError.setActionError(message, retry: retry)
     }
 
     /// PUT body for `saveWorkingToModel`. A profile omits empty fields,
@@ -2434,10 +2523,14 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 _ = try await client.applyModelProfile(id: targetModelID, name: cleanName)
             }
             if modelID == targetModelID {
+                bannerError.clearActionError()
                 await load(modelID: targetModelID, client: client)
             }
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client, self.modelID == targetModelID else { return }
+                await self.saveWorkingAs(scope: scope, name: name, client: client)
+            }
         }
     }
 
@@ -2475,23 +2568,27 @@ final class ModelSettingsScreenVM: SettingsBindable {
                 }
             }
             if modelID == targetModelID {
+                bannerError.clearActionError()
                 await load(modelID: targetModelID, client: client)
             }
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client, self.modelID == targetModelID else { return }
+                await self.updateProfileWithWorking(scope: scope, name: name, client: client)
+            }
         }
     }
 
     private func validateWorkingSettings() -> Bool {
         if limitGpuPower, validGpuPowerLimitWatts == nil {
-            lastError = String(localized: "settings.advanced.gpu_power_limit.range",
-                               defaultValue: "GPU power limit must be between 2 and 1000 W.",
-                               comment: "Error when the GPU power limit is outside the accepted range")
+            bannerError.setValidationError(String(localized: "settings.advanced.gpu_power_limit.range",
+                                                  defaultValue: "GPU power limit must be between 2 and 1000 W.",
+                                                  comment: "Error when the GPU power limit is outside the accepted range"))
             return false
         }
         if moeExpertOffloadSupported, moeExpertOffloadEnabled,
            moeExpertOffloadResidentFraction == nil {
-            lastError = moeResidentRangeError
+            bannerError.setValidationError(moeResidentRangeError)
             return false
         }
         return validateAneWorkingSettings()
@@ -2503,7 +2600,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
             guard let width = Int(qwen35AnePrefillSequenceLength), width >= 32, width % 32 == 0,
                   let dense = Double(qwen35AnePrefillFraction), dense > 0, dense <= 1,
                   let shared = Double(qwen35AnePrefillSharedFraction), shared >= 0, shared <= 1 else {
-                lastError = "ANE requires a tile divisible by 32, dense share in (0, 1], and shared share in [0, 1]."
+                bannerError.setValidationError("ANE requires a tile divisible by 32, dense share in (0, 1], and shared share in [0, 1].")
                 return false
             }
             return true
@@ -2511,25 +2608,25 @@ final class ModelSettingsScreenVM: SettingsBindable {
 
         switch QwenAneSettingsValidator.promptBlock(qwen35AnePrefillSequenceLength) {
         case .success: break
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
         switch QwenAneSettingsValidator.tailPadding(
             qwen35AnePrefillTailPaddingMinTokens,
             sequenceLength: qwen35AnePrefillSequenceLength
         ) {
         case .success: break
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
         switch QwenAneSettingsValidator.mlpFraction(
             qwen35AnePrefillFraction,
             cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuFraction : "0"
         ) {
         case .success: break
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
         switch QwenAneSettingsValidator.mlpLayers(qwen35AnePrefillMaxLayers) {
         case .success: break
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
         guard qwen35AnePrefillGdn else { return true }
         switch QwenAneSettingsValidator.gdnFraction(
@@ -2537,16 +2634,17 @@ final class ModelSettingsScreenVM: SettingsBindable {
             cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuGdnFraction : "0"
         ) {
         case .success: break
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
         switch QwenAneSettingsValidator.gdnLayers(qwen35AnePrefillGdnMaxLayers) {
         case .success: return true
-        case .failure(let error): lastError = error.message; return false
+        case .failure(let error): bannerError.setValidationError(error.message); return false
         }
     }
 
     /// Discard working changes by reloading the server's view.
     func revertWorking(client: OMLXClient) async {
+        bannerError.dismiss()
         await load(modelID: modelID, client: client)
     }
 

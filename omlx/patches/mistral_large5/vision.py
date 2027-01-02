@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pixtral vision tower wrapper and multimodal projector for Mistral Large 5."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -28,7 +28,7 @@ class MistralLarge5PatchMerger(nn.Module):
             bias=False,
         )
 
-    def __call__(self, image_features: mx.array, image_sizes: mx.array) -> mx.array:
+    def __call__(self, image_features: mx.array, image_sizes: Any) -> mx.array:
         m = self.spatial_merge_size
         raw_sizes = (
             np.asarray(image_sizes, dtype=np.int64).tolist()
@@ -78,7 +78,7 @@ class MistralLarge5MultiModalProjector(nn.Module):
         )
         self.linear_2 = nn.Linear(text_dim, text_dim, bias=config.adapter_bias)
 
-    def __call__(self, x: mx.array, image_sizes: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, image_sizes: Any) -> mx.array:
         if self.add_pre_norm:
             x = self.norm(x)
         x = self.patch_merger(x, image_sizes)

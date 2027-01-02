@@ -5224,3 +5224,418 @@ def test_inv_qsa_04_verify_long_batch_window_and_all_ends_bounds():
         mutated_premises=mut_premises,
         mutated_violation=mut_violation,
     )
+
+
+def test_inv_clu_08_deepseek_v41_kv_growth_slot_bounds():
+    """INV-CLU-08: DeepSeek V4.1 KV growth slots are allocated only on source layers with exact packed row widths."""
+
+    def build_model(*, filter_source_layers: bool):
+        tag = "src" if filter_source_layers else "all"
+        head_dim = z3.Int(f"head_dim_{tag}")
+        index_dim = z3.Int(f"index_dim_{tag}")
+        ratio = z3.Int(f"ratio_{tag}")
+        is_kv_src = z3.Bool(f"is_kv_src_{tag}")
+        is_idx_src = z3.Bool(f"is_idx_src_{tag}")
+
+        premises = [
+            head_dim >= 16,
+            head_dim <= 4096,
+            head_dim % 16 == 0,
+            index_dim >= 32,
+            index_dim <= 4096,
+            index_dim % 32 == 0,
+            ratio >= 1,
+            ratio <= 16,
+        ]
+
+        kv_row = head_dim / 2 + head_dim / 16
+        idx_row = index_dim / 2 + index_dim / 32
+
+        if filter_source_layers:
+            kv_slot_bytes = z3.If(is_kv_src, kv_row * ratio, 0)
+            idx_slot_bytes = z3.If(z3.And(is_kv_src, is_idx_src), idx_row * ratio, 0)
+        else:
+            kv_slot_bytes = kv_row * ratio
+            idx_slot_bytes = idx_row * ratio
+
+        total_slot_bytes = kv_slot_bytes + idx_slot_bytes
+
+        violation = z3.Or(
+            kv_row <= 0,
+            idx_row <= 0,
+            z3.And(z3.Not(is_kv_src), kv_slot_bytes != 0),
+            z3.And(z3.Not(z3.And(is_kv_src, is_idx_src)), idx_slot_bytes != 0),
+            z3.And(is_kv_src, kv_slot_bytes != kv_row * ratio),
+            z3.And(is_kv_src, is_idx_src, idx_slot_bytes != idx_row * ratio),
+            z3.And(z3.Not(is_kv_src), total_slot_bytes != 0),
+            total_slot_bytes < 0,
+        )
+        return premises, violation
+
+    premises, violation = build_model(filter_source_layers=True)
+    mut_premises, mut_violation = build_model(filter_source_layers=False)
+    assert_proven_invariant(
+        name="INV-CLU-08",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_clu_09_nat_pairing_verified_join_addrs_soundness():
+    """INV-CLU-09: _verified_join_addrs admits only probe-verified advertised addresses plus the observed HTTP source."""
+
+    def build_model(*, require_probe: bool):
+        tag = "verified" if require_probe else "unverified"
+        has_source = z3.Bool(f"has_source_{tag}")
+        has_port = z3.Bool(f"has_port_{tag}")
+        adv_present = z3.Bool(f"adv_present_{tag}")
+        adv_probed_ok = z3.Bool(f"adv_probed_ok_{tag}")
+        adv_is_source = z3.Bool(f"adv_is_source_{tag}")
+
+        premises = [
+            z3.Implies(adv_is_source, z3.And(has_source, adv_present)),
+            z3.Implies(z3.Not(adv_present), z3.Not(adv_probed_ok)),
+            z3.Implies(z3.Not(has_port), z3.Not(adv_probed_ok)),
+        ]
+
+        if require_probe:
+            adv_admitted = z3.And(has_port, adv_present, adv_probed_ok)
+        else:
+            adv_admitted = z3.And(has_port, adv_present)
+
+        source_admitted = has_source
+        total_admitted = z3.If(
+            adv_is_source,
+            z3.If(z3.Or(adv_admitted, source_admitted), 1, 0),
+            z3.If(adv_admitted, 1, 0) + z3.If(source_admitted, 1, 0),
+        )
+
+        violation = z3.Or(
+            # Unverified non-source advertised IP must never be admitted
+            z3.And(adv_admitted, z3.Not(adv_probed_ok), z3.Not(adv_is_source)),
+            # Observed source IP must always be retained when present
+            z3.And(has_source, z3.Not(source_admitted)),
+            # Admitted count cannot exceed candidate count (<= 2) or be negative
+            total_admitted < 0,
+            total_admitted > 2,
+            z3.And(z3.Not(has_source), z3.Not(adv_present), total_admitted != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(require_probe=True)
+    mut_premises, mut_violation = build_model(require_probe=False)
+    assert_proven_invariant(
+        name="INV-CLU-09",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_clu_10_bounded_ssh_probe_retry_budget():
+    """INV-CLU-10: run_ssh_retrying executes at most 3 attempts, halts on rc != 255, and respects the timeout budget."""
+
+    def build_model(*, stop_on_non_255: bool):
+        tag = "bounded" if stop_on_non_255 else "unbounded"
+        max_attempts = 3
+        rc0 = z3.Int(f"rc0_{tag}")
+        rc1 = z3.Int(f"rc1_{tag}")
+        rc2 = z3.Int(f"rc2_{tag}")
+        rem0 = z3.Int(f"rem0_{tag}")
+        rem1 = z3.Int(f"rem1_{tag}")
+        rem2 = z3.Int(f"rem2_{tag}")
+
+        premises = [
+            rem0 > 0,
+            rem0 <= 60_000,
+            rem1 <= rem0,
+            rem2 <= rem1,
+            rc0 >= 0,
+            rc0 <= 255,
+            rc1 >= 0,
+            rc1 <= 255,
+            rc2 >= 0,
+            rc2 <= 255,
+        ]
+
+        run0 = rem0 > 0
+        if stop_on_non_255:
+            run1 = z3.And(run0, rc0 == 255, rem1 > 0)
+            run2 = z3.And(run1, rc1 == 255, rem2 > 0)
+        else:
+            run1 = z3.And(run0, rem1 > 0)
+            run2 = z3.And(run1, rem2 > 0)
+
+        attempts = z3.If(run0, 1, 0) + z3.If(run1, 1, 0) + z3.If(run2, 1, 0)
+
+        violation = z3.Or(
+            attempts < 1,
+            attempts > max_attempts,
+            # Must never retry after a non-255 exit code
+            z3.And(rc0 != 255, run1),
+            z3.And(rc1 != 255, run2),
+            # Must never start an attempt when remaining budget <= 0
+            z3.And(run1, rem1 <= 0),
+            z3.And(run2, rem2 <= 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(stop_on_non_255=True)
+    mut_premises, mut_violation = build_model(stop_on_non_255=False)
+    assert_proven_invariant(
+        name="INV-CLU-10",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_clu_11_layer_stream_partition_and_buffer_bounds():
+    """INV-CLU-11: streamed_layers produces strictly increasing in-bounds indices and ring buffer slots stay <= BUFFERS."""
+
+    def build_model(*, use_midpoint: bool):
+        tag = "mid" if use_midpoint else "edge"
+        buffers = 3
+        count = z3.Int(f"count_{tag}")
+        resident = z3.Int(f"resident_{tag}")
+        i = z3.Int(f"i_{tag}")
+
+        missing = count - resident
+        premises = [
+            count >= 1,
+            count <= 128,
+            resident >= 0,
+            resident < count,
+            i >= 0,
+            i < missing,
+        ]
+
+        if use_midpoint:
+            # int((i + 0.5) * count / missing) == (2 * i + 1) * count // (2 * missing)
+            idx_i = ((2 * i + 1) * count) / (2 * missing)
+            idx_next = ((2 * (i + 1) + 1) * count) / (2 * missing)
+        else:
+            # Buggy mutation: (i + 1) * count // missing can hit count at i == missing - 1
+            idx_i = ((i + 1) * count) / missing
+            idx_next = ((i + 2) * count) / missing
+
+        ring_slots = z3.If(missing < buffers, missing, buffers)
+
+        violation = z3.Or(
+            idx_i < 0,
+            idx_i >= count,
+            z3.And(i + 1 < missing, idx_next <= idx_i),
+            ring_slots < 1,
+            ring_slots > buffers,
+            ring_slots > missing,
+        )
+        return premises, violation
+
+    premises, violation = build_model(use_midpoint=True)
+    mut_premises, mut_violation = build_model(use_midpoint=False)
+    assert_proven_invariant(
+        name="INV-CLU-11",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_clu_12_quantized_moe_bit_width_smem_bounds():
+    """INV-CLU-12: _EXPERT_GEMM tile selection keeps shared memory <= 101376 bytes across 2..6-bit affine formats."""
+
+    def build_model(*, guard_above_four: bool):
+        tag = "gt4" if guard_above_four else "eq5"
+        sm86_smem_limit = 101376
+        bn = 128
+        bk = 64
+        ap = bk + 8
+
+        bits = z3.Int(f"bits_{tag}")
+        premises = [
+            z3.Or(bits == 2, bits == 3, bits == 4, bits == 5, bits == 6),
+        ]
+
+        if guard_above_four:
+            bm = z3.If(bits > 4, 176, 192)
+        else:
+            # Pre-#6923 mutation: only bits == 5 shrank BM, overflowing sm_86 smem at 6-bit
+            bm = z3.If(bits == 5, 176, 192)
+
+        pack = (bk * bits) / 8
+        sa_bytes = 2 * bm * ap * 2
+        sb_bytes = 2 * bn * ap * 2
+        sq_bytes = 2 * bn * pack
+        total_smem = sa_bytes + sb_bytes + sq_bytes
+
+        violation = z3.Or(
+            (bk * bits) % 8 != 0,
+            pack <= 0,
+            total_smem > sm86_smem_limit,
+        )
+        return premises, violation
+
+    premises, violation = build_model(guard_above_four=True)
+    mut_premises, mut_violation = build_model(guard_above_four=False)
+    assert_proven_invariant(
+        name="INV-CLU-12",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_lora_01_multi_adapter_batch_homogeneity():
+    """INV-LORA-01: Scheduler._schedule_waiting never admits a request whose adapter differs from active batch."""
+
+    def build_model(*, enforce_homogeneity: bool):
+        tag = "safe" if enforce_homogeneity else "buggy"
+        batch_has_active = z3.Bool(f"batch_has_active_{tag}")
+        batch_adapter = z3.Int(f"batch_adapter_{tag}")  # 0 = base, >0 = adapter id
+        req_adapter = z3.Int(f"req_adapter_{tag}")
+
+        premises = [
+            batch_adapter >= 0,
+            req_adapter >= 0,
+        ]
+        admitted = (
+            z3.Or(z3.Not(batch_has_active), req_adapter == batch_adapter)
+            if enforce_homogeneity
+            else z3.BoolVal(True)
+        )
+        violation = z3.And(
+            batch_has_active,
+            admitted,
+            req_adapter != batch_adapter,
+        )
+        return premises, violation
+
+    premises, violation = build_model(enforce_homogeneity=True)
+    mut_premises, mut_violation = build_model(enforce_homogeneity=False)
+    assert_proven_invariant(
+        name="INV-LORA-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_lora_02_prefix_and_vlm_cache_adapter_isolation():
+    """INV-LORA-02: Distinct LoRA adapters never share a prefix cache key tuple and always start at token 0."""
+
+    def build_model(*, prepend_lora_key: bool):
+        tag = "safe" if prepend_lora_key else "buggy"
+        adapter_a = z3.Int(f"adapter_a_{tag}")
+        adapter_b = z3.Int(f"adapter_b_{tag}")
+        vlm_key = z3.Int(f"vlm_key_{tag}")
+        vlm_start = z3.Int(f"vlm_start_{tag}")
+
+        premises = [
+            adapter_a >= 0,
+            adapter_b >= 0,
+            adapter_a != adapter_b,
+            vlm_key >= 0,
+            vlm_start >= 0,
+        ]
+        effective_key_a = adapter_a * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        effective_key_b = adapter_b * 1000003 + vlm_key if prepend_lora_key else vlm_key
+        effective_start_a = (
+            z3.If(adapter_a > 0, 0, vlm_start) if prepend_lora_key else vlm_start
+        )
+
+        violation = z3.Or(
+            effective_key_a == effective_key_b,
+            z3.And(adapter_a > 0, effective_start_a != 0),
+        )
+        return premises, violation
+
+    premises, violation = build_model(prepend_lora_key=True)
+    mut_premises, mut_violation = build_model(prepend_lora_key=False)
+    assert_proven_invariant(
+        name="INV-LORA-02",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_lora_03_adapter_switch_lazy_wrapping_and_invalidation():
+    """INV-LORA-03: AdapterSwitch leaves projections unwrapped on base-only load and invalidates state iff active changes."""
+
+    def build_model(*, lazy_and_invalidate: bool):
+        tag = "safe" if lazy_and_invalidate else "buggy"
+        prev_active = z3.Int(f"prev_active_{tag}")  # 0 = base, >0 = adapter id
+        next_active = z3.Int(f"next_active_{tag}")
+        was_wrapped = z3.Bool(f"was_wrapped_{tag}")
+
+        premises = [
+            prev_active >= 0,
+            next_active >= 0,
+            z3.Implies(prev_active > 0, was_wrapped),
+        ]
+        now_wrapped = (
+            z3.Or(was_wrapped, next_active > 0)
+            if lazy_and_invalidate
+            else z3.BoolVal(True)
+        )
+        reset_called = (
+            (next_active != prev_active) if lazy_and_invalidate else z3.BoolVal(False)
+        )
+        violation = z3.Or(
+            # Base-only path must not wrap projections
+            z3.And(
+                z3.Not(was_wrapped), prev_active == 0, next_active == 0, now_wrapped
+            ),
+            # Selecting a non-base adapter must wrap projections
+            z3.And(next_active > 0, z3.Not(now_wrapped)),
+            # Changing active adapter must trigger projection-state invalidation
+            z3.And(next_active != prev_active, z3.Not(reset_called)),
+            # No-op select must not trigger redundant invalidation
+            z3.And(next_active == prev_active, reset_called),
+        )
+        return premises, violation
+
+    premises, violation = build_model(lazy_and_invalidate=True)
+    mut_premises, mut_violation = build_model(lazy_and_invalidate=False)
+    assert_proven_invariant(
+        name="INV-LORA-03",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_str_01_unstarted_stream_lease_release():
+    """INV-STR-01: _CleanupStreamingResponse guarantees exactly one lease release whether body iteration starts or aborts unstarted."""
+
+    def build_model(*, has_unstarted_cleanup: bool):
+        tag = "safe" if has_unstarted_cleanup else "buggy"
+        body_started = z3.Bool(f"body_started_{tag}")
+
+        premises = [z3.BoolVal(True)]
+        stream_finally_releases = z3.If(body_started, 1, 0)
+        unstarted_releases = (
+            z3.If(z3.Not(body_started), 1, 0) if has_unstarted_cleanup else z3.IntVal(0)
+        )
+        total_releases = stream_finally_releases + unstarted_releases
+        violation = total_releases != 1
+        return premises, violation
+
+    premises, violation = build_model(has_unstarted_cleanup=True)
+    mut_premises, mut_violation = build_model(has_unstarted_cleanup=False)
+    assert_proven_invariant(
+        name="INV-STR-01",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )

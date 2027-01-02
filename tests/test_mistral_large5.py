@@ -4,6 +4,7 @@ import base64
 import json
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -11,14 +12,19 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
+from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
+from omlx.patches.mistral_large5 import oq as mistral5_oq
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
     ModelConfig,
@@ -37,11 +43,12 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
-from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
+from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -551,7 +558,11 @@ def _write_release(path):
         name: (0.1 * mx.random.normal(shape, key=next(keys))).astype(mx.bfloat16)
         for name, shape in _release_shapes().items()
     }
-    for name in [n for n, t in tensors.items() if t.ndim == 2 and t.shape[1] % 32 == 0]:
+    for name in [
+        n
+        for n, t in tensors.items()
+        if t.ndim == 2 and t.shape[1] % 32 == 0 and not n.startswith("vision_encoder.")
+    ]:
         rows, cols = tensors[name].shape
         tensors[name.removesuffix("weight") + "qscale_weight"] = mx.ones(
             (rows, cols // 32)
@@ -683,7 +694,7 @@ def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     assert factory is not None
     assert factory.kind == "mistral_large5"
     session = factory.create_session(tok)
-    assert session.process_token(34).stream_text == "<think>\n"
+    assert session.process_token(34).stream_text == "<think>"
     assert session.process_token(100).stream_text == "hi"
     assert session.process_token(35).stream_text == "</think>"
 
@@ -1314,3 +1325,218 @@ def test_oqh_remains_v1_without_trellis() -> None:
 
     assert oqh_format.FORMAT_VERSION == 1
     assert not oqh_targets.supports({"model_type": "mistral_large5"})
+
+
+def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
+    backend = Tokenizer(WordLevel({"<unk>": 0, "a": 1}, unk_token="<unk>"))
+    boundaries = ["[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"]
+    backend.add_special_tokens(["[THINK]", "[/THINK]", *boundaries])
+    backend.save(str(tmp_path / "tokenizer.json"))
+    tokenizer = load_tokenizer(tmp_path)
+
+    assert prompt_opens_thinking(tokenizer, "[THINK]a") == (True, "<think>")
+    assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
+    for boundary in boundaries:
+        assert not prompt_opens_thinking(tokenizer, "[THINK]" + boundary)[0]
+
+
+def test_fp16_recast_keeps_image_features_finite() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    assert model.vision_tower is not None
+    down_proj = model.vision_tower.transformer.layers[-1].feed_forward.down_proj
+    down_proj.weight = mx.full(down_proj.weight.shape, 6e4)
+    model.set_dtype(mx.bfloat16)
+    ids = mx.array([[10, 10, 10, 10, 1]])
+    pixels = mx.random.normal((1, 3, 56, 56))
+    before = model.get_input_embeddings(ids, pixels, image_sizes=[(56, 56)])
+
+    cast_bf16_params_to_fp16(model)
+    after = model.get_input_embeddings(ids, pixels, image_sizes=[(56, 56)])
+
+    assert mx.allclose(after.inputs_embeds, before.inputs_embeds, atol=1e-2)
+    assert numerics_revision_for_model(model) == "fp16-recast-lm"
+
+
+def test_stacked_images_are_encoded_one_at_a_time() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    img = model.config.image_token_index
+    pixels = mx.random.normal((2, 3, 56, 56), key=mx.random.key(0))
+    sizes = mx.array([[56, 56], [28, 56]])
+    alone = [
+        model.get_input_embeddings(
+            mx.array([[img] * count]),
+            pixel_values=pixels[i : i + 1],
+            image_sizes=sizes[i : i + 1],
+        ).inputs_embeds
+        for i, count in enumerate((4, 2))
+    ]
+    tower = model.vision_tower
+    assert tower is not None
+    batches: list[int] = []
+
+    def tracked_tower(x, **kwargs):
+        batches.append(x.shape[0])
+        return tower(x, **kwargs)
+
+    model_any: Any = model
+    model_any.vision_tower = tracked_tower
+
+    stacked = model.get_input_embeddings(
+        mx.array([[img] * 6]), pixel_values=pixels, image_sizes=sizes
+    ).inputs_embeds
+
+    assert batches == [1, 1]
+    assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()
+
+
+def test_merge_image_features_preserves_bf16_values() -> None:
+    image_token = 9
+    input_ids = mx.array([[1, 1, 1], [9, 1, 9], [1, 9, 1]])
+    inputs_embeds = mx.ones((3, 3, 1), dtype=mx.bfloat16)
+    image_features = mx.array([[1 / 512], [2], [3]], dtype=mx.bfloat16)
+
+    merged = Model._merge_image_features(
+        image_token, image_features, inputs_embeds, input_ids
+    )
+
+    assert merged.dtype == mx.bfloat16
+    assert merged.squeeze(-1).tolist() == [[1, 1, 1], [1 / 512, 1, 2], [1, 3, 1]]
+    assert mx.all(inputs_embeds == 1).item()
+
+
+def test_preserve_thinking_false_drops_history_and_stays_append_only() -> None:
+    tok = _TemplateTok()
+    t1 = [{"role": "user", "content": "hi"}]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": [
+                {"type": "thinking", "thinking": "more"},
+                {"type": "text", "text": "answer"},
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+    ]
+    t3 = t2 + [{"role": "user", "content": "automated notice"}]
+    kept = tok.apply_chat_template(t2)
+    assert "[THINK]plan[/THINK][THINK]more[/THINK]answer" in kept
+    assert tok.apply_chat_template(t2, preserve_thinking=True) == kept
+
+    p1, p2, p3 = (
+        tok.apply_chat_template(t, preserve_thinking=False) for t in (t1, t2, t3)
+    )
+    assert p2 == p1 + "answer</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+    assert p3 == p2 + "[INST]automated notice[/INST]"
+
+
+def test_load_tokenizer_replaces_the_first_shipped_template_in_memory(tmp_path) -> None:
+    Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    first = "".join(
+        line
+        for line in CHAT_TEMPLATE.splitlines(keepends=True)
+        if "set keep_thinking" not in line
+    ).replace("keep_thinking and ", "")
+    path = tmp_path / "chat_template.jinja"
+    path.write_text(first, encoding="utf-8")
+    tokenizer = load_tokenizer(tmp_path)
+    assert tokenizer.chat_template == CHAT_TEMPLATE
+    assert path.read_text(encoding="utf-8") == first
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "reasoning_content": "old", "content": "answer"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "reasoning_content": "now", "content": "partial"},
+        ],
+        tokenize=False,
+        continue_final_message=True,
+        preserve_thinking=False,
+    )
+    assert prompt.endswith(
+        "[INST]hi[/INST]answer[INST]next[/INST][THINK]now[/THINK]partial"
+    )
+
+    path.write_text(first + "custom", encoding="utf-8")
+    assert load_tokenizer(tmp_path).chat_template == first + "custom"
+
+
+def test_snap_to_fp8_rounds_to_nearest_even_e4m3() -> None:
+    row = [1.0625, 1.1875, -0.0, 500.0, 0.0029296875, 0.0107421875] + [0.0] * 26
+    expected = [1.0, 1.25, -0.0, 448.0, 0.00390625, 0.01171875] + [0.0] * 26
+    weight = mx.array([row, [2 * v for v in row]], dtype=mx.bfloat16)
+    want = mx.array([expected, [2 * v for v in expected]], dtype=mx.bfloat16)
+    for scale in (mx.array([[1.0], [2.0]]), mx.array([[127], [128]], dtype=mx.uint8)):
+        got = mistral5_oq.snap_to_fp8(weight, scale)
+        assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
+    source = tmp_path / "release"
+    released = _write_release(source)
+    config = mistral5_oq.release_config(source)
+    sanitize = mistral5_oq.sanitizer(config, text_only=False)
+    index = oq._LazyTensorIndex(oq._source_weight_files(source), config=config)
+    plan = oq._DiscoveredPlan(oq._discover_sanitize_plan(sanitize, index), index)
+    raw = {k: v for k, v in released.items() if ".experts." not in k}
+    unsnapped = sanitize({k: v for k, v in raw.items() if "qscale" not in k})
+    changed = 0
+    for key, value in sanitize(raw).items():
+        assert mx.array_equal(plan.pop(key), value).item(), key
+        changed += not mx.array_equal(value, unsnapped[key]).item()
+    assert changed
+
+
+def test_oq_calibration_skips_lm_head_and_releases_embed_tokens(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (2, 16), key=mx.random.key(3))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    popped, embed_sizes = [], []
+    pop, forward = oq._DiscoveredPlan.pop, mistral5_oq._forward
+
+    def record_pop(plan, key):
+        popped.append(key)
+        return pop(plan, key)
+
+    def record_forward(language, *args):
+        embed_sizes.append(language.model.embed_tokens.weight.size)
+        return forward(language, *args)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", record_pop)
+    monkeypatch.setattr(mistral5_oq, "_forward", record_forward)
+    entries, _ = mistral5_oq.collect_checkpoint_imatrix(
+        source,
+        mistral5_oq.release_config(source),
+        calib_dataset="unused",
+        num_samples=len(tokens),
+        seq_length=tokens.shape[1],
+        progress_callback=None,
+        progress_start=0.0,
+        progress_end=1.0,
+    )
+    assert "language_model.model.embed_tokens.weight" in popped
+    assert "language_model.lm_head.weight" not in popped
+    assert embed_sizes == [0, 0]
+    assert entries["language_model.lm_head"].counts[0] == tokens.size
+
+
+@pytest.mark.parametrize(("block", "resident"), [(200, 1010), (3000, 3010)])
+def test_oq_calibration_bytes_count_embedding_or_largest_block(block, resident) -> None:
+    sizes = {
+        "tok_embeddings.weight": 1000,
+        "output.weight": 5000,
+        "norm.weight": 10,
+        "layers.0.attention.wq.weight": block,
+        "layers.2.attention.wq.weight": 100,
+    }
+    index = SimpleNamespace(
+        _index={key: (None, None, 0, size, None, None) for key, size in sizes.items()}
+    )
+    config = {"text_config": {"hybrid_layer_pattern": "M-*E"}}
+    assert mistral5_oq.calibration_bytes(index, config) == resident

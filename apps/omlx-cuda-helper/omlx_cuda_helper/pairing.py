@@ -118,10 +118,12 @@ class Joiner:
         caps: Callable[[], dict[str, Any]],
         http_port: int,
         *,
+        addresses: Callable[[], list[str]] | None = None,
         http: Callable[..., dict] = _http,
         poll_seconds: float = _POLL_SECONDS,
     ):
         self.state, self.caps, self.http_port = state, caps, http_port
+        self.addresses = addresses
         self._http, self._poll_seconds = http, poll_seconds
         self._lock = threading.Lock()
         self._attempt: dict[str, Any] | None = None
@@ -216,6 +218,7 @@ class Joiner:
                         status_token.encode()
                     ).hexdigest(),
                     "http_port": self.http_port,
+                    "addrs": list(self.addresses())[:8] if self.addresses else [],
                 },
                 10.0,
             )

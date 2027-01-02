@@ -236,7 +236,9 @@ class JacclLeaseStateMachine(RuleBasedStateMachine):
             except JacclCommunicatorBusyError:
                 return
             second.close()
-            raise AssertionError("Expected JacclCommunicatorBusyError while lease is held")
+            raise AssertionError(
+                "Expected JacclCommunicatorBusyError while lease is held"
+            )
 
     @rule()
     def release_lease(self) -> None:
@@ -276,14 +278,19 @@ def test_distributed_supervisor_and_engine_ignore_exit_during_stopping(
     supervisor._phase = phase
     supervisor._stderr = []
     supervisor.rank_ready_events = {}
-    supervisor._failure_reason = lambda: explicit_failure
-    supervisor._runtime_failure_reason = lambda: f"distributed job exited with code {returncode}"
+    sup_any: Any = supervisor
+    sup_any._failure_reason = lambda: explicit_failure
+    sup_any._runtime_failure_reason = (
+        lambda: f"distributed job exited with code {returncode}"
+    )
 
     sup_status = supervisor.status()
     if phase == "stopping" and explicit_failure is None:
         assert sup_status.phase == "stopping"
         assert sup_status.failure_reason is None
-    elif phase != "stopped" and (explicit_failure or (returncode is not None and phase != "stopping")):
+    elif phase != "stopped" and (
+        explicit_failure or (returncode is not None and phase != "stopping")
+    ):
         assert sup_status.phase == "failed"
 
     engine = object.__new__(DistributedBatchedEngine)
@@ -296,7 +303,10 @@ def test_distributed_supervisor_and_engine_ignore_exit_during_stopping(
             failure_reason=explicit_failure,
         )
     )
-    engine._mark_runtime_failed = lambda reason: setattr(engine, "_runtime_failed_reason", reason)
+    eng_any: Any = engine
+    eng_any._mark_runtime_failed = lambda reason: setattr(
+        engine, "_runtime_failed_reason", reason
+    )
 
     got_reason = engine.runtime_failed_reason
     if explicit_failure is not None:
@@ -313,10 +323,14 @@ def test_distributed_supervisor_and_engine_ignore_exit_during_stopping(
 
 
 @given(
-    budgets_gb=st.lists(st.integers(min_value=4, max_value=128), min_size=1, max_size=4),
+    budgets_gb=st.lists(
+        st.integers(min_value=4, max_value=128), min_size=1, max_size=4
+    ),
     reserve_gb=st.integers(min_value=1, max_value=4),
     shared_mb=st.integers(min_value=64, max_value=1024),
-    layer_mb=st.lists(st.integers(min_value=64, max_value=1024), min_size=1, max_size=24),
+    layer_mb=st.lists(
+        st.integers(min_value=64, max_value=1024), min_size=1, max_size=24
+    ),
     limit_offset=st.integers(min_value=0, max_value=24),
     copy_size_gb=st.integers(min_value=1, max_value=80),
     free_gb=st.integers(min_value=0, max_value=120),
@@ -428,6 +442,7 @@ def test_prefill_helper_wire_auth_and_array_roundtrip(
     # Mismatched token must raise ProtocolError
     s_host2, s_helper2 = socket.socketpair()
     try:
+
         def run_bad_server() -> None:
             try:
                 authenticate(s_helper2, wrong_token, server=True)
@@ -461,7 +476,9 @@ def test_prefill_helper_wire_auth_and_array_roundtrip(
     loopback_only=st.booleans(),
     fuzz_bytes=st.binary(min_size=0, max_size=64),
     consecutive_resets=st.integers(min_value=0, max_value=10_000_000),
-    timeout=st.floats(min_value=0.1, max_value=30.0, allow_nan=False, allow_infinity=False),
+    timeout=st.floats(
+        min_value=0.1, max_value=30.0, allow_nan=False, allow_infinity=False
+    ),
 )
 def test_discovery_wire_roundtrip_backoff_and_ssh_policy(
     nonce: int,
@@ -547,12 +564,24 @@ def test_cluster_shard_planner_and_tensor_split_invariants(
     )
 
     nodes = [
-        NodeBudget(node_id="rank0", capacity_bytes=node0_gib * gib, reserve_bytes=4 * gib, rank=0),
-        NodeBudget(node_id="rank1", capacity_bytes=node1_gib * gib, reserve_bytes=4 * gib, rank=1),
+        NodeBudget(
+            node_id="rank0",
+            capacity_bytes=node0_gib * gib,
+            reserve_bytes=4 * gib,
+            rank=0,
+        ),
+        NodeBudget(
+            node_id="rank1",
+            capacity_bytes=node1_gib * gib,
+            reserve_bytes=4 * gib,
+            rank=1,
+        ),
     ]
     total_usable = sum(n.usable_bytes for n in nodes)
 
-    if total_model <= total_usable and all(n.usable_bytes >= fixed + per_layer[0] for n in nodes):
+    if total_model <= total_usable and all(
+        n.usable_bytes >= fixed + per_layer[0] for n in nodes
+    ):
         try:
             plan = plan_unequal_pipeline(model, nodes, context_tokens=0)
         except PlanningError:
@@ -976,3 +1005,210 @@ def test_rank_prefill_guard_collective_voting_invariants(
 
     assert len(set(collective_rejects)) == 1
     assert collective_rejects[0] is any(local_rejects)
+
+
+@profile_settings(ci_max_examples=30)
+@given(
+    n_layers=st.integers(min_value=2, max_value=16),
+    head_dim_mult=st.integers(min_value=1, max_value=32),
+    index_dim_mult=st.integers(min_value=1, max_value=16),
+    ratios=st.lists(st.integers(min_value=1, max_value=8), min_size=16, max_size=16),
+    kv_mask=st.lists(st.booleans(), min_size=16, max_size=16),
+    idx_mask=st.lists(st.booleans(), min_size=16, max_size=16),
+)
+def test_deepseek_v41_kv_growth_slots_invariants(
+    n_layers: int,
+    head_dim_mult: int,
+    index_dim_mult: int,
+    ratios: list[int],
+    kv_mask: list[bool],
+    idx_mask: list[bool],
+) -> None:
+    from omlx.cluster.planner import _deepseek_v41_kv_growth_slots
+
+    head_dim = head_dim_mult * 16
+    index_dim = index_dim_mult * 32
+    kv_sources = [i for i in range(n_layers) if kv_mask[i]]
+    idx_sources = [i for i in range(n_layers) if idx_mask[i]]
+    if not kv_sources:
+        kv_sources = [0]
+
+    config = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "head_dim": head_dim,
+            "index_head_dim": index_dim,
+            "compress_ratios": ratios[:n_layers],
+            "kv_source_layer_ids": kv_sources,
+            "index_source_layer_ids": idx_sources,
+        },
+    }
+    slots = _deepseek_v41_kv_growth_slots(config, n_layers)
+    assert len(slots) == n_layers
+    expected_kv_row = head_dim // 2 + head_dim // 16
+    expected_idx_row = index_dim // 2 + index_dim // 32
+    kv_set, idx_set = set(kv_sources), set(idx_sources)
+
+    for layer_idx, layer_slots in enumerate(slots):
+        expected: list[tuple[int, int]] = []
+        if layer_idx in kv_set:
+            expected.append((expected_kv_row, ratios[layer_idx]))
+            if layer_idx in idx_set:
+                expected.append((expected_idx_row, ratios[layer_idx]))
+        assert list(layer_slots) == expected
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    adv_octets=st.lists(
+        st.integers(min_value=2, max_value=250),
+        min_size=0,
+        max_size=4,
+        unique=True,
+    ),
+    reachable_flags=st.lists(st.booleans(), min_size=4, max_size=4),
+    has_source=st.booleans(),
+    has_port=st.booleans(),
+)
+def test_nat_pairing_verified_join_addrs_invariants(
+    adv_octets: list[int],
+    reachable_flags: list[bool],
+    has_source: bool,
+    has_port: bool,
+) -> None:
+    from omlx.cluster.pairing import PairingManager, _PendingRequest
+
+    addrs = tuple(f"10.0.0.{o}" for o in adv_octets)
+    reachable = {addr for addr, ok in zip(addrs, reachable_flags) if ok}
+    source = "192.168.10.5" if has_source else ""
+
+    def fake_get(url: str, timeout: float) -> dict[str, str]:
+        del timeout
+        for ip in reachable:
+            if f"//{ip}:" in url:
+                return {"node_id": "peer-node"}
+        raise OSError("unreachable")
+
+    with tempfile.TemporaryDirectory(prefix="omlx_prop_pair_") as tmp:
+        mgr = PairingManager(
+            base_path=Path(tmp),
+            identity={"node_id": "coord-node", "friendly_name": "Coord"},
+            http_get=fake_get,
+        )
+        pending = _PendingRequest(
+            node_id="peer-node",
+            friendly_name="Peer",
+            addrs=list(addrs),
+            caps={},
+            ssh_public_key="",
+            ssh_host_public_key="",
+            code_salt=b"salt",
+            code_hash="hash",
+            created_at=0.0,
+            expires_at=300.0,
+            http_port=8850 if has_port else None,
+            source_addr=source,
+        )
+        verified = mgr._verified_join_addrs(pending)
+
+    assert len(verified) == len(set(verified))
+    if has_source:
+        assert source in verified
+    for addr in verified:
+        if addr != source:
+            assert has_port is True
+            assert addr in reachable
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    rcs=st.lists(
+        st.sampled_from([0, 1, 2, 127, 255]),
+        min_size=3,
+        max_size=3,
+    ),
+    timeout_s=st.floats(
+        min_value=0.05, max_value=10.0, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_bounded_ssh_probe_retry_invariants(
+    rcs: list[int],
+    timeout_s: float,
+) -> None:
+    import subprocess
+
+    from omlx.cluster.ssh_policy import _SSH_PROBE_ATTEMPTS, run_ssh_retrying
+
+    calls: list[float] = []
+
+    def fake_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        idx = len(calls)
+        calls.append(float(kwargs["timeout"]))
+        rc = rcs[min(idx, len(rcs) - 1)]
+        return subprocess.CompletedProcess(argv, rc, "", "")
+
+    with patch("omlx.cluster.ssh_policy.time.sleep", lambda _s: None):
+        res = run_ssh_retrying(
+            ["ssh", "peer", "true"], timeout=timeout_s, runner=fake_runner
+        )
+
+    assert 1 <= len(calls) <= _SSH_PROBE_ATTEMPTS
+    assert all(0.0 < t <= timeout_s + 1e-6 for t in calls)
+    first_non_255 = next((i for i, rc in enumerate(rcs) if rc != 255), None)
+    if first_non_255 is None:
+        assert len(calls) == _SSH_PROBE_ATTEMPTS
+        assert res.returncode == 255
+    else:
+        assert len(calls) == first_non_255 + 1
+        assert res.returncode == rcs[first_non_255]
+
+
+@profile_settings(ci_max_examples=40)
+@given(
+    count=st.integers(min_value=0, max_value=128),
+    resident=st.integers(min_value=0, max_value=140),
+)
+def test_layer_stream_spread_and_buffer_invariants(
+    count: int,
+    resident: int,
+) -> None:
+    from omlx.prefill_helper.streaming import BUFFERS, streamed_layers
+
+    indices = streamed_layers(count, resident)
+    missing = max(0, count - resident)
+    assert len(indices) == missing
+    assert indices == sorted(set(indices))
+    assert all(0 <= idx < count for idx in indices)
+    ring_slots = min(BUFFERS, missing)
+    assert 0 <= ring_slots <= BUFFERS
+    assert ring_slots <= missing
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    bits=st.sampled_from([2, 3, 4, 5, 6]),
+    n_experts=st.integers(min_value=1, max_value=128),
+)
+def test_quantized_moe_bit_width_packing_invariants(
+    bits: int,
+    n_experts: int,
+) -> None:
+    import sys
+
+    helper_root = str(Path(__file__).resolve().parents[2] / "apps" / "omlx-cuda-helper")
+    if helper_root not in sys.path:
+        sys.path.insert(0, helper_root)
+    from omlx_cuda_helper.families.qwen4_exp.kernels import _AFFINE_FORMATS
+
+    supported_bits = {b for b, _ in _AFFINE_FORMATS}
+    assert bits in supported_bits
+
+    sm86_limit = 101376
+    bn, bk = 128, 64
+    ap = bk + 8
+    bm = 176 if bits > 4 else 192
+    pack = (bk * bits) // 8
+    assert (bk * bits) % 8 == 0
+    total_smem = 2 * bm * ap * 2 + 2 * bn * ap * 2 + 2 * bn * pack
+    assert total_smem <= sm86_limit
+    assert n_experts * pack > 0

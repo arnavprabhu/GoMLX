@@ -62,9 +62,6 @@ from .utils.metal_sync import clear_thread_streams
 
 logger = logging.getLogger(__name__)
 
-# mlx: the first head dim 72 or 80 attention call fixes its padding for the process
-mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
-
 # Text that shows a client nothing: whitespace and whole tags such as <think>
 # or <|channel|>. Decided on shape, so no model's tag names live here.
 _BLANK_TEXT = re.compile(r"(?:\s|<[^<>\s]*>)*")
@@ -861,6 +858,8 @@ class EngineCore:
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
+        lora_adapter: str | None = None,
+        lora_cache_keys: tuple[str, ...] | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -899,6 +898,8 @@ class EngineCore:
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
+            lora_adapter=lora_adapter,
+            lora_cache_keys=lora_cache_keys,
             skip_cache_store=skip_cache_store,
             bypass_prefix_cache=bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,

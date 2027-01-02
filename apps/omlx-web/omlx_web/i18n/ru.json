@@ -418,6 +418,8 @@
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.max_concurrent": "Одновременные запросы",
   "settings.integrations.splash.max_concurrent_hint": "Сколько запросов каждая модель Splash обрабатывает одновременно. Auto — значение Splash по умолчанию, 4; остальные запросы ждут в очереди Splash. Требуется Splash 1.7.1 или новее; применяется при следующей загрузке модели.",
+  "settings.integrations.splash.exact_cached_states": "Точные кэшированные состояния",
+  "settings.integrations.splash.exact_cached_states_hint": "Восстанавливает кэшированные диалоги бит в бит вместо 8-битных кодов, которые могут менять выбор близких токенов. Каждое кэшированное состояние занимает примерно в четыре раза больше памяти и места на SSD, а промпты, закэшированные до переключения, будут прочитаны заново. Требуется Splash 1.7.0 или новее; применяется при следующей загрузке модели.",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
@@ -811,7 +813,7 @@
   "modal.model_settings.qwen_ane_tune_applied": "Applied",
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Может снизить качество",
-  "modal.model_settings.qwen_oq_a8_hint": "Выполняет префилл с INT8-активациями на поддерживаемых моделях Qwen, DeepSeek V4.1 и MiniMax M3. Требуется M5 или новее и нативные ядра. Качество вывода может измениться; нельзя сочетать с префиллом на ANE. Применяется после перезагрузки модели.",
+  "modal.model_settings.qwen_oq_a8_hint": "Выполняет префилл с INT8-активациями на поддерживаемых моделях Qwen, DeepSeek V4.1, MiniMax M3 и Mistral Large 5. Требуется M5 или новее и нативные ядра. Качество вывода может измениться; нельзя сочетать с префиллом на ANE. Применяется после перезагрузки модели.",
   "modal.model_settings.moe_expert_offload_speculative_hint_v41": "Можно сочетать с Lightning MTP: черновая голова остаётся в памяти, а эксперты основной модели загружаются с SSD. Нельзя сочетать с VLM MTP или DFlash.",
   "modal.model_settings.moe_expert_offload_resident_range": "(5-95)",
   "modal.model_settings.lightning_mtp": "Lightning MTP",
@@ -1659,5 +1661,7 @@
   "settings.search.status_many": "Найдено настроек: {count}.",
   "settings.search.status_empty": "Нет настроек, соответствующих «{query}».",
   "settings.search.status_switched_tab": "Переключено на «{tab}».",
-  "settings.search.status_cleared": "Поиск очищен."
+  "settings.search.status_cleared": "Поиск очищен.",
+  "cluster.accelerator.version_update_helper": "Требуется обновить помощника",
+  "modal.model_settings.prefill_helper_update_required": "Требуется обновить помощника. На этом помощнике версия {version}; для полной скорости этой версии {product_name} нужна {needed}. Выполните docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
 }

@@ -582,6 +582,8 @@
   "settings.integrations.splash.max_concurrent_hint": "Wie viele Anfragen jedes Splash-Modell gleichzeitig bedient. Automatisch nutzt Splashs Standard von 4; weitere Anfragen warten in Splashs Warteschlange. Benötigt Splash 1.7.1 oder neuer und gilt ab dem nächsten Laden des Modells.",
   "settings.integrations.splash.ane_prefill": "Prefill auf der Neural Engine",
   "settings.integrations.splash.ane_prefill_hint": "Splash darf Teile langer Prompts auf der Neural Engine verarbeiten, wenn dies schneller ist.",
+  "settings.integrations.splash.exact_cached_states": "Exakte gecachte Zustände",
+  "settings.integrations.splash.exact_cached_states_hint": "Stellt gecachte Unterhaltungen Bit für Bit wieder her statt aus 8-Bit-Codes, die knappe Token-Entscheidungen verändern können. Jeder gecachte Zustand braucht etwa viermal so viel Arbeitsspeicher und SSD-Platz, und vor der Umstellung gecachte Prompts werden neu gelesen. Benötigt Splash 1.7.0 oder neuer und wirkt nach dem nächsten Laden des Modells.",
   "settings.integrations.splash.running": "Läuft",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
@@ -1389,7 +1391,7 @@
   "modal.model_settings.qwen_ane_tune_throughput": "Prompt-Token/s",
   "modal.model_settings.qwen_oq_a8": "Qwen-Prefill mit INT8-Aktivierungen",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Kann die Qualität mindern",
-  "modal.model_settings.qwen_oq_a8_hint": "Führt den Prefill mit INT8-Aktivierungen auf unterstützten Qwen-, DeepSeek-V4.1- und MiniMax-M3-Modellen aus. Erfordert M5 oder neuer und die nativen Kernel. Die Ausgabequalität kann sich ändern. Nicht mit ANE-Prefill kombinierbar. Wirkt nach dem Neuladen des Modells.",
+  "modal.model_settings.qwen_oq_a8_hint": "Führt den Prefill mit INT8-Aktivierungen auf unterstützten Qwen-, DeepSeek-V4.1-, MiniMax-M3- und Mistral-Large-5-Modellen aus. Erfordert M5 oder neuer und die nativen Kernel. Die Ausgabequalität kann sich ändern. Nicht mit ANE-Prefill kombinierbar. Wirkt nach dem Neuladen des Modells.",
   "modal.model_settings.qwen_oq_a8_min_tokens": "Minimale Anzahl an Prompt-Token",
   "modal.model_settings.moe_expert_offload": "MoE-Expertenauslagerung",
   "modal.model_settings.moe_expert_offload_hint": "Mixture-of-Experts-Gewichte bei Bedarf aus dem Checkpoint streamen und nur einen Teil im Arbeitsspeicher halten. Ermöglicht MoE-Modelle, die größer als der Arbeitsspeicher sind, verlangsamt jedoch die Decodierung. Erfordert Neuladen.",
@@ -2549,7 +2551,6 @@
   "acc_bench.progress.cancelling": "Wird abgebrochen...",
   "live_updates.pause": "Updates pausieren",
   "live_updates.resume": "Updates fortsetzen",
-  "live_updates.pause_aria_label": "Live-Updates pausieren",
   "live_updates.refresh": "Aktualisieren",
   "live_updates.announced.paused": "Live-Updates pausiert.",
   "live_updates.announced.resumed": "Live-Updates fortgesetzt.",
@@ -2558,5 +2559,7 @@
   "settings.search.status_many": "{count} passende Einstellungen.",
   "settings.search.status_empty": "Keine passenden Einstellungen für „{query}“.",
   "settings.search.status_switched_tab": "Gewechselt zu {tab}.",
-  "settings.search.status_cleared": "Suche geleert."
+  "settings.search.status_cleared": "Suche geleert.",
+  "cluster.accelerator.version_update_helper": "Update des Helfers erforderlich",
+  "modal.model_settings.prefill_helper_update_required": "Update des Helfers erforderlich. Dieser Helfer läuft mit {version}; dieses {product_name} braucht {needed} für volle Geschwindigkeit. Führe docker pull ghcr.io/arnavprabhu/omlx-cuda-helper aus, entferne den Container omlx-helper und starte ihn mit demselben docker-run-Befehl neu."
 }

@@ -577,6 +577,8 @@
   "settings.integrations.splash.max_concurrent_hint": "Kolik požadavků obsluhuje každý model Splash současně. Auto použije výchozí hodnotu Splash 4; další požadavky čekají ve frontě Splash. Vyžaduje Splash 1.7.1 nebo novější a platí od dalšího načtení modelu.",
   "settings.integrations.splash.ane_prefill": "Prefill na Neural Engine",
   "settings.integrations.splash.ane_prefill_hint": "Nechat Splash spustit část dlouhých promptů na Neural Engine, když je to rychlejší.",
+  "settings.integrations.splash.exact_cached_states": "Přesné uložené stavy",
+  "settings.integrations.splash.exact_cached_states_hint": "Obnoví uložené konverzace bit po bitu místo z 8bitových kódů, které mohou změnit těsnou volbu tokenů. Každý uložený stav zabere přibližně čtyřikrát více paměti a místa na SSD a prompty uložené před přepnutím se znovu načtou. Vyžaduje Splash 1.7.0 nebo novější a projeví se při příštím načtení modelu.",
   "settings.integrations.splash.running": "Spuštěn",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.download": "Download",
@@ -1384,7 +1386,7 @@
   "modal.model_settings.qwen_ane_tune_test": "Test",
   "modal.model_settings.qwen_oq_a8": "Prefill s aktivacemi INT8",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Může snížit kvalitu",
-  "modal.model_settings.qwen_oq_a8_hint": "Spouští prefill s aktivacemi INT8 na podporovaných modelech Qwen, DeepSeek V4.1 a MiniMax M3. Vyžaduje M5 nebo novější a nativní jádra. Kvalita výstupu se může změnit a nelze to kombinovat s prefillem na ANE. Projeví se po opětovném načtení modelu.",
+  "modal.model_settings.qwen_oq_a8_hint": "Spouští prefill s aktivacemi INT8 na podporovaných modelech Qwen, DeepSeek V4.1, MiniMax M3 a Mistral Large 5. Vyžaduje M5 nebo novější a nativní jádra. Kvalita výstupu se může změnit a nelze to kombinovat s prefillem na ANE. Projeví se po opětovném načtení modelu.",
   "modal.model_settings.qwen_oq_a8_min_tokens": "Minimální tokeny promptu",
   "modal.model_settings.moe_expert_offload": "Offload expertů MoE",
   "modal.model_settings.moe_expert_offload_hint": "Proudově načítat váhy Mixture-of-Experts z checkpointu podle potřeby a udržovat jen část rezidentní. Spustí i modely MoE větší než paměť za cenu rychlosti dekódování. Vyžaduje opětovné načtení.",
@@ -2532,9 +2534,10 @@
   "acc_bench.progress.cancelling": "Rušení...",
   "live_updates.pause": "Pozastavit aktualizace",
   "live_updates.resume": "Obnovit aktualizace",
-  "live_updates.pause_aria_label": "Pozastavit živé aktualizace",
   "live_updates.refresh": "Obnovit",
   "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
   "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
-  "live_updates.announced.refreshed": "Telemetrie obnovena."
+  "live_updates.announced.refreshed": "Telemetrie obnovena.",
+  "cluster.accelerator.version_update_helper": "Je nutná aktualizace pomocníka",
+  "modal.model_settings.prefill_helper_update_required": "Je nutná aktualizace pomocníka. Tento pomocník má verzi {version}; toto {product_name} potřebuje pro plnou rychlost {needed}. Spusťte docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, odstraňte kontejner omlx-helper a spusťte ho znovu stejným příkazem docker run."
 }

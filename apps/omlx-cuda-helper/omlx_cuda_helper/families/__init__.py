@@ -20,16 +20,18 @@ class Family:
     module: str
     # The oQh format version the family's stages read, None for none.
     oqh: int | None = None
+    streams: bool = False
 
 
 FAMILIES: dict[str, Family] = {
-    "qwen4_exp": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1),
-    "qwen4_moe": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1),
-    "minimax_m3_vl": Family(1, "omlx_cuda_helper.families.minimax_m3_vl"),
-    "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next", oqh=1),
+    "qwen4_exp": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1, streams=True),
+    "qwen4_moe": Family(1, "omlx_cuda_helper.families.qwen4_exp", oqh=1, streams=True),
+    "minimax_m3_vl": Family(1, "omlx_cuda_helper.families.minimax_m3_vl", streams=True),
+    "glm5_next": Family(1, "omlx_cuda_helper.families.glm5_next", oqh=1, streams=True),
     "deepseek_v41": Family(1, "omlx_cuda_helper.families.deepseek_v41", oqh=1),
-    "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", oqh=1),
+    "qwen3_5": Family(1, "omlx_cuda_helper.families.qwen3_5", oqh=1, streams=True),
     "inkling2": Family(1, "omlx_cuda_helper.families.inkling2"),
+    "muse_glimmer": Family(1, "omlx_cuda_helper.families.muse_glimmer", streams=True),
 }
 
 
@@ -42,6 +44,11 @@ def oqh_formats() -> dict[str, int]:
     return {name: f.oqh for name, f in FAMILIES.items() if f.oqh is not None}
 
 
+def streaming() -> list[str]:
+    """Model types whose layers may read their weights for each group of chunks."""
+    return [name for name, family in FAMILIES.items() if family.streams]
+
+
 def planner(model_type: str) -> ModuleType:
     """The family's GPU-free part: ``plan`` and ``FIRST_STAGE_MIN``."""
     return importlib.import_module(FAMILIES[model_type].module)
@@ -52,9 +59,7 @@ def stage_module(model_type: str) -> ModuleType:
     return importlib.import_module(FAMILIES[model_type].module + ".stage")
 
 
-def load_stage(
-    model_type: str, model_dir: str | Path, first: int, last: int
-) -> Any:
+def load_stage(model_type: str, model_dir: str | Path, first: int, last: int) -> Any:
     """Instantiate the stage for ``model_type`` over layers ``[first, last)``."""
     mod = stage_module(model_type)
     loader = getattr(mod, "load_stage", None) or mod.Stage

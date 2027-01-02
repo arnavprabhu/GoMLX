@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Callable, Sequence
@@ -34,6 +35,7 @@ class ExactPrefixCache(Protocol):
         tokens: list[int],
         *,
         promote_to_hot_cache: bool,
+        extra_keys: tuple[Any, ...] | None = None,
     ) -> list[Any] | None: ...
 
     def store_exact_prefix(
@@ -42,6 +44,8 @@ class ExactPrefixCache(Protocol):
         tokens: list[int],
         cache_data: list[dict[str, Any]],
         model_cache_config: Any = ...,
+        *,
+        extra_keys: tuple[Any, ...] | None = None,
     ) -> Any: ...
 
 
@@ -116,6 +120,7 @@ def run_specprefill_target_prefill(
         # ``draft_prefix_cache.fetch_cache``/``reconstruct_cache`` to reuse the
         # draft-model prefix instead of re-scoring from scratch.
         static_prefix_cached_tokens = 0
+        extra_cache_keys = getattr(request, "vlm_extra_keys_for_cache", None)
         if exact_prefix_cache is not None and static_prefix_tokens:
             full_static_prefix_tokens = list(static_prefix_tokens)
             # Build the lazy restore chain on the target stream; otherwise the
@@ -125,6 +130,7 @@ def run_specprefill_target_prefill(
                     f"{request.request_id}:specprefill-static-restore",
                     full_static_prefix_tokens,
                     promote_to_hot_cache=promote_static_prefix_to_hot_cache,
+                    extra_keys=extra_cache_keys,
                 )
                 if restored_cache is not None:
                     restore_cache = getattr(target_model, "restore_cache", None)
@@ -188,11 +194,28 @@ def run_specprefill_target_prefill(
                         prompt_cache
                     )
                     if extracted_states:
+                        store_kwargs: dict[str, Any] = {
+                            "model_cache_config": model_cache_config,
+                        }
+                        supports_extra_keys = False
+                        try:
+                            store_params = inspect.signature(
+                                exact_prefix_cache.store_exact_prefix
+                            ).parameters.values()
+                            supports_extra_keys = any(
+                                param.name == "extra_keys"
+                                or param.kind is inspect.Parameter.VAR_KEYWORD
+                                for param in store_params
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                        if supports_extra_keys:
+                            store_kwargs["extra_keys"] = extra_cache_keys
                         exact_prefix_cache.store_exact_prefix(
                             f"{request.request_id}:specprefill-static-store",
                             list(static_prefix_tokens),
                             extracted_states,
-                            model_cache_config=model_cache_config,
+                            **store_kwargs,
                         )
                 except Exception as error:
                     log.debug(

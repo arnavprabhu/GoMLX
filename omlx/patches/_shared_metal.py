@@ -763,6 +763,9 @@ def build_sdpa_pass2_source(*, gated: bool = False, rows_indexed: bool = False) 
 
     for (int b = 0; b < BLOCKS / BN; ++b) {{
         U factor = fast::exp(mp[simd_gid] - max_score);
+        if constexpr (metal::is_same_v<T, half>) {{
+            factor *= sp[simd_gid];
+        }}
         for (int i = 0; i < elem_per_thread; i++) {{
             o[i] += factor * static_cast<U>(pp[i]);
         }}
