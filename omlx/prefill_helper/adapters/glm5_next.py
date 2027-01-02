@@ -10,6 +10,8 @@ cache of each kind in the stage, so both Macs build them from their own layers.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterator
 from typing import Any
 
 import mlx.core as mx
@@ -36,33 +38,33 @@ def _run_layers(
     cache: list,
     first: int = 0,
     capture: Capture | None = None,
-) -> mx.array:
+) -> Iterator[mx.array]:
     """``layers`` (global ids from ``first``) on the 4-D streams, with the
     vendored forward's masks and prefill memory policy. A drafter reads a
     layer with its streams averaged."""
-    linear = next((c for layer, c in zip(layers, cache) if layer.is_linear), None)
-    sparse = next((c for layer, c in zip(layers, cache) if not layer.is_linear), None)
-    x = h[:, :, 0]
-    fa_mask = create_attention_mask(
-        x, sparse[0] if sparse is not None else None, return_array=True
-    )
-    ssm_mask = create_ssm_mask(x, linear)
+    masks: dict[bool, Any] = {}
     pipeline = (
         LayerPipeline(on_evaluated=mx.clear_cache, lazy_last=True)
         if h.shape[1] >= 256
         else None
     )
     for i, (layer, c) in enumerate(zip(layers, cache), first):
-        h = layer(h, mask=ssm_mask if layer.is_linear else fa_mask, cache=c)
+        if layer.is_linear not in masks:
+            masks[layer.is_linear] = (
+                create_ssm_mask(h, c)
+                if layer.is_linear
+                else create_attention_mask(h, c[0], return_array=True)
+            )
+        h = layer(h, mask=masks[layer.is_linear], cache=c)
         extra = []
         if capture is not None and i in capture.layers:
             capture.take(i, h.mean(axis=2))
             extra.append(capture.out[i])
         if pipeline is not None:
             pipeline.push(h, *extra)
-    if pipeline is not None:
-        pipeline.drain()
-    return h
+            if layer is layers[-1]:
+                pipeline.drain()
+        yield h
 
 
 def _sparse_rows(item: Any) -> tuple[int, int]:
@@ -106,6 +108,7 @@ def _append_sparse(i: int, item: Any, state: Arrays) -> None:
 class Glm5NextAdapter(StageAdapter):
     model_types = ("glm5_next",)
     contract = 1
+    streams_layers = True
     captures_layers = True
 
     def resident(self, tensor: str) -> bool:
@@ -118,17 +121,18 @@ class Glm5NextAdapter(StageAdapter):
         if "mtp" in lm:
             del lm["mtp"]
 
-    def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
+    def load_first(
+        self, path: str, k: int, a8_min_tokens: int | None = None, stream: Any = None
+    ) -> Any:
         # Layers past the cut have no weights here; they are dropped before
         # anything is evaluated.
-        return load_vlm_first(
-            self,
-            path,
-            k,
-            before_eval=lambda _model, lm: apply_moe_gate_up_fusion(lm),
-        )
+        def before_eval(_model: Any, lm: Any) -> None:
+            for part in stream.attach(lm.model.layers) if stream else [lm]:
+                apply_moe_gate_up_fusion(part)
 
-    def run_first(
+        return load_vlm_first(self, path, k, before_eval=before_eval)
+
+    def first_layers(
         self,
         lm: Any,
         cache: list,
@@ -136,28 +140,22 @@ class Glm5NextAdapter(StageAdapter):
         next_tokens: int,
         inputs: HostArrays | None = None,
         capture: Capture | None = None,
-    ) -> tuple[Arrays, Arrays]:
-        layers = lm.model.layers
-        before = {
-            i: _sparse_rows(c)
-            for i, (layer, c) in enumerate(zip(layers, cache))
-            if not layer.is_linear
-        }
+    ) -> Iterator[tuple[Arrays, Arrays]]:
         h = lm.model.embed_tokens(tokens)
         h = mx.contiguous(
             mx.broadcast_to(
                 h[:, :, None, :], (*h.shape[:2], lm.model.hc_mult, h.shape[-1])
             )
         )
-        h = _run_layers(h, layers, cache, capture=capture)
-        state: Arrays = {}
+        layers = lm.model.layers
+        run = _run_layers(h, layers, cache, capture=capture)
         for i, (layer, c) in enumerate(zip(layers, cache)):
+            before = (0, 0) if layer.is_linear else _sparse_rows(c)
+            h = next(run)
             if layer.is_linear:
-                state[f"{i}.conv"], state[f"{i}.rec"] = c[0], c[1]
+                yield {"h": h}, {f"{i}.conv": c[0], f"{i}.rec": c[1]}
             else:
-                state.update(_sparse_state(i, c, before[i]))
-        mx.eval(h, list(state.values()), list(capture.out.values()) if capture else [])
-        return {"h": h}, state
+                yield {"h": h}, _sparse_state(i, c, before)
 
     def _run_rest(
         self,
@@ -168,7 +166,8 @@ class Glm5NextAdapter(StageAdapter):
         boundary: Arrays,
         capture: Capture | None,
     ) -> Any:
-        h = _run_layers(boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
+        run = _run_layers(boundary["h"], lm.model.layers[k:], cache[k:], k, capture)
+        (h,) = deque(run, maxlen=1)
         if not prompt_priming.capture_eligible(lm, cache):
             return None
         # Lightning MTP primes its head from the normed hidden of every chunk.

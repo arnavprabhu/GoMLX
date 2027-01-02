@@ -24,7 +24,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..admin._path_confinement import resolve_confined_model_path
-from ..exceptions import ModelBusyError, ModelNotFoundError
+from ..exceptions import (
+    InsufficientMemoryError,
+    ModelBusyError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+    ModelUnavailableError,
+)
 from . import transport as _transport
 from .autoconfigure import (
     STRATEGIES,
@@ -2936,6 +2942,8 @@ async def _activate_and_report(
                 logger.exception(
                     "Could not restore the cluster registry for %s", model_id
                 )
+            if isinstance(exc, (ModelTooLargeError, InsufficientMemoryError)):
+                raise
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
                     f"Cluster readiness check failed: {exc}"
@@ -2955,6 +2963,8 @@ async def _activate_and_report(
         ) from exc
     except DistributedLaunchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, PlanningError, ValueError) as exc:
@@ -3380,13 +3390,19 @@ async def load_cluster_deployment(deployment_id: str):
         model_id = _resolve_or_register_cluster_model(pool, deployment)
         entry = pool.get_entry(model_id)
         resident = getattr(entry, "engine", None) if entry is not None else None
-        if resident is not None and (
-            getattr(resident, "runtime_failed_reason", None)
+        if (
+            getattr(entry, "load_failed", False)
+            or getattr(resident, "runtime_failed_reason", None)
             or getattr(entry, "pending_unload_reason", None)
         ):
             await pool.prepare_cluster_reload(model_id)
         engine = await pool.get_engine(model_id)
-        if getattr(engine, "deployment", None) != deployment:
+        loaded_deployment = getattr(engine, "deployment", None)
+        if (
+            loaded_deployment is None
+            or loaded_deployment.deployment_id != deployment.deployment_id
+            or loaded_deployment.plan_hash != deployment.plan_hash
+        ):
             raise DistributedLaunchError(
                 "engine pool did not load the configured distributed plan"
             )
@@ -3404,8 +3420,10 @@ async def load_cluster_deployment(deployment_id: str):
             status_code=409,
             detail="The model is already changing state; wait and try again.",
         ) from exc
-    except (DistributedLaunchError, RuntimeError) as exc:
+    except (DistributedLaunchError, ModelUnavailableError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

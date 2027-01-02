@@ -503,7 +503,7 @@ class DiscoveredModel:
         None  # Declared context length from config.json (None if unknown)
     )
     source_type: str = "local"  # "local", "hf_cache", "ollama", or "lmstudio"
-    source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
+    source_repo_id: str | None = None
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
@@ -2656,13 +2656,21 @@ def discover_models(
                     has_children = True
                     _register_adapter(adapters, child, child.name)
                 elif _register_gguf_folder(
-                    models, child, gguf_root, source_type=default_source_type
+                    models,
+                    child,
+                    gguf_root,
+                    source_type=default_source_type,
+                    source_repo_id=f"{subdir.name}/{child.name}",
                 ) or _skip_splash_package(child):
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
                     _register_model(
-                        models, child, child.name, source_type=default_source_type
+                        models,
+                        child,
+                        child.name,
+                        source_type=default_source_type,
+                        source_repo_id=f"{subdir.name}/{child.name}",
                     )
 
             if not has_children:
