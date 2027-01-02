@@ -573,16 +573,62 @@ class EnginePoolReservationAndTeardownStateMachine(RuleBasedStateMachine):
         self.loop.run_until_complete(self.pool.release_engine(mid))
         self._drain_pending_tasks()
 
-    @rule(mid=models, allow_pinned=st.booleans())
-    def mark_and_unload_pending_under_lock(self, mid: str, allow_pinned: bool) -> None:
+    @rule(
+        mid=models,
+        reason=st.sampled_from(
+            [
+                "property pending unload",
+                "delete Splash SSD cache",
+                "memory pressure eviction",
+                "hard memory pressure",
+                "manual unload",
+                "manual admin unload",
+            ]
+        ),
+        allow_pinned=st.booleans(),
+        abort_requested=st.booleans(),
+    )
+    def mark_and_unload_pending_under_lock(
+        self,
+        mid: str,
+        reason: str,
+        allow_pinned: bool,
+        abort_requested: bool,
+    ) -> None:
         async def _step() -> None:
             async with self.pool._lock:
                 self.pool._mark_pending_unload_locked(
                     mid,
-                    "property pending unload",
-                    abort_requested=True,
+                    reason,
+                    abort_requested=abort_requested,
                     allow_pinned=allow_pinned,
                 )
+                await asyncio.wait_for(
+                    self.pool._unload_pending_if_idle_locked(mid),
+                    timeout=1.0,
+                )
+
+        self.loop.run_until_complete(_step())
+        self._drain_pending_tasks()
+
+    @rule(
+        mid=models,
+        residency_seconds=st.sampled_from([-1, 0, 30, 300]),
+    )
+    def apply_request_residency(self, mid: str, residency_seconds: int) -> None:
+        self.loop.run_until_complete(
+            self.pool.apply_request_residency(mid, residency_seconds)
+        )
+        self._drain_pending_tasks()
+
+    @rule(mid=models, pinned=st.booleans())
+    def toggle_pin(self, mid: str, pinned: bool) -> None:
+        async def _step() -> None:
+            async with self.pool._lock:
+                entry = self.pool._entries.get(mid)
+                if entry is None:
+                    return
+                entry.is_pinned = pinned
                 await asyncio.wait_for(
                     self.pool._unload_pending_if_idle_locked(mid),
                     timeout=1.0,
@@ -662,6 +708,9 @@ class EnginePoolReservationAndTeardownStateMachine(RuleBasedStateMachine):
             assert entry.reserved_load_memory >= 0
             if not entry.is_loading:
                 assert entry.reserved_load_memory == 0
+            if entry.pending_unload_reason is None:
+                assert entry.abort_requested is False
+                assert entry.pending_unload_allow_pinned is False
             if entry.engine is None:
                 assert entry.pending_unload_reason is None
                 assert entry.abort_requested is False

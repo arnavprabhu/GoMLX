@@ -317,7 +317,7 @@ test('cancelRenamingChat and saveRenamedChat restore focus to chat select button
     assert.equal(doc.activeElement, mainContent);
 });
 
-test('commitRenamingPromptProfile and cancelRenamingPromptProfile restore focus to profile row button or #main-content', () => {
+test('commitRenamingPromptProfile and cancelRenamingPromptProfile restore focus to profile row button or #main-content', async () => {
     const mainContent = makeFocusable('main-content', { tabIndex: -1 });
     const renamedBtn = makeFocusable('profile-btn-new');
     const origBtn = makeFocusable('profile-btn-orig');
@@ -365,7 +365,7 @@ test('commitRenamingPromptProfile and cancelRenamingPromptProfile restore focus 
             querySelector: (s) => (s === 'button' ? renamedBtn : null),
         },
     ];
-    app.commitRenamingPromptProfile();
+    await app.commitRenamingPromptProfile();
     flushNextTicks();
     assert.equal(doc.activeElement, renamedBtn);
 
