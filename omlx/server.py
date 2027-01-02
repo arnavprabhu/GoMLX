@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from .model_settings import ModelSettingsManager
 
 import anyio
+import pydantic_core
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi import Request as FastAPIRequest
 from fastapi.encoders import jsonable_encoder
@@ -109,12 +110,7 @@ from .api.anthropic_utils import (
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
 from .api.decisions_models import DecisionRequest
-from .api.embedding_models import (
-    EmbeddingData,
-    EmbeddingRequest,
-    EmbeddingResponse,
-    EmbeddingUsage,
-)
+from .api.embedding_models import EmbeddingRequest
 from .api.embedding_utils import (
     encode_embedding_base64,
     find_non_finite_embeddings,
@@ -4661,6 +4657,91 @@ async def load_model_public(
 # =============================================================================
 
 
+_EMBEDDING_JSON_FLOAT_CHUNK_BUDGET = 65_536
+
+
+def _prepare_embeddings_payload(
+    embeddings: Sequence[Sequence[float]],
+    dimensions: int | None,
+    encoding_format: str,
+) -> tuple[list[int], list[list[float] | str]]:
+    """Validate finiteness and format embeddings off the event loop."""
+    non_finite = find_non_finite_embeddings(embeddings)
+    if non_finite:
+        return non_finite, []
+
+    formatted: list[list[float] | str] = []
+    for raw_embedding in embeddings:
+        embedding = (
+            raw_embedding if isinstance(raw_embedding, list) else list(raw_embedding)
+        )
+        if dimensions and dimensions < len(embedding):
+            embedding = truncate_embedding(embedding, dimensions)
+
+        if encoding_format == "base64":
+            formatted.append(encode_embedding_base64(embedding))
+        else:
+            formatted.append(embedding)
+
+    return [], formatted
+
+
+async def _serialize_embeddings_response_json(
+    formatted_embeddings: Sequence[list[float] | str],
+    *,
+    model: str,
+    total_tokens: int,
+    float_chunk_budget: int = _EMBEDDING_JSON_FLOAT_CHUNK_BUDGET,
+) -> bytes:
+    """Serialize an OpenAI-compatible embeddings payload in bounded chunks."""
+    parts: list[bytes] = [b'{"object":"list","data":[']
+    chunk_items: list[dict[str, Any]] = []
+    chunk_cost = 0
+    wrote_chunk = False
+
+    for index, formatted_embedding in enumerate(formatted_embeddings):
+        item_cost = (
+            max(1, len(formatted_embedding) // 4)
+            if isinstance(formatted_embedding, str)
+            else max(1, len(formatted_embedding))
+        )
+        if chunk_items and chunk_cost + item_cost > float_chunk_budget:
+            if wrote_chunk:
+                parts.append(b",")
+            parts.append(pydantic_core.to_json(chunk_items)[1:-1])
+            wrote_chunk = True
+            chunk_items = []
+            chunk_cost = 0
+            await asyncio.sleep(0)
+
+        chunk_items.append(
+            {
+                "object": "embedding",
+                "index": index,
+                "embedding": formatted_embedding,
+            }
+        )
+        chunk_cost += item_cost
+
+    if chunk_items:
+        if wrote_chunk:
+            parts.append(b",")
+        parts.append(pydantic_core.to_json(chunk_items)[1:-1])
+
+    tail = pydantic_core.to_json(
+        {
+            "model": model,
+            "usage": {
+                "prompt_tokens": total_tokens,
+                "total_tokens": total_tokens,
+            },
+        }
+    )
+    parts.append(b"],")
+    parts.append(tail[1:])
+    return b"".join(parts)
+
+
 @app.post("/v1/embeddings")
 async def create_embeddings(
     request: EmbeddingRequest,
@@ -4735,7 +4816,12 @@ async def create_embeddings(
         # A NaN/Inf vector has no JSON representation: FastAPI would ship it
         # as null-filled arrays inside a 200, and a RAG pipeline stores the
         # corrupt vectors without noticing. Fail the request instead.
-        non_finite = find_non_finite_embeddings(output.embeddings)
+        non_finite, formatted_embeddings = await asyncio.to_thread(
+            _prepare_embeddings_payload,
+            output.embeddings,
+            request.dimensions,
+            request.encoding_format,
+        )
         if non_finite:
             logger.error(
                 f"Embedding: model={resolved_model} returned non-finite values "
@@ -4763,31 +4849,11 @@ async def create_embeddings(
             resolved_model,
         )
 
-        data = []
-        for i, embedding in enumerate(output.embeddings):
-            if request.dimensions and request.dimensions < len(embedding):
-                embedding = truncate_embedding(embedding, request.dimensions)
-
-            if request.encoding_format == "base64":
-                formatted_embedding = encode_embedding_base64(embedding)
-            else:
-                formatted_embedding = embedding
-
-            data.append(
-                EmbeddingData(
-                    index=i,
-                    embedding=formatted_embedding,
-                )
-            )
-
-        return EmbeddingResponse(
-            data=data,
+        return await _serialize_embeddings_response_json(
+            formatted_embeddings,
             model=request.model,
-            usage=EmbeddingUsage(
-                prompt_tokens=output.total_tokens,
-                total_tokens=output.total_tokens,
-            ),
-        ).model_dump_json()
+            total_tokens=output.total_tokens,
+        )
 
     return await _json_response_or_keepalive(http_request, _build_embeddings())
 
