@@ -793,11 +793,6 @@ def _release_metal_memory(reason: str) -> None:
         logger.warning("set_wired_limit(0) failed (%s): %s", reason, exc)
     with suppress(Exception):
         mx.clear_cache()
-    metal = getattr(mx, "metal", None)
-    metal_clear = getattr(metal, "clear_cache", None)
-    if metal_clear is not None:
-        with suppress(Exception):
-            metal_clear()
 
 
 def _install_signal_handlers() -> None:

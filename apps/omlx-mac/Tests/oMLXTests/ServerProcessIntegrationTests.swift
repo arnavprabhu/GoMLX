@@ -104,7 +104,7 @@ final class ServerProcessIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(port, 0, "Couldn't find a free port for the test.")
 
         let tempBase = FileManager.default.temporaryDirectory
-            .appendingPathComponent("oMLX-integ-\(UUID().uuidString)", isDirectory: true)
+            .appending(path: "oMLX-integ-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
         addTeardownBlock {
             try? FileManager.default.removeItem(at: tempBase)
@@ -148,7 +148,7 @@ final class ServerProcessIntegrationTests: XCTestCase {
     }
 
     func testEnvironmentPortOverridesSavedPort() async throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
         let oldPort = Self.findFreePort()
@@ -171,13 +171,13 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
     func testSavedPortSurvivesRestartAndUpdatesClient() async throws {
         let runtime = try PythonRuntime.resolve()
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
         let oldPort = Self.findFreePort()
         let proc = ServerProcess(runtime: runtime, port: oldPort, basePath: base)
         let config = AppConfig(bindAddress: "127.0.0.1", port: oldPort, apiKey: "test1234",
-                               basePath: base.path, modelDir: base.appendingPathComponent("models").path,
+                               basePath: base.path, modelDir: base.appending(path: "models", directoryHint: .isDirectory).path,
                                hfEndpoint: "")
         try config.save()
         let services = AppServices(config: config, server: proc)
@@ -231,7 +231,7 @@ final class ServerProcessIntegrationTests: XCTestCase {
             let fifthPort = Self.findFreePort()
             _ = try await services.client.updateGlobalSettings(GlobalSettingsPatch(port: fifthPort))
             try await services.applyStorageChanges(
-                modelDirs: [base.appendingPathComponent("other-models").path], port: fifthPort
+                modelDirs: [base.appending(path: "other-models", directoryHint: .isDirectory).path], port: fifthPort
             )
             try await waitForPort(fifthPort)
             XCTAssertFalse(Self.isPortInUse(port: fourthPort))
@@ -247,7 +247,7 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
     func testAdoptExternalServerAndStopKillsIt() async throws {
         let runtime = try PythonRuntime.resolve()
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
         let port = Self.findFreePort()
@@ -291,13 +291,13 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
     private func checkOfflinePortApply(occupied: Bool) async throws {
         let runtime = try PythonRuntime.resolve()
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
         let oldPort = Self.findFreePort()
         let proc = ServerProcess(runtime: runtime, port: oldPort, basePath: base)
         let config = AppConfig(bindAddress: "127.0.0.1", port: oldPort, apiKey: "test1234",
-                               basePath: base.path, modelDir: base.appendingPathComponent("models").path,
+                               basePath: base.path, modelDir: base.appending(path: "models", directoryHint: .isDirectory).path,
                                hfEndpoint: "")
         try config.save()
         let services = AppServices(config: config, server: proc)
@@ -407,11 +407,11 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
 final class ServerLogRotationTests: XCTestCase {
     private var dir: URL!
-    private var logURL: URL { dir.appendingPathComponent("server.log") }
+    private var logURL: URL { dir.appending(path: "server.log", directoryHint: .notDirectory) }
 
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-rotate-\(UUID().uuidString)", isDirectory: true)
+            .appending(path: "omlx-rotate-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
@@ -433,7 +433,7 @@ final class ServerLogRotationTests: XCTestCase {
         let archives = try archiveNames()
         XCTAssertEqual(archives.count, 1)
         XCTAssertEqual(
-            try String(contentsOf: dir.appendingPathComponent(archives[0]), encoding: .utf8),
+            try String(contentsOf: dir.appending(path: archives[0], directoryHint: .notDirectory), encoding: .utf8),
             "crash output"
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path),
@@ -452,22 +452,22 @@ final class ServerLogRotationTests: XCTestCase {
     func testTrimDeletesOnlyTimestampedArchivesAndSparesDecoys() throws {
         for day in 1...9 {
             try "old".write(
-                to: dir.appendingPathComponent(String(format: "server.log.2026-01-%02d-000000", day)),
+                to: dir.appending(path: String(format: "server.log.2026-01-%02d-000000", day), directoryHint: .notDirectory),
                 atomically: true, encoding: .utf8
             )
         }
         let decoys = ["server.log.2025-pre-upgrade", "server.log.old", "server.log.2026-12-6-143015.log"]
         for decoy in decoys {
-            try "user data".write(to: dir.appendingPathComponent(decoy), atomically: true, encoding: .utf8)
+            try "user data".write(to: dir.appending(path: decoy, directoryHint: .notDirectory), atomically: true, encoding: .utf8)
         }
         try "fresh crash".write(to: logURL, atomically: true, encoding: .utf8)
 
         ServerLogRotation.rotateIfNeeded(at: logURL)
 
-        let decoyPaths = decoys.map { dir.appendingPathComponent($0).path }
+        let decoyPaths = decoys.map { dir.appending(path: $0, directoryHint: .notDirectory).path }
         XCTAssertEqual(try archiveNames().count, ServerLogRotation.archiveLimit + decoys.count)
         for deleted in ["server.log.2026-01-01-000000", "server.log.2026-01-02-000000", "server.log.2026-01-03-000000"] {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(deleted).path),
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: deleted, directoryHint: .notDirectory).path),
                            "\(deleted) is the oldest archive and must be trimmed.")
         }
         for path in decoyPaths {
@@ -481,14 +481,14 @@ final class ServerLogRotationTests: XCTestCase {
 final class StartupNoticeTests: XCTestCase {
     func testNoticeTakesTheSavedEndpointAndIsConsumedOnce() throws {
         let runtime = PythonRuntime(
-            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            executable: URL(filePath: "/usr/bin/python3", directoryHint: .notDirectory),
             homebrewPaths: [], pythonPath: [], pythonHome: nil, isBundled: false
         )
         let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-notice-\(UUID().uuidString)")
+            .appending(path: "omlx-notice-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: base) }
-        let settings = base.appendingPathComponent("settings.json")
+        let settings = base.appending(path: "settings.json", directoryHint: .notDirectory)
         let server = ServerProcess(
             runtime: runtime, bindAddress: "192.168.1.10", port: 18150, basePath: base
         )

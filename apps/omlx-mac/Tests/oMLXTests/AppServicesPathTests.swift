@@ -74,9 +74,9 @@ final class AppServicesPathTests: XCTestCase {
 
     private func makeTempSettingsFile(contents: [String: Any]) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("oMLXTests-\(UUID().uuidString)")
+            .appending(path: "oMLXTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("settings.json")
+        let url = dir.appending(path: "settings.json", directoryHint: .notDirectory)
         let data = try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted])
         try data.write(to: url)
         return url
@@ -174,7 +174,7 @@ final class AppServicesPathTests: XCTestCase {
         // The file may legitimately not exist on first-run installs; the
         // function must not crash or throw.
         let missing = FileManager.default.temporaryDirectory
-            .appendingPathComponent("does-not-exist-\(UUID().uuidString).json")
+            .appending(path: "does-not-exist-\(UUID().uuidString).json", directoryHint: .notDirectory)
         XCTAssertNoThrow(
             try AppServices.relocateOrphanPaths(in: missing,
                                                 oldBase: "/old", newBase: "/new")

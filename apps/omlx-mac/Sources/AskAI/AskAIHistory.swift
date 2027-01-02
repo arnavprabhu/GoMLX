@@ -359,9 +359,9 @@ actor AskAIHistoryPersistence {
             self.legacyURL = legacyURL.appendingPathExtension("json")
             self.directoryURL = legacyURL
         }
-        self.indexURL = self.directoryURL.appendingPathComponent("index.json")
-        self.threadsDirectoryURL = self.directoryURL.appendingPathComponent("threads", isDirectory: true)
-        self.blobsDirectoryURL = self.directoryURL.appendingPathComponent("blobs", isDirectory: true)
+        self.indexURL = self.directoryURL.appending(path: "index.json", directoryHint: .notDirectory)
+        self.threadsDirectoryURL = self.directoryURL.appending(path: "threads", directoryHint: .isDirectory)
+        self.blobsDirectoryURL = self.directoryURL.appending(path: "blobs", directoryHint: .isDirectory)
         self.maxThreads = maxThreads
     }
 
@@ -373,11 +373,13 @@ actor AskAIHistoryPersistence {
         guard !batch.upserts.isEmpty || !batch.deletes.isEmpty || !batch.isPartialIndex else { return }
         ensureDirectories()
 
+        let previousEntries: [IndexEntry]
         let finalEntries: [IndexEntry]
         var deletedIDs = batch.deletes
 
         if batch.isPartialIndex {
-            var merged = loadIndexEntries()
+            previousEntries = loadIndexEntries()
+            var merged = previousEntries
             merged.removeAll { deletedIDs.contains($0.id) }
             for thread in batch.upserts {
                 let entry = IndexEntry(from: thread)
@@ -392,7 +394,20 @@ actor AskAIHistoryPersistence {
             let afterIDs = Set(finalEntries.map(\.id))
             deletedIDs.formUnion(beforeIDs.subtracting(afterIDs))
         } else {
+            previousEntries = (deletedIDs.isEmpty && !batch.upserts.isEmpty) ? readExistingIndexEntries() : []
             finalEntries = normalizeEntries(batch.indexEntries)
+        }
+
+        let previousByID = Dictionary(
+            previousEntries.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let droppedBlobs = batch.upserts.contains { thread in
+            guard let previous = previousByID[thread.id] else { return false }
+            let previousBlobs = Set(previous.referencedBlobNames)
+            guard !previousBlobs.isEmpty else { return false }
+            let currentBlobs = Set(IndexEntry(from: thread).referencedBlobNames)
+            return !previousBlobs.isSubset(of: currentBlobs)
         }
 
         let activeIDs = Set(finalEntries.map(\.id))
@@ -407,7 +422,7 @@ actor AskAIHistoryPersistence {
 
         writeIndex(finalEntries)
 
-        if !deletedIDs.isEmpty {
+        if !deletedIDs.isEmpty || droppedBlobs {
             garbageCollect(activeEntries: finalEntries, activeIDs: activeIDs)
         }
     }
@@ -509,6 +524,15 @@ actor AskAIHistoryPersistence {
     func barrier() {}
 
     // MARK: - Private Disk Helpers
+
+    private func readExistingIndexEntries() -> [IndexEntry] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: indexURL.path),
+              let data = try? Data(contentsOf: indexURL),
+              let index = try? makeDecoder().decode(HistoryIndex.self, from: data)
+        else { return [] }
+        return normalizeEntries(index.threads)
+    }
 
     private func loadIndexEntries() -> [IndexEntry] {
         let fm = FileManager.default
@@ -653,15 +677,15 @@ actor AskAIHistoryPersistence {
     }
 
     private func threadURL(for id: UUID) -> URL {
-        threadsDirectoryURL.appendingPathComponent("\(id.uuidString).json")
+        threadsDirectoryURL.appending(path: "\(id.uuidString).json", directoryHint: .notDirectory)
     }
 
     private func imageBlobURL(for id: UUID) -> URL {
-        blobsDirectoryURL.appendingPathComponent("\(id.uuidString).jpg")
+        blobsDirectoryURL.appending(path: "\(id.uuidString).jpg", directoryHint: .notDirectory)
     }
 
     private func fileBlobURL(for id: UUID) -> URL {
-        blobsDirectoryURL.appendingPathComponent("\(id.uuidString).bin")
+        blobsDirectoryURL.appending(path: "\(id.uuidString).bin", directoryHint: .notDirectory)
     }
 
     private func makeEncoder() -> JSONEncoder {
@@ -733,7 +757,7 @@ final class AskAIHistoryStore {
     @ObservationIgnored private var inFlightWriteCount = 0
 
     init(
-        url: URL = AppConfig.appSupportURL().appendingPathComponent("ask-ai-history.json"),
+        url: URL = AppConfig.appSupportURL().appending(path: "ask-ai-history.json", directoryHint: .notDirectory),
         undoGraceDuration: Duration = AskAIHistoryStore.defaultUndoGraceDuration
     ) {
         self.url = url

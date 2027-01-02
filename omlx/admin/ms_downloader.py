@@ -32,6 +32,8 @@ from .hf_downloader import (
     _format_param_count,
     _SpeedMeter,
     _WireSpeedMeter,
+    extract_model_capabilities,
+    parse_capabilities_param,
 )
 
 logger = logging.getLogger(__name__)
@@ -368,6 +370,37 @@ async def _enrich_ms_entry(entry: dict, sem: asyncio.Semaphore) -> dict:
     return entry
 
 
+def _extract_ms_raw_metadata(entry: dict) -> tuple[str | None, list[str]]:
+    """Collect pipeline_tag and tag strings from a raw ModelScope entry."""
+    pipeline_tag = entry.get("PipelineTag") or entry.get("pipeline_tag")
+    if not isinstance(pipeline_tag, str):
+        pipeline_tag = None
+
+    raw_tags: list[str] = []
+    for field in ("Tags", "tags", "Tasks", "tasks"):
+        items = entry.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                raw_tags.append(item)
+            elif isinstance(item, dict):
+                name = item.get("Name") or item.get("name") or item.get("Task")
+                if isinstance(name, str) and name.strip():
+                    raw_tags.append(name)
+
+    for field in ("Task", "task", "Domain", "domain"):
+        val = entry.get(field)
+        if isinstance(val, str) and val.strip():
+            raw_tags.append(val)
+        elif isinstance(val, dict):
+            name = val.get("Name") or val.get("name")
+            if isinstance(name, str) and name.strip():
+                raw_tags.append(name)
+
+    return pipeline_tag, raw_tags
+
+
 def _parse_ms_model_entry(entry: dict) -> dict:
     """Parse a ModelScope API model entry into a normalized dict.
 
@@ -404,10 +437,16 @@ def _parse_ms_model_entry(entry: dict) -> dict:
         or entry.get("updated_at")
         or ""
     )
+    pipeline_tag, raw_tags = _extract_ms_raw_metadata(entry)
+    capabilities = extract_model_capabilities(
+        pipeline_tag=pipeline_tag,
+        tags=raw_tags,
+    )
 
     return {
         "repo_id": model_id,
         "name": name or model_id.split("/")[-1],
+        "capabilities": capabilities,
         "downloads": downloads,
         "likes": likes,
         "trending_score": 0,
@@ -603,6 +642,7 @@ class MSDownloader(_BaseDownloader):
         limit: int = 100,
         mlx_only: bool = True,
         model_format: str | None = None,
+        capabilities: list[str] | str | None = None,
     ) -> dict:
         """Search models on ModelScope.
 
@@ -619,6 +659,8 @@ class MSDownloader(_BaseDownloader):
             mlx_only: Legacy flag; if model_format is None, True means 'mlx'
                 and False means 'all'.
             model_format: Optional format filter ('mlx', 'gguf', 'all').
+            capabilities: Optional list or comma-separated capability filter
+                (vision, tools, reasoning, embedding). Models must match all.
 
         Returns:
             Dict with 'models' list and 'total' count.
@@ -626,6 +668,7 @@ class MSDownloader(_BaseDownloader):
         resolved_format = (
             model_format if model_format is not None else ("mlx" if mlx_only else "all")
         )
+        requested_caps = parse_capabilities_param(capabilities)
         models_data = await MSDownloader._list_raw_models(
             mlx_only=(resolved_format == "mlx"), page_size=200, query=query
         )
@@ -641,6 +684,10 @@ class MSDownloader(_BaseDownloader):
                 continue
             m = _parse_ms_model_entry(entry)
             if resolved_format == "gguf" and m.get("model_format") != "gguf":
+                continue
+            if requested_caps and not all(
+                cap in m["capabilities"] for cap in requested_caps
+            ):
                 continue
             filtered.append(m)
 

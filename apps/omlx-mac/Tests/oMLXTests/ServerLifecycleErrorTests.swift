@@ -12,7 +12,7 @@ final class ServerLifecycleErrorTests: XCTestCase {
 
     private func makeTempBasePath() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("oMLX-lifecycle-\(UUID().uuidString)", isDirectory: true)
+            .appending(path: "oMLX-lifecycle-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock {
             try? FileManager.default.removeItem(at: dir)
@@ -22,7 +22,7 @@ final class ServerLifecycleErrorTests: XCTestCase {
 
     private func makeServerProcess(port: Int, basePath: URL) -> ServerProcess {
         let runtime = PythonRuntime(
-            executable: URL(fileURLWithPath: "/usr/bin/false"),
+            executable: URL(filePath: "/usr/bin/false", directoryHint: .notDirectory),
             homebrewPaths: [],
             pythonPath: [],
             pythonHome: nil,

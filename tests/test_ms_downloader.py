@@ -1967,6 +1967,7 @@ class TestMSDiscoveryParityWithHF:
                 limit=100,
                 mlx_only=False,
                 model_format="gguf",
+                capabilities=None,
             )
 
             r_bad = client.get(
@@ -1986,6 +1987,7 @@ class TestMSDiscoveryParityWithHF:
                 limit=100,
                 mlx_only=False,
                 model_format="all",
+                capabilities=None,
             )
 
             r_info = client.get(
@@ -2007,3 +2009,94 @@ class TestMSDiscoveryParityWithHF:
             assert rec_body["disk"]["model_dir"] == str(tmp_path)
             assert isinstance(rec_body["disk"]["free_bytes"], int)
             assert rec_body["disk"]["free_bytes"] >= 0
+
+
+class TestMSCapabilitiesAndFiltering:
+    """Tests for ModelScope capability extraction and search filtering."""
+
+    def test_parse_ms_model_entry_extracts_capabilities(self):
+        plain = _parse_ms_model_entry({"Path": "qwen", "Name": "Qwen2.5-7B"})
+        assert plain["capabilities"] == []
+
+        vision_entry = _parse_ms_model_entry(
+            {
+                "Path": "mlx-community",
+                "Name": "Qwen2.5-VL-7B",
+                "Tasks": [{"Name": "image-text-to-text"}],
+                "Tags": ["tool-use", "reasoning"],
+            }
+        )
+        assert vision_entry["capabilities"] == ["vision", "tools", "reasoning"]
+
+        embed_entry = _parse_ms_model_entry(
+            {
+                "Path": "mlx-community",
+                "Name": "bge-m3-mlx",
+                "Task": "sentence-similarity",
+            }
+        )
+        assert embed_entry["capabilities"] == ["embedding"]
+
+    @pytest.mark.asyncio
+    async def test_search_models_filters_by_capabilities(self):
+        mock_api = MagicMock()
+        mock_api.list_models.return_value = {
+            "Models": [
+                {
+                    "Path": "mlx-community",
+                    "Name": "Qwen2.5-VL-7B",
+                    "Downloads": 1000,
+                    "Tasks": [{"Name": "image-text-to-text"}],
+                    "Tags": ["vision"],
+                },
+                {
+                    "Path": "mlx-community",
+                    "Name": "Qwen3-Thinking-8B",
+                    "Downloads": 900,
+                    "Tags": ["tool-use", "reasoning"],
+                },
+                {
+                    "Path": "mlx-community",
+                    "Name": "Qwen2.5-Base-7B",
+                    "Downloads": 800,
+                },
+            ],
+        }
+
+        with patch("omlx.admin.ms_downloader._get_ms_api", return_value=mock_api):
+            res_vision = await MSDownloader.search_models(
+                "qwen", capabilities=["vision"]
+            )
+            assert [m["repo_id"] for m in res_vision["models"]] == [
+                "mlx-community/Qwen2.5-VL-7B"
+            ]
+
+            res_multi = await MSDownloader.search_models(
+                "qwen", capabilities="tools,reasoning"
+            )
+            assert [m["repo_id"] for m in res_multi["models"]] == [
+                "mlx-community/Qwen3-Thinking-8B"
+            ]
+
+            res_all = await MSDownloader.search_models("qwen")
+            assert len(res_all["models"]) == 3
+
+    def test_search_ms_route_capabilities_and_validation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin import routes as admin_routes
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[admin_routes.require_admin] = lambda: True
+        client = TestClient(app)
+
+        mock_search = AsyncMock(return_value={"models": [], "total": 0})
+        with patch.object(MSDownloader, "search_models", mock_search):
+            r_ok = client.get("/admin/api/ms/search?q=qwen&capabilities=vision,tools")
+            assert r_ok.status_code == 200
+            assert mock_search.call_args.kwargs["capabilities"] == ["vision", "tools"]
+
+            r_bad = client.get("/admin/api/ms/search?q=qwen&capabilities=invalid")
+            assert r_bad.status_code == 400
