@@ -3,6 +3,7 @@
 
 import base64
 import contextlib
+import ipaddress
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import TypeGuard
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from rich.console import Console
@@ -168,7 +169,15 @@ def _extract_error_detail(resp: requests.Response) -> str:
         if isinstance(detail, str) and detail:
             return detail
         if isinstance(detail, list) and detail:
-            return str(detail[0])
+            first = detail[0]
+            if isinstance(first, dict) and first.get("msg"):
+                loc = first.get("loc")
+                if isinstance(loc, list) and loc:
+                    loc_str = ".".join(str(part) for part in loc if part != "body")
+                    if loc_str:
+                        return f"{loc_str}: {first['msg']}"
+                return str(first["msg"])
+            return str(first)
         err = payload.get("error")
         if isinstance(err, dict) and err.get("message"):
             return str(err["message"])
@@ -209,10 +218,14 @@ def _raise_for_http_error(
         else:
             hint = "Pass --api-key or set OMLX_API_KEY."
         raise CLIError(f"Authentication failed (HTTP 401): {detail}. {hint}")
+    if code == 400:
+        raise CLIError(f"Bad request (HTTP 400): {detail}")
     if code == 404:
         raise CLIError(f"Not found (HTTP 404): {detail}")
     if code == 409:
         raise CLIError(f"Conflict (HTTP 409): {detail}")
+    if code == 422:
+        raise CLIError(f"Validation error (HTTP 422): {detail}")
     if code == 507:
         raise CLIError(f"Insufficient memory (HTTP 507): {detail}")
     raise CLIError(f"Server error (HTTP {code}): {detail}")
@@ -1512,7 +1525,117 @@ def pull_command(args, *, poll_interval: float = 0.5) -> int:
     )
 
 
+def _is_loopback_server_url(base_url: str) -> bool:
+    """Return True if base_url targets the local machine (loopback host)."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _import_impl(args) -> int:
+    client = CLIModelClient.from_args(args)
+    if not _is_loopback_server_url(client.base_url):
+        raise CLIError(
+            f"Cannot import local files to remote server '{client.base_url}'. "
+            "Local model import requires a server running on the same machine "
+            "(localhost / 127.0.0.1 / ::1); uploading model weights over HTTP is not supported."
+        )
+
+    raw_path = str(getattr(args, "path", "") or "").strip()
+    if not raw_path:
+        raise CLIError("Source path is required.", exit_code=2)
+    abs_path = os.path.abspath(os.path.expanduser(raw_path))
+
+    mode = getattr(args, "mode", None) or "symbolic-link"
+    user_repo = getattr(args, "user_repo", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    overwrite = bool(getattr(args, "overwrite", False))
+    as_json = bool(getattr(args, "json", False))
+
+    client.check_health()
+    payload: dict[str, object] = {
+        "path": abs_path,
+        "mode": mode,
+        "dry_run": dry_run,
+        "overwrite": overwrite,
+    }
+    if user_repo is not None:
+        payload["user_repo"] = user_repo
+
+    _, data = client.request_json(
+        "POST",
+        "/admin/api/models/import",
+        json_body=payload,
+        timeout=_LOAD_TIMEOUT,
+    )
+
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    model_id = data.get("model_id", "")
+    model_ids = data.get("model_ids") or ([model_id] if model_id else [])
+    fmt = data.get("format", "unknown")
+    resolved_mode = data.get("mode", mode)
+    dest_path = data.get("destination_path", "")
+    source_files = data.get("source_files") or []
+
+    if dry_run:
+        print("Dry run (no changes made):")
+        print(f"  Model ID:    {', '.join(str(m) for m in model_ids)}")
+        print(f"  Format:      {fmt}")
+        print(f"  Mode:        {resolved_mode}")
+        print(
+            f"  Source:      {data.get('source_path', abs_path)} ({len(source_files)} file(s))"
+        )
+        print(f"  Destination: {dest_path}")
+        return 0
+
+    print(f"Imported {', '.join(str(m) for m in model_ids)} ({fmt}, {resolved_mode})")
+    if dest_path:
+        print(f"  Destination: {dest_path}")
+    return 0
+
+
+def import_command(args) -> int:
+    """Import a local GGUF file or MLX model directory via the running server."""
+    return _run_with_error_handling(_import_impl, args)
+
+
 def _load_impl(args) -> int:
+    profile = getattr(args, "profile", None)
+    template = getattr(args, "template", None)
+    alias_raw = getattr(args, "alias", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if profile is not None and template is not None:
+        raise CLIError(
+            "--profile and --template cannot be combined in the same load command.",
+            exit_code=2,
+        )
+    if profile is not None or template is not None:
+        from .model_profiles import InvalidProfileNameError, validate_profile_name
+
+        target_name = profile if profile is not None else template
+        assert target_name is not None
+        try:
+            validate_profile_name(target_name)
+        except InvalidProfileNameError as exc:
+            raise CLIError(str(exc), exit_code=2) from exc
+
+    alias: str | None = None
+    if alias_raw is not None:
+        alias = alias_raw.strip()
+        if not alias:
+            raise CLIError("--alias cannot be empty.", exit_code=2)
+
     body: dict[str, object] = {}
     context_length = getattr(args, "context_length", None)
     if context_length is not None:
@@ -1538,13 +1661,49 @@ def _load_impl(args) -> int:
     client = CLIModelClient.from_args(args)
     client.check_health()
     encoded = quote(args.model_id, safe="")
+
+    if profile is not None:
+        encoded_profile = quote(profile, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profiles/{encoded_profile}/apply",
+        )
+    elif template is not None:
+        encoded_template = quote(template, safe="")
+        client.request_json(
+            "POST",
+            f"/admin/api/models/{encoded}/profile-templates/{encoded_template}/apply",
+        )
+
+    if alias is not None:
+        client.request_json(
+            "PUT",
+            f"/admin/api/models/{encoded}/settings",
+            json_body={"model_alias": alias},
+        )
+
     _, data = client.request_json(
         "POST",
         f"/admin/api/models/{encoded}/load",
         json_body=body or None,
         timeout=_LOAD_TIMEOUT,
     )
-    print(data.get("message") or f"Loaded {args.model_id}")
+    if as_json:
+        output = dict(data)
+        if profile is not None:
+            output["profile"] = profile
+        if template is not None:
+            output["template"] = template
+        if alias is not None:
+            output["alias"] = alias
+        print(json.dumps(output, indent=2))
+        return 0
+
+    message = data.get("message") or f"Loaded {args.model_id}"
+    if alias is not None:
+        print(f"{message} (alias: {alias})")
+    else:
+        print(message)
     return 0
 
 

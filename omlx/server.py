@@ -122,7 +122,11 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
+from .api.grammar import (
+    compile_qwen4_grammar,
+    forced_tool_call_format,
+    with_tool_call_alternative,
+)
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -224,12 +228,15 @@ from .api.tool_calling import (
     ToolCallExtraction,
     ToolCallStreamFilter,
     ToolCallStreamSegment,
+    ToolChoicePolicy,
+    build_forced_tool_choice_prompt,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
     extract_tool_calls_with_thinking,
     parse_json_output,
     parse_qwen_tool_calls,
+    parse_tool_choice,
     restore_gemma4_param_names,
     sanitize_tool_call_markup,
 )
@@ -2792,8 +2799,13 @@ async def _compile_grammar_off_loop(
     chat_template_kwargs: dict | None = None,
     reasoning_parser: str | None = None,
     tools: object | None = None,
+    tool_choice_policy: ToolChoicePolicy | None = None,
 ) -> object | None:
-    if _build_format_element(structured_outputs, response_format) is None:
+    is_forced_tool = tool_choice_policy is not None and tool_choice_policy.is_forced
+    if (
+        not is_forced_tool
+        and _build_format_element(structured_outputs, response_format) is None
+    ):
         return None
     return await asyncio.to_thread(
         _compile_grammar_for_request,
@@ -2803,6 +2815,7 @@ async def _compile_grammar_off_loop(
         chat_template_kwargs=chat_template_kwargs,
         reasoning_parser=reasoning_parser,
         tools=tools,
+        tool_choice_policy=tool_choice_policy,
     )
 
 
@@ -5588,23 +5601,30 @@ def _resolve_tools_for_template(
     engine: BaseEngine,
     user_tools: object,
     *,
-    tools_disabled: bool,
+    tools_disabled: bool = False,
+    tool_choice_policy: ToolChoicePolicy | None = None,
     resolved_model: str | None,
     convert_user_tools: bool = True,
     use_all_tools_openai: bool = False,
 ) -> list[dict] | None:
+    effective_disabled = tools_disabled or (
+        tool_choice_policy is not None and tool_choice_policy.tools_disabled
+    )
     if getattr(engine, "is_diffusion_model", False) and not getattr(
         engine, "supports_tool_calling", False
     ):
-        if user_tools and not tools_disabled:
+        if (
+            user_tools
+            or (tool_choice_policy is not None and tool_choice_policy.is_forced)
+        ) and not effective_disabled:
             raise InvalidRequestError(
                 "Tool calling is not supported for this diffusion model "
                 "(no tool parser matched its chat template).",
                 field="tools",
             )
-        tools_disabled = True
-    effective_tools = None if tools_disabled else user_tools
-    if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+        effective_disabled = True
+    effective_tools = None if effective_disabled else user_tools
+    if _server_state.mcp_manager and not effective_disabled and mcp_tools_exposed():
         if use_all_tools_openai:
             mcp_openai_tools = _server_state.mcp_manager.get_all_tools_openai()
             combined = (mcp_openai_tools or []) + (effective_tools or [])
@@ -5632,6 +5652,42 @@ def _resolve_tools_for_template(
         if effective_tools and convert_user_tools
         else (effective_tools or None)
     )
+    if tool_choice_policy is not None and not effective_disabled:
+        if tool_choice_policy.allowed_names is not None:
+            available_names = set(_extract_tool_names(tools_for_template))
+            missing = [
+                name
+                for name in tool_choice_policy.allowed_names
+                if name not in available_names
+            ]
+            if missing:
+                if len(missing) == 1:
+                    detail = (
+                        f"Tool '{missing[0]}' specified in tool_choice "
+                        "was not found in tools."
+                    )
+                else:
+                    joined = ", ".join(f"'{name}'" for name in missing)
+                    detail = (
+                        f"Tools {joined} specified in tool_choice "
+                        "were not found in tools."
+                    )
+                raise InvalidRequestError(detail, field="tool_choice")
+            allowed_set = set(tool_choice_policy.allowed_names)
+            tools_for_template = [
+                tool
+                for tool in (
+                    tools_for_template if isinstance(tools_for_template, list) else []
+                )
+                if isinstance(tool, dict)
+                and isinstance(tool.get("function"), dict)
+                and tool["function"].get("name") in allowed_set
+            ]
+        if tool_choice_policy.is_forced and not tools_for_template:
+            raise InvalidRequestError(
+                "tool_choice requires at least one tool to be provided in tools.",
+                field="tool_choice",
+            )
     if tools_for_template and "gemma" in (resolved_model or "").lower():
         tools_for_template = enrich_tool_params_for_gemma4(tools_for_template)
     return tools_for_template
@@ -5649,12 +5705,29 @@ async def _prepare_structured_output(
     merged_ct_kwargs: dict | None = None,
     reasoning_parser: str | None = None,
     tools=None,
+    tool_choice_policy: ToolChoicePolicy | None = None,
 ) -> tuple[list, object | None, dict | None, str | None, str | None]:
+    is_forced_tool = tool_choice_policy is not None and tool_choice_policy.is_forced
+    rf_for_grammar = (
+        grammar_response_format
+        if grammar_response_format is not None
+        else response_format
+    )
+    if is_forced_tool and (
+        structured_outputs is not None
+        or bool(request_guided_grammar)
+        or _response_format_requests_grammar(rf_for_grammar)
+    ):
+        raise InvalidRequestError(
+            "Forced tool_choice cannot be combined with response_format or "
+            "structured_outputs.",
+            field="tool_choice",
+        )
     guided_grammar = _effective_guided_grammar(
         structured_outputs=structured_outputs,
         response_format=response_format,
         request_guided_grammar=request_guided_grammar,
-        settings_guided_grammar=settings_guided_grammar,
+        settings_guided_grammar=None if is_forced_tool else settings_guided_grammar,
     )
     norm_structured = _normalize_structured_outputs(structured_outputs, guided_grammar)
     _reject_diffusion_structured_outputs(
@@ -5664,10 +5737,9 @@ async def _prepare_structured_output(
         guided_grammar=guided_grammar,
     )
     native_rf = _native_response_format(engine, response_format, norm_structured)
-    rf_for_grammar = (
-        grammar_response_format if grammar_response_format is not None else response_format
-    )
-    if native_rf is None and (norm_structured is not None or response_format):
+    if native_rf is None and (
+        norm_structured is not None or response_format or is_forced_tool
+    ):
         await engine.start()
         reasoning_parser = _grammar_reasoning_parser(engine, reasoning_parser)
     compiled_grammar = (
@@ -5680,11 +5752,23 @@ async def _prepare_structured_output(
             chat_template_kwargs=merged_ct_kwargs or None,
             reasoning_parser=reasoning_parser,
             tools=tools,
+            tool_choice_policy=tool_choice_policy,
         )
     )
     response_format_warning = None
     if native_rf is None:
-        if compiled_grammar is None and _response_format_requests_grammar(rf_for_grammar):
+        if is_forced_tool and compiled_grammar is None:
+            assert tool_choice_policy is not None
+            response_format_warning = _forced_tool_choice_warning_header(
+                tool_choice_policy
+            )
+            tool_instruction = build_forced_tool_choice_prompt(
+                tool_choice_policy, tools
+            )
+            messages = _inject_json_instruction(messages, tool_instruction)
+        elif compiled_grammar is None and _response_format_requests_grammar(
+            rf_for_grammar
+        ):
             response_format_warning = _response_format_warning_header(rf_for_grammar)
             json_instruction = _json_instruction_for_request(
                 rf_for_grammar,
@@ -5693,7 +5777,7 @@ async def _prepare_structured_output(
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
-        elif compiled_grammar is not None and tools:
+        elif compiled_grammar is not None and tools and not is_forced_tool:
             json_instruction = _json_instruction_for_request(
                 rf_for_grammar,
                 structured_outputs=norm_structured,
@@ -6485,12 +6569,19 @@ def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    *,
+    tool_choice_policy: ToolChoicePolicy | None = None,
 ) -> list[dict] | None:
     """Return the request tools, plus exposed MCP tools, in template form."""
+    policy = (
+        tool_choice_policy
+        if tool_choice_policy is not None
+        else parse_tool_choice(request.tool_choice, api="openai")
+    )
     return _resolve_tools_for_template(
         engine,
         request.tools,
-        tools_disabled=request.tool_choice == "none",
+        tool_choice_policy=policy,
         resolved_model=resolved_model,
     )
 
@@ -6606,7 +6697,13 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
-        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
+        tool_choice_policy = parse_tool_choice(request.tool_choice, api="openai")
+        tools_for_template = _resolve_template_tools(
+            request,
+            engine,
+            resolved_model,
+            tool_choice_policy=tool_choice_policy,
+        )
         response_format = request.response_format
         (
             messages,
@@ -6624,6 +6721,7 @@ async def create_chat_completion(
             merged_ct_kwargs=merged_ct_kwargs,
             reasoning_parser=reasoning_parser,
             tools=tools_for_template,
+            tool_choice_policy=tool_choice_policy,
         )
 
         messages, prepared_prompt = await _prepare_and_validate_prompt(
@@ -7195,7 +7293,7 @@ def _compile_bare_grammar(compiler, fmt: dict):
         return compiler.compile_grammar(fmt["grammar"])
     elif fmt["type"] == "regex":
         return compiler.compile_regex(fmt["pattern"])
-    elif fmt["type"] == "or":
+    elif fmt["type"] in ("or", "sequence", "plus", "tag"):
         return compiler.compile_structural_tag(
             {"type": "structural_tag", "format": fmt}
         )
@@ -7268,6 +7366,53 @@ def _native_response_format(
     return None
 
 
+def _extract_tool_names(tools: object) -> list[str]:
+    """Extract function tool names from resolved OpenAI-format tool definitions."""
+    if not isinstance(tools, list):
+        return []
+    names: list[str] = []
+    for tool in tools:
+        if isinstance(tool, dict):
+            fn = tool.get("function")
+            if isinstance(fn, dict):
+                name = fn.get("name")
+                if isinstance(name, str) and name:
+                    names.append(name)
+    return names
+
+
+def _warn_forced_tool_choice_not_enforced(
+    policy: ToolChoicePolicy, *, reason: str | None = None
+) -> None:
+    suffix = f" ({reason})" if reason else ""
+    target = (
+        ", ".join(policy.allowed_names)
+        if policy.allowed_names
+        else "any available tool"
+    )
+    logger.warning(
+        "Forced tool_choice (%s) could not be grammar-enforced; falling back to "
+        "prompt guidance%s.",
+        target,
+        suffix,
+    )
+
+
+def _forced_tool_choice_warning_header(policy: ToolChoicePolicy) -> str:
+    """Build an RFC 7234 ``Warning`` header when forced tool_choice degrades to prompt guidance."""
+    if policy.allowed_names and len(policy.allowed_names) == 1:
+        text = (
+            f"forced tool_choice '{policy.allowed_names[0]}' not grammar-enforced; "
+            "falling back to prompt guidance"
+        )
+    else:
+        text = (
+            "forced tool_choice not grammar-enforced; "
+            "falling back to prompt guidance"
+        )
+    return f'199 omlx "{text}"'
+
+
 def _compile_grammar_for_request(
     engine: BaseEngine,
     structured_outputs=None,
@@ -7275,8 +7420,9 @@ def _compile_grammar_for_request(
     chat_template_kwargs=None,
     reasoning_parser=None,
     tools=None,
+    tool_choice_policy: ToolChoicePolicy | None = None,
 ):
-    """Compile a grammar from structured_outputs or response_format.
+    """Compile a grammar from structured_outputs, response_format, or forced tool_choice.
 
     When ``reasoning_parser`` is set (e.g. ``"qwen"``, ``"harmony"``),
     the user's grammar is wrapped in an xgrammar builtin structural tag
@@ -7285,11 +7431,42 @@ def _compile_grammar_for_request(
 
     Returns a compiled grammar object or ``None``.  ``structured_outputs``
     raises :class:`HTTPException` when grammar is unavailable or fails to
-    compile.  A ``response_format`` degrades to ``None`` so the caller can fall
-    back to prompt injection; the downgrade is logged (and named as an
-    unhonored strict request when ``strict: true`` was set) rather than being
-    silent (#1241).
+    compile.  A ``response_format`` or forced ``tool_choice`` degrades to
+    ``None`` so the caller can fall back to prompt injection; the downgrade is
+    logged (and named as an unhonored strict request when ``strict: true`` was
+    set) rather than being silent (#1241).
     """
+    if tool_choice_policy is not None and tool_choice_policy.is_forced:
+        tool_markers = _grammar_tool_markers(engine, reasoning_parser)
+        tool_names = _extract_tool_names(tools)
+        if tool_markers is None or not tool_names:
+            reason = (
+                f"reasoning_parser={reasoning_parser!r} uses separate tool messages"
+                if reasoning_parser in _SEPARATE_TOOL_MESSAGE_PARSERS
+                else "tokenizer has no tool_call_start marker"
+            )
+            _warn_forced_tool_choice_not_enforced(tool_choice_policy, reason=reason)
+            return None
+        compiler = getattr(engine, "grammar_compiler", None)
+        if compiler is None:
+            _warn_forced_tool_choice_not_enforced(
+                tool_choice_policy, reason="xgrammar compiler unavailable"
+            )
+            return None
+        try:
+            fmt = forced_tool_call_format(tool_names, *tool_markers)
+            if reasoning_parser:
+                return _compile_with_structural_tag(
+                    compiler,
+                    fmt,
+                    reasoning_parser,
+                    chat_template_kwargs,
+                )
+            return _compile_bare_grammar(compiler, fmt)
+        except Exception as e:
+            _warn_forced_tool_choice_not_enforced(tool_choice_policy, reason=str(e))
+            return None
+
     fmt = _build_format_element(structured_outputs, response_format)
     if fmt is None:
         # ``grammar_compiler`` builds an xgrammar TokenizerInfo over the
@@ -8907,6 +9084,8 @@ class _AnthropicPrompt:
     native_reasoning: bool
     thinking_budget: int | None
     model_settings: object | None
+    tool_choice_policy: ToolChoicePolicy = field(default_factory=ToolChoicePolicy)
+    reasoning_parser: str | None = None
 
 
 async def _prepare_anthropic_prompt(
@@ -8980,14 +9159,16 @@ async def _prepare_anthropic_prompt(
 
     # Merge MCP tools with user-provided Anthropic tools unless
     # tool_choice is {"type": "none"}, same as /v1/chat/completions.
-    tools_disabled = getattr(request.tool_choice, "type", None) == "none"
+    tool_choice_policy = parse_tool_choice(request.tool_choice, api="anthropic")
     user_internal = (
-        None if tools_disabled else convert_anthropic_tools_to_internal(request.tools)
+        None
+        if tool_choice_policy.tools_disabled
+        else convert_anthropic_tools_to_internal(request.tools)
     )
     internal_tools = _resolve_tools_for_template(
         engine,
         user_internal,
-        tools_disabled=tools_disabled,
+        tool_choice_policy=tool_choice_policy,
         resolved_model=resolved_model,
         convert_user_tools=False,
         use_all_tools_openai=True,
@@ -9010,6 +9191,8 @@ async def _prepare_anthropic_prompt(
         native_reasoning=native_reasoning,
         thinking_budget=thinking_budget,
         model_settings=ms,
+        tool_choice_policy=tool_choice_policy,
+        reasoning_parser=ms.reasoning_parser if ms else None,
     )
 
 
@@ -9086,6 +9269,34 @@ async def create_anthropic_message(
         internal_tools = prompt.tools
         merged_ct_kwargs = prompt.chat_template_kwargs
         ms = prompt.model_settings
+        compiled_grammar = None
+        response_format_warning = None
+        reasoning_parser = prompt.reasoning_parser
+        if prompt.tool_choice_policy.is_forced:
+            (
+                messages,
+                compiled_grammar,
+                _native_rf,
+                response_format_warning,
+                reasoning_parser,
+            ) = await _prepare_structured_output(
+                engine,
+                messages,
+                merged_ct_kwargs=merged_ct_kwargs,
+                reasoning_parser=reasoning_parser,
+                tools=internal_tools,
+                tool_choice_policy=prompt.tool_choice_policy,
+            )
+            if response_format_warning is not None:
+                messages = prepare_system_messages_for_template(
+                    messages,
+                    engine.tokenizer,
+                    tools=internal_tools,
+                    chat_template_kwargs=merged_ct_kwargs or None,
+                    is_partial=prompt.is_partial,
+                    unsupported_mid_system_policy=_unsupported_mid_system_policy(),
+                )
+                prompt.messages = messages
 
         # Validate context window before sending to model
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
@@ -9113,6 +9324,8 @@ async def create_anthropic_message(
             model_settings=ms,
             native_reasoning=prompt.native_reasoning,
             prepared_prompt=prepared_prompt,
+            compiled_grammar=compiled_grammar,
+            reasoning_parser=reasoning_parser,
             tools=internal_tools,
             chat_template_kwargs=merged_ct_kwargs,
             is_partial=prompt.is_partial,
@@ -9142,6 +9355,7 @@ async def create_anthropic_message(
                 keepalive_chunk=_resolve_keepalive("anthropic"),
                 protocol=StreamProtocol.ANTHROPIC,
                 anthropic_state=anthropic_state,
+                response_format_warning=response_format_warning,
             )
 
         # Non-streaming response with keepalive during prefill
@@ -9180,11 +9394,14 @@ async def create_anthropic_message(
 
             return response.model_dump_json()
 
+        json_headers = {_REQUEST_ID_HEADER: inference_request_id}
+        if response_format_warning:
+            json_headers["Warning"] = response_format_warning
         return await _json_response_or_keepalive(
             http_request,
             _build_anthropic_message(),
             lease=lease,
-            headers={_REQUEST_ID_HEADER: inference_request_id},
+            headers=json_headers,
             protocol=StreamProtocol.ANTHROPIC,
         )
 
@@ -9633,15 +9850,20 @@ async def create_response(
         )
         _entry = get_engine_pool().get_entry(resolved_model)
 
+        tool_choice_policy = parse_tool_choice(
+            request.tool_choice,
+            api="responses",
+            namespace_aliases=namespace_aliases,
+        )
         tools_for_template = _resolve_tools_for_template(
             engine,
             openai_tools,
-            tools_disabled=request.tool_choice == "none",
+            tool_choice_policy=tool_choice_policy,
             resolved_model=resolved_model,
         )
 
-        # Handle text.format (structured output)
-        response_format = None
+        # Handle text.format (structured output) and forced tool_choice
+        response_format: dict[str, Any] | None = None
         compiled_grammar = None
         response_format_warning = None
         native_response_format = None
@@ -9661,24 +9883,27 @@ async def create_response(
                     "type": "json_schema",
                     "json_schema": json_schema_spec,
                 }
-            if response_format:
-                from .api.openai_models import ResponseFormat
+        if response_format or tool_choice_policy.is_forced:
+            from .api.openai_models import ResponseFormat
 
-                (
-                    messages,
-                    compiled_grammar,
-                    native_response_format,
-                    response_format_warning,
-                    reasoning_parser,
-                ) = await _prepare_structured_output(
-                    engine,
-                    messages,
-                    response_format=response_format,
-                    grammar_response_format=ResponseFormat(**response_format),
-                    merged_ct_kwargs=merged_ct_kwargs,
-                    reasoning_parser=reasoning_parser,
-                    tools=tools_for_template,
-                )
+            (
+                messages,
+                compiled_grammar,
+                native_response_format,
+                response_format_warning,
+                reasoning_parser,
+            ) = await _prepare_structured_output(
+                engine,
+                messages,
+                response_format=response_format,
+                grammar_response_format=(
+                    ResponseFormat(**response_format) if response_format else None
+                ),
+                merged_ct_kwargs=merged_ct_kwargs,
+                reasoning_parser=reasoning_parser,
+                tools=tools_for_template,
+                tool_choice_policy=tool_choice_policy,
+            )
 
         messages, prepared_prompt = await _prepare_and_validate_prompt(
             engine,
