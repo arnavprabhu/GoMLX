@@ -78,7 +78,7 @@ import logging
 import threading
 from functools import wraps
 
-from omlx.custom_kernels import nax_skinny_qmm
+from omlx.custom_kernels import matrix_rows_qmm, nax_skinny_qmm
 
 from . import m1_verify_mma, m1_verify_qmv
 from ._shared_metal import RMS_INV_HEADER, get_or_compile_kernel, nax_available
@@ -1567,6 +1567,8 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
         return "sg8"
     if skinny_eligible(rows, K, N, bits, group_size, dtype):
         return "skinny"
+    if matrix_rows_qmm.eligible(rows, K, N, bits, group_size, dtype):
+        return "matrix_rows"
     if mma_eligible(rows, K, N, bits, group_size, dtype):
         return "mma"
     if rows <= 6 and vk_eligible(rows, K, N, bits, group_size, dtype):
@@ -1579,7 +1581,10 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
-    if route in ("m1", "m1_mma", "skinny") and layer.scales.dtype != x2.dtype:
+    if (
+        route in ("m1", "m1_mma", "skinny", "matrix_rows")
+        and layer.scales.dtype != x2.dtype
+    ):
         return None
     args = (x2, layer.weight, layer.scales, layer.biases)
     if route == "m1":
@@ -1595,6 +1600,10 @@ def run_route(layer, x2, route: str, *, sums=None):
     if route == "skinny":
         K, N = int(x2.shape[1]), int(layer.scales.shape[0])
         return nax_skinny_qmm.skinny_qmm(*args, K, N, bits=layer.bits)
+    if route == "matrix_rows":
+        return matrix_rows_qmm.multiply(
+            *args, bits=layer.bits, group_size=layer.group_size
+        )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)
     return vk_qmm(*args, bits=layer.bits, group_size=layer.group_size)

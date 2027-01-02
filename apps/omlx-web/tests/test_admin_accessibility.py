@@ -472,6 +472,7 @@ def test_syntax_highlight_tokens_meet_aa_contrast_on_code_bg():
 def test_login_dark_text_overrides_use_semantic_tokens():
     assert "--palette-zinc-500" not in LOGIN
     assert "--palette-zinc-600" not in LOGIN
+    assert "placeholder-neutral-400" not in LOGIN
     assert (
         '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }'
         in LOGIN
@@ -480,16 +481,60 @@ def test_login_dark_text_overrides_use_semantic_tokens():
         '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }'
         in LOGIN
     )
-    assert (
-        '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
-        in LOGIN
-    )
     dark_tertiary = _css_color(THEME, r'\[data-theme="dark"\]', "--text-tertiary")
     dark_muted = _css_color(THEME, r'\[data-theme="dark"\]', "--text-muted")
     for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
         bg = _css_color(THEME, r'\[data-theme="dark"\]', surface)
         assert _contrast_ratio(dark_tertiary, bg) >= 4.5
         assert _contrast_ratio(dark_muted, bg) >= 4.5
+
+
+def test_global_placeholder_token_and_rule_meet_wcag_aa():
+    assert "--text-placeholder: var(--text-muted);" in THEME
+    assert (
+        ":root input::placeholder,\n"
+        ":root textarea::placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+    assert (
+        ":root input::-moz-placeholder,\n"
+        ":root textarea::-moz-placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+
+    # Verify --text-muted (which --text-placeholder aliases) meets >= 4.5:1 on
+    # primary, secondary, and tertiary surfaces in both light and dark modes.
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        placeholder_fg = _css_color(THEME, selector, "--text-muted")
+        for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
+            bg = _css_color(THEME, selector, surface)
+            ratio = _contrast_ratio(placeholder_fg, bg)
+            assert (
+                ratio >= 4.5
+            ), f"{selector} --text-placeholder ({placeholder_fg}) on {surface} ({bg}) = {ratio:.2f}:1"
+
+    # Zero templates or scripts may apply the failing placeholder-neutral-400 class.
+    for page in PAGES:
+        source = page.read_text(encoding="utf-8")
+        assert (
+            "placeholder-neutral-400" not in source
+        ), f"failing placeholder-neutral-400 utility found in {page.relative_to(ROOT)}"
+
+    # Redundant local overrides removed; component-specific overrides preserved.
+    assert ".settings-rail__search-input::placeholder" not in DASHBOARD
+    assert ".input-container textarea::placeholder" not in CHAT
+    assert (
+        ".theme-editor .theme-mode-cell .theme-hex-input::placeholder { color: var(--theme-cell-placeholder); }"
+        in DASHBOARD
+    )
+    assert (
+        "[data-enhanced-readability] ::placeholder { color: var(--text-primary) !important; opacity: 1 !important; }"
+        in BASE
+    )
 
 
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg

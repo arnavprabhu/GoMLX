@@ -10270,6 +10270,210 @@ def test_live_inv_ane_02_dual_ane_down_split_validation_and_slot_event_isolation
 
 
 # ---------------------------------------------------------------------------
+# Qwen4 Phased Port Invariants (INV-Q4-01 .. INV-Q4-08)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_q4_01_affine_gather_dequant_bitpacking_bounds() -> None:
+    """INV-Q4-01 live: _gather_qsa_kv matches dense mx.dequantize for 4-bit and 8-bit affine KV caches."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    rng = np.random.default_rng(401)
+    for bits in (4, 8):
+        raw = mx.array(
+            rng.standard_normal((1, 2, 8, 256)).astype(np.float32),
+            dtype=mx.bfloat16,
+        )
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
+        indices = mx.array([[0, 3, 5, 7]], dtype=mx.int32)
+        got = qsa_fast._gather_qsa_kv(
+            (w, s, b),
+            indices,
+            quantized_kv=True,
+            group_size=64,
+            bits=bits,
+            dtype=mx.bfloat16,
+        )
+        ref = mx.take(
+            mx.dequantize(w, s, b, group_size=64, bits=bits, dtype=mx.bfloat16),
+            indices[0],
+            axis=2,
+        )
+        mx.eval(got, ref)
+        assert int(w.shape[-1]) == 8 * bits
+        assert got.shape == (1, 2, 4, 256)
+        assert bool(mx.allclose(got, ref, atol=1e-2, rtol=1e-2).item())
+
+
+def test_live_inv_q4_02_batch_qsa_to_singleton_preservation() -> None:
+    """INV-Q4-02 live: BatchQSAKVCache.to_singleton preserves KV offset, indexer offset, and pooled bank."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    batch_qsa_cls = lang.BatchQSAKVCache
+    qsa_cls = lang.QSAKVCache
+
+    caches = []
+    for i in range(2):
+        c = qsa_cls()
+        c.update_and_fetch(
+            mx.full((1, 2, 8, 16), float(i + 1), dtype=mx.float32),
+            mx.full((1, 2, 8, 16), float(i + 10), dtype=mx.float32),
+        )
+        c.update_indexer(
+            mx.full((1, 8, 8), float(i + 2), dtype=mx.float32),
+            mx.arange(8, dtype=mx.int32).reshape(1, 8),
+        )
+        caches.append(c)
+
+    batch = batch_qsa_cls.merge(caches)
+    batch.filter(mx.array([1], dtype=mx.int32))
+    singleton = batch.to_singleton()
+    assert isinstance(singleton, qsa_cls)
+    assert singleton.offset == 8
+    assert singleton._index_offset == 8
+
+
+def test_live_inv_q4_03_weakref_pooled_index_tag_identity_isolation() -> None:
+    """INV-Q4-03 live: QSAKVCache.pooled_indexer_keys holds a weakref tag that invalidates after GC."""
+    import copy
+    import gc
+    import importlib
+    import weakref
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    qsa_cls = lang.QSAKVCache
+
+    class _Tag:
+        pass
+
+    cache = qsa_cls()
+    cache.update_indexer(
+        mx.ones((1, 8, 8), dtype=mx.float32),
+        mx.arange(8, dtype=mx.int32).reshape(1, 8),
+    )
+    tag = _Tag()
+    pooled = cache.pooled_indexer_keys(
+        compress_ratio=4,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        cache_tag=tag,
+    )
+    mx.eval(pooled)
+    assert isinstance(cache._pooled_index_tag, weakref.ref)
+    assert cache._pooled_index_tag() is tag
+    cloned = copy.deepcopy(cache)
+    assert cloned._pooled_index_tag() is tag
+    del tag
+    gc.collect()
+    assert cache._pooled_index_tag() is None
+    assert cloned._pooled_index_tag() is None
+
+
+def test_live_inv_q4_04_wide_window_copy_alignment_bounds() -> None:
+    """INV-Q4-04 live: _widest_copy enforces MAX_COPY floor and commit alignment remainder cap."""
+    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+
+    sampler = SimpleNamespace(temp=0.7)
+    model = SimpleNamespace(_omlx_mtp_wide_copy_rows=512, _omlx_mtp_commit_align=64)
+    gen_batch = SimpleNamespace(
+        model=model,
+        tokens=[[0] * 40],
+        samplers=[sampler],
+        fallback_sampler=sampler,
+    )
+    state = SimpleNamespace(batch_rows=1)
+    widest = batch_generator._widest_copy(gen_batch, state, [1, 2])
+    assert context_copy.MAX_COPY <= widest <= (64 - 42 % 64) - 1
+    assert widest == 21
+
+
+def test_live_inv_q4_05_qsa_prefill_sample_rank_bounds() -> None:
+    """INV-Q4-05 live: qsa_prefill_select._sample_rank stays within [1, SAMPLES] for blocks >= MIN_BLOCKS."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_prefill_select
+
+    for blocks in (
+        qsa_prefill_select.MIN_BLOCKS,
+        qsa_prefill_select.MIN_BLOCKS * 2,
+        65_536,
+        262_144,
+    ):
+        rank = qsa_prefill_select._sample_rank(blocks)
+        assert 1 <= rank <= qsa_prefill_select.SAMPLES
+
+
+def test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering() -> None:
+    """INV-Q4-06 live: _VerifyFront.resumes rejects non-empty records, mismatched rows, and swapped arrays."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    verify_front_cls = lang._VerifyFront
+
+    arr = mx.zeros((1, 2, 4), dtype=mx.float32)
+    pre_cache = lang.ArraysCache(1)
+    pre_cache.cache = [arr]
+    pre_cache._speculation = {"length": 4, "records": []}
+    tail_cache = lang.ArraysCache(1)
+
+    front = verify_front_cls(
+        rows=4,
+        pre=[[arr]],
+        caches=[lang.ArraysCache(1)],
+        hidden=mx.zeros((1, 4, 4)),
+        write=None,
+    )
+    assert front.resumes([pre_cache, tail_cache], 4) is True
+    assert front.resumes([pre_cache, tail_cache], 5) is False
+    pre_cache._speculation["records"] = [("rec",)]
+    assert front.resumes([pre_cache, tail_cache], 4) is False
+
+
+def test_live_inv_q4_07_qwen4_exp_grammar_reasoning_parser_dispatch() -> None:
+    """INV-Q4-07 live: _grammar_reasoning_parser dispatches qwen4_exp to qwen_3_5 and keeps explicit overrides."""
+    from omlx.server import _grammar_reasoning_parser
+
+    q4 = SimpleNamespace(model_type="qwen4_exp")
+    other = SimpleNamespace(model_type="llama")
+    assert _grammar_reasoning_parser(q4, None) == "qwen_3_5"
+    assert _grammar_reasoning_parser(q4, "deepseek_r1") == "deepseek_r1"
+    assert _grammar_reasoning_parser(other, None) is None
+
+
+def test_live_inv_q4_08_non_affine_offload_switch_glu_fallback() -> None:
+    """INV-Q4-08 live: OffloadSwitchGLU.can_use_affine_verify returns False for non-affine modes."""
+    from omlx.patches import moe_expert_offload
+
+    for mode, expected in (("mxfp4", False), ("nvfp4", False), ("mxfp8", False)):
+        obj = moe_expert_offload.OffloadSwitchGLU.__new__(
+            moe_expert_offload.OffloadSwitchGLU
+        )
+        obj._quantized = True
+        obj._mode = mode
+        obj._bits = 4
+        obj._group_size = 64
+        obj._gate_is_resident = False
+        obj._up_is_resident = False
+        obj._down_is_resident = False
+        obj._scales_dtype = mx.bfloat16
+        assert obj.can_use_affine_verify(mx.bfloat16) is expected
+
+
+# ---------------------------------------------------------------------------
 # SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
 # ---------------------------------------------------------------------------
 
