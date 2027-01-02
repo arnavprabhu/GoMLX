@@ -1478,5 +1478,8 @@
   "settings.search.status_many": "{count} ajustes coincidentes.",
   "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
   "settings.search.status_switched_tab": "Cambiado a {tab}.",
-  "settings.search.status_cleared": "Búsqueda borrada."
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "settings.mcp.reconnect_server_label": "Reconectar {server}",
+  "settings.mcp.reconnecting_server_label": "Reconectando {server}…",
+  "settings.mcp.tools_toggle_label": "{count} herramientas para {server}"
 }

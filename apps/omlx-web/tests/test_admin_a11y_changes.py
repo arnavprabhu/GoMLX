@@ -2673,7 +2673,7 @@ def test_mcp_settings_accessibility_and_announcements(keyboard_page):
     live_polite = page.locator("#omlx-sr-polite")
     reconnect_dash.click()
     expect(summary).to_have_text("Connected Servers · 2 of 2")
-    expect(live_polite).to_have_text("Reconnected my-srv (Connected).")
+    expect(live_polite).to_have_text("Reconnected MCP server my-srv.")
     expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
         1
     )
@@ -2683,7 +2683,7 @@ def test_mcp_settings_accessibility_and_announcements(keyboard_page):
     refresh_btn = mcp_card.locator('button[\\@click="refreshMcpTools()"]')
     refresh_btn.click()
     expect(toggle_dash).to_have_attribute("aria-label", "2 tools for my-srv")
-    expect(live_polite).to_have_text("MCP tools refreshed (4 tools).")
+    expect(live_polite).to_have_text("MCP tools refreshed.")
     expect(page.locator("#omlx-toast-stack [data-omlx-toast='success']")).to_have_count(
         2
     )

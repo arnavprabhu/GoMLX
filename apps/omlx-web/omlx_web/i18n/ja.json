@@ -1458,5 +1458,8 @@
   "settings.search.status_many": "{count} 件の設定が一致しました。",
   "settings.search.status_empty": "「{query}」に一致する設定はありません。",
   "settings.search.status_switched_tab": "{tab}に切り替えました。",
-  "settings.search.status_cleared": "検索をクリアしました。"
+  "settings.search.status_cleared": "検索をクリアしました。",
+  "settings.mcp.reconnect_server_label": "{server} に再接続",
+  "settings.mcp.reconnecting_server_label": "{server} に再接続中…",
+  "settings.mcp.tools_toggle_label": "{server} の {count} 個のツール"
 }

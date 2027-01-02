@@ -1654,5 +1654,8 @@
   "settings.search.status_many": "Найдено настроек: {count}.",
   "settings.search.status_empty": "Нет настроек, соответствующих «{query}».",
   "settings.search.status_switched_tab": "Переключено на «{tab}».",
-  "settings.search.status_cleared": "Поиск очищен."
+  "settings.search.status_cleared": "Поиск очищен.",
+  "settings.mcp.reconnect_server_label": "Переподключить {server}",
+  "settings.mcp.reconnecting_server_label": "Переподключение {server}…",
+  "settings.mcp.tools_toggle_label": "{count} инструментов для {server}"
 }

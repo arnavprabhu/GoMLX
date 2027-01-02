@@ -1658,5 +1658,8 @@
   "settings.search.status_many": "找到 {count} 項符合的設定。",
   "settings.search.status_empty": "找不到符合「{query}」的設定。",
   "settings.search.status_switched_tab": "已切換至{tab}。",
-  "settings.search.status_cleared": "已清除搜尋。"
+  "settings.search.status_cleared": "已清除搜尋。",
+  "settings.mcp.reconnect_server_label": "重新連線 {server}",
+  "settings.mcp.reconnecting_server_label": "正在重新連線 {server}…",
+  "settings.mcp.tools_toggle_label": "{server} 的 {count} 個工具"
 }

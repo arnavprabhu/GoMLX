@@ -2522,5 +2522,8 @@
   "live_updates.refresh": "Obnovit",
   "live_updates.announced.paused": "Živé aktualizace pozastaveny.",
   "live_updates.announced.resumed": "Živé aktualizace obnoveny.",
-  "live_updates.announced.refreshed": "Telemetrie obnovena."
+  "live_updates.announced.refreshed": "Telemetrie obnovena.",
+  "settings.mcp.reconnect_server_label": "Znovu připojit {server}",
+  "settings.mcp.reconnecting_server_label": "Znovu připojuji {server}…",
+  "settings.mcp.tools_toggle_label": "{count} nástrojů pro {server}"
 }

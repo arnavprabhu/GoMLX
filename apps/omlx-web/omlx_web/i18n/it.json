@@ -2668,5 +2668,8 @@
   "settings.search.status_many": "{count} impostazioni corrispondenti.",
   "settings.search.status_empty": "Nessuna impostazione corrispondente per \"{query}\".",
   "settings.search.status_switched_tab": "Passato a {tab}.",
-  "settings.search.status_cleared": "Ricerca azzerata."
+  "settings.search.status_cleared": "Ricerca azzerata.",
+  "settings.mcp.reconnect_server_label": "Riconnetti {server}",
+  "settings.mcp.reconnecting_server_label": "Riconnessione di {server}…",
+  "settings.mcp.tools_toggle_label": "{count} strumenti per {server}"
 }

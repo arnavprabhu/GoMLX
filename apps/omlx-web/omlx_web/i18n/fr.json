@@ -1471,5 +1471,8 @@
   "settings.search.status_many": "{count} paramètres correspondants.",
   "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
   "settings.search.status_switched_tab": "Basculé vers {tab}.",
-  "settings.search.status_cleared": "Recherche effacée."
+  "settings.search.status_cleared": "Recherche effacée.",
+  "settings.mcp.reconnect_server_label": "Reconnecter {server}",
+  "settings.mcp.reconnecting_server_label": "Reconnexion de {server}…",
+  "settings.mcp.tools_toggle_label": "{count} outils pour {server}"
 }
