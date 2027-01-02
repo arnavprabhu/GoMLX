@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -550,16 +550,224 @@ _BLOB_SIZE_CACHE_MAX = 512
 _blob_size_cache: dict[str, tuple[int, float]] = {}
 
 
+MODEL_CAPABILITIES: tuple[str, ...] = ("vision", "tools", "reasoning", "embedding")
+_VALID_CAPABILITIES: frozenset[str] = frozenset(MODEL_CAPABILITIES)
+_PIPELINE_TAG_FOR_CAPABILITY: dict[str, str] = {
+    "vision": "image-text-to-text",
+    "embedding": "feature-extraction",
+}
+
+_VISION_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {
+        "image-text-to-text",
+        "image-to-text",
+        "visual-question-answering",
+        "document-question-answering",
+        "video-text-to-text",
+        "any-to-any",
+    }
+)
+_VISION_TAGS: frozenset[str] = _VISION_PIPELINE_TAGS | frozenset(
+    {
+        "vision",
+        "multimodal",
+        "multi-modal",
+        "vlm",
+        "mlx-vlm",
+    }
+)
+_VISION_ARCH_TOKENS: frozenset[str] = frozenset(
+    {
+        "vl",
+        "vlm",
+        "vision",
+        "llava",
+        "pixtral",
+        "internvl",
+        "paligemma",
+        "idefics",
+        "mllama",
+        "minicpmv",
+        "molmo",
+        "florence",
+        "clip",
+    }
+)
+
+_TOOLS_TAGS: frozenset[str] = frozenset(
+    {
+        "tool-use",
+        "tool_use",
+        "tools",
+        "tool-calling",
+        "tool_calling",
+        "function-calling",
+        "function_calling",
+        "agent",
+        "agentic",
+    }
+)
+_TOOLS_TAG_PREFIXES: tuple[str, ...] = (
+    "tool-use",
+    "tool_use",
+    "tool-calling",
+    "tool_calling",
+    "function-calling",
+    "function_calling",
+)
+
+_REASONING_TAGS: frozenset[str] = frozenset(
+    {
+        "reasoning",
+        "thinking",
+        "chain-of-thought",
+        "cot",
+        "reasoning-model",
+        "thinking-model",
+        "extended-thinking",
+        "deep-thinking",
+    }
+)
+
+_EMBEDDING_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {
+        "feature-extraction",
+        "sentence-similarity",
+        "text-embeddings-inference",
+        "sentence-embedding",
+        "text-embedding",
+    }
+)
+_EMBEDDING_TAGS: frozenset[str] = _EMBEDDING_PIPELINE_TAGS | frozenset(
+    {
+        "sentence-transformers",
+        "embedding",
+        "embeddings",
+        "text-embeddings",
+        "mlx-embeddings",
+        "mteb",
+    }
+)
+_EMBEDDING_ARCH_TOKENS: frozenset[str] = frozenset(
+    {
+        "bert",
+        "roberta",
+        "xlmroberta",
+        "mpnet",
+        "nomic",
+        "bge",
+        "e5",
+        "jina",
+        "embed",
+        "embedding",
+        "embeddings",
+    }
+)
+
+
+def parse_capabilities_param(raw: str | Iterable[str] | None) -> list[str]:
+    """Parse and validate a capabilities query parameter or iterable.
+
+    Ignores empty tokens safely and raises ValueError for unknown capabilities.
+    Returns deduplicated capabilities in canonical order.
+    """
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        parts = raw.split(",")
+    else:
+        parts = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.extend(item.split(","))
+            else:
+                raise ValueError(
+                    f"Unsupported capability: {item!r}. "
+                    f"Must be one of: {', '.join(MODEL_CAPABILITIES)}"
+                )
+    for part in parts:
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token not in _VALID_CAPABILITIES:
+            raise ValueError(
+                f"Unsupported capability: {token!r}. "
+                f"Must be one of: {', '.join(MODEL_CAPABILITIES)}"
+            )
+        tokens.append(token)
+    requested = set(tokens)
+    return [cap for cap in MODEL_CAPABILITIES if cap in requested]
+
+
+def extract_model_capabilities(
+    pipeline_tag: str | None = None,
+    tags: Iterable[str] | None = None,
+    architecture: str | None = None,
+) -> list[str]:
+    """Map hub pipeline_tag, tags, and architecture cues to canonical capabilities."""
+    found: set[str] = set()
+
+    pt = pipeline_tag.strip().lower() if isinstance(pipeline_tag, str) else ""
+    tag_list: list[str] = []
+    if tags is not None and not isinstance(tags, (str, bytes)):
+        for tag in tags:
+            if isinstance(tag, str):
+                cleaned = tag.strip().lower()
+                if cleaned:
+                    tag_list.append(cleaned)
+    tag_set = set(tag_list)
+
+    arch = architecture.strip().lower() if isinstance(architecture, str) else ""
+    arch_tokens = [tok for tok in re.split(r"[^a-z0-9]+", arch) if tok]
+
+    if (
+        pt in _VISION_PIPELINE_TAGS
+        or bool(tag_set & _VISION_TAGS)
+        or any(
+            tok in _VISION_ARCH_TOKENS
+            or tok.endswith("vl")
+            or tok.startswith("internvl")
+            for tok in arch_tokens
+        )
+    ):
+        found.add("vision")
+
+    if bool(tag_set & _TOOLS_TAGS) or any(
+        t.startswith(_TOOLS_TAG_PREFIXES) for t in tag_list
+    ):
+        found.add("tools")
+
+    if bool(tag_set & _REASONING_TAGS):
+        found.add("reasoning")
+
+    if (
+        pt in _EMBEDDING_PIPELINE_TAGS
+        or bool(tag_set & _EMBEDDING_TAGS)
+        or any(tok in _EMBEDDING_ARCH_TOKENS for tok in arch_tokens)
+    ):
+        found.add("embedding")
+
+    return [cap for cap in MODEL_CAPABILITIES if cap in found]
+
+
 def _format_model_entry(
     model,
     name: str,
     size: int,
     params: int | None,
 ) -> dict:
+    architecture = _gguf_architecture(model)
+    capabilities = extract_model_capabilities(
+        pipeline_tag=getattr(model, "pipeline_tag", None),
+        tags=getattr(model, "tags", None),
+        architecture=architecture,
+    )
     return {
         "repo_id": model.id,
         "name": name,
-        "architecture": _gguf_architecture(model),
+        "architecture": architecture,
+        "capabilities": capabilities,
         "downloads": model.downloads or 0,
         "likes": model.likes or 0,
         "trending_score": model.trending_score or 0,
@@ -1919,6 +2127,8 @@ class HFDownloader(_BaseDownloader):
                     "downloads",
                     "likes",
                     "trendingScore",
+                    "pipeline_tag",
+                    "tags",
                 ],
             }
             if author is not None:
@@ -2047,6 +2257,7 @@ class HFDownloader(_BaseDownloader):
         max_params: Optional[int] = None,
         min_size: Optional[int] = None,
         max_size: Optional[int] = None,
+        capabilities: list[str] | str | None = None,
         # Sorting options
         sort_by_size: bool = False,
         sort_ascending: bool = False,
@@ -2065,6 +2276,8 @@ class HFDownloader(_BaseDownloader):
             max_params: Maximum parameter count filter.
             min_size: Minimum model size in bytes filter.
             max_size: Maximum model size in bytes filter.
+            capabilities: Optional list or comma-separated capability filter
+                (vision, tools, reasoning, embedding). Models must match all.
             sort_by_size: Sort results by size instead of default sort.
             sort_ascending: Sort in ascending order (for size/params sorting).
 
@@ -2073,6 +2286,7 @@ class HFDownloader(_BaseDownloader):
             set when the stored HF token was rejected and the listing was
             fetched anonymously instead.
         """
+        requested_caps = parse_capabilities_param(capabilities)
         api, _endpoint = _get_hf_api()
 
         # Determine base sort - for Python-side sorting, we fetch by downloads
@@ -2082,14 +2296,27 @@ class HFDownloader(_BaseDownloader):
         else:
             base_sort = _SORT_MAP.get(sort, "trendingScore")
 
-        kwargs = {
+        kwargs: dict[str, object] = {
             "search": query,
             "sort": base_sort,
             "limit": limit,
-            "expand": ["safetensors", "gguf", "downloads", "likes", "trendingScore"],
+            "expand": [
+                "safetensors",
+                "gguf",
+                "downloads",
+                "likes",
+                "trendingScore",
+                "pipeline_tag",
+                "tags",
+            ],
         }
         if model_format in ("mlx", "gguf"):
             kwargs["filter"] = model_format
+        if (
+            len(requested_caps) == 1
+            and requested_caps[0] in _PIPELINE_TAG_FOR_CAPABILITY
+        ):
+            kwargs["pipeline_tag"] = _PIPELINE_TAG_FOR_CAPABILITY[requested_caps[0]]
 
         # list_models returns a lazy generator; drain it inside the worker
         # thread so the paginated HTTP calls never block the event loop.
@@ -2100,6 +2327,14 @@ class HFDownloader(_BaseDownloader):
 
         pending: list[tuple[object, int | None, dict]] = []
         for m in models:
+            if requested_caps:
+                model_caps = extract_model_capabilities(
+                    pipeline_tag=getattr(m, "pipeline_tag", None),
+                    tags=getattr(m, "tags", None),
+                    architecture=_gguf_architecture(m),
+                )
+                if not all(cap in model_caps for cap in requested_caps):
+                    continue
             params = None
             st_params = _safetensors_parameters(getattr(m, "safetensors", None))
             if st_params:
