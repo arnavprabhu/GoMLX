@@ -2297,7 +2297,7 @@ class _SSDCatalog:
                 continue
             dst = Path(f"{self._db_path}.corrupt.{stamp}{suffix}")
             try:
-                os.replace(src, dst)
+                src.replace(dst)
             except OSError:
                 with contextlib.suppress(OSError):
                     src.unlink()
@@ -4703,7 +4703,7 @@ class PagedSSDCacheManager:
                         evicted_during_write = True
                     else:
                         try:
-                            file_stat = os.stat(file_path)
+                            file_stat = file_path.stat()
                             mtime_ns = file_stat.st_mtime_ns
                             ctime_ns = file_stat.st_ctime_ns
                         except OSError:
@@ -6000,7 +6000,7 @@ class PagedSSDCacheManager:
             touched_mtime_ns: int | None = None
             with contextlib.suppress(OSError):
                 os.utime(file_path, None)
-                touched_mtime_ns = os.stat(file_path).st_mtime_ns
+                touched_mtime_ns = file_path.stat().st_mtime_ns
                 block_metadata.mtime_ns = touched_mtime_ns
             if self._catalog is not None:
                 self._catalog.enqueue_block_touch(

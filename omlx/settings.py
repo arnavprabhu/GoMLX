@@ -80,11 +80,7 @@ def resolve_default_base_path() -> Path:
 
 def _broken_symlink(path: Path) -> Path | None:
     return next(
-        (
-            p
-            for p in (path, *path.parents)
-            if os.path.islink(p) and not os.path.exists(p)
-        ),
+        (p for p in (path, *path.parents) if p.is_symlink() and not p.exists()),
         None,
     )
 

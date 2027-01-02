@@ -199,7 +199,7 @@ def ensure_swiftlint_binary(allow_download: bool = True) -> Path:
             )
 
         bin_tmp_path.chmod(0o755)
-        os.replace(bin_tmp_path, binary_path)
+        bin_tmp_path.replace(binary_path)
     except BaseException:
         if bin_tmp_path is not None:
             bin_tmp_path.unlink(missing_ok=True)

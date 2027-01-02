@@ -1618,7 +1618,7 @@ def _import_impl(args) -> int:
     raw_path = str(getattr(args, "path", "") or "").strip()
     if not raw_path:
         raise CLIError("Source path is required.", exit_code=2)
-    abs_path = os.path.abspath(os.path.expanduser(raw_path))
+    abs_path = os.path.normpath(Path(raw_path).expanduser().absolute())
 
     mode = getattr(args, "mode", None) or "symbolic-link"
     user_repo = getattr(args, "user_repo", None)
@@ -2652,7 +2652,7 @@ def _parse_stop_input(raw: str) -> list[str]:
 
 
 def _sessions_dir() -> Path:
-    return Path(os.path.expanduser("~/.omlx/sessions"))
+    return Path("~/.omlx/sessions").expanduser()
 
 
 def _is_explicit_session_path(spec: str) -> bool:
@@ -2669,7 +2669,7 @@ def _resolve_session_path(spec: str) -> Path:
     if not cleaned:
         raise CLIError("Session name or path cannot be empty.")
     if _is_explicit_session_path(cleaned):
-        path = Path(os.path.expanduser(cleaned))
+        path = Path(cleaned).expanduser()
         if path.exists() and path.is_dir():
             raise CLIError(f"Session path is a directory: {path}")
         return path
@@ -2737,14 +2737,14 @@ def _save_session_file(
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        Path(tmp_path).replace(path)
         tmp_path = None
     except OSError as exc:
         raise CLIError(f"Failed to save session to '{path}': {exc}") from exc
     finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+                Path(tmp_path).unlink()
     return path
 
 

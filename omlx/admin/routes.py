@@ -1873,7 +1873,7 @@ async def _apply_model_dirs_runtime(
     primary_path = resolve_model_dir(model_dirs[0])
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable or not os.path.exists(primary_path)
+        if writable or not primary_path.exists()
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:

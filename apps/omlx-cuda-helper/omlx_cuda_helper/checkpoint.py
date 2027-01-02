@@ -123,8 +123,8 @@ def read_rate(model_dir: str | Path) -> float:
     """Bytes per second the disk delivers for the files of the checkpoint."""
     root = Path(model_dir)
     paths = [root / name for name in weight_files(root) if (root / name).exists()]
-    largest = max(paths, key=os.path.getsize)
-    fd, pieces = open_direct(largest), os.path.getsize(largest) // READ_BYTES
+    largest = max(paths, key=lambda path: path.stat().st_size)
+    fd, pieces = open_direct(largest), largest.stat().st_size // READ_BYTES
     began = time.perf_counter()
 
     def read(first: int) -> int:
