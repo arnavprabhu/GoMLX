@@ -1082,3 +1082,209 @@ def test_strip_synthetic_think_prefix_and_output_parser_opener_no_added_newline(
     factory = detect_output_parser(family, tok, model_config={"model_type": family})
     assert factory is not None
     assert factory.thinking_start_output_text == "<think>"
+
+
+@given(
+    tool_name=st.from_regex(r"[a-z][a-z0-9_]{1,12}", fullmatch=True),
+    style=st.sampled_from(["bare", "functions_prefix", "self_dotted", "trailing_dot"]),
+    numeric_str=st.from_regex(r"[0-9]{1,6}", fullmatch=True),
+    nullable=st.booleans(),
+    is_null_raw=st.booleans(),
+)
+def test_muse_glimmer_atem_dotted_names_and_nullable_string_invariants(
+    tool_name: str,
+    style: str,
+    numeric_str: str,
+    nullable: bool,
+    is_null_raw: bool,
+) -> None:
+    """Property (cc066a51, be59f204): ATEM normalizes dotted tool names and preserves nullable strings."""
+    from omlx.adapter.muse_glimmer import (
+        _coerce_param_value,
+        _extract_tool_calls,
+        _normalize_tool_name,
+        _tool_param_schemas,
+    )
+
+    schema: dict[str, object] = {"type": ["string", "null"] if nullable else "string"}
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool_name,
+                "parameters": {"type": "object", "properties": {"val": schema}},
+            },
+        },
+        {"type": "function", "function": {"name": f"{tool_name}_no_params"}},
+    ]
+    schemas = _tool_param_schemas(tools)
+    assert f"{tool_name}_no_params" in schemas
+
+    if style == "bare":
+        emitted = tool_name
+    elif style == "functions_prefix":
+        emitted = f"functions.{tool_name}"
+    elif style == "self_dotted":
+        emitted = f"{tool_name}.{tool_name}"
+    else:
+        emitted = f"{tool_name}."
+    assert _normalize_tool_name(emitted, schemas) == tool_name
+
+    raw_val = "null" if is_null_raw else numeric_str
+    coerced = _coerce_param_value(raw_val, schema)
+    if nullable and is_null_raw:
+        assert coerced is None
+    else:
+        assert coerced == raw_val and isinstance(coerced, str)
+
+    transcript = (
+        f" to={emitted}<|message|>"
+        f'<atem:invoke name="{emitted}">'
+        f'<atem:parameter name="val">{raw_val}</atem:parameter>'
+        f"</atem:invoke><|eom|>"
+    )
+    calls = _extract_tool_calls(transcript, tools)
+    assert len(calls) == 1
+    assert calls[0]["name"] == tool_name
+
+
+@given(
+    note=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=122, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+    answer=st.text(
+        alphabet=st.characters(
+            min_codepoint=32, max_codepoint=122, blacklist_characters="<>"
+        ),
+        min_size=1,
+        max_size=24,
+    ),
+    split_idx=st.integers(min_value=0, max_value=80),
+)
+def test_muse_glimmer_text_detection_and_commentary_channel_invariants(
+    note: str,
+    answer: str,
+    split_idx: int,
+) -> None:
+    """Property (64674b2f, 3bf45865): muse_glimmer_text detection and to=commentary visible surfacing."""
+    from omlx.adapter.muse_glimmer import _MuseChannelSplitter
+    from omlx.adapter.output_parser import _is_muse_glimmer_model
+
+    assert _is_muse_glimmer_model(
+        "opaque-local-folder", {"model_type": "muse_glimmer_text"}
+    )
+    assert _is_muse_glimmer_model("opaque-local-folder", {"model_type": "muse_glimmer"})
+
+    full = (
+        f" to=commentary<|message|>{note}<|eom|>"
+        f"<|start|>assistant to=user<|message|>{answer}<|eot|>"
+    )
+    cut = split_idx % (len(full) + 1)
+    s_whole = _MuseChannelSplitter()
+    _, v_whole = s_whole.feed(full)
+    _, v_whole_end = s_whole.finish()
+
+    s_split = _MuseChannelSplitter()
+    _, v1 = s_split.feed(full[:cut])
+    _, v2 = s_split.feed(full[cut:])
+    _, v3 = s_split.finish()
+
+    expected = f"{note}\n\n{answer}"
+    assert v_whole + v_whole_end == expected
+    assert v1 + v2 + v3 == expected
+
+
+@given(
+    tool_name=st.from_regex(r"[a-z][a-z0-9_]{1,10}", fullmatch=True),
+    with_tools=st.booleans(),
+)
+def test_muse_glimmer_channel_grammar_structural_tag_invariants(
+    tool_name: str,
+    with_tools: bool,
+) -> None:
+    """Property (fd9f2c7b): Muse Glimmer grammar wraps output in channel structural tag."""
+    from omlx.adapter.muse_glimmer import compile_muse_glimmer_grammar
+
+    captured: list[dict] = []
+
+    class _FakeCompiler:
+        def compile_structural_tag(self, spec: dict) -> object:
+            captured.append(spec)
+            return SimpleNamespace(spec=spec)
+
+    tools = (
+        [{"type": "function", "function": {"name": tool_name, "parameters": {}}}]
+        if with_tools
+        else None
+    )
+    compiled = compile_muse_glimmer_grammar(
+        _FakeCompiler(),
+        {"type": "json_schema", "json_schema": '{"type":"object"}'},
+        max_whitespace_cnt=16,
+        tools=tools,
+    )
+    assert len(captured) == 1
+    spec = captured[0]
+    assert spec["type"] == "structural_tag"
+    elements = spec["format"]["elements"]
+    # Direct to=user (2 headers) + to=self thinking (2 headers), plus 2 tool branches if tools given
+    assert len(elements) == (6 if with_tools else 4)
+    assert compiled.spec is spec
+
+
+@given(
+    prefix_tokens=st.lists(
+        st.integers(min_value=1, max_value=8), min_size=0, max_size=8
+    ),
+    reasoning_tokens=st.lists(
+        st.integers(min_value=20, max_value=50), min_size=1, max_size=8
+    ),
+    budget=st.integers(min_value=1, max_value=6),
+)
+def test_muse_glimmer_optional_thinking_budget_invariants(
+    prefix_tokens: list[int],
+    reasoning_tokens: list[int],
+    budget: int,
+) -> None:
+    """Property (cec3575c0): optional thinking counts only tokens after multi-token start marker."""
+    from omlx.adapter.output_parser import detect_output_parser
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    factory = detect_output_parser("muse-glimmer", None, {"model_type": "muse_glimmer"})
+    assert factory is not None
+    assert factory.thinking_optional is True
+
+    start_seq = [100, 101]
+    proc = ThinkingBudgetProcessor(
+        think_end_token_ids=[200],
+        budget=budget,
+        think_start_token_ids=start_seq,
+        start_in_thinking=False,
+    )
+    import mlx.core as mx
+
+    logits = mx.zeros((1, 256), dtype=mx.float32)
+    history = [0]
+    proc(history, logits)
+    for tok in prefix_tokens:
+        history.append(tok)
+        proc(history, logits)
+    assert proc._in_thinking is False
+    assert proc._thinking_tokens == 0
+
+    for tok in start_seq:
+        history.append(tok)
+        proc(history, logits)
+    assert proc._in_thinking is True
+    assert proc._thinking_tokens == 1
+
+    for tok in reasoning_tokens:
+        if proc._forcing:
+            break
+        history.append(tok)
+        proc(history, logits)
+    assert proc._thinking_tokens <= budget
