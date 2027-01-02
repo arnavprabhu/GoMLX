@@ -303,6 +303,7 @@
             is_paroquant: model?.is_paroquant === true,
             paroquant_reason: model?.paroquant_reason || '',
             ctKwargEntries: [],
+            additional_aliases: [],
             is_diffusion_model: isDiffusion,
             external_engines: Array.isArray(model?.external_engines) ? [...model.external_engines] : [],
             model_format: model?.model_format || null,
