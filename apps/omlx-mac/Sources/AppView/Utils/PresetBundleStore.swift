@@ -62,9 +62,9 @@ final class PresetBundleStore {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("oMLX", isDirectory: true)
+        let dir = base.appending(path: "oMLX", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("preset_cache.json")
+        return dir.appending(path: "preset_cache.json", directoryHint: .notDirectory)
     }
 
     private static func loadDisk(at url: URL) -> PresetBundleDTO? {
@@ -82,9 +82,9 @@ final class PresetBundleStore {
     private static func loadFixture() -> PresetBundleDTO? {
         guard let resources = Bundle.main.resourceURL else { return nil }
         let url = resources
-            .appendingPathComponent("omlx_web", isDirectory: true)
-            .appendingPathComponent("static", isDirectory: true)
-            .appendingPathComponent("omlx_preset.json")
+            .appending(path: "omlx_web", directoryHint: .isDirectory)
+            .appending(path: "static", directoryHint: .isDirectory)
+            .appending(path: "omlx_preset.json", directoryHint: .notDirectory)
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(PresetBundleDTO.self, from: data)

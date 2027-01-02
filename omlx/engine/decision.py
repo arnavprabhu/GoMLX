@@ -9,7 +9,6 @@ decodes get the GPU between chunks.
 """
 
 import asyncio
-import gc
 import logging
 import time
 from collections.abc import Generator
@@ -28,7 +27,7 @@ from ..models.hindsight import HindsightModel
 from ..models.nemotron_decision import NemotronDecisionModel
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
-from .base import BaseNonStreamingEngine
+from .base import _NonStreamingEngineBase
 from .forward_fairness import ForwardFairnessGate
 
 logger = logging.getLogger(__name__)
@@ -53,8 +52,10 @@ DecisionModel = (
 DECISION_PREFIX_CACHE_BYTES = 1024**3
 
 
-class DecisionEngine(BaseNonStreamingEngine):
+class DecisionEngine(_NonStreamingEngineBase):
     """Engine for ``/v1/systemone`` decision models."""
+
+    _engine_label = "decision"
 
     def __init__(
         self,
@@ -84,10 +85,6 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._fairness.set_memory_soft_limit(soft_limit_bytes)
 
     @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
     def kind(self) -> str | None:
         return self._kind
 
@@ -113,19 +110,10 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
 
-    async def stop(self) -> None:
-        if self._model is None:
-            return
-        logger.info(f"Stopping decision engine: {self._model_name}")
-        model = self._model
-        loop = asyncio.get_running_loop()
+    async def _before_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
         await loop.run_in_executor(get_mlx_executor(), model.close)
-        self._model = None
-        gc.collect()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"Decision engine stopped: {self._model_name}")
 
     def _require_model(self) -> DecisionModel:
         if self._model is None:
@@ -191,8 +179,7 @@ class DecisionEngine(BaseNonStreamingEngine):
 
     def get_stats(self) -> dict[str, Any]:
         return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
+            **super().get_stats(),
             "decision_kind": self._kind,
         }
 
@@ -205,7 +192,3 @@ class DecisionEngine(BaseNonStreamingEngine):
             info["decision_kind"] = self._kind
             info["vision"] = self._model.has_vision
         return info
-
-    def __repr__(self) -> str:
-        status = "running" if self._model is not None else "stopped"
-        return f"<DecisionEngine model={self._model_name} status={status}>"
