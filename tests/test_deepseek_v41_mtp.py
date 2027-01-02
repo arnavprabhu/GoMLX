@@ -125,13 +125,19 @@ def test_rollback_restores_engram_history(monkeypatch):
     model.set_token_map(np.arange(64))
     cache, expected = model.make_cache(), model.make_cache()
     hashed, hasher = [], model._hasher
-    monkeypatch.setattr(model, "_hasher", lambda ids, *rest: hashed.append(type(ids)) or hasher(ids, *rest))
+    monkeypatch.setattr(
+        model,
+        "_hasher",
+        lambda ids, *rest: hashed.append(type(ids)) or hasher(ids, *rest),
+    )
     for state in (cache, expected):
         model(mx.array([[3, 4, 5, 6, 7]]), cache=state)
     model(mx.array([[8, 9, 10, 11]]), cache=cache, n_confirmed=1)
     assert model.mtp_partial_rollback(cache, 1, 3)
     model(mx.array([[8, 9]]), cache=expected)
-    assert set(hashed) == {np.ndarray}, "a lazy slice would wait for all queued GPU work"
+    assert set(hashed) == {
+        np.ndarray
+    }, "a lazy slice would wait for all queued GPU work"
     np.testing.assert_array_equal(cache[0][6], expected[0][6])
     for a, b in zip(cache, expected):
         for x, y in zip(a.cache, b.cache):

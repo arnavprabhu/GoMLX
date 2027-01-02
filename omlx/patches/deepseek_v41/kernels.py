@@ -528,7 +528,13 @@ def _index_int8_kernels():
             header=_HEADER + extra,
         )
         for name, inputs, outputs, source, extra in (
-            ("rows", ["q", "weights"], ["codes", "units", "route"], _INDEX_TILE_ROWS, ""),
+            (
+                "rows",
+                ["q", "weights"],
+                ["codes", "units", "route"],
+                _INDEX_TILE_ROWS,
+                "",
+            ),
             ("keys", ["keys"], ["codes", "units"], _INDEX_TILE_KEYS, ""),
             (
                 "int8",
@@ -609,7 +615,9 @@ def packed_index_scores(
     if keys.size and index_rows_nax.supported(q):
         ids = None if candidates is None else candidates.astype(mx.int32)
         at = start - key_start * ratio
-        return index_rows_nax.index_row_scores(q, keys, weights.astype(mx.float32), at, ratio, ids)
+        return index_rows_nax.index_row_scores(
+            q, keys, weights.astype(mx.float32), at, ratio, ids
+        )
     mma = dim <= 128 and heads >= 8
     head_split = mma and heads >= 32
     cols = 16 if head_split else 32

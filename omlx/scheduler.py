@@ -2450,7 +2450,14 @@ def _takes_next_prefill_tokens(prefill_model: Any) -> bool:
         return False
 
 
-def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int, stops: tuple[int | None, ...] = ()) -> int:
+def _expected_chunk_len(
+    step_size: int,
+    remaining: int,
+    kv_total: int,
+    boundary_enabled: bool,
+    block_size: int,
+    stops: tuple[int | None, ...] = (),
+) -> int:
     """Size the prefill loops give the next chunk: the step, clamped to the next block boundary."""
     next_n = min(step_size, remaining)
     if boundary_enabled and block_size > 0:
@@ -5216,7 +5223,7 @@ class Scheduler:
         # view would split the chunk eval graph across two streams (see the
         # loop comment below).
         with mx.stream(self._stream):
-            input_arr = mx.array(prefill_tokens)[None]  # (1, seq_len)
+            input_arr: Any = mx.array(prefill_tokens)[None]  # (1, seq_len)
         processed_tokens = 0
         uid = self.request_id_to_uid.get(request.request_id)
 
@@ -5236,7 +5243,16 @@ class Scheduler:
         if end_tail and whole_prompt:
             tail_at, end_tail = base_size + n_tokens - 1, False
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache, (system_at, tail_at))
+        Scheduler._announce_first_prefill_chunk(
+            self,
+            input_arr,
+            base_size,
+            boundary_enabled,
+            block_size,
+            embeds_array,
+            prompt_cache,
+            (system_at, tail_at),
+        )
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             return self._qwen4_text_gathered_pricing(
@@ -5548,16 +5564,18 @@ class Scheduler:
 
             if not Scheduler._next_chunk_fits_beside_pool(
                 self,
-                _expected_chunk_len(
-                    self._prefill_step_size_for_progress(processed_tokens, rest),
-                    rest,
-                    base_size + processed_tokens,
-                    boundary_enabled,
-                    block_size,
-                    (system_at, tail_at),
-                )
-                if rest > 0
-                else 0,
+                (
+                    _expected_chunk_len(
+                        self._prefill_step_size_for_progress(processed_tokens, rest),
+                        rest,
+                        base_size + processed_tokens,
+                        boundary_enabled,
+                        block_size,
+                        (system_at, tail_at),
+                    )
+                    if rest > 0
+                    else 0
+                ),
                 base_size + processed_tokens,
             ):
                 Scheduler._clear_cache(self)
@@ -7639,7 +7657,10 @@ class Scheduler:
             )
 
     def _next_chunk_fits_beside_pool(self, next_tokens: int, kv_len: int) -> bool:
-        if next_tokens <= 0 or getattr(self.model, "bounds_prefill_pool", False) is not True:
+        if (
+            next_tokens <= 0
+            or getattr(self.model, "bounds_prefill_pool", False) is not True
+        ):
             return False
         current = self._current_usage_bytes()
         if 0 < self._memory_limit_bytes < current:
@@ -7815,7 +7836,16 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None, stops=()) -> None:
+    def _announce_first_prefill_chunk(
+        self,
+        tokens,
+        base_size,
+        boundary_enabled,
+        block_size,
+        embeds_array,
+        cache=None,
+        stops=(),
+    ) -> None:
         """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
         prefetch = getattr(self.model, "prefetch_ple", None)
         engram_prefetch = getattr(self.model, "prefetch_engram", None)
@@ -7823,7 +7853,12 @@ class Scheduler:
             return
         remaining = tokens.shape[1]
         first_n = _expected_chunk_len(
-            self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size, stops
+            self._prefill_step_size_for_progress(0, remaining),
+            remaining,
+            base_size,
+            boundary_enabled,
+            block_size,
+            stops,
         )
         if prefetch is not None:
             prefetch(tokens[:, :first_n], tokens[:, :0])
@@ -8164,7 +8199,16 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache, (state.system_at, state.tail_at))
+                    Scheduler._announce_first_prefill_chunk(
+                        self,
+                        state.tokens_remaining,
+                        state.base_size,
+                        state.boundary_enabled,
+                        state.block_size,
+                        None,
+                        state.cache,
+                        (state.system_at, state.tail_at),
+                    )
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
@@ -8214,9 +8258,10 @@ class Scheduler:
         gathered_core = qwen4_route(n)
         unthrottled = n
         if guarded:
-            if (
-                getattr(self.model, "bounds_prefill_pool", False) is True
-                and not Scheduler._next_chunk_fits_beside_pool(self, n, cache_tokens)
+            if getattr(
+                self.model, "bounds_prefill_pool", False
+            ) is True and not Scheduler._next_chunk_fits_beside_pool(
+                self, n, cache_tokens
             ):
                 Scheduler._clear_cache(self)
             n = self._adaptive_chunk_size(

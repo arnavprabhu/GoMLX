@@ -581,7 +581,11 @@ _ENGRAM = dict(
 def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, ngrams):
     model = Model(
         tiny(
-            n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6, **ngrams
+            n_heads=64,
+            head_dim=512,
+            n_routed_experts=8,
+            n_activated_experts=6,
+            **ngrams,
         )
     )
     load_reference_weights(model)
@@ -603,8 +607,12 @@ def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, 
     assert mx.array_equal(model.language_model(tokens[:1]), before).item()
 
 
-def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_path, monkeypatch):
-    source, _ = write_checkpoint(tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64)
+def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(
+    tmp_path, monkeypatch
+):
+    source, _ = write_checkpoint(
+        tmp_path, vision=False, vocab_size=4096, dim=64, moe_inter_dim=64
+    )
     weights = mx.load(str(source / "model.safetensors"))
     weights["head.weight"] = weights["head.weight"].astype(mx.bfloat16)
     mx.save_safetensors(str(source / "model.safetensors"), weights)
@@ -616,7 +624,9 @@ def test_sensitivity_backward_runs_on_a_model_loaded_beside_tensor_units(tmp_pat
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
     try:
         config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
-        scores = oq._measure_sensitivity_from_model(model, processor.tokenizer, config, 2.5)
+        scores = oq._measure_sensitivity_from_model(
+            model, processor.tokenizer, config, 2.5
+        )
         assert all(np.isfinite(v) and v > 0 for v in scores.values())
     finally:
         model.close()

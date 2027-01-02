@@ -337,6 +337,10 @@ class Request:
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
+    # Prefill abort bookkeeping carried from the external prefill loop to the
+    # requeue/abort handler.
+    _prefill_saved_rope_deltas: Any | None = None
+    _abort_store_prepared: Any | None = None
 
     def __post_init__(self) -> None:
         if self.bypass_prefix_cache:

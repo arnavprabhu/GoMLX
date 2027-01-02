@@ -2297,23 +2297,40 @@ def _self_test_rounded(key: tuple) -> bool | None:
         w, scales, _, _, _, idx = _canary_problem(
             dtype, mode, bits, group_size, 2 * _BN, k
         )
-        x = (mx.random.normal((t, 1, k), key=mx.random.key(0x70E)) * row_scale).astype(dtype)
+        x = (mx.random.normal((t, 1, k), key=mx.random.key(0x70E)) * row_scale).astype(
+            dtype
+        )
         row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
         routes = mx.random.uniform(0.01, 1.5, (m,), key=mx.random.key(0x70F))
         gate, up = ((w[:, a:b], scales[:, a:b]) for a, b in ((0, _BN), (_BN, None)))
         tail = (idx, group_size, bits, mode, plan, None)
         out = _launch(
-            x, *gate, None, *tail, epi=_EPI_ROUNDED, limit=limit, row_map=row_map,
-            up=up, route_weights=routes,
+            x,
+            *gate,
+            None,
+            *tail,
+            epi=_EPI_ROUNDED,
+            limit=limit,
+            row_map=row_map,
+            up=up,
+            route_weights=routes,
         )
         parts = [_launch(x[row_map], *part, None, *tail) for part in (gate, up)]
-        if out is None or any(part is None for part in parts):
+        if out is None:
             return False
-        return _bits_equal(out, quantize_swiglu_activation(*parts, routes, dtype, limit))
+        gate_out, up_out = parts
+        if gate_out is None or up_out is None:
+            return False
+        return _bits_equal(
+            out,
+            quantize_swiglu_activation(gate_out, up_out, routes, dtype, limit),
+        )
     except Exception as e:
         if "transformation" in str(e):
             return None
-        logger.warning("NAX rounded SwiGLU self-test raised for %s: %s", _describe(key), e)
+        logger.warning(
+            "NAX rounded SwiGLU self-test raised for %s: %s", _describe(key), e
+        )
         return False
 
 
@@ -2346,6 +2363,19 @@ def sorted_gather_qmm_swiglu_rounded(
     ):
         return None
     return _launch(
-        x, w, scales, None, indices, 32, 4, "mxfp4", plan, None, epi=_EPI_ROUNDED,
-        limit=float(limit), row_map=row_map, up=(wu, su), route_weights=route_weights,
+        x,
+        w,
+        scales,
+        None,
+        indices,
+        32,
+        4,
+        "mxfp4",
+        plan,
+        None,
+        epi=_EPI_ROUNDED,
+        limit=float(limit),
+        row_map=row_map,
+        up=(wu, su),
+        route_weights=route_weights,
     )

@@ -5650,9 +5650,17 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
                     r_group.reshape(n_exp * n_rows, group_size),
                     h[:, c0:c1, c0:c1],
                 ],
-                template=[("T", n_exp * n_rows), ("GS", group_size), ("ROWS", n_rows), ("QMAX", qmax), ("PASSES", _OQE_REFINE_PASSES)],
-                grid=(n_exp * n_rows, 1, 1), threadgroup=(min(256, n_exp * n_rows), 1, 1),
-                output_shapes=[(n_exp * n_rows, group_size)] * 2, output_dtypes=[mx.float32, mx.float32],
+                template=[
+                    ("T", n_exp * n_rows),
+                    ("GS", group_size),
+                    ("ROWS", n_rows),
+                    ("QMAX", qmax),
+                    ("PASSES", _OQE_REFINE_PASSES),
+                ],
+                grid=(n_exp * n_rows, 1, 1),
+                threadgroup=(min(256, n_exp * n_rows), 1, 1),
+                output_shapes=[(n_exp * n_rows, group_size)] * 2,
+                output_dtypes=[mx.float32, mx.float32],
             )
             deltas.append(delta.reshape(n_exp, n_rows, group_size))
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
@@ -9110,7 +9118,7 @@ def _run_streamed_mtp_head(
             run_batch_fn(head, hidden, calib_data[lo:hi, 1:], embed, norm)
     finally:
         collector.restore(head)
-    return installed
+    return int(installed)
 
 
 def _collect_streamed_qwen4_mtp(source, config, collector, calib_data, working, ranges):
@@ -9715,6 +9723,8 @@ class _OQRefineWriter:
 
     def read(self, base: str):
         tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
+        if not isinstance(tensors, dict):
+            raise TypeError("oQ refine shard must contain named tensors")
         return tuple(tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases"))
 
     def write(self, base: str, packed) -> None:

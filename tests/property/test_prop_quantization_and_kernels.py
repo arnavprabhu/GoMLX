@@ -4270,9 +4270,7 @@ def test_oq_refine_writer_non_layer_flush_and_no_read_cache_retention(
         if not shared_shard:
             mx.save_safetensors(str(tmp_dir / shard_b), tensors_b)
 
-        writer = oq._OQRefineWriter(
-            tmp_dir, weight_map, {"bits": 4, "group_size": 32}
-        )
+        writer = oq._OQRefineWriter(tmp_dir, weight_map, {"bits": 4, "group_size": 32})
         # Non-layer tensors must not inflate last_layer to sys.maxsize.
         assert writer.last_layer.get(shard_a) == n_layers - 1
         if not shared_shard:
@@ -4386,7 +4384,9 @@ def test_oq_manager_run_quantization_releases_mlx_memory_on_completion(
             assert len(clear_calls) == 1
             assert malloc_calls == []
         else:
-            expected_status = QuantStatus.FAILED if should_fail else QuantStatus.COMPLETED
+            expected_status = (
+                QuantStatus.FAILED if should_fail else QuantStatus.COMPLETED
+            )
             assert task.status is expected_status
             assert len(clear_calls) == 2
             assert len(malloc_calls) == 1
@@ -4396,8 +4396,12 @@ def test_oq_manager_run_quantization_releases_mlx_memory_on_completion(
 
 @profile_settings(ci_max_examples=20)
 @given(
-    low_score=st.floats(min_value=0.1, max_value=1.0, allow_nan=False, allow_infinity=False),
-    high_score=st.floats(min_value=5.0, max_value=50.0, allow_nan=False, allow_infinity=False),
+    low_score=st.floats(
+        min_value=0.1, max_value=1.0, allow_nan=False, allow_infinity=False
+    ),
+    high_score=st.floats(
+        min_value=5.0, max_value=50.0, allow_nan=False, allow_infinity=False
+    ),
     n_layers=st.integers(min_value=4, max_value=8),
 )
 def test_oq_capped_boosts_prioritize_most_sensitive_layers(
@@ -4425,8 +4429,10 @@ def test_oq_capped_boosts_prioritize_most_sensitive_layers(
         "hidden_size": 256,
         "_oq_sensitivity_map": layer_scores,
     }
-    plan = oq._build_quant_plan(named_shapes, config, 3.0)
-    hot_bits = plan.boost_map.get(f"model.layers.{hot_layer}.self_attn.q_proj", {}).get("bits", 3)
+    plan = oq._build_quant_plan(named_shapes, config, 3)
+    hot_bits = plan.boost_map.get(f"model.layers.{hot_layer}.self_attn.q_proj", {}).get(
+        "bits", 3
+    )
     cold_bits = [
         plan.boost_map.get(f"model.layers.{i}.self_attn.q_proj", {}).get("bits", 3)
         for i in range(hot_layer)
@@ -4461,7 +4467,9 @@ def test_oq_gram_collector_switch_rows_merge_clears_cache(
         patch.object(oq.mx, "synchronize"),
         patch.object(oq.mx, "clear_cache", side_effect=lambda: clears.append(1)),
     ):
-        merged_x, merged_row_idx, merged_exp_idx = collector._merged_rows("layer0.switch")
+        merged_x, merged_row_idx, merged_exp_idx = collector._merged_rows(
+            "layer0.switch"
+        )
     assert merged_x.shape == (n_parts * n_rows, in_dim)
     assert merged_row_idx.shape == (n_parts * n_rows,)
     assert merged_exp_idx.shape == (n_parts * n_rows,)
@@ -4508,7 +4516,9 @@ def test_oq_streamed_refine_refines_untied_output_head(
     """_refine_normed_head captures Gram statistics and refines an untied lm_head (#7179)."""
     norm = nn.RMSNorm(hidden_size)
     head = nn.Linear(hidden_size, vocab_size, bias=False)
-    hidden_states = [mx.ones((1, 4, hidden_size), dtype=mx.float32) for _ in range(n_states)]
+    hidden_states = [
+        mx.ones((1, 4, hidden_size), dtype=mx.float32) for _ in range(n_states)
+    ]
     captured_names: list[str] = []
 
     def _fake_refine_captured(collector, modules, writer, stats):

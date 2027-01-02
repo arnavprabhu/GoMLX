@@ -1111,7 +1111,9 @@ def test_deepseek_v41_repeated_dsml_opener_recovers_tool_calls(
         f'<｜DSML｜ parameter name="v" string="false">{arg_val}</｜DSML｜ parameter>\n'
         "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
     )
-    tools = [{"type": "function", "function": {"name": tool_name}}] if with_tools else None
+    tools = (
+        [{"type": "function", "function": {"name": tool_name}}] if with_tools else None
+    )
     session = DeepSeekV41OutputParserSession(None, tools=tools)
     session._buffer = body
     session._ended_by_eos = True
@@ -1123,4 +1125,3 @@ def test_deepseek_v41_repeated_dsml_opener_recovers_tool_calls(
     else:
         assert res.tool_calls == []
         assert body in res.visible_text
-

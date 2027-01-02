@@ -2444,4 +2444,3 @@ def test_hy4_lightning_mtp_cache_release_on_request_finish(
 
     gc.collect()
     assert all(r() is None for r in refs)
-

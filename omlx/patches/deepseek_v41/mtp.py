@@ -122,7 +122,9 @@ class DSparkMixin:
 
     def make_mtp_depth_sizer(self, gen_batch, depth):
         """Clip of a lone request's full draft block by the drafts' own probabilities."""
-        return ConfidenceCut(_TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth)
+        return ConfidenceCut(
+            _TENSOR_UNIT_DRAFT_CUT if nax_enabled() else _DRAFT_CUT, depth
+        )
 
     def make_mtp_cache(self):
         return self.make_dspark_cache()
@@ -140,12 +142,16 @@ class DSparkMixin:
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
 
-    def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth, draft_cache):
+    def dspark_prepare_block(
+        self, cache, hidden, row, anchor, num_drafts, depth, draft_cache
+    ):
         if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
             return None
 
         def build():
-            queued = self.mtp[0].queue_block(self, hidden, row, anchor, draft_cache, depth)
+            queued = self.mtp[0].queue_block(
+                self, hidden, row, anchor, draft_cache, depth
+            )
             if queued is None:
                 return None
             logits, rows = queued

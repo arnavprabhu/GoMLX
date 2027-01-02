@@ -4844,6 +4844,8 @@ class TestVLMBatchedEngineA8ModelGuard:
 
         apply_a8.assert_not_called()
 
-    @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
     def test_kolibri1_is_registered_text_only(self):
         assert vlm_module._TEXT_ONLY_MODEL_NAMES.get("kolibri1") == "Kolibri-1"
