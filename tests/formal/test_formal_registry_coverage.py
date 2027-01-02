@@ -243,12 +243,40 @@ def _is_metal_is_available_attr(node: ast.AST) -> bool:
     )
 
 
-def _expr_references_availability_guard(expr: ast.expr) -> bool:
+def _expr_references_custom_kernel_guard(expr: ast.expr) -> bool:
     return any(
-        _is_metal_is_available_attr(sub)
-        or (isinstance(sub, ast.Attribute) and sub.attr in _AVAILABILITY_GUARD_NAMES)
+        (isinstance(sub, ast.Attribute) and sub.attr in _AVAILABILITY_GUARD_NAMES)
         or (isinstance(sub, ast.Name) and sub.id in _AVAILABILITY_GUARD_NAMES)
         for sub in ast.walk(expr)
+    )
+
+
+def _is_custom_kernel_skipif_decorator(decorator: ast.expr) -> bool:
+    if not isinstance(decorator, ast.Call) or _call_name(decorator) != "skipif":
+        return False
+    if decorator.args and _expr_references_custom_kernel_guard(decorator.args[0]):
+        return True
+    for kw in decorator.keywords:
+        if kw.arg == "condition" and _expr_references_custom_kernel_guard(kw.value):
+            return True
+    return False
+
+
+def _has_native_kernel_marker(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    for decorator in func_node.decorator_list:
+        for sub in ast.walk(decorator):
+            if isinstance(sub, ast.Attribute) and sub.attr == "native_kernel":
+                return True
+            if isinstance(sub, ast.Name) and sub.id == "native_kernel":
+                return True
+    return False
+
+
+def _expr_references_availability_guard(expr: ast.expr) -> bool:
+    return _expr_references_custom_kernel_guard(expr) or any(
+        _is_metal_is_available_attr(sub) for sub in ast.walk(expr)
     )
 
 
@@ -263,10 +291,11 @@ def _is_negated_availability_guard(expr: ast.expr) -> bool:
 def _analyze_availability_guards(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
     declared_symbols: set[str],
-) -> tuple[set[str], list[tuple[int, list[str]]]]:
-    """Return (positive_refs, missing_else_violations) across availability-gated branches."""
+) -> tuple[set[str], list[tuple[int, list[str]]], bool]:
+    """Return (positive_refs, missing_else_violations, has_custom_kernel_guard)."""
     positive_refs: set[str] = set()
     missing_else: list[tuple[int, list[str]]] = []
+    has_custom_kernel_guard = False
     non_guard_declared = declared_symbols - _AVAILABILITY_GUARD_NAMES
 
     def _record_refs(ast_node: ast.AST, in_negated_guard: bool) -> None:
@@ -274,9 +303,12 @@ def _analyze_availability_guards(
             positive_refs.update(_collect_referenced_symbols(ast_node))
 
     def _walk_stmts(stmts: list[ast.stmt], in_negated_guard: bool) -> None:
+        nonlocal has_custom_kernel_guard
         for stmt in stmts:
             if isinstance(stmt, ast.If):
                 _record_refs(stmt.test, in_negated_guard)
+                if _expr_references_custom_kernel_guard(stmt.test):
+                    has_custom_kernel_guard = True
                 if _expr_references_availability_guard(stmt.test):
                     is_negated = _is_negated_availability_guard(stmt.test)
                     body_refs = _collect_referenced_symbols(
@@ -316,8 +348,10 @@ def _analyze_availability_guards(
 
     for decorator in func_node.decorator_list:
         _record_refs(decorator, False)
+        if _is_custom_kernel_skipif_decorator(decorator):
+            has_custom_kernel_guard = True
     _walk_stmts(func_node.body, False)
-    return positive_refs, missing_else
+    return positive_refs, missing_else, has_custom_kernel_guard
 
 
 def _validate_live_test_production_symbols(
@@ -353,7 +387,7 @@ def _validate_live_test_production_symbols(
         )
         valid_symbols.append(sym)
 
-    positive_refs, missing_else = _analyze_availability_guards(
+    positive_refs, missing_else, has_custom_kernel_guard = _analyze_availability_guards(
         func_node, set(valid_symbols)
     )
     assert not missing_else, (
@@ -368,6 +402,11 @@ def _validate_live_test_production_symbols(
             f"{inv_id} live test {func_node.name} references declared production "
             f"symbol {sym!r} only inside a negated availability guard with no "
             "positive branch"
+        )
+    if has_custom_kernel_guard:
+        assert _has_native_kernel_marker(func_node), (
+            f"{inv_id} live test {func_node.name} guards native custom-kernel calls "
+            "with an availability guard and must carry @pytest.mark.native_kernel"
         )
 
 
@@ -453,19 +492,19 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     invariants = registry["invariants"]
 
     assert metadata["schema_version"] == 2
-    assert metadata["total_runtime_invariants"] == 75
+    assert metadata["total_runtime_invariants"] == 85
     assert metadata["total_math_api_invariants"] == 84
     assert metadata["total_quantization_invariants"] == 53
     assert metadata["total_api_invariants"] == 31
     assert metadata["total_speculative_invariants"] == 19
-    assert metadata["total_invariants"] == 178
-    assert len(invariants) == 178
+    assert metadata["total_invariants"] == 188
+    assert len(invariants) == 188
 
     runtime_ids = [k for k, v in invariants.items() if v["category"] == "runtime"]
     quant_ids = [k for k, v in invariants.items() if v["category"] == "quantization"]
     api_ids = [k for k, v in invariants.items() if v["category"] == "api"]
     spec_ids = [k for k, v in invariants.items() if v["category"] == "speculative"]
-    assert len(runtime_ids) == 75
+    assert len(runtime_ids) == 85
     assert len(quant_ids) == 53
     assert len(api_ids) == 31
     assert len(spec_ids) == 19
@@ -482,7 +521,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     discovered_proof_nodes: set[str] = set()
     for pf in _discover_proof_files():
         discovered_proof_nodes |= _collect_test_nodes(pf)
-    assert len(discovered_proof_nodes) == 178
+    assert len(discovered_proof_nodes) == 188
 
     live_functions = _collect_top_level_functions(_LIVE_FILE)
     symbol_cache: dict[Path, set[str]] = {}
@@ -548,7 +587,7 @@ def test_formal_invariant_registry_complete_and_paired() -> None:
     assert (
         not orphan_entries
     ), f"Registry entries without proof tests: {sorted(orphan_entries)}"
-    assert len(discovered_proof_nodes) == 178
+    assert len(discovered_proof_nodes) == 188
 
     discovered_live_nodes = _collect_test_nodes(_LIVE_FILE)
     unregistered_live = discovered_live_nodes - registered_live_nodes
@@ -628,7 +667,7 @@ def test_registry_gate_rejects_dead_negative_and_missing_else_guards() -> None:
             ["sym_int_available", "sym_fwht_128"],
         )
 
-    clean_if_else_tree = ast.parse(
+    unmarked_if_else_tree = ast.parse(
         "def test_live_clean_if_else_guard():\n"
         "    if qmm_fast.has_symbol('affine_q5_qmm_t'):\n"
         "        qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=64)\n"
@@ -636,13 +675,88 @@ def test_registry_gate_rejects_dead_negative_and_missing_else_guards() -> None:
         "        with pytest.raises(RuntimeError):\n"
         "            qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=64)\n"
     )
-    clean_if_else_fn = clean_if_else_tree.body[0]
-    assert isinstance(clean_if_else_fn, ast.FunctionDef)
+    unmarked_if_else_fn = unmarked_if_else_tree.body[0]
+    assert isinstance(unmarked_if_else_fn, ast.FunctionDef)
+    with pytest.raises(AssertionError, match=r"@pytest\.mark\.native_kernel"):
+        _validate_live_test_production_symbols(
+            "INV-Q16",
+            fast_path,
+            unmarked_if_else_fn,
+            ["affine_q5_qmm_t"],
+        )
+
+    marked_if_else_tree = ast.parse(
+        "@pytest.mark.native_kernel\n"
+        "def test_live_clean_if_else_guard():\n"
+        "    if qmm_fast.has_symbol('affine_q5_qmm_t'):\n"
+        "        qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=64)\n"
+        "    else:\n"
+        "        with pytest.raises(RuntimeError):\n"
+        "            qmm_fast.affine_q5_qmm_t(x, wq, sc, bi, group_size=64)\n"
+    )
+    marked_if_else_fn = marked_if_else_tree.body[0]
+    assert isinstance(marked_if_else_fn, ast.FunctionDef)
     _validate_live_test_production_symbols(
         "INV-Q16",
         fast_path,
-        clean_if_else_fn,
+        marked_if_else_fn,
         ["affine_q5_qmm_t"],
+    )
+
+    unmarked_skipif_fn = ast.parse(
+        "@pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason='oq_a8')\n"
+        "def test_live_unmarked_skipif():\n"
+        "    qmm_fast.oq_a8_quantize(x)\n"
+    ).body[0]
+    assert isinstance(unmarked_skipif_fn, ast.FunctionDef)
+    with pytest.raises(AssertionError, match=r"@pytest\.mark\.native_kernel"):
+        _validate_live_test_production_symbols(
+            "INV-Q11",
+            fast_path,
+            unmarked_skipif_fn,
+            ["oq_a8_quantize"],
+        )
+
+    marked_skipif_fn = ast.parse(
+        "@pytest.mark.native_kernel\n"
+        "@pytest.mark.skipif(not qmm_fast.oq_a8_available(), reason='oq_a8')\n"
+        "def test_live_marked_skipif():\n"
+        "    qmm_fast.oq_a8_quantize(x)\n"
+    ).body[0]
+    assert isinstance(marked_skipif_fn, ast.FunctionDef)
+    _validate_live_test_production_symbols(
+        "INV-Q11",
+        fast_path,
+        marked_skipif_fn,
+        ["oq_a8_quantize"],
+    )
+
+    metal_guard_fn = ast.parse(
+        "def test_live_metal_guard_only():\n"
+        "    if mx.metal.is_available():\n"
+        "        pack_sym_weights(w, 4)\n"
+        "    else:\n"
+        "        pack_sym_weights(w, 4)\n"
+    ).body[0]
+    assert isinstance(metal_guard_fn, ast.FunctionDef)
+    _validate_live_test_production_symbols(
+        "INV-Q24",
+        _REPO_ROOT / "omlx" / "sym_block_int.py",
+        metal_guard_fn,
+        ["pack_sym_weights"],
+    )
+
+    mocked_guard_fn = ast.parse(
+        "def test_live_mocked_guard_only():\n"
+        "    with patch.object(qmm_fast, '_ext', fake_ext):\n"
+        "        assert qmm_fast.has_symbol('affine_qmm_t') is True\n"
+    ).body[0]
+    assert isinstance(mocked_guard_fn, ast.FunctionDef)
+    _validate_live_test_production_symbols(
+        "INV-A29",
+        fast_path,
+        mocked_guard_fn,
+        ["has_symbol"],
     )
 
     assert {
