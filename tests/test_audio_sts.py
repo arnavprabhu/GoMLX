@@ -424,6 +424,185 @@ class TestSTSEngineUnit:
             asyncio.run(engine.start())
 
 
+class TestSTSUploadStreamingAndCleanup:
+    """Regression tests for STS streaming upload staging and async cleanup."""
+
+    def test_oversized_upload_returns_413_and_deletes_partial_tempfile(
+        self, audio_sts_client
+    ):
+        """POST /v1/audio/process rejects oversized uploads with 413 and deletes partial files."""
+        import os
+        import tempfile
+        from typing import Any
+
+        client, mock_pool = audio_sts_client
+        created: list[Any] = []
+        real_ntf = tempfile.NamedTemporaryFile
+
+        def tracking_ntf(*args: Any, **kwargs: Any) -> Any:
+            fh = real_ntf(*args, **kwargs)
+            created.append(fh)
+            return fh
+
+        with (
+            patch("omlx.api.audio_routes._max_audio_upload_bytes", return_value=1024),
+            patch(
+                "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+                side_effect=tracking_ntf,
+            ),
+        ):
+            response = client.post(
+                "/v1/audio/process",
+                files={"file": ("big.wav", b"\x00" * 4096, "audio/wav")},
+                data={"model": "deepfilternet"},
+            )
+
+        assert response.status_code == 413
+        assert len(created) == 1
+        assert created[0].closed
+        assert not os.path.exists(created[0].name)
+        mock_pool.get_engine.return_value.process.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_process_audio_disconnect_cleans_up_staged_tempfile(self):
+        """Cancelling process_audio mid-upload closes and deletes the staged temp file."""
+        import asyncio
+        import os
+        import tempfile
+        from typing import Any
+
+        from omlx.api.audio_routes import process_audio
+
+        created: list[Any] = []
+        real_ntf = tempfile.NamedTemporaryFile
+        first_chunk_done = asyncio.Event()
+
+        def tracking_ntf(*args: Any, **kwargs: Any) -> Any:
+            fh = real_ntf(*args, **kwargs)
+            created.append(fh)
+            return fh
+
+        class HangingUpload:
+            filename = "clip.wav"
+
+            def __init__(self) -> None:
+                self._sent = False
+
+            async def read(self, size: int = -1) -> bytes:
+                if not self._sent:
+                    self._sent = True
+                    return b"\x00" * 512
+                first_chunk_done.set()
+                await asyncio.Event().wait()
+                return b""
+
+        mock_pool = _make_mock_pool()
+        with (
+            patch("omlx.api.audio_routes._get_engine_pool", return_value=mock_pool),
+            patch(
+                "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+                side_effect=tracking_ntf,
+            ),
+        ):
+            hanging_upload: Any = HangingUpload()
+            task = asyncio.create_task(
+                process_audio(
+                    file=hanging_upload,
+                    model="deepfilternet",
+                )
+            )
+            await first_chunk_done.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert len(created) == 1
+        assert created[0].closed
+        assert not os.path.exists(created[0].name)
+
+    @pytest.mark.asyncio
+    async def test_process_audio_upload_does_not_block_event_loop(self):
+        """STS upload staging and cleanup keep the event-loop ticker responsive."""
+        import asyncio
+        import tempfile
+        import threading
+        import time
+        from typing import Any
+
+        from omlx.api.audio_routes import _cleanup_tempfile, process_audio
+
+        main_tid = threading.get_ident()
+        io_tids: list[int] = []
+        real_ntf = tempfile.NamedTemporaryFile
+
+        class SlowTempFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.name = inner.name
+
+            def write(self, data: bytes) -> int:
+                io_tids.append(threading.get_ident())
+                time.sleep(0.05)
+                return int(self._inner.write(data))
+
+            def close(self) -> None:
+                self._inner.close()
+
+        def slow_ntf(*args: Any, **kwargs: Any) -> SlowTempFile:
+            io_tids.append(threading.get_ident())
+            return SlowTempFile(real_ntf(*args, **kwargs))
+
+        def slow_cleanup(path: str | None) -> None:
+            io_tids.append(threading.get_ident())
+            time.sleep(0.05)
+            _cleanup_tempfile(path)
+
+        class TwoChunkUpload:
+            filename = "audio.wav"
+
+            def __init__(self) -> None:
+                self._chunks = [TINY_WAV, TINY_WAV]
+
+            async def read(self, size: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        ticks = 0
+        stop = False
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop:
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        mock_pool = _make_mock_pool()
+        with (
+            patch("omlx.api.audio_routes._get_engine_pool", return_value=mock_pool),
+            patch(
+                "omlx.api.audio_routes.tempfile.NamedTemporaryFile",
+                side_effect=slow_ntf,
+            ),
+            patch(
+                "omlx.api.audio_routes._cleanup_tempfile",
+                side_effect=slow_cleanup,
+            ),
+        ):
+            ticker_task = asyncio.create_task(ticker())
+            two_chunk_upload: Any = TwoChunkUpload()
+            response = await process_audio(
+                file=two_chunk_upload,
+                model="deepfilternet",
+            )
+            stop = True
+            await ticker_task
+
+        assert response.status_code == 200
+        assert (
+            ticks >= 5
+        ), f"Expected event-loop ticker to advance during I/O, got {ticks}"
+        assert io_tids and all(tid != main_tid for tid in io_tids)
+
+
 # ---------------------------------------------------------------------------
 # Integration tests (slow, requires mlx-audio + downloaded models)
 # ---------------------------------------------------------------------------
