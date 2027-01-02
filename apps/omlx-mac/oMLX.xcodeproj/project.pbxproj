@@ -68,7 +68,6 @@
 		7BB000000000000000000002 /* OMLXClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000002 /* OMLXClient.swift */; };
 		7BB000000000000000000003 /* Endpoints.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000003 /* Endpoints.swift */; };
 		7BB000000000000000000004 /* GlobalSettingsDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000004 /* GlobalSettingsDTO.swift */; };
-		7BB000000000000000000005 /* ServerInfoDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000005 /* ServerInfoDTO.swift */; };
 		7BB000000000000000000006 /* StatsDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000006 /* StatsDTO.swift */; };
 		7BB000000000000000000007 /* LogsDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000007 /* LogsDTO.swift */; };
 		7BB000000000000000000008 /* UpdateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CC000000000000000000008 /* UpdateController.swift */; };
@@ -257,7 +256,6 @@
 		7CC000000000000000000002 /* OMLXClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OMLXClient.swift; sourceTree = "<group>"; };
 		7CC000000000000000000003 /* Endpoints.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Endpoints.swift; sourceTree = "<group>"; };
 		7CC000000000000000000004 /* GlobalSettingsDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalSettingsDTO.swift; sourceTree = "<group>"; };
-		7CC000000000000000000005 /* ServerInfoDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerInfoDTO.swift; sourceTree = "<group>"; };
 		7CC000000000000000000006 /* StatsDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsDTO.swift; sourceTree = "<group>"; };
 		7CC000000000000000000007 /* LogsDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsDTO.swift; sourceTree = "<group>"; };
 		7CC000000000000000000008 /* UpdateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateController.swift; sourceTree = "<group>"; };
@@ -633,7 +631,6 @@
 			isa = PBXGroup;
 			children = (
 				7CC000000000000000000004 /* GlobalSettingsDTO.swift */,
-				7CC000000000000000000005 /* ServerInfoDTO.swift */,
 				7CC000000000000000000006 /* StatsDTO.swift */,
 				7CC000000000000000000007 /* LogsDTO.swift */,
 				8CC000000000000000000001 /* ModelsDTO.swift */,
@@ -932,7 +929,6 @@
 				7BB000000000000000000002 /* OMLXClient.swift in Sources */,
 				7BB000000000000000000003 /* Endpoints.swift in Sources */,
 				7BB000000000000000000004 /* GlobalSettingsDTO.swift in Sources */,
-				7BB000000000000000000005 /* ServerInfoDTO.swift in Sources */,
 				AAD9D5232FE2846600FAEA05 /* IntegrationsScreenVM.swift in Sources */,
 				7BB000000000000000000006 /* StatsDTO.swift in Sources */,
 				7BB000000000000000000007 /* LogsDTO.swift in Sources */,

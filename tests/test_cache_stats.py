@@ -15,7 +15,6 @@ from omlx.cache.stats import (
     PagedCacheStats,
     PagedSSDCacheStats,
     PrefixCacheStats,
-    VLMCacheStats,
 )
 
 
@@ -55,35 +54,6 @@ class TestBaseCacheStats:
         stats = BaseCacheStats()
 
         assert stats.hit_rate == 0.0
-
-    def test_record_hit(self):
-        """Test recording a cache hit."""
-        stats = BaseCacheStats()
-
-        stats.record_hit()
-
-        assert stats.hits == 1
-
-        stats.record_hit()
-        stats.record_hit()
-
-        assert stats.hits == 3
-
-    def test_record_miss(self):
-        """Test recording a cache miss."""
-        stats = BaseCacheStats()
-
-        stats.record_miss()
-
-        assert stats.misses == 1
-
-    def test_record_eviction(self):
-        """Test recording an eviction."""
-        stats = BaseCacheStats()
-
-        stats.record_eviction()
-
-        assert stats.evictions == 1
 
     def test_reset(self):
         """Test resetting statistics."""
@@ -245,44 +215,6 @@ class TestPagedCacheStats:
         assert d["hit_rate"] == pytest.approx(50 / 75)
 
 
-class TestVLMCacheStats:
-    """Tests for VLMCacheStats."""
-
-    def test_default_values(self):
-        """Test default values."""
-        stats = VLMCacheStats()
-
-        assert stats.tokens_saved == 0
-        assert stats.image_cache_hits == 0
-
-    def test_record_image_hit(self):
-        """Test recording an image cache hit."""
-        stats = VLMCacheStats()
-
-        stats.record_image_hit()
-
-        assert stats.image_cache_hits == 1
-
-        stats.record_image_hit()
-        stats.record_image_hit()
-
-        assert stats.image_cache_hits == 3
-
-    def test_reset(self):
-        """Test resetting VLM stats."""
-        stats = VLMCacheStats(
-            hits=100,
-            tokens_saved=5000,
-            image_cache_hits=25,
-        )
-
-        stats.reset()
-
-        assert stats.hits == 0
-        assert stats.tokens_saved == 0
-        assert stats.image_cache_hits == 0
-
-
 class TestPagedSSDCacheStats:
     """Tests for PagedSSDCacheStats."""
 
@@ -323,31 +255,6 @@ class TestPagedSSDCacheStats:
         stats = PagedSSDCacheStats()
 
         assert stats.save_rate == 0.0
-
-    def test_record_save(self):
-        """Test recording a save operation."""
-        stats = PagedSSDCacheStats()
-
-        stats.record_save()
-
-        assert stats.saves == 1
-
-    def test_record_load(self):
-        """Test recording a load operation."""
-        stats = PagedSSDCacheStats()
-
-        stats.record_load()
-
-        assert stats.loads == 1
-        assert stats.hits == 1  # Also counts as hit
-
-    def test_record_error(self):
-        """Test recording an error."""
-        stats = PagedSSDCacheStats()
-
-        stats.record_error()
-
-        assert stats.errors == 1
 
     def test_reset(self):
         """Test resetting runtime stats."""
@@ -399,9 +306,9 @@ class TestStatsIntegration:
 
         # Simulate 70% hit rate
         for _ in range(70):
-            stats.record_hit()
+            stats.hits += 1
         for _ in range(30):
-            stats.record_miss()
+            stats.misses += 1
 
         assert stats.hits == 70
         assert stats.misses == 30
@@ -412,13 +319,13 @@ class TestStatsIntegration:
         stats = PrefixCacheStats()
 
         # Simulate caching scenarios
-        stats.record_hit()
+        stats.hits += 1
         stats.tokens_saved += 1024  # Saved 1024 tokens
 
-        stats.record_hit()
+        stats.hits += 1
         stats.tokens_saved += 512  # Saved 512 more
 
-        stats.record_miss()  # Miss
+        stats.misses += 1  # Miss
 
         assert stats.hits == 2
         assert stats.misses == 1
@@ -455,16 +362,17 @@ class TestStatsIntegration:
 
         # Simulate save operations
         for _ in range(100):
-            stats.record_save()
+            stats.saves += 1
             stats.num_files += 1
 
         # Simulate some errors
         for _ in range(5):
-            stats.record_error()
+            stats.errors += 1
 
         # Simulate loads (cache hits)
         for _ in range(80):
-            stats.record_load()
+            stats.loads += 1
+            stats.hits += 1
 
         assert stats.saves == 100
         assert stats.errors == 5

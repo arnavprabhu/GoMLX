@@ -31,8 +31,20 @@ enum MicrophoneAccess {
     }
 
     static func openSystemSettings() {
-        let link = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
-        guard let url = URL(string: link) else { return }
+        PrivacySettings.open(pane: "Privacy_Microphone")
+    }
+}
+
+enum PrivacySettings {
+    private static let baseLink = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+
+    static func url(pane: String? = nil) -> URL? {
+        let link = if let pane, !pane.isEmpty { "\(baseLink)?\(pane)" } else { baseLink }
+        return URL(string: link)
+    }
+
+    static func open(pane: String? = nil) {
+        guard let url = url(pane: pane) else { return }
         NSWorkspace.shared.open(url)
     }
 }
