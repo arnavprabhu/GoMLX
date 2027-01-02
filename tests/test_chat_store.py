@@ -28,7 +28,11 @@ def test_wal_mode_and_schema_version(tmp_path):
     conn = sqlite3.connect(store.db_path)
     try:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        fts_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='chats_fts'"
+        ).fetchone()
+        assert fts_table is not None
     finally:
         conn.close()
 
@@ -485,3 +489,292 @@ def test_upsert_chat_cleans_up_removed_orphan_attachments_respecting_refcount(tm
     finally:
         conn.close()
     assert remaining_ids == {shared_id}
+
+
+def test_schema_v1_to_v2_migration_backfills_fts_and_rejects_future_version(tmp_path):
+    db_path = tmp_path / "chats.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""
+            CREATE TABLE chats (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                manual_title INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                model TEXT,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                active_profile TEXT,
+                model_settings_json TEXT,
+                speculative_engine TEXT,
+                speculative_draft_model TEXT,
+                model_settings_by_model_json TEXT NOT NULL DEFAULT '{}',
+                context_tokens INTEGER NOT NULL DEFAULT 0,
+                messages_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            )
+            """)
+        conn.execute("""
+            CREATE TABLE attachments (
+                id TEXT PRIMARY KEY,
+                mime_type TEXT NOT NULL,
+                filename TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'image',
+                created_at TEXT NOT NULL
+            )
+            """)
+        conn.execute("""
+            CREATE TABLE chat_attachments (
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                attachment_id TEXT NOT NULL REFERENCES attachments(id),
+                PRIMARY KEY (chat_id, attachment_id)
+            )
+            """)
+        conn.execute(
+            """
+            INSERT INTO chats (id, title, messages_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                "legacy_1",
+                "Legacy Thread",
+                '[{"id":"m1","role":"assistant","content":"Quantum entanglement summary"}]',
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+        conn.execute("PRAGMA user_version=1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = ChatStore(tmp_path)
+    conn = sqlite3.connect(store.db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+    # Pre-existing chat is intact and immediately searchable via FTS5 backfill
+    loaded = store.get_chat("legacy_1")
+    assert loaded is not None
+    assert loaded["title"] == "Legacy Thread"
+
+    hits = store.search_chats("entanglement")
+    assert [h["id"] for h in hits] == ["legacy_1"]
+    assert "entanglement" in str(hits[0]["matchSnippet"]).lower()
+    assert "messages" not in hits[0]
+
+    # Unsupported future schema versions are rejected
+    future_dir = tmp_path / "future"
+    future_dir.mkdir()
+    future_db = future_dir / "chats.sqlite3"
+    fconn = sqlite3.connect(future_db)
+    try:
+        fconn.execute("PRAGMA user_version=99")
+        fconn.commit()
+    finally:
+        fconn.close()
+    with pytest.raises(ValueError, match="Unsupported chat store schema version"):
+        ChatStore(future_dir)
+
+
+def test_fts_extraction_excludes_attachments_base64_and_json_keys(tmp_path):
+    store = ChatStore(tmp_path)
+    img_bytes = _sample_png_bytes()
+    img_data_url = format_data_url("image/png", img_bytes)
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
+
+    store.upsert_chat(
+        {
+            "id": "chat_mm",
+            "title": "Diagram Review",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "messages": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_data_url}},
+                        {"type": "text", "text": "Explain this photosynthesis diagram"},
+                    ],
+                },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": "Chloroplasts convert sunlight into chemical energy.",
+                },
+            ],
+        }
+    )
+
+    assert [c["id"] for c in store.search_chats("photosynthesis")] == ["chat_mm"]
+    assert [c["id"] for c in store.search_chats("Chloroplasts")] == ["chat_mm"]
+    # Attachment hash, base64 payload, and JSON structural keys must not match
+    assert store.search_chats(img_hash[:16]) == []
+    assert store.search_chats("iVBORw0KGgo") == []
+    assert store.search_chats("image_url") == []
+    assert store.search_chats("assistant") == []
+
+
+def test_fts_stays_in_sync_across_upsert_patch_import_delete_and_clear(tmp_path):
+    store = ChatStore(tmp_path)
+    store.upsert_chat(
+        {
+            "id": "c1",
+            "title": "Alpha Title",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "messages": [
+                {"id": "m1", "role": "user", "content": "original zebra token"}
+            ],
+        }
+    )
+    assert [c["id"] for c in store.search_chats("zebra")] == ["c1"]
+
+    # Edit via upsert removes stale message text
+    store.upsert_chat(
+        {
+            "id": "c1",
+            "title": "Alpha Title",
+            "updatedAt": "2026-01-02T00:00:00Z",
+            "messages": [
+                {"id": "m1", "role": "user", "content": "updated giraffe token"}
+            ],
+        }
+    )
+    assert store.search_chats("zebra") == []
+    assert [c["id"] for c in store.search_chats("giraffe")] == ["c1"]
+
+    # Rename via patch_chat updates title in FTS5 immediately without losing body
+    store.patch_chat("c1", {"title": "Renamed Phoenix"})
+    assert store.search_chats("Alpha") == []
+    assert [c["id"] for c in store.search_chats("Phoenix")] == ["c1"]
+    assert [c["id"] for c in store.search_chats("giraffe")] == ["c1"]
+
+    # Import indexes imported chats
+    imported = store.import_chats(
+        [
+            {
+                "id": "c2",
+                "title": "Imported Note",
+                "updatedAt": "2026-01-03T00:00:00Z",
+                "messages": [{"id": "m2", "role": "user", "content": "cobalt nebula"}],
+            }
+        ]
+    )
+    assert imported == 1
+    assert [c["id"] for c in store.search_chats("nebula")] == ["c2"]
+
+    # Delete removes from FTS5 immediately
+    deleted, _ = store.delete_chat("c1")
+    assert deleted is True
+    assert store.search_chats("Phoenix") == []
+    assert store.search_chats("giraffe") == []
+
+    # Clear removes everything from FTS5
+    store.clear_all_chats()
+    assert store.search_chats("nebula") == []
+
+
+def test_fts_search_escapes_special_chars_prioritizes_pinned_and_bounds_results(
+    tmp_path,
+):
+    store = ChatStore(tmp_path)
+    store.upsert_chat(
+        {
+            "id": "unpinned_recent",
+            "title": "Recent Debug",
+            "pinned": False,
+            "updatedAt": "2026-02-05T00:00:00Z",
+            "messages": [
+                {
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": "Calling parse_header(req, opts) raised ERR:404 "
+                    + ("x " * 120),
+                }
+            ],
+        }
+    )
+    store.upsert_chat(
+        {
+            "id": "pinned_older",
+            "title": "Pinned Debug",
+            "pinned": True,
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "messages": [
+                {
+                    "id": "m2",
+                    "role": "assistant",
+                    "content": "Remember parse_header(req, opts) and ERR:404 handling.",
+                }
+            ],
+        }
+    )
+
+    # Special FTS5 characters and operators never raise errors
+    for q in [
+        "parse_header(req, opts)",
+        "ERR:404",
+        '"parse_header"',
+        "parse* AND OR NOT",
+        "***",
+        "():\"'",
+        "   ",
+    ]:
+        results = store.search_chats(q)
+        assert isinstance(results, list)
+
+    hits = store.search_chats("ERR:404")
+    assert [h["id"] for h in hits] == ["pinned_older", "unpinned_recent"]
+    assert all(len(str(h["matchSnippet"])) <= 160 for h in hits)
+
+    limited = store.search_chats("ERR:404", limit=1)
+    assert len(limited) == 1
+    assert limited[0]["id"] == "pinned_older"
+
+
+def test_fts_search_latency_under_100ms_for_1000_chats(tmp_path):
+    import time
+
+    store = ChatStore(tmp_path)
+    conn = store._connect()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for i in range(1000):
+                chat_id = f"chat_{i:04d}"
+                title = f"Conversation {i}"
+                body = (
+                    f"Detailed benchmark note {i} discussing latency and throughput."
+                    if i != 777
+                    else "Unique needle xylophone_calibration_token inside chat 777."
+                )
+                messages_json = (
+                    f'[{{"id":"m{i}","role":"assistant","content":"{body}"}}]'
+                )
+                conn.execute(
+                    """
+                    INSERT INTO chats (id, title, messages_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        chat_id,
+                        title,
+                        messages_json,
+                        f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO chats_fts (chat_id, title, body) VALUES (?, ?, ?)",
+                    (chat_id, title, body),
+                )
+    finally:
+        conn.close()
+
+    t0 = time.perf_counter()
+    hits = store.search_chats("xylophone_calibration_token")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert [h["id"] for h in hits] == ["chat_0777"]
+    assert elapsed_ms < 100.0, f"Expected < 100ms, got {elapsed_ms:.2f}ms"

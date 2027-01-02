@@ -1,0 +1,52 @@
+included:
+  - apps/omlx-mac/Sources
+  - apps/omlx-mac/Tests
+
+excluded:
+  - apps/omlx-mac/build
+  - apps/omlx-mac/.build
+  - apps/omlx-mac/oMLX.xcodeproj
+  - apps/omlx-mac/Tests/python
+
+disabled_rules:
+  - todo
+  - file_length
+  - type_body_length
+  - function_body_length
+
+opt_in_rules:
+  - contains_over_first_not_nil
+  - empty_count
+  - fatal_error_message
+  - first_where
+
+line_length:
+  warning: 120
+  error: 160
+  ignores_urls: true
+  ignores_comments: true
+  ignores_interpolated_strings: true
+
+identifier_name:
+  min_length:
+    warning: 2
+  excluded:
+    - a
+    - b
+    - g
+    - i
+    - j
+    - k
+    - n
+    - r
+    - v
+    - x
+    - y
+    - z
+    - id
+    - ok
+    - to
+    - at
+    - by
+    - in
+    - up

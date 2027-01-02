@@ -22,7 +22,7 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 import anyio
 from fastapi import (
@@ -80,6 +80,8 @@ realtime_router = APIRouter()
 # Maximum upload size for audio files (100 MB). Used as the default when
 # server settings are not initialized.
 MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+_BASE64_DECODE_CHUNK_CHARS = 256 * 1024  # multiple of 4; lets worker thread yield GIL
 
 # Maximum base64-encoded ref_audio size (~15 MB raw audio, enough for ~60s).
 MAX_REF_AUDIO_BASE64_BYTES = 20 * 1024 * 1024
@@ -200,28 +202,6 @@ def _max_audio_upload_bytes() -> int:
         return MAX_AUDIO_UPLOAD_BYTES
 
 
-async def _read_upload(file: UploadFile) -> bytes:
-    """Read an uploaded file in chunks, bailing early if it exceeds the limit."""
-    limit = _max_audio_upload_bytes()
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await file.read(1024 * 1024)  # 1 MB chunks
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"Audio file exceeds maximum allowed size "
-                    f"({limit} bytes)"
-                ),
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 def _decode_ref_audio_base64(request: AudioSpeechRequest) -> Optional[bytes]:
     """Validate and decode optional base64 ref_audio from a TTS request."""
     if request.ref_audio is None:
@@ -242,8 +222,20 @@ def _decode_ref_audio_base64(request: AudioSpeechRequest) -> Optional[bytes]:
                 f"~60 seconds of audio)"
             ),
         )
+    encoded = request.ref_audio
     try:
-        return base64.b64decode(request.ref_audio, validate=True)
+        n = len(encoded)
+        if n <= _BASE64_DECODE_CHUNK_CHARS:
+            return base64.b64decode(encoded, validate=True)
+        if n % 4 != 0:
+            raise ValueError("Invalid base64 length")
+        out = bytearray()
+        for i in range(0, n, _BASE64_DECODE_CHUNK_CHARS):
+            chunk = encoded[i : i + _BASE64_DECODE_CHUNK_CHARS]
+            if i + _BASE64_DECODE_CHUNK_CHARS < n and "=" in chunk:
+                raise ValueError("Unexpected base64 padding before end of data")
+            out.extend(base64.b64decode(chunk, validate=True))
+        return bytes(out)
     except Exception:
         raise HTTPException(
             status_code=400,
@@ -269,6 +261,13 @@ def _cleanup_tempfile(path: Optional[str]) -> None:
             os.unlink(path)
         except OSError:
             pass
+
+
+async def _cleanup_tempfile_async(path: str | None) -> None:
+    if not path:
+        return
+    with anyio.CancelScope(shield=True):
+        await asyncio.to_thread(_cleanup_tempfile, path)
 
 
 async def _load_http_audio_engine(
@@ -317,18 +316,39 @@ async def _staged_audio_upload(file: UploadFile) -> AsyncIterator[_StagedUpload]
     suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
     if suffix.lower() in _VIDEO_CONTAINERS:
         suffix = ".m4a"
+    limit = _max_audio_upload_bytes()
     tmp_path: str | None = None
     upload: _StagedUpload | None = None
     try:
-        content = await _read_upload(file)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-            tmp.write(content)
+        tmp: Any = await asyncio.to_thread(
+            tempfile.NamedTemporaryFile, delete=False, suffix=suffix
+        )
+        tmp_path = str(tmp.name)
+        total = 0
+        try:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Audio file exceeds maximum allowed size "
+                            f"({limit} bytes)"
+                        ),
+                    )
+                await asyncio.to_thread(tmp.write, chunk)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await asyncio.to_thread(tmp.close)
+
         upload = _StagedUpload(tmp_path)
         yield upload
     finally:
         if upload is None or not upload._released:
-            _cleanup_tempfile(tmp_path)
+            await _cleanup_tempfile_async(tmp_path)
 
 
 def _resolve_tts_streaming_interval(request: AudioSpeechRequest) -> float:
@@ -532,7 +552,7 @@ async def _stream_speech_response(
         if emitted_header:
             _record_audio_request(resolved_model)
     finally:
-        _cleanup_tempfile(ref_audio_path)
+        await _cleanup_tempfile_async(ref_audio_path)
 
 
 async def _stream_with_prefetched_chunk(
@@ -601,7 +621,7 @@ async def _stream_transcription_events(
         yield _sse_event(done)
         _record_audio_request(model_id)
     finally:
-        _cleanup_tempfile(tmp_path)
+        await _cleanup_tempfile_async(tmp_path)
 
 
 @router.post("/v1/audio/transcriptions", response_model=AudioTranscriptionResponse)
@@ -1770,13 +1790,21 @@ async def create_speech(request: AudioSpeechRequest):
             content=wav_bytes, media_type=_SPEECH_RESPONSE_FORMATS[response_format]
         )
 
-    audio_bytes = _decode_ref_audio_base64(request)
+    audio_bytes = (
+        await asyncio.to_thread(_decode_ref_audio_base64, request)
+        if request.ref_audio is not None
+        else None
+    )
 
     engine, resolved_model = await _load_http_audio_engine(
         request.model, TTSEngine, "text-to-speech"
     )
 
-    ref_audio_path = _write_ref_audio_tempfile(audio_bytes)
+    ref_audio_path = (
+        await asyncio.to_thread(_write_ref_audio_tempfile, audio_bytes)
+        if audio_bytes is not None
+        else None
+    )
 
     if request.stream:
         stream = _stream_speech_response(
@@ -1812,7 +1840,7 @@ async def create_speech(request: AudioSpeechRequest):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
-        _cleanup_tempfile(ref_audio_path)
+        await _cleanup_tempfile_async(ref_audio_path)
 
     _record_audio_request(resolved_model)
 

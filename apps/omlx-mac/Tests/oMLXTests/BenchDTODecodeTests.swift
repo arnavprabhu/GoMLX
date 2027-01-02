@@ -26,10 +26,10 @@ final class BenchDTODecodeTests: XCTestCase {
     /// Same source-relative resolution DTOFixtureTests uses — the fixtures are
     /// git artifacts, not bundle resources.
     private func loadFixture(_ name: String) throws -> Data {
-        let url = URL(fileURLWithPath: #filePath)
+        let url = URL(filePath: #filePath, directoryHint: .notDirectory)
             .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-            .appendingPathComponent("\(name).json")
+            .appending(path: "Fixtures", directoryHint: .isDirectory)
+            .appending(path: "\(name).json", directoryHint: .notDirectory)
         return try Data(contentsOf: url)
     }
 

@@ -76,11 +76,11 @@ final class AppControlServerTests: XCTestCase {
 
     func testSocketStatusForwardsFailedStateMessage() async throws {
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-ctl-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            .appending(path: "omlx-ctl-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let socketURL = tempDir.appendingPathComponent("c.sock")
+        let socketURL = tempDir.appending(path: "c.sock", directoryHint: .notDirectory)
         let handler = StubAppControlHandler()
         handler.responses[.status] = .success(
             status: "ok",
@@ -120,7 +120,7 @@ final class AppControlServerTests: XCTestCase {
 
     func testHandleAppControlStatusForwardsServerFailedMessage() async throws {
         let tempBase = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-ctl-srv-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            .appending(path: "omlx-ctl-srv-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }
 
@@ -128,7 +128,7 @@ final class AppControlServerTests: XCTestCase {
         XCTAssertGreaterThan(port, 0)
 
         let runtime = PythonRuntime(
-            executable: URL(fileURLWithPath: "/nonexistent/omlx-test-python"),
+            executable: URL(filePath: "/nonexistent/omlx-test-python", directoryHint: .notDirectory),
             homebrewPaths: [],
             pythonPath: [],
             pythonHome: nil,

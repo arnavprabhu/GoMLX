@@ -1496,7 +1496,7 @@ final class ModelSettingsScreenVM: SettingsBindable {
                         comment: "LoRA adapter picker option that applies no adapter")),
         ]
         if !loraAdapter.isEmpty, !loraAdapters.contains(where: { $0.path == loraAdapter }) {
-            out.append((loraAdapter, URL(fileURLWithPath: loraAdapter).lastPathComponent))
+            out.append((loraAdapter, URL(filePath: loraAdapter, directoryHint: .inferFromPath).lastPathComponent))
         }
         for adapter in loraAdapters where adapter.problem == nil || adapter.path == loraAdapter {
             out.append((adapter.path, "\(adapter.id) · r\(adapter.rank)"))

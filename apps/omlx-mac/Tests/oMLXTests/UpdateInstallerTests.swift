@@ -7,7 +7,7 @@ final class UpdateInstallerTests: XCTestCase {
 
     override func setUpWithError() throws {
         temporaryDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx update $HOME \"quoted\" \(UUID().uuidString)")
+            .appending(path: "omlx update $HOME \"quoted\" \(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(
             at: temporaryDirectory,
             withIntermediateDirectories: true
@@ -19,9 +19,10 @@ final class UpdateInstallerTests: XCTestCase {
     }
 
     func testWorkerRequestPreservesPathsWithoutShellParsing() throws {
-        let live = temporaryDirectory.appendingPathComponent("oMLX.app")
-        let staged = temporaryDirectory.appendingPathComponent(
-            UpdateInstaller.stagedAppName
+        let live = temporaryDirectory.appending(path: "oMLX.app", directoryHint: .checkFileSystem)
+        let staged = temporaryDirectory.appending(
+            path: UpdateInstaller.stagedAppName,
+            directoryHint: .checkFileSystem
         )
 
         let request = try XCTUnwrap(UpdateInstaller.workerRequest(from: [
@@ -52,8 +53,9 @@ final class UpdateInstallerTests: XCTestCase {
 
     func testAtomicSwapFailureLeavesLiveBundleUntouched() throws {
         let live = try makeBundle(name: "oMLX.app", marker: "old")
-        let missingStaged = temporaryDirectory.appendingPathComponent(
-            UpdateInstaller.stagedAppName
+        let missingStaged = temporaryDirectory.appending(
+            path: UpdateInstaller.stagedAppName,
+            directoryHint: .checkFileSystem
         )
 
         XCTAssertThrowsError(
@@ -68,7 +70,7 @@ final class UpdateInstallerTests: XCTestCase {
 
     func testWaitForProcessExitObservesIndependentProcess() throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.executableURL = URL(filePath: "/bin/sleep", directoryHint: .notDirectory)
         process.arguments = ["0.2"]
         try process.run()
 
@@ -99,18 +101,18 @@ final class UpdateInstallerTests: XCTestCase {
     }
 
     private func makeBundle(name: String, marker: String) throws -> URL {
-        let bundle = temporaryDirectory.appendingPathComponent(name)
+        let bundle = temporaryDirectory.appending(path: name, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(
             at: bundle,
             withIntermediateDirectories: true
         )
-        try Data(marker.utf8).write(to: bundle.appendingPathComponent("marker"))
+        try Data(marker.utf8).write(to: bundle.appending(path: "marker", directoryHint: .notDirectory))
         return bundle
     }
 
     private func marker(in bundle: URL) throws -> String {
         try String(
-            contentsOf: bundle.appendingPathComponent("marker"),
+            contentsOf: bundle.appending(path: "marker", directoryHint: .notDirectory),
             encoding: .utf8
         )
     }
