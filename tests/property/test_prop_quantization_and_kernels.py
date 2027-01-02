@@ -4308,15 +4308,20 @@ def test_prop_mistral_large5_oq_level_plan_override_and_calibration_bytes(
         assert ml5_oq.quant_override(wqb_path, config) is None
         assert ml5_oq.quant_override(plain_path, config) is None
 
-    # calibration_bytes: empty per_block returns trunk, and MTP keys never count toward trunk.
+    # calibration_bytes: empty per_block returns trunk, and MTP/lm_head keys never
+    # count toward trunk; tok_embeddings is peak-resident alongside the largest block.
     top_keys = ("tok_embeddings.weight", "norm.weight", "output.weight")
     entries: dict[str, tuple] = {}
     offset = 0
     expected_trunk = 0
+    embed_bytes = 0
     for key, size in zip(top_keys, trunk_bytes):
         entries[key] = ("f", "BF16", offset, offset + size, (1,), None)
         offset += size
-        expected_trunk += size
+        if key == "tok_embeddings.weight":
+            embed_bytes = size
+        elif key != "output.weight":
+            expected_trunk += size
     entries["mtp_norm.weight"] = ("f", "BF16", offset, offset + 512, (1,), None)
     offset += 512
 
@@ -4331,7 +4336,8 @@ def test_prop_mistral_large5_oq_level_plan_override_and_calibration_bytes(
 
     cal_cfg = {"text_config": {"hybrid_layer_pattern": "M-M*E"}}
     got_bytes = ml5_oq.calibration_bytes(SimpleNamespace(_index=entries), cal_cfg)
-    expected_bytes = expected_trunk + max(per_block_expected.values(), default=0)
+    max_block = max(per_block_expected.values(), default=0)
+    expected_bytes = expected_trunk + max((embed_bytes, max_block), default=0)
     assert got_bytes == expected_bytes
     assert got_bytes >= expected_trunk >= 0
 

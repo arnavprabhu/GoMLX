@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
+from .custom_kernels.nax import is_nax_available
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
@@ -734,6 +735,20 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        if (
+            entry.config_model_type != "mistral_large5"
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+            or not is_nax_available()
+        ):
+            return 0
+        from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
+
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -797,6 +812,15 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
+                )
+            base -= saved
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -3663,6 +3687,9 @@ class EnginePool:
                             )
                             self._uses_transformers(
                                 entry, load_settings, entry.engine_type
+                            )
+                            await asyncio.to_thread(
+                                self._mistral5_compaction_saving, entry, load_settings
                             )
                             admission_size = self._entry_runtime_resident_size(
                                 entry,

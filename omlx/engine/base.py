@@ -1964,6 +1964,7 @@ class _BatchedEngineBase(BaseEngine):
         *,
         tq_warn_glm5: bool = False,
         tq_log_label: str = "KV cache compression enabled",
+        packs_own_kv: bool = False,
     ) -> None:
         offload_stats, offload_release, offload_restore, offload_releasable = (
             offload_hooks
@@ -1985,7 +1986,7 @@ class _BatchedEngineBase(BaseEngine):
                 "composite latent/indexer cache; using the native cache layout"
             )
             tq_enabled = False
-        if tq_enabled:
+        if tq_enabled and not packs_own_kv:
             from ..patches.turboquant_attention import apply_turboquant_attention_patch
 
             apply_turboquant_attention_patch()
