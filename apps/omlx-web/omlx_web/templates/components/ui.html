@@ -70,7 +70,7 @@
 {%- endmacro %}
 
 {#- Accessible icon-only button. Requires a non-empty `aria_label` or `aria_label_expr`. -#}
-{% macro icon_button(icon, click_expr, aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='', class_expr='', style_expr='') -%}
+{% macro icon_button(icon='', click_expr='', aria_label='', aria_label_expr='', cls='p-1.5 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all', icon_cls='w-4 h-4', icon_style='', title='', title_expr='', disabled_expr='', show_expr='', attrs='', class_expr='', style_expr='') -%}
 {%- if not (aria_label | trim) and not (aria_label_expr | trim) -%}
     {{ missing_aria_label_on_icon_button() }}
 {%- endif -%}
@@ -85,7 +85,7 @@
         {% if class_expr %}:class="{{ class_expr }}"{% endif %}
         {% if style_expr %}:style="{{ style_expr }}"{% endif %}
         class="min-w-6 min-h-6 inline-flex items-center justify-center {{ cls }}"{% if attrs %} {{ attrs | safe }}{% endif %}>
-    <i data-lucide="{{ icon }}" class="{{ icon_cls }}"{% if icon_style %} style="{{ icon_style }}"{% endif %} aria-hidden="true"></i>
+    {%- if caller is defined %}{{ caller() }}{% else %}<i data-lucide="{{ icon }}" class="{{ icon_cls }}"{% if icon_style %} style="{{ icon_style }}"{% endif %} aria-hidden="true"></i>{% endif -%}
 </button>
 {%- endmacro %}
 
@@ -141,7 +141,7 @@
         {% if aria_label_expr %}:aria-label="{{ aria_label_expr }}"{% endif %}
         {% if style %}style="{{ style }}"{% endif %}
         {% if knob_cls %}:class="{ 'is-on': {{ expr }} }"{% endif %}
-        {% if btn_cls %}class="{{ btn_cls }}"{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}>
+        class="min-w-6 min-h-6{% if btn_cls %} {{ btn_cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     {% if caller is defined %}{{ caller() }}{% endif %}
     {% if knob_cls -%}
     <span class="{{ knob_cls }}" aria-hidden="true"></span>
@@ -253,7 +253,7 @@
     <button type="button" data-inline-confirm-trigger
             {% if not use_if %}x-show="{{ effective_trigger_show }}"{% endif %}
             {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ open_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-cancel]'), () => _ic?.querySelector('[data-inline-confirm-yes]')], { nextTick: $nextTick })"
-            {% if trigger_cls %}class="{{ trigger_cls }}"{% endif %}
+            class="min-w-6 min-h-6 inline-flex items-center justify-center{% if trigger_cls %} {{ trigger_cls }}{% endif %}"
             {% if trigger_title %}title="{{ trigger_title }}"{% endif %}
             {% if trigger_title_expr %}:title="{{ trigger_title_expr }}"{% endif %}
             {% if trigger_aria_label %}aria-label="{{ trigger_aria_label }}"{% endif %}
@@ -270,14 +270,14 @@
         <button type="button" data-inline-confirm-yes
                 {{ click_attr }}="{{ confirm_expr }}"
                 {% if confirm_aria_label %}aria-label="{{ confirm_aria_label }}"{% endif %}
-                {% if confirm_cls %}class="{{ confirm_cls }}"{% endif %}>
+                class="min-w-6 min-h-6 inline-flex items-center justify-center{% if confirm_cls %} {{ confirm_cls }}{% endif %}">
             {%- if confirm_icon %}<i data-lucide="{{ confirm_icon }}" class="{{ confirm_icon_cls }}" aria-hidden="true"></i>{% endif %}
             {%- if confirm_label %}{{ confirm_label }}{% endif %}
         </button>
         <button type="button" data-inline-confirm-cancel
                 {{ click_attr }}="const _ic = $el.closest('[data-inline-confirm]'); {{ cancel_expr }}; window.omlxRestoreFocus?.([() => _ic?.querySelector('[data-inline-confirm-trigger]'){{ (', ' ~ fallback_expr) if fallback_expr else '' }}, '#main-content'], { nextTick: $nextTick })"
                 {% if cancel_aria_label %}aria-label="{{ cancel_aria_label }}"{% endif %}
-                {% if cancel_cls %}class="{{ cancel_cls }}"{% endif %}>
+                class="min-w-6 min-h-6 inline-flex items-center justify-center{% if cancel_cls %} {{ cancel_cls }}{% endif %}">
             {%- if cancel_icon %}<i data-lucide="{{ cancel_icon }}" class="{{ cancel_icon_cls }}" aria-hidden="true"></i>{% endif %}
             {%- if cancel_label %}{{ cancel_label }}{% endif %}
         </button>
