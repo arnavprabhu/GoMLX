@@ -80,14 +80,13 @@ final class MenubarController: NSObject {
     private var restartItem: NSMenuItem!
     private var modelsParentItem: NSMenuItem!
     private var modelsSubmenu: NSMenu!
-    private var models: [ModelDTO] = []
+    private var modelsState = ModelsListState()
+    private var models: [ModelDTO] { modelsState.models }
+    private var modelsFetched: Bool { modelsState.fetched }
+    private var modelsFetchError: String? { modelsState.fetchError }
     private var unloadingIDs: Set<String> = []
     private var loadingIDs: Set<String> = []
     private var modelActionErrors: [String: ModelActionError] = [:]
-    /// False until the first successful model-list fetch after a server start,
-    /// so the empty submenu can say "Loading…" instead of "No models available"
-    /// while the initial fetch is still in flight.
-    private var modelsFetched = false
     private var modelsFetchTask: Task<Void, Never>?
     private var statsParentItem: NSMenuItem!
     private var statsSubmenu: NSMenu!
@@ -867,11 +866,10 @@ final class MenubarController: NSObject {
         case .stopped, .failed:
             modelsFetchTask?.cancel()
             modelsFetchTask = nil
-            models = []
+            modelsState.resetForServerStop()
             unloadingIDs.removeAll()
             loadingIDs.removeAll()
             modelActionErrors.removeAll()
-            modelsFetched = false
             metricsStore.markServerStopped()
         default:
             break
@@ -966,6 +964,8 @@ final class MenubarController: NSObject {
 
     @objc private func startServer() {
         guard let server else { return }
+        lastPresentedFailureMessage = nil
+        lastPresentedPortConflictKey = nil
         do {
             switch try server.start() {
             case .started, .alreadyRunning:
@@ -975,6 +975,15 @@ final class MenubarController: NSObject {
             }
         } catch {
             NSLog("oMLX: start failed — \(error)")
+            let message: String
+            if case .failed(let stateMessage) = server.state {
+                message = stateMessage
+            } else {
+                message = error.omlxDescription
+            }
+            if MenubarController.shouldShowGenericFailureAlert(message: message) {
+                presentServerFailureAlert(message: message, logURL: server.serverLogURL)
+            }
         }
     }
 
@@ -987,16 +996,28 @@ final class MenubarController: NSObject {
 
     @objc private func forceRestartServer() {
         guard let server else { return }
+        lastPresentedFailureMessage = nil
+        lastPresentedPortConflictKey = nil
         Task { @MainActor in
             do {
                 _ = try await server.forceRestart()
             } catch {
                 NSLog("oMLX: force-restart failed — \(error)")
+                let message: String
+                if case .failed(let stateMessage) = server.state {
+                    message = stateMessage
+                } else {
+                    message = error.omlxDescription
+                }
+                if MenubarController.shouldShowGenericFailureAlert(message: message) {
+                    presentServerFailureAlert(message: message, logURL: server.serverLogURL)
+                }
             }
         }
     }
 
     private func presentPortConflictAlert(_ conflict: PortConflict) {
+        guard !MenubarController.isRunningUnitTests else { return }
         NSApp.activate()
         let alert = NSAlert()
         let port = MenubarController.displayPort(server: server, fallback: config.port)
@@ -1011,7 +1032,8 @@ final class MenubarController: NSObject {
                     defaultValue: "unknown PID",
                     comment: "Substring used when the conflicting process PID couldn't be determined")
 
-        let canAct = conflict.isOMLX && conflict.pid != nil
+        let plan = MenubarController.portConflictAlertPlan(for: conflict)
+        let canAct = plan.canAct
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
                      defaultValue: "Another \(DistributionConfig.productName()) server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
@@ -1029,27 +1051,35 @@ final class MenubarController: NSObject {
                                               comment: "Port-conflict alert button that terminates the conflicting oMLX server"))
             alert.addButton(withTitle: String(localized: "common.cancel", defaultValue: "Cancel"))
         } else {
+            alert.addButton(withTitle: String(localized: "menubar.alert.open_settings",
+                                              defaultValue: "Open Settings",
+                                              comment: "Button that opens the oMLX settings window"))
             alert.addButton(withTitle: String(localized: "menubar.alert.ok",
                                               defaultValue: "OK",
                                               comment: "Default dismiss button on the port-conflict alert"))
         }
         alert.window.level = .floating
 
-        guard canAct else {
-            alert.runModal()
-            return
+        let outcome = MenubarController.portConflictAlertAction(
+            canAct: canAct,
+            response: alert.runModal()
+        )
+        if outcome.shouldResetConflictKey {
+            lastPresentedPortConflictKey = nil
         }
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
+        switch outcome.action {
+        case .takeOver:
             _ = server?.adoptExternal(conflict)
-        case .alertSecondButtonReturn:
+        case .stopExternal:
             guard let server else { break }
             _ = server.adoptExternal(conflict)
             Task { @MainActor in
                 await server.stop()
             }
-        default:
-            lastPresentedPortConflictKey = nil
+        case .openSettings:
+            openAppView()
+        case .dismiss:
+            break
         }
     }
 
@@ -1191,6 +1221,10 @@ final class MenubarController: NSObject {
         guard serverIsRunning else { return }
 
         if models.isEmpty {
+            if let fetchError = modelsFetchError {
+                addModelsFetchErrorItems(for: fetchError)
+                return
+            }
             let placeholder = modelsFetched
                 ? String(localized: "menubar.models.empty",
                          defaultValue: "No models available",
@@ -1200,6 +1234,11 @@ final class MenubarController: NSObject {
                          comment: "Disabled placeholder in the Models submenu while the model list is being fetched")
             modelsSubmenu.addItem(disabled(placeholder))
             return
+        }
+
+        if let fetchError = modelsFetchError {
+            addModelsFetchErrorItems(for: fetchError)
+            modelsSubmenu.addItem(.separator())
         }
 
         // Loaded models first, then unloaded favorites, then the rest of the
@@ -1395,6 +1434,29 @@ final class MenubarController: NSObject {
         return parentItem
     }
 
+    private func addModelsFetchErrorItems(for fetchError: String) {
+        let errorItem = item(
+            MenubarController.formattedModelsFetchErrorMenuTitle(for: fetchError),
+            action: nil,
+            symbol: "exclamationmark.triangle.fill"
+        )
+        errorItem.toolTip = fetchError
+        errorItem.isEnabled = false
+        modelsSubmenu.addItem(errorItem)
+
+        let retryItem = item(
+            String(
+                localized: "common.retry",
+                defaultValue: "Retry",
+                comment: "Menu item to retry fetching the model list in the menubar"
+            ),
+            action: #selector(retryModelsRefreshAction),
+            symbol: "arrow.clockwise"
+        )
+        retryItem.isEnabled = true
+        modelsSubmenu.addItem(retryItem)
+    }
+
     /// Supersedes any in-flight model-list fetch with a fresh one. Keeping a
     /// single cancellable task means a stale fetch (e.g. one started just before
     /// the server stopped) can't clobber current state — `refreshModels` bails on
@@ -1404,16 +1466,27 @@ final class MenubarController: NSObject {
         modelsFetchTask = Task { [weak self] in await self?.refreshModels() }
     }
 
+    @objc private func retryModelsRefreshAction() {
+        modelsState.beginRetry()
+        rebuildModelsSubmenu()
+        scheduleModelsRefresh()
+    }
+
     private func refreshModels() async {
         guard serverIsRunning, let client else { return }
-        guard let resp = try? await client.listModels() else { return }
-        guard !Task.isCancelled else { return }
-        models = MenubarController.visibleMenuModels(resp.models)
-        modelsFetched = true
-        unloadingIDs = MenubarController.reconcileUnloading(unloadingIDs, against: models)
-        loadingIDs = MenubarController.reconcileLoading(loadingIDs, against: models)
-        modelActionErrors = MenubarController.reconcileActionErrors(modelActionErrors, against: models)
-        rebuildModelsSubmenu()
+        do {
+            let resp = try await client.listModels()
+            guard !Task.isCancelled else { return }
+            modelsState.recordSuccess(resp.models)
+            unloadingIDs = MenubarController.reconcileUnloading(unloadingIDs, against: models)
+            loadingIDs = MenubarController.reconcileLoading(loadingIDs, against: models)
+            modelActionErrors = MenubarController.reconcileActionErrors(modelActionErrors, against: models)
+            rebuildModelsSubmenu()
+        } catch {
+            guard !Task.isCancelled else { return }
+            modelsState.recordFailure(error.omlxDescription)
+            rebuildModelsSubmenu()
+        }
     }
 
     // MARK: - Per-model actions
@@ -1478,6 +1551,58 @@ final class MenubarController: NSObject {
     }
 
     // MARK: - Models — pure helpers
+
+    /// Pure state model for the Models submenu list fetch lifecycle. Extracted
+    /// so fetch failure, retry reset, cached-list preservation, and server-stop
+    /// cleanup can be unit-tested without a live `NSStatusBar`.
+    struct ModelsListState: Equatable, Sendable {
+        var models: [ModelDTO] = []
+        /// False until the first successful model-list fetch after a server start,
+        /// so the empty submenu can say "Loading…" instead of "No models available"
+        /// while the initial fetch is still in flight.
+        var fetched: Bool = false
+        var fetchError: String? = nil
+
+        mutating func recordSuccess(_ fetchedModels: [ModelDTO]) {
+            models = MenubarController.visibleMenuModels(fetchedModels)
+            fetched = true
+            fetchError = nil
+        }
+
+        mutating func recordFailure(_ message: String) {
+            fetchError = message
+        }
+
+        mutating func beginRetry() {
+            fetchError = nil
+        }
+
+        mutating func resetForServerStop() {
+            models = []
+            fetched = false
+            fetchError = nil
+        }
+    }
+
+    /// Formats a single-line error summary for a failed model-list fetch in
+    /// the Models submenu.
+    nonisolated static func formattedModelsFetchErrorMenuTitle(
+        for message: String,
+        maxLength: Int = 64
+    ) -> String {
+        let prefix = String(
+            localized: "menubar.models.error_prefix.fetch",
+            defaultValue: "Failed to load models",
+            comment: "Prefix for a model-list fetch error summary item in the menubar Models submenu"
+        )
+        let compact = message
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let full = compact.isEmpty ? prefix : "\(prefix): \(compact)"
+        guard maxLength > 1, full.count > maxLength else { return full }
+        return String(full.prefix(maxLength - 1)) + "…"
+    }
 
     /// The load/unload control state for a model, given the set of ids whose
     /// unload is currently in flight. Extracted so it can be unit-tested without
@@ -1797,6 +1922,46 @@ extension MenubarController {
             }
         }
         return webAdminURL(host: host, port: port, autoLoginCode: mintedCode, redirect: redirect)
+    }
+
+    enum PortConflictAlertAction: Equatable, Sendable {
+        case takeOver
+        case stopExternal
+        case openSettings
+        case dismiss
+    }
+
+    struct PortConflictAlertPlan: Equatable, Sendable {
+        let canAct: Bool
+        let showsOpenSettings: Bool
+    }
+
+    nonisolated static func portConflictAlertPlan(for conflict: PortConflict) -> PortConflictAlertPlan {
+        let canAct = conflict.isOMLX && conflict.pid != nil
+        return PortConflictAlertPlan(canAct: canAct, showsOpenSettings: !canAct)
+    }
+
+    nonisolated static func portConflictAlertAction(
+        canAct: Bool,
+        response: NSApplication.ModalResponse
+    ) -> (action: PortConflictAlertAction, shouldResetConflictKey: Bool) {
+        if canAct {
+            switch response {
+            case .alertFirstButtonReturn:
+                return (.takeOver, false)
+            case .alertSecondButtonReturn:
+                return (.stopExternal, false)
+            default:
+                return (.dismiss, true)
+            }
+        } else {
+            switch response {
+            case .alertFirstButtonReturn:
+                return (.openSettings, true)
+            default:
+                return (.dismiss, true)
+            }
+        }
     }
 
     static func shouldShowGenericFailureAlert(message: String) -> Bool {

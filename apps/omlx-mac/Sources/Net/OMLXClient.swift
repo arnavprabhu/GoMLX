@@ -836,42 +836,16 @@ final class OMLXClient {
         path: String,
         query: [URLQueryItem] = [],
         body: Data?,
-        timeout: TimeInterval? = nil,
-        isRetry: Bool = false
+        timeout: TimeInterval? = nil
     ) async throws -> T {
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host
-        components.port = port
-        components.path = path
-        if !query.isEmpty { components.queryItems = query }
-        guard let url = components.url else { throw OMLXClientError.invalidURL }
-
-        var req = URLRequest(url: url)
-        if let timeout { req.timeoutInterval = timeout }
-        req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if body != nil {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-        }
-
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw OMLXClientError.invalidResponse }
-
-        if http.statusCode == 401, !isRetry {
-            guard let key = apiKey, !key.isEmpty else {
-                throw OMLXClientError.unauthenticated
-            }
-            try await login(apiKey: key)
-            return try await request(method, path: path, query: query, body: body, timeout: timeout, isRetry: true)
-        }
-
-        guard 200..<300 ~= http.statusCode else {
-            let bodyStr = String(data: data, encoding: .utf8)
-            throw OMLXClientError.http(status: http.statusCode, body: bodyStr)
-        }
-
+        let data = try await requestData(
+            method,
+            path: path,
+            query: query,
+            body: body,
+            accept: "application/json",
+            timeout: timeout
+        )
         if T.self == EmptyResponse.self {
             return EmptyResponse() as! T
         }
@@ -882,6 +856,7 @@ final class OMLXClient {
         _ method: String,
         path: String,
         query: [URLQueryItem] = [],
+        body: Data? = nil,
         accept: String = "*/*",
         timeout: TimeInterval? = nil,
         isRetry: Bool = false
@@ -898,6 +873,10 @@ final class OMLXClient {
         if let timeout { req.timeoutInterval = timeout }
         req.httpMethod = method
         req.setValue(accept, forHTTPHeaderField: "Accept")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
 
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw OMLXClientError.invalidResponse }
@@ -911,6 +890,7 @@ final class OMLXClient {
                 method,
                 path: path,
                 query: query,
+                body: body,
                 accept: accept,
                 timeout: timeout,
                 isRetry: true
