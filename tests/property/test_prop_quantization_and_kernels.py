@@ -4674,23 +4674,26 @@ def test_muse_glimmer_packed_rows_spans_and_hidden_bitmask_invariants(
     seen = packed_rows.RowLayout.seen(spans, total)
     mx.eval(spans, seen)
 
+    spans_np = np.asarray(spans)
+    seen_np = np.asarray(seen)
     for row_idx in range(layout.total):
-        lo, hi, bank, hid = [int(v) for v in spans[row_idx].tolist()]
+        lo, hi, bank, hid = [int(v) for v in spans_np[row_idx]]
         assert bank in (0, 1)
         assert lo <= hi
         if window is not None:
             assert hi - lo <= window
-        seen_row = seen[row_idx].tolist()
+        seen_row = seen_np[row_idx]
         for col in range(total):
             expected = (lo <= col < hi) and (
                 ((hid >> min(max(hi - 1 - col, 0), 31)) & 1) == 0
             )
-            assert seen_row[col] is expected
+            assert bool(seen_row[col]) is expected
 
     # span_attention.query_spans matches [max(start, e - window), e, bank, 0]
     q_spans = span_attention.query_spans(((0, end0), (1, end1)), 1, window)
     mx.eval(q_spans)
     assert q_spans.shape == (2, 1, 4)
-    assert int(q_spans[0, 0, 3].item()) == 0
-    assert int(q_spans[1, 0, 3].item()) == 0
+    q_spans_np = np.asarray(q_spans)
+    assert int(q_spans_np[0, 0, 3]) == 0
+    assert int(q_spans_np[1, 0, 3]) == 0
     assert norm_kernels.fits(mx.zeros((1, 16), dtype=mx.float32)) is False

@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import mlx.core as mx
@@ -2316,7 +2317,8 @@ def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
 
     apply_mlx_vlm_muse_glimmer_compat_patch()
     assert "muse_glimmer" in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
-    assert getattr(muse_mod.Model, "bf16_only_prefixes") == (
+    model_cls: Any = muse_mod.Model
+    assert model_cls.bf16_only_prefixes == (
         "vision_tower.",
         "vision_adapter.",
         "vision_projection.",
@@ -2337,8 +2339,7 @@ def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
 
     # Verify sanitize routes nested vision vs text-only prefixes cleanly
     dummy = SimpleNamespace()
-    sanitize = getattr(muse_mod.Model, "sanitize")
-    sanitized = sanitize(
+    sanitized = model_cls.sanitize(
         dummy,
         {
             "model.vision_tower.w": 1,
