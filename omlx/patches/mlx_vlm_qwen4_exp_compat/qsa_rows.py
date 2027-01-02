@@ -12,6 +12,8 @@ head dimension is permuted so that every lane reads one contiguous run.
 
 from __future__ import annotations
 
+from typing import cast
+
 import mlx.core as mx
 
 import omlx.patches.live_rows as live_rows
@@ -354,14 +356,17 @@ def select_blocks(
         **launch,
     )[0]
     if parts == 1:
-        return selected
-    return _select_merge(
-        inputs=[scores, selected],
-        template=[("TOPK", topk), ("THREADS", _SELECT_THREADS)],
-        grid=(_SELECT_THREADS, rows, 1),
-        output_shapes=[(rows, topk)],
-        **launch,
-    )[0]
+        return cast(mx.array, selected)
+    return cast(
+        mx.array,
+        _select_merge(
+            inputs=[scores, selected],
+            template=[("TOPK", topk), ("THREADS", _SELECT_THREADS)],
+            grid=(_SELECT_THREADS, rows, 1),
+            output_shapes=[(rows, topk)],
+            **launch,
+        )[0],
+    )
 
 
 def attend_blocks(
@@ -406,7 +411,10 @@ def attend_blocks(
     }
     shape = (1, rows, _HEADS * _KV_HEADS, _DIM)
     if prompt:
-        return _attend(**launch, output_shapes=[shape], output_dtypes=[dtype])[0]
+        return cast(
+            mx.array,
+            _attend(**launch, output_shapes=[shape], output_dtypes=[dtype])[0],
+        )
     parts, tops = _attend_split(
         **launch,
         output_shapes=[
@@ -415,16 +423,19 @@ def attend_blocks(
         ],
         output_dtypes=[mx.float32, mx.float32],
     )
-    return _combine(
-        inputs=[parts, tops],
-        template=[
-            ("T", dtype),
-            ("HEADS", _HEADS),
-            ("KV_HEADS", _KV_HEADS),
-            ("SPLITS", splits),
-        ],
-        grid=(_DIM, rows, _HEADS * _KV_HEADS),
-        threadgroup=(_DIM, 1, 1),
-        output_shapes=[shape],
-        output_dtypes=[dtype],
-    )[0]
+    return cast(
+        mx.array,
+        _combine(
+            inputs=[parts, tops],
+            template=[
+                ("T", dtype),
+                ("HEADS", _HEADS),
+                ("KV_HEADS", _KV_HEADS),
+                ("SPLITS", splits),
+            ],
+            grid=(_DIM, rows, _HEADS * _KV_HEADS),
+            threadgroup=(_DIM, 1, 1),
+            output_shapes=[shape],
+            output_dtypes=[dtype],
+        )[0],
+    )

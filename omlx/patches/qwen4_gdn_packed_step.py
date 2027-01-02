@@ -15,7 +15,7 @@ any other reader.
 from __future__ import annotations
 
 import functools
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import mlx.core as mx
 from mlx_vlm.models.qwen3_5.language import _qwen3_5_advance_lengths_info
@@ -346,7 +346,7 @@ def verify_rows(layer, rows, mask, cache) -> mx.array | None:
         pending = _Fold(cache[1], cache[0], cache[1], empty_tape, empty_keeps, cache[0])
     proj = in_batch(rows)
     if isinstance(proj, tuple):
-        proj = mx.concatenate(proj, axis=-1)
+        proj = mx.concatenate([cast(mx.array, part) for part in proj], axis=-1)
     out, window, *tape, start = _step(
         sizes, proj, layout.first, layout.counts, operands, pending, cap
     )
@@ -367,4 +367,4 @@ def verify_rows(layer, rows, mask, cache) -> mx.array | None:
     record_deferred_states(cache, 1, cache[1], None, cap, commit)
     cache.advance(cap)
     _qwen3_5_advance_lengths_info(cache, cap)
-    return out_batch(out)
+    return cast(mx.array, out_batch(out))

@@ -22,9 +22,11 @@ from omlx.patches import moe_expert_offload
 from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (
     apply_mlx_vlm_qwen4_exp_compat_patch,
-    chat as qwen4_chat,
     qsa_fast,
     qsa_prefill_select,
+)
+from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+    chat as qwen4_chat,
 )
 from omlx.server import _grammar_reasoning_parser
 
@@ -265,7 +267,7 @@ def test_qwen4_nvfp4_ple_ssd_shard_row_decode_matches_dense(
         rng.standard_normal((vocab_size, embed_dim)).astype(np.float32),
         dtype=mx.bfloat16,
     )
-    w, s = mx.quantize(dense, group_size=16, bits=4, mode="nvfp4")
+    w, s, *_ = mx.quantize(dense, group_size=16, bits=4, mode="nvfp4")
     mx.eval(w, s)
 
     with tempfile.TemporaryDirectory() as tmpdir:

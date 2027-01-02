@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
+from typing import cast
 
 import mlx.core as mx
 
@@ -1825,9 +1826,12 @@ def _gather_dequant_affine_kv_rows(
         output_dtypes=[out_dtype],
     )
     if indices.ndim == 2:
-        return rows
+        return cast(mx.array, rows)
     per_query, width = int(indices.shape[1]), int(indices.shape[2])
-    return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(0, 2, 1, 3, 4)
+    return cast(
+        mx.array,
+        rows.reshape(batch, kv_heads, per_query, width, 256).transpose(0, 2, 1, 3, 4),
+    )
 
 
 def _gather_qsa_kv(
@@ -2162,6 +2166,7 @@ def contiguous_causal_gathered_qsa(
         complete_counts = visible_counts // ratio
 
         if max_blocks:
+            assert pooled is not None
             chunk_index_queries = index_queries[:, start:stop]
             block_scores = _nax_indexer_scores(
                 chunk_index_queries,

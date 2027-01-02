@@ -1054,6 +1054,8 @@ def _build_plan(block) -> _Plan | None:
         or down["scales"].dtype != gate_up["scales"].dtype
     ):
         return None
+    gate_up_operands: tuple
+    down_operands: tuple
     if is_mxfp8:
         dtype = _mxfp8_activation_dtype(block)
         if dtype is None:

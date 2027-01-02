@@ -10,6 +10,7 @@ those are fewer than 512. Any other row is selected from all of its scores.
 from __future__ import annotations
 
 import functools
+from typing import cast
 
 import mlx.core as mx
 
@@ -230,17 +231,20 @@ def topk_indices(scores: mx.array) -> mx.array:
     segment = (blocks + THREADS - 1) // THREADS
     words = max(8, 1 << ((segment + 31) // 32 - 1).bit_length())
     params = mx.array([blocks, _sample_rank(blocks)], dtype=mx.int32)
-    return _kernel()(
-        inputs=[scores, params],
-        template=[
-            ("TOPK", TOPK),
-            ("THREADS", THREADS),
-            ("CAP", CAP),
-            ("SAMPLES", SAMPLES),
-            ("MASKW", words),
-        ],
-        grid=(rows * THREADS, 1, 1),
-        threadgroup=(THREADS, 1, 1),
-        output_shapes=[(1, rows, TOPK)],
-        output_dtypes=[mx.int32],
-    )[0]
+    return cast(
+        mx.array,
+        _kernel()(
+            inputs=[scores, params],
+            template=[
+                ("TOPK", TOPK),
+                ("THREADS", THREADS),
+                ("CAP", CAP),
+                ("SAMPLES", SAMPLES),
+                ("MASKW", words),
+            ],
+            grid=(rows * THREADS, 1, 1),
+            threadgroup=(THREADS, 1, 1),
+            output_shapes=[(1, rows, TOPK)],
+            output_dtypes=[mx.int32],
+        )[0],
+    )

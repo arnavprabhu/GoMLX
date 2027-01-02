@@ -10020,12 +10020,12 @@ def test_live_inv_q4_02_batch_qsa_to_singleton_preservation() -> None:
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
     lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
-    BatchQSAKVCache = lang.BatchQSAKVCache
-    QSAKVCache = lang.QSAKVCache
+    batch_qsa_cls = lang.BatchQSAKVCache
+    qsa_cls = lang.QSAKVCache
 
     caches = []
     for i in range(2):
-        c = QSAKVCache()
+        c = qsa_cls()
         c.update_and_fetch(
             mx.full((1, 2, 8, 16), float(i + 1), dtype=mx.float32),
             mx.full((1, 2, 8, 16), float(i + 10), dtype=mx.float32),
@@ -10036,10 +10036,10 @@ def test_live_inv_q4_02_batch_qsa_to_singleton_preservation() -> None:
         )
         caches.append(c)
 
-    batch = BatchQSAKVCache.merge(caches)
+    batch = batch_qsa_cls.merge(caches)
     batch.filter(mx.array([1], dtype=mx.int32))
     singleton = batch.to_singleton()
-    assert isinstance(singleton, QSAKVCache)
+    assert isinstance(singleton, qsa_cls)
     assert singleton.offset == 8
     assert singleton._index_offset == 8
 
@@ -10057,12 +10057,12 @@ def test_live_inv_q4_03_weakref_pooled_index_tag_identity_isolation() -> None:
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
     lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
-    QSAKVCache = lang.QSAKVCache
+    qsa_cls = lang.QSAKVCache
 
     class _Tag:
         pass
 
-    cache = QSAKVCache()
+    cache = qsa_cls()
     cache.update_indexer(
         mx.ones((1, 8, 8), dtype=mx.float32),
         mx.arange(8, dtype=mx.int32).reshape(1, 8),
@@ -10127,7 +10127,7 @@ def test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering() -> No
 
     apply_mlx_vlm_qwen4_exp_compat_patch()
     lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
-    _VerifyFront = lang._VerifyFront
+    verify_front_cls = lang._VerifyFront
 
     arr = mx.zeros((1, 2, 4), dtype=mx.float32)
     pre_cache = lang.ArraysCache(1)
@@ -10135,7 +10135,7 @@ def test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering() -> No
     pre_cache._speculation = {"length": 4, "records": []}
     tail_cache = lang.ArraysCache(1)
 
-    front = _VerifyFront(
+    front = verify_front_cls(
         rows=4,
         pre=[[arr]],
         caches=[lang.ArraysCache(1)],
