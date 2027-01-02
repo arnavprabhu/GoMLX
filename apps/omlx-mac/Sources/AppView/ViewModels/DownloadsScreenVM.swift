@@ -115,6 +115,9 @@ final class DownloadsScreenVM {
             lastFailedAction = nil
             retry(client)
         } else if pollError != nil {
+            if self.client == nil {
+                self.client = client
+            }
             pollError = nil
             Task { [weak self] in
                 await self?.refreshTasks()
@@ -182,9 +185,17 @@ final class DownloadsScreenVM {
     }
 
     @ObservationIgnored
+    private let pollInterval: Duration
+    @ObservationIgnored
     private weak var client: OMLXClient?
     @ObservationIgnored
+    private var isStarted: Bool = false
+    @ObservationIgnored
     private var pollTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var sourceSwitchTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var foregroundRefreshTask: Task<Void, Never>?
     @ObservationIgnored
     private var hasLoadedHardwareRecommendations = false
     @ObservationIgnored
@@ -192,26 +203,48 @@ final class DownloadsScreenVM {
     @ObservationIgnored
     private var hasLoadedMSRecommended = false
 
+    init(pollInterval: Duration = .milliseconds(500)) {
+        self.pollInterval = pollInterval
+    }
+
+    var isPolling: Bool {
+        pollTask != nil
+    }
+
+    private var activeSourceTasks: [HFTaskDTO] {
+        source == .ms ? msTasks : tasks
+    }
+
+    private var activeSourceNeedsPolling: Bool {
+        activeSourceTasks.contains(where: { $0.requiresPolling })
+    }
+
     var activeTasks: [HFTaskDTO] {
-        (source == .ms ? msTasks : tasks).filter { $0.isActive }
+        activeSourceTasks.filter { $0.isActive }
     }
     var terminalTasks: [HFTaskDTO] {
-        (source == .ms ? msTasks : tasks).filter { !$0.isActive }
+        activeSourceTasks.filter { !$0.isActive }
     }
 
     func start(client: OMLXClient) async {
         self.client = client
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                await self.refreshTasks()
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-        }
+        self.isStarted = true
+        stopPolling()
+        await refreshTasks()
         await refreshMirrors(client: client)
         await refreshMsAvailability(client: client)
         await loadActiveRecommendedIfNeeded(client: client)
+    }
+
+    /// Refreshes the active source task list once when the macOS app returns
+    /// to foreground while the Downloads screen is mounted, starting 500 ms
+    /// polling if an active download was started externally (e.g. Web UI).
+    func handleAppDidBecomeActive() {
+        guard isStarted, client != nil else { return }
+        foregroundRefreshTask?.cancel()
+        foregroundRefreshTask = Task { [weak self] in
+            await self?.refreshTasks()
+        }
     }
 
     /// Source-switch hook. When the user picks the other source, kick a
@@ -219,9 +252,12 @@ final class DownloadsScreenVM {
     /// already lives in the VM, so the new form's preview values are ready
     /// instantly.
     private func sourceDidChange() {
-        guard let client else { return }
-        Task { [weak self] in
+        guard isStarted, let client else { return }
+        sourceSwitchTask?.cancel()
+        syncPollingState()
+        sourceSwitchTask = Task { [weak self] in
             await self?.refreshTasks()
+            guard !Task.isCancelled else { return }
             await self?.loadActiveRecommendedIfNeeded(client: client)
         }
     }
@@ -520,8 +556,37 @@ final class DownloadsScreenVM {
     }
 
     func stop() {
+        isStarted = false
+        stopPolling()
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        foregroundRefreshTask?.cancel()
+        foregroundRefreshTask = nil
+    }
+
+    private func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    private func syncPollingState() {
+        guard isStarted, client != nil, activeSourceNeedsPolling else {
+            stopPolling()
+            return
+        }
+        guard pollTask == nil else { return }
+        let interval = pollInterval
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { break }
+                guard let self else { return }
+                await self.refreshTasks()
+                if !self.activeSourceNeedsPolling {
+                    break
+                }
+            }
+        }
     }
 
     // MARK: - Source-routed CRUD
@@ -659,17 +724,39 @@ final class DownloadsScreenVM {
         return merged
     }
 
-    private func refreshTasks() async {
-        guard let client else { return }
-        do {
-            switch source {
-            case .recommended, .hf: self.tasks = try await client.listHFTasks().tasks
-            case .ms: self.msTasks = try await client.listMSTasks().tasks
-            }
-            self.pollError = nil
-        } catch {
-            self.pollError = error.omlxDescription
+    func refreshTasks() async {
+        guard let client else {
+            stopPolling()
+            return
         }
+        let requestedSource = source
+        do {
+            switch requestedSource {
+            case .recommended, .hf:
+                let fetched = try await client.listHFTasks().tasks
+                if self.tasks != fetched {
+                    self.tasks = fetched
+                }
+            case .ms:
+                let fetched = try await client.listMSTasks().tasks
+                if self.msTasks != fetched {
+                    self.msTasks = fetched
+                }
+            }
+            if (requestedSource == .ms) == (self.source == .ms), self.pollError != nil {
+                self.pollError = nil
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if (requestedSource == .ms) == (self.source == .ms) {
+                let message = error.omlxDescription
+                if self.pollError != message {
+                    self.pollError = message
+                }
+            }
+        }
+        syncPollingState()
     }
 
 }
