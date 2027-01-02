@@ -2316,7 +2316,7 @@ def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
 
     apply_mlx_vlm_muse_glimmer_compat_patch()
     assert "muse_glimmer" in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
-    assert muse_mod.Model.bf16_only_prefixes == (
+    assert getattr(muse_mod.Model, "bf16_only_prefixes") == (
         "vision_tower.",
         "vision_adapter.",
         "vision_projection.",
@@ -2337,7 +2337,8 @@ def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
 
     # Verify sanitize routes nested vision vs text-only prefixes cleanly
     dummy = SimpleNamespace()
-    sanitized = muse_mod.Model.sanitize(
+    sanitize = getattr(muse_mod.Model, "sanitize")
+    sanitized = sanitize(
         dummy,
         {
             "model.vision_tower.w": 1,

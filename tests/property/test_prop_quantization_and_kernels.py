@@ -4643,7 +4643,6 @@ def test_muse_glimmer_oqe_output_head_eps_and_weighted_chunk_invariants(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-
 @given(
     r0_len=st.integers(min_value=1, max_value=4),
     r1_len=st.integers(min_value=1, max_value=4),

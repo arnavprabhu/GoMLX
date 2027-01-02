@@ -8076,7 +8076,10 @@ def _compile_grammar_for_request(
         tool_markers = _grammar_tool_markers(engine, reasoning_parser)
         if tool_markers is not None:
             fmt = with_tool_call_alternative(fmt, *tool_markers)
-        elif structured_outputs is None and reasoning_parser not in ("inkling2", "muse_glimmer"):
+        elif structured_outputs is None and reasoning_parser not in (
+            "inkling2",
+            "muse_glimmer",
+        ):
             if response_format is not None:
                 _warn_response_format_not_enforced(response_format)
             return None

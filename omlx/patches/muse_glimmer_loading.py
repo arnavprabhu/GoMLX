@@ -2,6 +2,7 @@
 """Load Muse Glimmer's text path without constructing its vision modules."""
 
 from pathlib import Path
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,9 +33,10 @@ def load_text_only(path: str, *, trust_remote_code: bool = False, lazy: bool = F
     model = TextOnlyGlimmer(args)
     weights: dict[str, mx.array] = {}
     for shard in sorted(model_path.glob("*.safetensors")):
+        shard_weights = cast(dict[str, mx.array], mx.load(str(shard)))
         weights.update(
             (key, value)
-            for key, value in mx.load(str(shard)).items()
+            for key, value in shard_weights.items()
             if not key.startswith(GLIMMER_VISION_PREFIXES)
         )
     utils.load_model_weights(

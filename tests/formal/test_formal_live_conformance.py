@@ -11059,7 +11059,6 @@ def test_live_inv_a31_optional_thinking_budget_channel_guard():
     assert factory.thinking_start_text == "=self<|message|>"
 
 
-
 def test_live_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
     """Live conformance for INV-Q61: RowLayout.spans/seen and KeptPath enforce bounds and hidden bitmask."""
     from omlx.patches.mlx_lm_mtp import packed_rows

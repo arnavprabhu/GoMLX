@@ -6263,7 +6263,6 @@ def test_inv_a31_optional_thinking_budget_channel_guard():
     )
 
 
-
 def test_inv_q61_packed_rows_span_hidden_bitmask_causality_and_window_bounds():
     """INV-Q61: Packed-row spans enforce sliding-window lower bounds, causality, and hidden sibling masking."""
     base_start, end, slot, window, col, hidden_dist = z3.Ints(

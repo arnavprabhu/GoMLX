@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, cast
 
 import mlx.core as mx
 from mlx_vlm.turboquant import (
@@ -1007,8 +1008,10 @@ class Affine4KVCache(TurboQuantKVCache):
         ends = tuple(self._ends())
         states = quantize_kv(self, keys[:, :, None], values[:, :, None])
         width = max(ends) + layout.cap
+        keys_state: Any = self.keys
+        values_state: Any = self.values
         proxies = []
-        for bank, state in zip((self.keys, self.values), states):
+        for bank, state in zip((keys_state, values_state), states):
             for field, rows in zip(bank, state):
                 layout.write(field, rows[:, :, 0], ends)
             live = _slice_state(bank, width)
@@ -1021,7 +1024,9 @@ class Affine4KVCache(TurboQuantKVCache):
         ``path`` (``packed_rows.KeptPath``) first puts the rows a lone request keeps there.
         """
         if path is not None:
-            path.close_up(self.offset, *self.keys, *self.values)
+            keys_state: Any = self.keys
+            values_state: Any = self.values
+            path.close_up(self.offset, *keys_state, *values_state)
         self.offset += kept[0]
 
     def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
@@ -1042,7 +1047,7 @@ class Affine4KVCache(TurboQuantKVCache):
         single = Affine8KVCache() if self.bits == 8 else Affine4KVCache()
         single.key_codec, single.value_codec = self.key_codec, self.value_codec
         output = single.attention(block, keys, values, scale, mask)
-        return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
+        return cast(mx.array, layout.pack(output.transpose(0, 2, 1, 3))[:, :, None])
 
     decode_attention = attention
     prefill_attention = attention
@@ -1126,7 +1131,9 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
     def commit_rows(self, kept, path=None) -> None:
         ends = self._ends()
         if path is not None:
-            path.close_up(ends[0], *self.keys, *self.values)
+            keys_state: Any = self.keys
+            values_state: Any = self.values
+            path.close_up(ends[0], *keys_state, *values_state)
         new_host = (
             [o + k for o, k in zip(self._offset_host, kept)]
             if self._offset_host is not None

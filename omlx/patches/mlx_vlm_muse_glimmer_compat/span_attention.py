@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import struct
+from typing import cast
 
 import mlx.core as mx
 
@@ -508,11 +509,14 @@ def span_attention(
         output_dtypes=[mx.float32, mx.float32],
     )
     by_head = (batch, heads, rows, width)
-    return join(
-        inputs=[o_part, stats, params] + ([] if gate is None else [gate]),
-        template=template,
-        grid=(width, group * rows, sites),
-        threadgroup=(width, 1, 1),
-        output_shapes=[by_head if gate is None else gate.shape],
-        output_dtypes=[queries.dtype],
-    )[0]
+    return cast(
+        mx.array,
+        join(
+            inputs=[o_part, stats, params] + ([] if gate is None else [gate]),
+            template=template,
+            grid=(width, group * rows, sites),
+            threadgroup=(width, 1, 1),
+            output_shapes=[by_head if gate is None else gate.shape],
+            output_dtypes=[queries.dtype],
+        )[0],
+    )

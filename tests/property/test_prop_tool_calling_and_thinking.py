@@ -1148,7 +1148,6 @@ def test_muse_glimmer_atem_dotted_names_and_nullable_string_invariants(
     assert calls[0]["name"] == tool_name
 
 
-
 @given(
     note=st.text(
         alphabet=st.characters(
@@ -1199,7 +1198,6 @@ def test_muse_glimmer_text_detection_and_commentary_channel_invariants(
     assert v1 + v2 + v3 == expected
 
 
-
 @given(
     tool_name=st.from_regex(r"[a-z][a-z0-9_]{1,10}", fullmatch=True),
     with_tools=st.booleans(),
@@ -1236,7 +1234,6 @@ def test_muse_glimmer_channel_grammar_structural_tag_invariants(
     # Direct to=user (2 headers) + to=self thinking (2 headers), plus 2 tool branches if tools given
     assert len(elements) == (6 if with_tools else 4)
     assert compiled.spec is spec
-
 
 
 @given(
