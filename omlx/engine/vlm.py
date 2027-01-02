@@ -400,12 +400,12 @@ def _compile_literal_media_token_re(
                 if isinstance(converted, str) and len(converted) >= 2:
                     tokens.add(converted)
 
-    if not tokens:
-        return None
-    patterns = [re.escape(tok_str) for tok_str in sorted(tokens, key=len, reverse=True)]
     effective_model_type = model_type or getattr(config, "model_type", None)
+    patterns = [re.escape(tok_str) for tok_str in sorted(tokens, key=len, reverse=True)]
     if effective_model_type == "locateanything":
         patterns.append(r"<image-\d+>")
+    if not patterns:
+        return None
     return re.compile("|".join(patterns))
 
 

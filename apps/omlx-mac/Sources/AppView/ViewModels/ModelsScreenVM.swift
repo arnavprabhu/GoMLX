@@ -183,7 +183,6 @@ final class ModelsScreenVM {
     }
 
     func setFavorite(id: String, favorite: Bool, client: OMLXClient) {
-        actionError = nil
         Task { [weak self] in
             do {
                 var patch = ModelSettingsPatch()
@@ -200,7 +199,6 @@ final class ModelsScreenVM {
     func remove(id: String, client: OMLXClient) {
         pendingRemoveID = nil
         deletingID = id
-        actionError = nil
         Task { [weak self] in
             defer { Task { @MainActor [weak self] in self?.deletingID = nil } }
             do {

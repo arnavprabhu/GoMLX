@@ -1071,9 +1071,10 @@ class TestInkling2ToolCallGrammar:
         ]
 
         read_tool = {"type": "function", "function": {"name": "read"}}
+        default_tools = object()
 
-        def accepts(text, req_tools=None):
-            if req_tools is None:
+        def accepts(text, req_tools=default_tools):
+            if req_tools is default_tools:
                 req_tools = [*tools, read_tool]
             grammar = _compile_grammar_for_request(
                 _make_engine(grammar_compiler=tool_compiler),

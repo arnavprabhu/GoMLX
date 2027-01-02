@@ -480,6 +480,10 @@ def convert_responses_tools(
     for tool in tools:
         if tool.type == "namespace" and tool.name:
             for member in getattr(tool, "tools", None) or []:
+                if isinstance(member, ResponsesTool) and not member.name:
+                    nested = getattr(member, "function", None)
+                    if isinstance(nested, dict):
+                        member = {**nested, "type": nested.get("type", member.type)}
                 if isinstance(member, dict):
                     nested = member.get("function")
                     if isinstance(nested, dict) and not member.get("name"):

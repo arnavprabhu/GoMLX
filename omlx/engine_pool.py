@@ -587,6 +587,7 @@ class EnginePool:
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
         self.single_model_mode: bool = bool(single_model_mode)
+        self._latest_model_id = ""
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -3768,6 +3769,7 @@ class EnginePool:
                 self._validate_llm_engine_ready(model_id, loaded.engine)
                 if _lease:
                     loaded.in_use += 1
+                self._latest_model_id = model_id
                 return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
@@ -3933,7 +3935,9 @@ class EnginePool:
 
     def single_model_swap_pending(self, model_id: str) -> bool:
         return self.single_model_mode and any(
-            e.engine is not None and not e.is_pinned and self._entry_is_busy(e)
+            e.engine is not None
+            and not e.effective_is_pinned
+            and self._entry_is_busy(e)
             for mid, e in self._entries.items()
             if mid != model_id
         )
@@ -5881,5 +5885,16 @@ class EnginePool:
             if should_unload:
                 await self._unload_engine(model_id)
                 expired.append(model_id)
+
+        if self.single_model_mode:
+            async with self._lock:
+                latest = self._entries.get(self._latest_model_id)
+                latest_id = (
+                    latest.model_id
+                    if latest is not None and latest.engine is not None
+                    else None
+                )
+            if latest_id is not None:
+                expired += await self._unload_idle_models_except(latest_id)
 
         return expired
