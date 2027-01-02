@@ -370,8 +370,7 @@ final class AskAIPanelController: NSObject, NSWindowDelegate {
 
 // MARK: - Handles
 
-/// Grab area over the panel icon: drag moves the panel, right-click offers
-/// the reset actions.
+/// Grab area that moves the panel; right-click offers the reset actions.
 struct AskAIPanelDragHandle: NSViewRepresentable {
     let chrome: AskAIPanelChrome
 
@@ -379,7 +378,7 @@ struct AskAIPanelDragHandle: NSViewRepresentable {
         let view = AskAIDragHandleView()
         view.toolTip = String(localized: "askai.panel.drag.help",
                               defaultValue: "Drag to move. Right-click to reset.",
-                              comment: "Tooltip on the Ask AI panel icon that moves the panel")
+                              comment: "Tooltip on the Ask AI panel drag area")
         return view
     }
 

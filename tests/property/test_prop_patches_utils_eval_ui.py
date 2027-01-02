@@ -2293,6 +2293,47 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     assert out_ids == inj_ids
 
 
+@profile_settings(ci_max_examples=120)
+@given(
+    seconds=st.floats(
+        min_value=0.0,
+        max_value=86400.0,
+        allow_nan=False,
+        allow_infinity=False,
+    ),
+)
+def test_duration_rounding_carry_invariants(seconds: float) -> None:
+    """Rounded duration carry never emits 60s or 60m and preserves monotonic unit boundaries."""
+    import math
+
+    # Mirror the exact carry logic ported in dashboard.js and _active_models.html
+    def format_duration_short(sec: float) -> str:
+        if not math.isfinite(sec) or sec < 0:
+            return "—"
+        if sec < 0.05:
+            return "0s"
+        if sec < 60:
+            rounded = round(sec, 1)
+            if rounded < 60:
+                return f"{rounded:.1f}s"
+            sec = 60.0
+        total_sec = int(math.floor(sec + 0.5))
+        total_min, rem_sec = divmod(total_sec, 60)
+        if total_min < 60:
+            return f"{total_min}m" if rem_sec == 0 else f"{total_min}m {rem_sec}s"
+        hours, rem_min = divmod(total_min, 60)
+        return f"{hours}h" if rem_min == 0 else f"{hours}h {rem_min}m"
+
+    out = format_duration_short(seconds)
+    assert "60s" not in out
+    assert "60.0s" not in out
+    assert "60m" not in out
+    if seconds >= 59.95 and seconds < 60.0:
+        assert out == "1m"
+    if seconds >= 3599.5 and seconds < 3600.0:
+        assert out == "1h"
+
+
 @given(
     seq_len=st.integers(min_value=2, max_value=12),
     hidden_size=st.integers(min_value=2, max_value=8),

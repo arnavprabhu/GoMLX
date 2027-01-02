@@ -137,6 +137,27 @@ async def test_public_unload_rejects_a_model_that_is_still_loading():
     pool.request_unload.assert_not_awaited()
 
 
+def test_public_load_and_unload_accept_an_alias(tmp_path):
+    state = server.ServerState()
+    state.settings_manager = ModelSettingsManager(tmp_path)
+    state.settings_manager.set_settings("model-a", ModelSettings(model_alias="org/a"))
+    state.engine_pool = EnginePool()
+    state.engine_pool._entries["model-a"] = EngineEntry(
+        "model-a", "/models/model-a", "llm", "batched", 1024, engine=MagicMock()
+    )
+    state.engine_pool.request_unload = AsyncMock(return_value=True)
+
+    with patch.object(server, "_server_state", state):
+        client = TestClient(server.app)
+        loaded = client.post("/v1/models/org/a/load")
+        unloaded = client.post("/v1/models/org/a/unload")
+        unknown = client.post("/v1/models/other/model-a/unload")
+
+    assert loaded.json()["model_id"] == "model-a"
+    assert unloaded.json() == {"status": "ok", "model_id": "model-a"}
+    assert unknown.status_code == 404
+
+
 def test_unload_abort_of_scheduled_request_returns_409():
     app = FastAPI()
     app.add_exception_handler(RequestAbortedError, server.request_aborted_handler)
