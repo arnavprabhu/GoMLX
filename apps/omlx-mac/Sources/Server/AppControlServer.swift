@@ -240,7 +240,7 @@ final class AppControlServer: @unchecked Sendable {
     }
 
     static func defaultSocketURL() -> URL {
-        AppConfig.appSupportURL().appendingPathComponent("control.sock")
+        AppConfig.appSupportURL().appending(path: "control.sock", directoryHint: .notDirectory)
     }
 
     static func describe(_ state: ServerProcess.State) -> String {
