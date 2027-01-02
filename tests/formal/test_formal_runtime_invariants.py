@@ -2838,22 +2838,85 @@ def test_inv_eng_05_load_reservation_conservation_and_non_negativity():
 
 
 def test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
-    """INV-ENG-06: _find_pending_unload_ready_locked and claim/schedule helpers exclude _unloading_models."""
+    """INV-ENG-06: Pending-unload priority lattice monotonicity, abort coupling, and _unloading_models mutual exclusion."""
+    p_none = 0
+    p_residency = 1
+    p_admin = 4
 
-    def build_model(guard_unloading_in_find: bool):
-        tag = "ok" if guard_unloading_in_find else "bug"
+    def build_model(
+        *,
+        guard_unloading_in_find: bool = True,
+        enforce_priority_monotonic: bool = True,
+        enforce_allow_pinned_monotonic: bool = True,
+        enforce_abort_coupling: bool = True,
+    ):
+        tag = (
+            f"u{int(guard_unloading_in_find)}"
+            f"_p{int(enforce_priority_monotonic)}"
+            f"_a{int(enforce_allow_pinned_monotonic)}"
+            f"_c{int(enforce_abort_coupling)}"
+        )
         has_engine = z3.Bool(f"eng_{tag}")
-        pending = z3.Bool(f"pend_{tag}")
         is_loading = z3.Bool(f"load_{tag}")
         in_unloading = z3.Bool(f"unld_{tag}")
         pinned = z3.Bool(f"pin_{tag}")
-        allow_pinned = z3.Bool(f"apin_{tag}")
         quiescent = z3.Bool(f"quiesc_{tag}")
 
-        pin_blocked = z3.And(pinned, z3.Not(allow_pinned))
+        # Initial lattice state (0=NONE, 1=REQUEST_RESIDENCY, 2=CACHE_MAINTENANCE,
+        # 3=MEMORY_PRESSURE, 4=ADMIN_UNLOAD).
+        cur_prio = z3.Int(f"cprio_{tag}")
+        cur_allow_pinned = z3.Bool(f"capin_{tag}")
+        cur_abort = z3.Bool(f"cabort_{tag}")
+
+        # Incoming _mark_pending_unload_locked request.
+        mark_prio = z3.Int(f"mprio_{tag}")
+        mark_allow_pinned = z3.Bool(f"mapin_{tag}")
+        mark_abort = z3.Bool(f"mabort_{tag}")
+        clear_residency = z3.Bool(f"clr_res_{tag}")
+
+        mark_accepted = z3.And(
+            has_engine,
+            z3.Not(is_loading),
+            z3.Or(z3.Not(pinned), mark_allow_pinned),
+        )
+
+        if enforce_priority_monotonic:
+            next_prio = z3.If(mark_accepted, z3_max(cur_prio, mark_prio), cur_prio)
+        else:
+            next_prio = z3.If(mark_accepted, mark_prio, cur_prio)
+
+        if enforce_allow_pinned_monotonic:
+            next_allow_pinned = z3.If(
+                mark_accepted,
+                z3.Or(cur_allow_pinned, mark_allow_pinned),
+                cur_allow_pinned,
+            )
+        else:
+            next_allow_pinned = z3.If(
+                mark_accepted, mark_allow_pinned, cur_allow_pinned
+            )
+
+        next_abort = z3.If(mark_accepted, z3.Or(cur_abort, mark_abort), cur_abort)
+
+        # Follow-up apply_request_residency(>0 or -1) clears only REQUEST_RESIDENCY (1).
+        after_clear_prio = z3.If(
+            z3.And(clear_residency, next_prio == p_residency),
+            p_none,
+            next_prio,
+        )
+        if enforce_abort_coupling:
+            after_clear_abort = z3.If(
+                after_clear_prio == p_none,
+                z3.BoolVal(False),
+                next_abort,
+            )
+        else:
+            after_clear_abort = next_abort
+
+        pin_blocked = z3.And(pinned, z3.Not(next_allow_pinned))
         common_ready = z3.And(
             has_engine,
-            pending,
+            after_clear_prio > p_none,
             z3.Not(is_loading),
             z3.Not(pin_blocked),
             quiescent,
@@ -2864,79 +2927,159 @@ def test_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
         )
         can_claim = z3.And(common_ready, z3.Not(in_unloading))
 
-        premises = [z3.BoolVal(True)]
-        violation = z3.And(in_unloading, z3.Or(find_ready, can_claim))
+        premises = [
+            cur_prio >= p_none,
+            cur_prio <= p_admin,
+            mark_prio >= p_residency,
+            mark_prio <= p_admin,
+            z3.Implies(
+                cur_prio == p_none,
+                z3.And(z3.Not(cur_allow_pinned), z3.Not(cur_abort)),
+            ),
+        ]
+        violation = z3.Or(
+            z3.And(in_unloading, z3.Or(find_ready, can_claim)),
+            z3.And(mark_accepted, next_prio < cur_prio),
+            z3.And(mark_accepted, cur_allow_pinned, z3.Not(next_allow_pinned)),
+            z3.And(after_clear_prio == p_none, after_clear_abort),
+        )
         return premises, violation
 
-    premises, violation = build_model(guard_unloading_in_find=True)
-    mut_premises, mut_violation = build_model(guard_unloading_in_find=False)
-    assert_proven_invariant(
-        name="INV-ENG-06",
-        premises=premises,
-        violation=violation,
-        mutated_premises=mut_premises,
-        mutated_violation=mut_violation,
-    )
+    premises, violation = build_model()
+    for mut_name, kwargs in (
+        ("INV-ENG-06-unloading", {"guard_unloading_in_find": False}),
+        ("INV-ENG-06-priority", {"enforce_priority_monotonic": False}),
+        ("INV-ENG-06-allow-pinned", {"enforce_allow_pinned_monotonic": False}),
+        ("INV-ENG-06-abort-coupling", {"enforce_abort_coupling": False}),
+    ):
+        mut_premises, mut_violation = build_model(**kwargs)
+        assert_proven_invariant(
+            name=mut_name,
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
 
 
 def test_inv_eng_07_pending_unload_liveness_and_abort_recovery():
-    """INV-ENG-07: Lock-safe pending unload never re-enters _lock and abort failures never wedge entries."""
+    """INV-ENG-07: Lock-safe pending unload never re-enters _lock and priority-scoped abort recovery never wedges or orphans abort_requested."""
+    p_none = 0
+    p_residency = 1
+    p_memory = 3
 
-    def build_model(recover_on_abort_error: bool):
-        tag = "ok" if recover_on_abort_error else "bug"
+    def build_model(
+        *,
+        recover_on_abort_error: bool = True,
+        preserve_enforcer_priority: bool = True,
+    ):
+        tag = f"r{int(recover_on_abort_error)}_p{int(preserve_enforcer_priority)}"
         # Part 1: _unload_pending_if_idle_locked runs under pool._lock (depth=1)
         # and schedules teardown instead of awaiting _unload_engine under lock.
         can_claim = z3.Bool(f"cc_{tag}")
         lock_depth_during_call = z3.Int(f"ldepth_{tag}")
         scheduled_after_call = z3.Bool(f"sched_{tag}")
-        pending_after_drain = z3.Bool(f"pdrain_{tag}")
+        prio_after_drain = z3.Int(f"pdrain_{tag}")
 
-        # Part 2: ProcessMemoryEnforcer marks pending_unload_reason under lock,
-        # releases lock, awaits abort_all_requests (which may raise), and recovers.
+        # Part 2: ProcessMemoryEnforcer marks MEMORY_PRESSURE (3, abort=True) under lock,
+        # while concurrent client traffic may send keep_alive=0 (prio=1, abort=False)
+        # and/or keep_alive>0 (clearing only prio=1).
         abort_raises = z3.Bool(f"aberr_{tag}")
         unload_raises = z3.Bool(f"unerr_{tag}")
+        req_keep_alive_zero = z3.Bool(f"ka0_{tag}")
+        req_keep_alive_pos = z3.Bool(f"kapos_{tag}")
+
+        residency_remaining = z3.And(req_keep_alive_zero, z3.Not(req_keep_alive_pos))
+
+        if preserve_enforcer_priority:
+            # Lattice keeps MEMORY_PRESSURE active alongside optional REQUEST_RESIDENCY.
+            prio_before_finally = z3.IntVal(p_memory)
+            abort_before_finally = z3.BoolVal(True)
+        else:
+            # Pre-fix defect: keep_alive=0 overwrote reason to REQUEST_RESIDENCY (1),
+            # then keep_alive>0 cleared reason to NONE (0) while leaving abort_requested=True.
+            prio_after_ka0 = z3.If(req_keep_alive_zero, p_residency, p_memory)
+            prio_before_finally = z3.If(
+                z3.And(req_keep_alive_pos, prio_after_ka0 == p_residency),
+                p_none,
+                prio_after_ka0,
+            )
+            abort_before_finally = z3.BoolVal(True)
 
         if recover_on_abort_error:
             # On abort exception, enforcer logs and still attempts _unload_engine;
-            # on unload exception, finally clears pending_unload_reason.
+            # on unload exception, finally clears ONLY MEMORY_PRESSURE (3) and recomputes
+            # abort_requested from any remaining markers (REQUEST_RESIDENCY has abort=False).
             unload_ran = z3.BoolVal(True)
             unloaded_cleanly = z3.Not(unload_raises)
-            finally_cleared = unload_raises
             entry_has_engine_after = unload_raises
-            entry_pending_after = z3.And(
-                entry_has_engine_after, z3.Not(finally_cleared)
-            )
+            if preserve_enforcer_priority:
+                prio_after = z3.If(
+                    entry_has_engine_after,
+                    z3.If(residency_remaining, p_residency, p_none),
+                    p_none,
+                )
+                abort_after = z3.BoolVal(False)
+            else:
+                # Pre-fix recovery only matched exact string "memory pressure eviction" (p_memory).
+                finally_cleared = z3.And(
+                    entry_has_engine_after, prio_before_finally == p_memory
+                )
+                prio_after = z3.If(
+                    z3.And(entry_has_engine_after, z3.Not(finally_cleared)),
+                    prio_before_finally,
+                    p_none,
+                )
+                abort_after = z3.If(
+                    z3.And(entry_has_engine_after, z3.Not(finally_cleared)),
+                    abort_before_finally,
+                    z3.BoolVal(False),
+                )
         else:
-            # Pre-fix defect: abort_raises exits before _unload_engine and leaves pending set.
+            # Pre-fix defect: abort_raises exits before _unload_engine and leaves MEMORY_PRESSURE set.
             unload_ran = z3.Not(abort_raises)
             unloaded_cleanly = z3.And(unload_ran, z3.Not(unload_raises))
             entry_has_engine_after = z3.Not(unloaded_cleanly)
-            entry_pending_after = z3.Or(abort_raises, z3.And(unload_ran, unload_raises))
+            prio_after = z3.If(entry_has_engine_after, prio_before_finally, p_none)
+            abort_after = z3.If(
+                entry_has_engine_after, abort_before_finally, z3.BoolVal(False)
+            )
 
         premises = [
             lock_depth_during_call == 1,
             scheduled_after_call == can_claim,
-            pending_after_drain == z3.Not(scheduled_after_call),
+            prio_after_drain == z3.If(scheduled_after_call, p_none, p_memory),
         ]
 
-        # Violation if lock is re-entered (depth > 1), if a claimable pending entry
-        # fails to drain, or if an enforcer victim remains wedged with engine + pending.
+        # Violation if:
+        # 1. lock is re-entered (depth > 1),
+        # 2. a claimable pending entry fails to drain to p_none,
+        # 3. an enforcer victim remains wedged with MEMORY_PRESSURE after failure recovery,
+        # 4. abort_requested is left True when pending priority is NONE (orphaned abort),
+        # 5. concurrent keep_alive traffic cancels MEMORY_PRESSURE before teardown/recovery.
         violation = z3.Or(
             lock_depth_during_call > 1,
-            z3.And(can_claim, pending_after_drain),
-            z3.And(entry_has_engine_after, entry_pending_after),
+            z3.And(can_claim, prio_after_drain > p_none),
+            z3.And(entry_has_engine_after, prio_after == p_memory),
+            z3.And(prio_before_finally == p_none, abort_before_finally),
+            z3.And(prio_after == p_none, abort_after),
+            prio_before_finally < p_memory,
         )
         return premises, violation
 
-    premises, violation = build_model(recover_on_abort_error=True)
-    mut_premises, mut_violation = build_model(recover_on_abort_error=False)
-    assert_proven_invariant(
-        name="INV-ENG-07",
-        premises=premises,
-        violation=violation,
-        mutated_premises=mut_premises,
-        mutated_violation=mut_violation,
-    )
+    premises, violation = build_model()
+    for mut_name, kwargs in (
+        ("INV-ENG-07-abort-recovery", {"recover_on_abort_error": False}),
+        ("INV-ENG-07-priority-clobber", {"preserve_enforcer_priority": False}),
+    ):
+        mut_premises, mut_violation = build_model(**kwargs)
+        assert_proven_invariant(
+            name=mut_name,
+            premises=premises,
+            violation=violation,
+            mutated_premises=mut_premises,
+            mutated_violation=mut_violation,
+        )
 
 
 def test_inv_eng_08_moe_offload_admission_non_negativity():

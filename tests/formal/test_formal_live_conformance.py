@@ -1135,8 +1135,28 @@ def test_live_inv_eng_06_pending_unload_unloading_models_mutual_exclusion():
 
         async with pool._lock:
             assert pool._mark_pending_unload_locked(
-                "unloading-model", "memory pressure eviction"
+                "unloading-model",
+                "memory pressure eviction",
+                abort_requested=True,
             )
+            # Lower-priority residency mark cannot clobber eviction or abort_requested.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                pool._REQUEST_UNLOAD_REASON,
+                abort_requested=False,
+                allow_pinned=False,
+            )
+            assert entry.pending_unload_reason == "memory pressure eviction"
+            assert entry.abort_requested is True
+            # Escalating to admin unload raises priority and allow_pinned monotonically.
+            assert pool._mark_pending_unload_locked(
+                "unloading-model",
+                "manual admin unload",
+                abort_requested=True,
+                allow_pinned=True,
+            )
+            assert entry.pending_unload_reason == "manual admin unload"
+            assert entry.pending_unload_allow_pinned is True
             assert pool._find_pending_unload_ready_locked() is None
             assert pool._claim_pending_unload_locked("unloading-model") is False
             assert await pool._unload_pending_if_idle_locked("unloading-model") is False
