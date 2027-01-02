@@ -2588,11 +2588,11 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         "synchronize": mx.synchronize,
         "moveaxis": mx.moveaxis,
         "transpose": mx.transpose,
-        "swapaxes": getattr(mx, "swapaxes", None),
+        "swapaxes": mx.swapaxes,
         "expand_dims": mx.expand_dims,
-        "contiguous": getattr(mx, "contiguous", None),
-        "from_fp8": getattr(mx, "from_fp8", None),
-        "pad": getattr(mx, "pad", None),
+        "contiguous": mx.contiguous,
+        "from_fp8": mx.from_fp8,
+        "pad": mx.pad,
         "issubdtype": mx.issubdtype,
     }
 
@@ -2687,11 +2687,11 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
     def _fake_from_fp8(x, dtype=None, **kw):
         if isinstance(x, _TrackedTensor):
             return x._unreplayable(dtype=dtype or x.dtype)
-        return _orig["from_fp8"](x, dtype=dtype, **kw) if _orig["from_fp8"] else x
+        return _orig["from_fp8"](x, dtype=dtype, **kw)
 
     def _fake_pad(x, pad_width, **kw):
         if not isinstance(x, _TrackedTensor):
-            return _orig["pad"](x, pad_width, **kw) if _orig["pad"] else x
+            return _orig["pad"](x, pad_width, **kw)
         new_shape = []
         for i, d in enumerate(x.shape):
             if i < len(pad_width):
@@ -2702,14 +2702,21 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         return x._unreplayable(shape=new_shape)
 
     patches = {
-        "stack": _fake_stack, "concatenate": _fake_concatenate, "split": _fake_split,
-        "eval": _noop, "clear_cache": _noop, "synchronize": _noop,
-        "moveaxis": _fake_moveaxis, "transpose": _fake_transpose,
-        "expand_dims": _fake_expand_dims, "issubdtype": _fake_issubdtype,
+        "stack": _fake_stack,
+        "concatenate": _fake_concatenate,
+        "split": _fake_split,
+        "eval": _noop,
+        "clear_cache": _noop,
+        "synchronize": _noop,
+        "moveaxis": _fake_moveaxis,
+        "transpose": _fake_transpose,
+        "swapaxes": _fake_swapaxes,
+        "expand_dims": _fake_expand_dims,
+        "contiguous": _fake_contiguous,
+        "from_fp8": _fake_from_fp8,
+        "pad": _fake_pad,
+        "issubdtype": _fake_issubdtype,
     }
-    for opt, fn in (("swapaxes", _fake_swapaxes), ("contiguous", _fake_contiguous), ("from_fp8", _fake_from_fp8), ("pad", _fake_pad)):
-        if _orig[opt] is not None:
-            patches[opt] = fn
     for name, fn in patches.items():
         setattr(mx, name, fn)
 
@@ -2717,8 +2724,7 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         result = sanitize_fn(tracked)
     finally:
         for name, fn in _orig.items():
-            if fn is not None:
-                setattr(mx, name, fn)
+            setattr(mx, name, fn)
 
     _REPLAYABLE_PREFIXES = (
         "passthrough", "literal", "stack", "concatenate", "add",
@@ -4376,11 +4382,6 @@ import numpy as _np
 def _metal_max_buffer_bytes() -> int:
     try:
         info = mx.device_info()
-    except AttributeError:
-        try:
-            info = mx.metal.device_info()
-        except Exception:
-            return 1 << 30
     except Exception:
         return 1 << 30
     return int(info.get("max_buffer_length", 1 << 30))
@@ -6504,7 +6505,8 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if decision_kind(source, config) == "d3":
+    kind = decision_kind(source, config)
+    if kind == "d3":
         if text_only:
             raise ValueError(
                 "Decision 3.0 reads images with its vision tower; text-only "
@@ -6512,6 +6514,8 @@ def quantize_oq_streaming(
             )
         if json.loads((source / D3_DECISION_CONFIG).read_text()).get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
+    elif kind == "nemotron":
+        config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
     )

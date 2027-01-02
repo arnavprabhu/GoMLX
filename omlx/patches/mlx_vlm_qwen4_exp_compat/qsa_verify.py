@@ -374,6 +374,7 @@ def long_batch_attention(
     batch, heads, window, dim = queries.shape
     if (
         batch < 2
+        or window < 1
         or (heads, dim) != (16, qsa_nax.HEAD_DIM)
         or (compress_ratio, block_topk) != (qsa_nax.COMPRESS, qsa_nax.TOPK)
         or index_queries.shape != (batch, 4, window, 128)
@@ -385,8 +386,11 @@ def long_batch_attention(
         or len(paddings) != batch
         or min(ends) < 1
         or any(
-            pad < 0 or pad + end > keys.shape[2]
-            for pad, end in zip(paddings, ends[window - 1 :: window])
+            pad < 0
+            or any(
+                pad + end > keys.shape[2] for end in ends[b * window : (b + 1) * window]
+            )
+            for b, pad in enumerate(paddings)
         )
         or any(
             x.dtype != mx.bfloat16

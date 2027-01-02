@@ -449,7 +449,11 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     the rank's decode loop exactly like single-machine inference does.
     """
     from omlx.api.grammar import GrammarConstraintProcessor
-    from omlx.api.thinking import ThinkingBudgetProcessor, prompt_opens_thinking
+    from omlx.api.thinking import (
+        ThinkingBudgetProcessor,
+        leading_thinking_only,
+        prompt_opens_thinking,
+    )
 
     think_end_ids, think_start_id = _think_token_ids(tokenizer)
     if not think_end_ids:
@@ -503,6 +507,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                     leading_token_ids=leading_ids,
                     trailing_token_ids=None if has_grammar else trailing_ids,
                     token_to_piece=token_to_piece,
+                    leading_only=leading_thinking_only(tokenizer),
                 )
             )
         return processors
@@ -788,11 +793,6 @@ def _release_metal_memory(reason: str) -> None:
         logger.warning("set_wired_limit(0) failed (%s): %s", reason, exc)
     with suppress(Exception):
         mx.clear_cache()
-    metal = getattr(mx, "metal", None)
-    metal_clear = getattr(metal, "clear_cache", None)
-    if metal_clear is not None:
-        with suppress(Exception):
-            metal_clear()
 
 
 def _install_signal_handlers() -> None:
