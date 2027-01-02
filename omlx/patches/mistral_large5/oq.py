@@ -11,6 +11,7 @@ weights, each block on a single-shot prefill of every sample.
 """
 
 import json
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -99,13 +100,20 @@ def release_config(path) -> dict | None:
 
 
 def check_level(config, oq_level):
-    if config.get("model_type") == MODEL_TYPE and oq_level > 4:
+    if config.get("model_type") != MODEL_TYPE:
+        return
+    if not math.isfinite(oq_level):
+        raise ValueError(
+            f"oQ level must be a finite number in [3, 4] for Mistral Large 5; "
+            f"got {oq_level!r}."
+        )
+    if oq_level > 4:
         raise ValueError(
             f"oQ{oq_level:g} needs more than the MXFP4 routed experts of the "
             "Mistral Large 5 release. oQ4 keeps those experts as they are; "
             "choose oQ4 or a lower level."
         )
-    if config.get("model_type") == MODEL_TYPE and oq_level < 3:
+    if oq_level < 3:
         raise ValueError(
             f"oQ{oq_level:g} puts the Mistral Large 5 routed experts below 3 bits, "
             "where quality drops sharply; choose oQ3 or a higher level."
@@ -229,7 +237,7 @@ def calibration_bytes(index, config) -> int:
             per_block[blocks[int(match[1])]] += end - start
         elif key in _TOP and not _TOP[key].startswith("mtp."):
             trunk += end - start
-    return trunk + max(per_block.values())
+    return trunk + max(per_block.values(), default=0)
 
 
 def _load(module, plan, prefix, keys):
