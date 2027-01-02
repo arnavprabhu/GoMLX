@@ -20,7 +20,7 @@ from functools import cache
 
 import mlx.core as mx
 
-from . import decode_nax as DN
+from . import decode_nax as dn
 from .decode_moe import _HEADER as _MOE_HEADER
 from .decode_moe import format_macros, format_tag
 
@@ -676,13 +676,33 @@ _O_MERGE_B = r"""
 # Per-request kernels in a batch: request b = threadgroup_position_in_grid.y reads and writes
 # its own slice (stride per buffer) and otherwise runs the single-request source unchanged.
 _BATCHED_STRIDES = {
-    "expand": {"res": "HC * DIM", "coef": "(POST ? (2 + HC) * HC : HC)", "sub": "(POST ? DIM : 0)", "part": "PART * DIM",
-               "hout": "(POST ? HC * DIM : 0)", "y": "DIM", "sums": "DIM / 32"},
+    "expand": {
+        "res": "HC * DIM",
+        "coef": "(POST ? (2 + HC) * HC : HC)",
+        "sub": "(POST ? DIM : 0)",
+        "part": "PART * DIM",
+        "hout": "(POST ? HC * DIM : 0)",
+        "y": "DIM",
+        "sums": "DIM / 32",
+    },
     "norm_quant": {"y": "N", "sums": "N / 32", "xn": "N", "xq": "N"},
-    "kv_row": {"kv": "HD", "sums": "HD / 32", "cosv": "RD / 2", "sinv": "RD / 2", "packed": "HD + HD / 32"},
+    "kv_row": {
+        "kv": "HD",
+        "sums": "HD / 32",
+        "cosv": "RD / 2",
+        "sinv": "RD / 2",
+        "packed": "HD + HD / 32",
+    },
     "mix_coef": {"partial": "NPART * (MIX + 1)", "mix_out": "MIX"},
-    "attn_mid": {"qa": "QR", "kv": "HD", "cosv": "RD / 2", "sinv": "RD / 2",
-                 "qr": "QR", "qrq": "QR", "packed": "HD + HD / 32"},
+    "attn_mid": {
+        "qa": "QR",
+        "kv": "HD",
+        "cosv": "RD / 2",
+        "sinv": "RD / 2",
+        "qr": "QR",
+        "qrq": "QR",
+        "packed": "HD + HD / 32",
+    },
 }
 
 
@@ -695,26 +715,91 @@ def kernel(name, formats=()):
         "norm_quant": (["y", "sums", "norm_w", "eps"], ["xn", "xq"], _NORM_QUANT),
         "kv_row": (["kv", "sums", "kvnw", "cosv", "sinv", "eps"], ["packed"], _KV_ROW),
         "mix_sums": (["h", "fn"], ["partial"], _MIX_SUMS),
-        "mix_coef": (["partial", "scale", "base", "eps", "hc_eps"], ["mix_out"], _MIX_COEF),
-        "gemv_fp8": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8),
-        "attn_mid": (["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"], ["qr", "qrq", "packed"], _ATTN_MID),
+        "mix_coef": (
+            ["partial", "scale", "base", "eps", "hc_eps"],
+            ["mix_out"],
+            _MIX_COEF,
+        ),
+        "gemv_fp8": (
+            ["x", "wa", "sa", "ba", "wb", "sb", "bb"],
+            ["ya", "yb"],
+            _GEMV_FP8,
+        ),
+        "attn_mid": (
+            ["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"],
+            ["qr", "qrq", "packed"],
+            _ATTN_MID,
+        ),
         "wqb_rope": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE),
         "woa": (["x", "w", "sc"], ["yq"], _WOA),
-        "attn_scores": (["q", "window", "pooled", "wi", "ci", "meta", "scalep"], ["S", "BMAX"], _ATTN_SCORES),
-        "attn_pv": (["window", "pooled", "wi", "ci", "meta", "S", "BMAX"], ["PV", "DEN"], _ATTN_PV),
-        "o_merge": (["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"], ["oq"], _O_MERGE),
-        "gemv_fp8_nb": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB),
+        "attn_scores": (
+            ["q", "window", "pooled", "wi", "ci", "meta", "scalep"],
+            ["S", "BMAX"],
+            _ATTN_SCORES,
+        ),
+        "attn_pv": (
+            ["window", "pooled", "wi", "ci", "meta", "S", "BMAX"],
+            ["PV", "DEN"],
+            _ATTN_PV,
+        ),
+        "o_merge": (
+            ["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"],
+            ["oq"],
+            _O_MERGE,
+        ),
+        "gemv_fp8_nb": (
+            ["x", "wa", "sa", "ba", "wb", "sb", "bb"],
+            ["ya", "yb"],
+            _GEMV_FP8_NB,
+        ),
         "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
         "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
-        "gemv_fp8_mma": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_MMA),
+        "gemv_fp8_mma": (
+            ["x", "wa", "sa", "ba", "wb", "sb", "bb"],
+            ["ya", "yb"],
+            _GEMV_FP8_MMA,
+        ),
         "wqb_rope_mma": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
         "woa_mma": (["x", "w", "sc"], ["yq"], _WOA_MMA),
-        "attn_scores_bq": (["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
-                           ["S_all", "BMAX_all"], _ATTN_SCORES_B),
-        "attn_pv_bq": (["window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "S_all", "BMAX_all"],
-                       ["PV_all", "DEN_all"], _ATTN_PV_B),
-        "o_merge_bq": (["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
-                       ["oq_all"], _O_MERGE_B),
+        "attn_scores_bq": (
+            [
+                "q_all",
+                "window_all",
+                "pooled_all",
+                "wi_all",
+                "ci_all",
+                "meta_all",
+                "scalep",
+            ],
+            ["S_all", "BMAX_all"],
+            _ATTN_SCORES_B,
+        ),
+        "attn_pv_bq": (
+            [
+                "window_all",
+                "pooled_all",
+                "wi_all",
+                "ci_all",
+                "meta_all",
+                "S_all",
+                "BMAX_all",
+            ],
+            ["PV_all", "DEN_all"],
+            _ATTN_PV_B,
+        ),
+        "o_merge_bq": (
+            [
+                "PV_all",
+                "DEN_all",
+                "BMAX_all",
+                "sink",
+                "meta_all",
+                "cosv_all",
+                "sinv_all",
+            ],
+            ["oq_all"],
+            _O_MERGE_B,
+        ),
     }
     batched = name.endswith("_b") and name[:-2] in _BATCHED_STRIDES
     base = name[:-2] if batched else name
@@ -748,5 +833,5 @@ def out_expand_kernel(fmt):
         input_names=["x", "w", "sc", "bi", "res", "coef"],
         output_names=["hout", "y", "sums"],
         source=_OUT_EXPAND,
-        header=DN._HEADER + DN._nax_role_macros((("A", fmt),)) + _HC_HEADER,
+        header=dn._HEADER + dn._nax_role_macros((("A", fmt),)) + _HC_HEADER,
     )

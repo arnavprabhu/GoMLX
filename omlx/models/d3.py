@@ -727,7 +727,11 @@ class D3Model:
                 positions = np.tile(np.arange(len(ids), dtype=np.int32), (3, 1))
             pos_arr = mx.array(positions)[:, None, :]
             if state_n is not None:
-                if state_cache is None or not np.array_equal(ids[:state_n], state_ids):
+                if (
+                    state_cache is None
+                    or state_ids is None
+                    or not np.array_equal(ids[:state_n], state_ids)
+                ):
                     state_cache = backbone.make_cache()
                     yield from backbone.encode(
                         embeds[:, :state_n],

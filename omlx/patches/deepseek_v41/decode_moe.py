@@ -26,10 +26,10 @@ from functools import cache
 
 import mlx.core as mx
 
-from . import decode_nax as DN
+from . import decode_nax as dn
 from .quantization import quantize_activation
 
-_HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
+_HEADER = "#include <metal_simdgroup_matrix>\n" + dn.ACT_QUANT_HEADER + r"""
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
 // fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
 // loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
@@ -794,10 +794,7 @@ _UP_NB_PROLOGUE = r"""
     if (ys < uint(NB * TOPK)) {
 """
 
-_UP_NB = (
-    _UP_NB_PROLOGUE
-    + _up_nb_routed_src("hblock[0]")
-    + r"""    } else {
+_UP_NB = _UP_NB_PROLOGUE + _up_nb_routed_src("hblock[0]") + r"""    } else {
         float g4[4 * NB], u4[4 * NB];
         S1_ROWS_NB(DIM, 4, NB, sw1, ss1, sb1, row0, xq, uint(DIM), lane, g4);
         S3_ROWS_NB(DIM, 4, NB, sw3, ss3, sb3, row0, xq, uint(DIM), lane, u4);
@@ -815,13 +812,9 @@ _UP_NB = (
         }
     }
 """
-)
 
 # _UP_NB with the shared expert on simdgroup matrices (fp8_mma8); routed path unchanged.
-_UP_NB_MMA = (
-    _UP_NB_PROLOGUE
-    + _up_nb_routed_src("hblock[0]")
-    + r"""    } else {
+_UP_NB_MMA = _UP_NB_PROLOGUE + _up_nb_routed_src("hblock[0]") + r"""    } else {
         // shared expert, 32 rows x NB tokens: 4 row tiles x 2 K-halves on the 8 simdgroups,
         // one column tile per 8 tokens
         constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
@@ -849,19 +842,15 @@ _UP_NB_MMA = (
         }
     }
 """
-)
 
-_UP_NB_ROUTED = (
-    r"""
+_UP_NB_ROUTED = r"""
     threadgroup int chosen[8];
     threadgroup float hblock[32];
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
     const uint row0 = rb * 32 + sg * 4;
-"""
-    + _up_nb_routed_src("hblock", indent="    ")
-)
+""" + _up_nb_routed_src("hblock", indent="    ")
 
 
 _EXPERTS_HEADER = r"""
@@ -1063,7 +1052,7 @@ _DOWN_S_NB_MMA = r"""
 # (BatchGenerator decode, M3 Ultra, 1017 weights: B=2 -8%, B=4 +4%, B=8 +31% on matrices).
 MMA_MIN_BATCH = 4
 
-MXFP8 = DN.MXFP8
+MXFP8 = dn.MXFP8
 MXFP4 = ("mxfp4", 4, 32)
 
 
@@ -1145,7 +1134,7 @@ def format_macros(roles):
     return "\n".join(lines) + "\n"
 
 
-format_tag = DN.format_tag
+format_tag = dn.format_tag
 
 
 def _biases(p):
@@ -1163,6 +1152,25 @@ def _formats(moe):
 
 
 _ROLES = ("R1", "R3", "R2", "S1", "S3", "S2")
+_UP_INPUT_NAMES = (
+    "scores",
+    "bias",
+    "route_scale",
+    "limit",
+    "xq",
+    "w1",
+    "s1p",
+    "b1p",
+    "w3",
+    "s3p",
+    "b3p",
+    "sw1",
+    "ss1",
+    "sb1",
+    "sw3",
+    "ss3",
+    "sb3",
+)
 
 
 def _oqh_io(formats):
@@ -1174,10 +1182,19 @@ def _oqh_io(formats):
 def _gate_kernel(normed=False):
     if normed:
         return mx.fast.metal_kernel(
-            name="v41_decode_moe_gate_normed", input_names=["x", "sums", "norm_w", "eps", "w", "temp"],
-            output_names=["scores"], source=_GATE, header=_HEADER + _GATE_NORMED_X)
-    return mx.fast.metal_kernel(name="v41_decode_moe_gate", input_names=["x", "w", "temp"],
-                                output_names=["scores", "xq"], source=_GATE + _GATE_QUANT, header=_HEADER + _GATE_X)
+            name="v41_decode_moe_gate_normed",
+            input_names=["x", "sums", "norm_w", "eps", "w", "temp"],
+            output_names=["scores"],
+            source=_GATE,
+            header=_HEADER + _GATE_NORMED_X,
+        )
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_gate",
+        input_names=["x", "w", "temp"],
+        output_names=["scores", "xq"],
+        source=_GATE + _GATE_QUANT,
+        header=_HEADER + _GATE_X,
+    )
 
 
 def _gate(moe, x, config, xq_dtype=mx.float32):
@@ -1189,17 +1206,35 @@ def _gate(moe, x, config, xq_dtype=mx.float32):
     rows = tpg // 32 // ks
     n_tg = (ne + rows - 1) // rows
     return _gate_kernel(normed)(
-        inputs=[*(x if normed else (x,)), moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),))],
-        template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
-                  ("NB", nb)],
-        grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
-        output_shapes=[(nb * ne,), (nb * dim,)][: 2 - normed], output_dtypes=[mx.float32, xq_dtype][: 2 - normed])
+        inputs=[
+            *(x if normed else (x,)),
+            moe.gate.weight,
+            _const((getattr(config, "gate_temp", 1.0),)),
+        ],
+        template=[
+            ("NE", ne),
+            ("DIM", dim),
+            ("TPG", tpg),
+            ("KS", ks),
+            ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
+            ("NB", nb),
+        ],
+        grid=(n_tg * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
+        output_shapes=[(nb * ne,), (nb * dim,)][: 2 - normed],
+        output_dtypes=[mx.float32, xq_dtype][: 2 - normed],
+    )
 
 
 @cache
 def _route_kernel():
-    return mx.fast.metal_kernel(name="v41_decode_moe_route", input_names=["scores", "bias", "route_scale"],
-                                output_names=["out_idx", "out_w"], source=_ROUTE, header=_HEADER)
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_route",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=["out_idx", "out_w"],
+        source=_ROUTE,
+        header=_HEADER,
+    )
 
 
 def route(moe, x, config):
@@ -1210,8 +1245,11 @@ def route(moe, x, config):
     return _route_kernel()(
         inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
         template=[("NE", ne), ("TOPK", topk)],
-        grid=(32, nb, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(nb, topk), (nb, topk)], output_dtypes=[mx.uint32, mx.float32])
+        grid=(32, nb, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(nb, topk), (nb, topk)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
 
 
 @cache
@@ -1219,7 +1257,19 @@ def _routed_up_kernel(formats):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
     rot_x, rot_h = _oqh_io(formats)
-    up_inputs = ["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p"] + ["xr"] * rot_x
+    up_inputs = [
+        "scores",
+        "bias",
+        "route_scale",
+        "limit",
+        "xq",
+        "w1",
+        "s1p",
+        "b1p",
+        "w3",
+        "s3p",
+        "b3p",
+    ] + ["xr"] * rot_x
     up_outputs = ["hq", "out_idx", "out_w"] + ["hb"] * rot_h
     return mx.fast.metal_kernel(
         name=f"v41_decode_moe_up_routed_nb_{tag}", input_names=up_inputs,
@@ -1231,11 +1281,28 @@ def _expert_kernels():
     header = _HEADER + _EXPERTS_HEADER
     up = mx.fast.metal_kernel(
         name="v41_decode_experts_up",
-        input_names=["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "w3", "s3p"],
-        output_names=["hq", "out_idx", "out_w"], source=_EXPERTS_UP, header=header)
+        input_names=[
+            "scores",
+            "bias",
+            "route_scale",
+            "limit",
+            "xq",
+            "w1",
+            "s1p",
+            "w3",
+            "s3p",
+        ],
+        output_names=["hq", "out_idx", "out_w"],
+        source=_EXPERTS_UP,
+        header=header,
+    )
     down = mx.fast.metal_kernel(
-        name="v41_decode_experts_down", input_names=["hq", "idx", "w2", "s2p"],
-        output_names=["out"], source=_EXPERTS_DOWN, header=header)
+        name="v41_decode_experts_down",
+        input_names=["hq", "idx", "w2", "s2p"],
+        output_names=["out"],
+        source=_EXPERTS_DOWN,
+        header=header,
+    )
     return up, down
 
 
@@ -1244,25 +1311,44 @@ def _kernels_nb(mma, formats):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
     rot_x, rot_h = _oqh_io(formats)
-    up_inputs = ["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p",
-                 "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"] + ["xr"] * rot_x
+    up_inputs = list(_UP_INPUT_NAMES) + ["xr"] * rot_x
     up_outputs = ["hq", "hqs", "out_idx", "out_w"] + ["hb"] * rot_h
     up = mx.fast.metal_kernel(
-        name=f"v41_decode_moe_up_nb_{tag}", input_names=up_inputs,
-        output_names=up_outputs, source=_UP_NB, header=header)
-    down_r = mx.fast.metal_kernel(name=f"v41_decode_moe_down_routed_nb_{tag}",
-                                  input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
-                                  output_names=["partial"], source=_DOWN_R_NB, header=header)
-    down_s = mx.fast.metal_kernel(name=f"v41_decode_moe_down_shared_nb_{tag}",
-                                  input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
-                                  output_names=["out"], source=_DOWN_S_NB, header=header)
+        name=f"v41_decode_moe_up_nb_{tag}",
+        input_names=up_inputs,
+        output_names=up_outputs,
+        source=_UP_NB,
+        header=header,
+    )
+    down_r = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_routed_nb_{tag}",
+        input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
+        output_names=["partial"],
+        source=_DOWN_R_NB,
+        header=header,
+    )
+    down_s = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_shared_nb_{tag}",
+        input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
+        output_names=["out"],
+        source=_DOWN_S_NB,
+        header=header,
+    )
     if mma:
         up = mx.fast.metal_kernel(
-            name=f"v41_decode_moe_up_nb_mma_{tag}", input_names=up_inputs,
-            output_names=up_outputs, source=_UP_NB_MMA, header=header)
-        down_s = mx.fast.metal_kernel(name=f"v41_decode_moe_down_shared_nb_mma_{tag}",
-                                      input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
-                                      output_names=["out"], source=_DOWN_S_NB_MMA, header=header)
+            name=f"v41_decode_moe_up_nb_mma_{tag}",
+            input_names=up_inputs,
+            output_names=up_outputs,
+            source=_UP_NB_MMA,
+            header=header,
+        )
+        down_s = mx.fast.metal_kernel(
+            name=f"v41_decode_moe_down_shared_nb_mma_{tag}",
+            input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
+            output_names=["out"],
+            source=_DOWN_S_NB_MMA,
+            header=header,
+        )
     return up, down_r, down_s
 
 
@@ -1282,29 +1368,63 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
 
 
 def _decode_experts(moe, x, xq, normed, own_xq, beside, config):
-    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
-    nb, e, s, limit = x.shape[0], moe.experts, moe.shared_experts, _const((config.swiglu_limit,))
+    dim, inter, ne, topk = (
+        config.dim,
+        config.moe_inter_dim,
+        config.n_routed_experts,
+        config.n_activated_experts,
+    )
+    nb, e, s, limit = (
+        x.shape[0],
+        moe.experts,
+        moe.shared_experts,
+        _const((config.swiglu_limit,)),
+    )
     up, down = _expert_kernels()
     mx.async_eval(xq if normed is None else normed[0])
-    own = DN.gemv_pair_nax(DN.shared_up_nax(own_xq, s, limit, config), s.w2)[0]
+    own = dn.gemv_pair_nax(dn.shared_up_nax(own_xq, s, limit, config), s.w2)[0]
     mx.async_eval(own, *beside)
-    scores = _gate(moe, x if normed is None else normed, config, xq_dtype=mx.bfloat16)[0]
+    scores = _gate(moe, x if normed is None else normed, config, xq_dtype=mx.bfloat16)[
+        0
+    ]
     hq, idx, w = up(
-        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), limit, xq,
-                e.w1.weight, e.w1.scales, e.w3.weight, e.w3.scales],
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=(inter * 8, nb * topk, 1), threadgroup=(256, 1, 1),
+        inputs=[
+            scores,
+            moe.gate.routing_bias(),
+            _const((config.route_scale,)),
+            limit,
+            xq,
+            e.w1.weight,
+            e.w1.scales,
+            e.w3.weight,
+            e.w3.scales,
+        ],
+        template=[
+            ("NE", ne),
+            ("TOPK", topk),
+            ("DIM", dim),
+            ("INTER", inter),
+            ("NB", nb),
+        ],
+        grid=(inter * 8, nb * topk, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(nb * topk, inter), (nb, topk), (nb, topk)],
-        output_dtypes=[mx.bfloat16, mx.int32, mx.float32])
+        output_dtypes=[mx.bfloat16, mx.int32, mx.float32],
+    )
     routed = down(
         inputs=[hq, idx, e.w2.weight, e.w2.scales],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=(dim * 8, nb * topk, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(nb, topk, dim)], output_dtypes=[mx.bfloat16])[0]
+        grid=(dim * 8, nb * topk, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(nb, topk, dim)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
     return own, routed, idx, w
 
 
-def decode_moe_parts(moe, x, config, mma=None, xq=None, normed=None, own_xq=None, beside=()):
+def decode_moe_parts(
+    moe, x, config, mma=None, xq=None, normed=None, own_xq=None, beside=()
+):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs), xq: its act_quant and normed:
     the (y, sums, norm weight, eps) both come from, if at hand. own_xq: xq from a launch of
     its own for the shared expert, beside: arrays to compute with it while the others run.
@@ -1312,64 +1432,120 @@ def decode_moe_parts(moe, x, config, mma=None, xq=None, normed=None, own_xq=None
     fp32 sum [NB, dim] or their bf16 outputs [NB, TOPK, dim]. Each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
-    Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
+    Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB.
+    """
     nb = x.shape[0]
     formats = _formats(moe)
     mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     use_nax = (
         mma
-        and nb <= DN.MAX_ROWS
-        and DN.nax_enabled()
-        and DN.format_supported(formats[3], inter, dim)
-        and DN.format_supported(formats[4], inter, dim)
-        and DN.format_supported(formats[5], dim, inter)
+        and nb <= dn.MAX_ROWS
+        and dn.nax_enabled()
+        and dn.format_supported(formats[3], inter, dim)
+        and dn.format_supported(formats[4], inter, dim)
+        and dn.format_supported(formats[5], dim, inter)
     )
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     if use_nax:
         if formats[:3] == (MXFP4,) * 3:
             xq = quantize_activation(x) if xq is None else xq
-            return _decode_experts(moe, x, xq, normed, xq if own_xq is None else own_xq, beside, config)
+            return _decode_experts(
+                moe, x, xq, normed, xq if own_xq is None else own_xq, beside, config
+            )
         scores, xq_all = _gate(moe, x, config, xq_dtype=mx.bfloat16)
         _, down_r, _ = _kernels_nb(False, formats)
         up_r = _routed_up_kernel(formats)
         lim = _const((config.swiglu_limit,))
         hq, idx, w, *hb = up_r(
-            inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), lim, xq_all,
-                    *_parts(e.w1), *_parts(e.w3)] + ([e.w1.rotate(x)] if rot_x else []),
-            template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-            grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+            inputs=[
+                scores,
+                moe.gate.routing_bias(),
+                _const((config.route_scale,)),
+                lim,
+                xq_all,
+                *_parts(e.w1),
+                *_parts(e.w3),
+            ]
+            + ([e.w1.rotate(x)] if rot_x else []),
+            template=[
+                ("NE", ne),
+                ("TOPK", topk),
+                ("DIM", dim),
+                ("INTER", inter),
+                ("NB", nb),
+            ],
+            grid=(nb * topk * 256, inter // 32, 1),
+            threadgroup=(256, 1, 1),
             output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
             + [(nb * topk * inter,)] * rot_h,
-            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
-        hqs = DN.shared_up_nax(xq_all.reshape(nb, dim) if xq is None else xq, s, lim, config)
+            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
+        )
+        hqs = dn.shared_up_nax(
+            xq_all.reshape(nb, dim) if xq is None else xq, s, lim, config
+        )
         partial = down_r(
-            inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+            inputs=[hq, idx, *_parts(e.w2)]
+            + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
             template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-            grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
-            output_shapes=[(nb, dim)], output_dtypes=[mx.float32])[0]
-        return DN.gemv_pair_nax(hqs, s.w2)[0], partial, idx.reshape(nb, topk), w.reshape(nb, topk)
+            grid=(nb * topk * 32, dim // 4, 1),
+            threadgroup=(topk * 32, 1, 1),
+            output_shapes=[(nb, dim)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return (
+            dn.gemv_pair_nax(hqs, s.w2)[0],
+            partial,
+            idx.reshape(nb, topk),
+            w.reshape(nb, topk),
+        )
     up_k, down_r, down_s = _kernels_nb(mma, formats)
     scores, xq = _gate(moe, x, config)
     hq, hqs, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
-                *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=((nb * topk + 1) * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+        inputs=[
+            scores,
+            moe.gate.routing_bias(),
+            _const((config.route_scale,)),
+            _const((config.swiglu_limit,)),
+            xq,
+            *_parts(e.w1),
+            *_parts(e.w3),
+            *_parts(s.w1),
+            *_parts(s.w3),
+        ]
+        + ([e.w1.rotate(x)] if rot_x else []),
+        template=[
+            ("NE", ne),
+            ("TOPK", topk),
+            ("DIM", dim),
+            ("INTER", inter),
+            ("NB", nb),
+        ],
+        grid=((nb * topk + 1) * 256, inter // 32, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(nb * topk * inter,), (nb * inter,), (nb * topk,), (nb * topk,)]
         + [(nb * topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32]
+        + [mx.bfloat16] * rot_h,
+    )
     partial = down_r(
-        inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+        inputs=[hq, idx, *_parts(e.w2)]
+        + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
-        output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
+        grid=(nb * topk * 32, dim // 4, 1),
+        threadgroup=(topk * 32, 1, 1),
+        output_shapes=[(nb * dim,)],
+        output_dtypes=[mx.float32],
+    )[0]
     out = down_s(
         inputs=[hqs, partial, *_parts(s.w2)],
         template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
-        grid=(dim // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(nb, dim)], output_dtypes=[mx.bfloat16])[0]
+        grid=(dim // 8 * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(nb, dim)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
     return out, None, idx.reshape(nb, topk), w.reshape(nb, topk)
 
 
@@ -1388,9 +1564,11 @@ def _kernels(formats):
     rot_x, rot_h = _oqh_io(formats)
     up = mx.fast.metal_kernel(
         name=f"v41_decode_moe_up_{tag}",
-        input_names=["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p",
-                     "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"] + ["xr"] * rot_x,
-        output_names=["hq", "out_idx", "out_w"] + ["hb"] * rot_h, source=_UP, header=header)
+        input_names=list(_UP_INPUT_NAMES) + ["xr"] * rot_x,
+        output_names=["hq", "out_idx", "out_w"] + ["hb"] * rot_h,
+        source=_UP,
+        header=header,
+    )
     down = mx.fast.metal_kernel(
         name=f"v41_decode_moe_down_{tag}",
         input_names=["hq", "idx", "w2", "s2p", "b2p", "sw2", "ss2", "sb2"] + ["hr"] * rot_h,
@@ -1426,14 +1604,25 @@ def fused_decode_moe(moe, x, config):
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     hq, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)),
-                _const((config.swiglu_limit,)), xq,
-                *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)]
+        inputs=[
+            scores,
+            moe.gate.routing_bias(),
+            _const((config.route_scale,)),
+            _const((config.swiglu_limit,)),
+            xq,
+            *_parts(e.w1),
+            *_parts(e.w3),
+            *_parts(s.w1),
+            *_parts(s.w3),
+        ]
         + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
         template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-        grid=(inter // 32 * 256, topk + 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)] + [(topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        grid=(inter // 32 * 256, topk + 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[((topk + 1) * inter,), (topk,), (topk,)]
+        + [(topk * inter,)] * rot_h,
+        output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h,
+    )
     out = down_k(
         inputs=[hq, idx, *_parts(e.w2), *_parts(s.w2)] + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
         template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],

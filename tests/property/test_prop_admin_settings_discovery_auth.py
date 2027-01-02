@@ -1558,4 +1558,3 @@ def test_kolibri1_discovery_routes_to_mlx_vlm_and_marks_text_only(
         assert detect_model_type(tmp_dir) == "vlm"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-

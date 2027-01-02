@@ -875,7 +875,7 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
-    block_ids: List[int] = field(default_factory=list)
+    block_ids: list[int] = field(default_factory=list)
     block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -4841,7 +4841,9 @@ def _run_verify_cycle_chain(
     cycle_t0 = time.perf_counter()
 
     if state.block_ids:
-        window = mx.array([state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32)
+        window = mx.array(
+            [state.next_main.tolist() + state.block_ids[:k]], dtype=mx.uint32
+        )
     else:
         window = mx.concatenate([state.next_main, state.drafts])[None, :]
     state.block_ids = []

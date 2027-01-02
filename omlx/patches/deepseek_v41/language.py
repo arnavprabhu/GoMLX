@@ -428,7 +428,11 @@ class Attention(nn.Module):
         if verify_state is not None:
             verify_state["window"] = kv
         cache[1] = kv[:, -c.window_size :]
-        x, query, start = x[:, window_rows:], query[:, window_rows:], start + window_rows
+        x, query, start = (
+            x[:, window_rows:],
+            query[:, window_rows:],
+            start + window_rows,
+        )
         length = x.shape[1]
         if not length:
             return None
@@ -912,7 +916,9 @@ class MoE(nn.Module):
                 row_map, ids = order // shape[-1], flat[order]
                 sorted_weights = weights.reshape(-1)[order]
                 if routed_quantized and isinstance(self.experts, Expert):
-                    routed = self.experts.sorted_rows(rows, row_map, ids, sorted_weights)
+                    routed = self.experts.sorted_rows(
+                        rows, row_map, ids, sorted_weights
+                    )
                 if routed is None:
                     routed = self.experts(
                         rows[row_map],
@@ -1293,8 +1299,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
     def _start_engram(self, stage, hashes, tables=None):
         ids = list(self._config.engram_layer_ids)
-        embeds = [(layer.engram.embed, ids.index(i)) for i, layer in stage if "engram" in layer]
-        return all(hasattr(embed, "start") and embed.start(hashes[:, :, ix]) for embed, ix in embeds[:tables])
+        embeds = [
+            (layer.engram.embed, ids.index(i))
+            for i, layer in stage
+            if "engram" in layer
+        ]
+        return all(
+            hasattr(embed, "start") and embed.start(hashes[:, :, ix])
+            for embed, ix in embeds[:tables]
+        )
 
     def prefetch_engram(self, next_ids, current_ids, cache=None):
         """Start the next prefill chunk's first Engram table while this chunk runs.
@@ -1369,7 +1382,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
     def _streams(self, ids):
         h = mx.repeat(self.embed(ids)[..., None, :], self._config.hc_mult, -2)
-        return h, mx.broadcast_to((mx.arange(self._config.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
+        return h, mx.broadcast_to(
+            (mx.arange(self._config.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
+        )
 
     def _stage_output(self, h, pre, skip_logits, shared):
         """Hand the stage to the next rank, then logits from rank 0's hidden."""
@@ -1568,6 +1583,50 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         )
         return h
 
+    def _batch_decode_context(self, input_ids, cache, verify_states=None):
+        c = self._config
+        b_n, r_n = input_ids.shape
+        rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
+        starts = []
+        for idx, rc in enumerate(rcs):
+            start = rc[0].size()
+            if any(item.size() != start for item in rc):
+                raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
+            starts.append(start)
+            if verify_states is not None:
+                for item, state in zip(rc, verify_states[idx]):
+                    item._mtp_verify_state = state
+        hashes, histories = None, None
+        if self._hasher is not None:
+            host_ids = np.asarray(input_ids)
+            per_row = [
+                self._hasher(host_ids[r : r + 1], rcs[r][0][6], None)
+                for r in range(b_n)
+            ]
+            hashes = np.concatenate([p[0] for p in per_row], 0)
+            histories = [p[1] for p in per_row]
+        h, pre = self._streams(input_ids)
+        if self.pipeline_rank < self.pipeline_size - 1:
+            h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
+        shareds = [{} for _ in range(b_n)]
+        captured = {}
+        engram_ids = list(c.engram_layer_ids)
+        stage = self._stage()
+        return (
+            b_n,
+            r_n,
+            rcs,
+            starts,
+            hashes,
+            histories,
+            h,
+            pre,
+            shareds,
+            captured,
+            engram_ids,
+            stage,
+        )
+
     def _fill_layer_cache_slots(self, item, start_end, history, j, dtype):
         c = self._config
         item[0] = mx.array([start_end], mx.int32)
@@ -1589,31 +1648,21 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         self, input_ids, cache, skip_logits, *, verify_states=None, capture=False
     ):
         c = self._config
-        b_n, r_n = input_ids.shape
         verify = verify_states is not None
-        rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
-        starts = []
-        for idx, rc in enumerate(rcs):
-            start = rc[0].size()
-            if any(item.size() != start for item in rc):
-                raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
-            starts.append(start)
-            if verify:
-                for item, state in zip(rc, verify_states[idx]):
-                    item._mtp_verify_state = state
-        hashes, histories = None, None
-        if self._hasher is not None:
-            host_ids = np.asarray(input_ids)
-            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
-            hashes = np.concatenate([p[0] for p in per_row], 0)
-            histories = [p[1] for p in per_row]
-        h, pre = self._streams(input_ids)
-        if self.pipeline_rank < self.pipeline_size - 1:
-            h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
-        shareds = [{} for _ in range(b_n)]
-        captured = {}
-        engram_ids = list(c.engram_layer_ids)
-        stage = self._stage()
+        (
+            b_n,
+            r_n,
+            rcs,
+            starts,
+            hashes,
+            histories,
+            h,
+            pre,
+            shareds,
+            captured,
+            engram_ids,
+            stage,
+        ) = self._batch_decode_context(input_ids, cache, verify_states)
         shared_rows = None if verify else getattr(self, "mtp_shared_verify_rows", None)
         together = False if verify else (callable(shared_rows) and shared_rows() > 0)
         prefetch = getattr(self, "_engram_prefetch", None)
@@ -1636,21 +1685,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 # Submit each layer: the GPU runs it while the next one is built.
                 decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
-                    rc = rcs[r]
-                    rc[j][0] = mx.array([starts[r] + 1], mx.int32)
-                    if histories is not None and j == 0:
-                        rc[j][6] = mx.array(histories[r], mx.int64)
-                    for slot in range(1, 7):
-                        if rc[j][slot] is None:
-                            width = c.index_head_dim if slot == 3 else c.head_dim
-                            empty = mx.zeros((1, 0, width), h.dtype)
-                            if slot == 1:
-                                empty = pack_activation(empty)
-                            elif slot == 2:
-                                empty = pack_activation(empty, 4, 16, True)
-                            elif slot == 3:
-                                empty = pack_activation(empty, 4)
-                            rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
+                    self._fill_layer_cache_slots(
+                        rcs[r][j],
+                        starts[r] + 1,
+                        histories[r] if histories is not None else None,
+                        j,
+                        h.dtype,
+                    )
         logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
@@ -1713,35 +1754,27 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         weights read once for all B * R rows. verify_states[r] holds request r's per-layer
         rollback states."""
         c = self._config
-        b_n, r_n = input_ids.shape
-        rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
-        starts = []
-        for rc, states in zip(rcs, verify_states):
-            start = rc[0].size()
-            if any(item.size() != start for item in rc):
-                raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
-            starts.append(start)
-            for item, state in zip(rc, states):
-                item._mtp_verify_state = state
-        hashes, histories = None, None
-        if self._hasher is not None:
-            host_ids = np.asarray(input_ids)
-            per_row = [self._hasher(host_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
-            hashes = np.concatenate([p[0] for p in per_row], 0)
-            histories = [p[1] for p in per_row]
-        h, pre = self._streams(input_ids)
-        if self.pipeline_rank < self.pipeline_size - 1:
-            h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
-        shareds = [{} for _ in range(b_n)]
-        captured = {}
-        engram_ids = list(c.engram_layer_ids)
-        stage = self._stage()
+        (
+            b_n,
+            r_n,
+            rcs,
+            starts,
+            hashes,
+            histories,
+            h,
+            pre,
+            shareds,
+            captured,
+            engram_ids,
+            stage,
+        ) = self._batch_decode_context(input_ids, cache, verify_states)
         prefetch = getattr(self, "_engram_prefetch", None)
         with prefetch.forward() if prefetch is not None else nullcontext():
             first = self._next_engram(stage, -1)
             if prefetch is not None and first is not None:
                 prefetch.submit(
-                    self.layers[first].engram.embed, hashes[:, :, engram_ids.index(first)]
+                    self.layers[first].engram.embed,
+                    hashes[:, :, engram_ids.index(first)],
                 )
             for j, (i, layer) in enumerate(stage):
                 if "engram" in layer:
@@ -1762,21 +1795,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 )
                 decode_fused.submit(h, pre, shareds[0])
                 for r in range(b_n):
-                    rc = rcs[r]
-                    rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
-                    if histories is not None and j == 0:
-                        rc[j][6] = mx.array(histories[r], mx.int64)
-                    for slot in range(1, 7):
-                        if rc[j][slot] is None:
-                            width = c.index_head_dim if slot == 3 else c.head_dim
-                            empty = mx.zeros((1, 0, width), h.dtype)
-                            if slot == 1:
-                                empty = pack_activation(empty)
-                            elif slot == 2:
-                                empty = pack_activation(empty, 4, 16, True)
-                            elif slot == 3:
-                                empty = pack_activation(empty, 4)
-                            rc[j][slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
+                    self._fill_layer_cache_slots(
+                        rcs[r][j],
+                        starts[r] + r_n,
+                        histories[r] if histories is not None else None,
+                        j,
+                        h.dtype,
+                    )
         logits = self._stage_output(h, pre, skip_logits, shareds[0])
         for rc in rcs:
             for item in rc:
@@ -1787,7 +1812,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if capture:
             if set(captured) != set(c.dspark_target_layer_ids):
                 raise ValueError("Incomplete DSpark target hidden capture")
-            return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
+            return logits, mx.concatenate(
+                [captured[i] for i in c.dspark_target_layer_ids], axis=-1
+            )
         return logits
 
     def _finalize_cache_layer(self, item, new_end, dtype, history=None):
@@ -1960,9 +1987,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         lagged = None
         h_dtype = h.dtype
         with (
-            _prefill_cache_scope(input_ids.shape[1])
-            if prefill_backpressure
-            else nullcontext(),
+            (
+                _prefill_cache_scope(input_ids.shape[1])
+                if prefill_backpressure
+                else nullcontext()
+            ),
             prefetch.forward() if prefetch is not None else nullcontext(),
         ):
             first = self._next_engram(stage, -1)
@@ -2294,7 +2323,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and int(kwargs.get("next_prefill_tokens") or 0) > c.window_size
             )
             prefetch = getattr(self, "_engram_prefetch", None)
-            started = verify and prefetch is not None and self._start_engram(stage, hashes)
+            started = (
+                verify and prefetch is not None and self._start_engram(stage, hashes)
+            )
             if started:
                 prefetch = None
             following_prefetch = getattr(self, "_engram_next_prefetch", None)
@@ -2312,12 +2343,16 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             prefill_backpressure = runs_held or end - begin >= 256
             lagged, trims = None, False
             with (
-                _prefill_cache_scope(end - begin)
-                if prefill_backpressure
-                else nullcontext(),
-                prefetch.forward(release_carry)
-                if prefetch is not None
-                else nullcontext(),
+                (
+                    _prefill_cache_scope(end - begin)
+                    if prefill_backpressure
+                    else nullcontext()
+                ),
+                (
+                    prefetch.forward(release_carry)
+                    if prefetch is not None
+                    else nullcontext()
+                ),
             ):
                 self._submit_next_engram(
                     stage,
@@ -2379,7 +2414,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             shared,
                             query_start,
                             image_mask,
-                            ced_tail=self._decoder_rows(i, ced_tail, trims, skip_logits),
+                            ced_tail=self._decoder_rows(
+                                i, ced_tail, trims, skip_logits
+                            ),
                         )
                     if i == ced_mid and ced_tail is not None:
                         h, pre = _ced_decoder_input(

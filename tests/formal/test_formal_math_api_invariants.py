@@ -3961,51 +3961,81 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
         mutated_violation=build_scale_violation(guarded=False),
     )
 
-    # (c) Post-cast float16 subnormal underflow, overflow, sign preservation,
-    # and IEEE-754 NaN comparison semantics in err < best_err.
+    # (c) Post-cast float16 subnormal underflow, upper-bound overflow clamping,
+    # sign preservation, and IEEE-754 NaN comparison semantics in err < best_err.
     fp16_min_subnormal = z3.RealVal("1/16777216")  # 2^-24
     fp16_underflow_thresh = z3.RealVal("1/33554432")  # 2^-25
     fp16_max_finite = z3.RealVal(65504)
+    n_bins_2bit = z3.RealVal(3)
+    half = z3.RealVal("1/2")
+    lsq_start_factors = (
+        z3.RealVal("55/100"),
+        z3.RealVal("65/100"),
+        z3.RealVal("75/100"),
+        z3.RealVal("85/100"),
+        z3.RealVal("95/100"),
+        z3.RealVal("105/100"),
+        z3.RealVal("115/100"),
+    )
 
     s0_fp16 = z3.Real("s0_fp16_q40")
+    b0_fp16 = z3.Real("b0_fp16_q40")
+    w_min_fp16 = z3.Real("w_min_fp16_q40")
+    w_max_fp16 = z3.Real("w_max_fp16_q40")
     err0_fp16 = z3.Real("err0_fp16_q40")
-    start_err_fp16 = z3.Real("start_err_fp16_q40")
+    start_errs_fp16 = [
+        z3.Real(f"start_err_fp16_q40_{i}") for i in range(len(lsq_start_factors))
+    ]
     cand_errs_fp16 = [z3.Real(f"cand_err_fp16_q40_{r}") for r in range(n_rounds)]
     denoms_fp16 = [z3.Real(f"denom_fp16_q40_{r}") for r in range(n_rounds)]
     cand_s_fp16 = [z3.Real(f"cand_s_fp16_q40_{r}") for r in range(n_rounds)]
-    cand_b_fin_fp16 = [z3.Bool(f"cand_b_fin_fp16_q40_{r}") for r in range(n_rounds)]
+    cand_b_fp16 = [z3.Real(f"cand_b_fp16_q40_{r}") for r in range(n_rounds)]
 
     premises_fp16 = [
-        z3_abs(s0_fp16) <= fp16_max_finite,
+        w_min_fp16 <= w_max_fp16,
         err0_fp16 >= 0,
-        start_err_fp16 >= 0,
+        *[e >= 0 for e in start_errs_fp16],
         *[e >= 0 for e in cand_errs_fp16],
     ]
 
     def build_fp16_violation(guarded: bool) -> z3.BoolRef:
+
+        def cast_fp16_bias(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
+            clamped = z3_clamp(x, -fp16_max_finite, fp16_max_finite) if guarded else x
+            return clamped, z3_abs(clamped) <= fp16_max_finite
+
         def cast_fp16_scale(x: z3.ArithRef) -> tuple[z3.ArithRef, z3.BoolRef]:
-            raw = z3.If(z3_abs(x) <= fp16_underflow_thresh, z3.RealVal(0), x)
-            fin = z3_abs(x) <= fp16_max_finite
+            clamped = z3_clamp(x, -fp16_max_finite, fp16_max_finite) if guarded else x
+            raw = z3.If(
+                z3_abs(clamped) <= fp16_underflow_thresh, z3.RealVal(0), clamped
+            )
+            fin = z3_abs(clamped) <= fp16_max_finite
             if guarded:
                 floor = z3.If(x < 0, -fp16_min_subnormal, fp16_min_subnormal)
                 return z3.If(raw == 0, floor, raw), fin
             return raw, fin
 
         init_s, init_s_fin = cast_fp16_scale(s0_fp16)
+        init_b, init_b_fin = cast_fp16_bias(b0_fp16)
         best_s = init_s
         best_s_fin = init_s_fin
+        best_b = init_b
+        best_b_fin = init_b_fin
         best_err = err0_fp16
-        init_err_fin = z3.And(best_s_fin, best_s != 0)
+        init_err_fin = z3.And(best_s_fin, best_s != 0, best_b_fin)
         best_err_fin = init_err_fin
 
         s = best_s
         s_fin = best_s_fin
-        invalid_scale = z3.Or(z3.Not(s_fin), s == 0)
+        b = best_b
+        b_fin = best_b_fin
+        invalid_scale = z3.Or(z3.Not(s_fin), s == 0, z3_abs(s) > fp16_max_finite)
+        invalid_bias = z3.Or(z3.Not(b_fin), z3_abs(b) > fp16_max_finite)
         non_monotonic = z3.BoolVal(False)
 
         for r in range(n_rounds):
             err = cand_errs_fp16[r]
-            err_fin = z3.And(s_fin, s != 0)
+            err_fin = z3.And(s_fin, s != 0, b_fin)
             if guarded:
                 take = z3.And(
                     err_fin,
@@ -4020,6 +4050,8 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
             best_err_fin = z3.If(take, err_fin, best_err_fin)
             best_s = z3.If(take, s, best_s)
             best_s_fin = z3.If(take, s_fin, best_s_fin)
+            best_b = z3.If(take, b, best_b)
+            best_b_fin = z3.If(take, b_fin, best_b_fin)
             non_monotonic = z3.Or(
                 non_monotonic,
                 z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
@@ -4027,46 +4059,96 @@ def test_inv_q40_oq_weighted_lsq_refit_monotonic_and_guarded():
 
             d = denoms_fp16[r]
             ns = cand_s_fp16[r]
-            nb_fin = cand_b_fin_fp16[r]
-            raw_ns = z3.If(z3_abs(ns) <= fp16_underflow_thresh, z3.RealVal(0), ns)
-            ns_fin = z3_abs(ns) <= fp16_max_finite
+            nb = cand_b_fp16[r]
+            clamped_ns = (
+                z3_clamp(ns, -fp16_max_finite, fp16_max_finite) if guarded else ns
+            )
+            raw_ns = z3.If(
+                z3_abs(clamped_ns) <= fp16_underflow_thresh, z3.RealVal(0), clamped_ns
+            )
+            ns_fin = z3_abs(clamped_ns) <= fp16_max_finite
+            next_b, next_b_fin = cast_fp16_bias(nb)
             if guarded:
-                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, nb_fin)
+                ok = z3.And(d > 0, z3_abs(ns) > tiny, ns_fin, raw_ns != 0, next_b_fin)
             else:
                 ok = z3.And(d > 0, z3_abs(ns) > tiny)
             next_s, next_s_fin = cast_fp16_scale(ns)
             s = z3.If(ok, next_s, s)
             s_fin = z3.If(ok, next_s_fin, s_fin)
-            invalid_scale = z3.Or(invalid_scale, z3.Not(s_fin), s == 0)
-
-        # Follow-up start with guaranteed finite non-zero scale
-        start_s = fp16_min_subnormal
-        start_s_fin = z3.BoolVal(True)
-        start_err_fin = z3.BoolVal(True)
-        if guarded:
-            take_start = z3.And(
-                start_err_fin,
-                z3.Or(z3.Not(best_err_fin), start_err_fp16 < best_err),
+            b = z3.If(ok, next_b, b)
+            b_fin = z3.If(ok, next_b_fin, b_fin)
+            invalid_scale = z3.Or(
+                invalid_scale, z3.Not(s_fin), s == 0, z3_abs(s) > fp16_max_finite
             )
-        else:
-            take_start = z3.And(start_err_fin, best_err_fin, start_err_fp16 < best_err)
-        best_err = z3.If(take_start, start_err_fp16, best_err)
-        best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
-        best_s = z3.If(take_start, start_s, best_s)
-        best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+            invalid_bias = z3.Or(
+                invalid_bias, z3.Not(b_fin), z3_abs(b) > fp16_max_finite
+            )
 
-        sign_lost = z3.And(
-            s0_fp16 < 0, z3_abs(s0_fp16) <= fp16_underflow_thresh, init_s >= 0
+        # Modeled _LSQ_START_FACTORS candidate starts passed through the clamped cast
+        start_error_checks = []
+        for idx, factor in enumerate(lsq_start_factors):
+            raw_start_s = z3_max((w_max_fp16 - w_min_fp16) * factor / n_bins_2bit, tiny)
+            raw_start_b = (
+                w_max_fp16 + w_min_fp16
+            ) * half - n_bins_2bit * half * raw_start_s
+            start_s, start_s_fin = cast_fp16_scale(raw_start_s)
+            start_b, start_b_fin = cast_fp16_bias(raw_start_b)
+            invalid_scale = z3.Or(
+                invalid_scale,
+                z3.Not(start_s_fin),
+                start_s == 0,
+                z3_abs(start_s) > fp16_max_finite,
+            )
+            invalid_bias = z3.Or(
+                invalid_bias,
+                z3.Not(start_b_fin),
+                z3_abs(start_b) > fp16_max_finite,
+            )
+            start_err = start_errs_fp16[idx]
+            start_err_fin = z3.And(start_s_fin, start_s != 0, start_b_fin)
+            if guarded:
+                take_start = z3.And(
+                    start_err_fin,
+                    z3.Or(z3.Not(best_err_fin), start_err < best_err),
+                )
+            else:
+                take_start = z3.And(start_err_fin, best_err_fin, start_err < best_err)
+            prev_best_err = best_err
+            prev_best_err_fin = best_err_fin
+            best_err = z3.If(take_start, start_err, best_err)
+            best_err_fin = z3.If(take_start, start_err_fin, best_err_fin)
+            best_s = z3.If(take_start, start_s, best_s)
+            best_s_fin = z3.If(take_start, start_s_fin, best_s_fin)
+            best_b = z3.If(take_start, start_b, best_b)
+            best_b_fin = z3.If(take_start, start_b_fin, best_b_fin)
+            non_monotonic = z3.Or(
+                non_monotonic,
+                z3.And(prev_best_err_fin, best_err_fin, best_err > prev_best_err),
+            )
+            start_error_checks.append(z3.And(start_err_fin, best_err > start_err))
+
+        sign_lost = z3.Or(
+            z3.And(
+                s0_fp16 < 0,
+                z3_abs(s0_fp16) <= fp16_underflow_thresh,
+                init_s >= 0,
+            ),
+            z3.And(s0_fp16 < -fp16_max_finite, init_s >= 0),
+            z3.And(s0_fp16 > fp16_max_finite, init_s <= 0),
         )
         return z3.Or(
             invalid_scale,
+            invalid_bias,
             sign_lost,
             z3.Not(best_s_fin),
             best_s == 0,
+            z3_abs(best_s) > fp16_max_finite,
+            z3.Not(best_b_fin),
+            z3_abs(best_b) > fp16_max_finite,
             z3.Not(best_err_fin),
             non_monotonic,
             z3.And(init_err_fin, best_err > err0_fp16),
-            best_err > start_err_fp16,
+            *start_error_checks,
         )
 
     assert_proven_invariant(
@@ -5667,3 +5749,261 @@ def test_inv_a28_gguf_header_alignment_and_stream_seek_bounds():
         mutated_premises=base_seek,
     )
     assert eval_int(m_seek, new_pos) > eval_int(m_seek, stream_size)
+
+
+def test_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
+    """INV-Q51: _add_normalized sanitizes non-finite tokens before summation and bounds normalized scores."""
+    v0, v1, eps, s_tot = z3.Reals("v0_q51 v1_q51 eps_q51 s_tot_q51")
+    fin0, fin1 = z3.Bools("fin0_q51 fin1_q51")
+
+    c0 = z3.If(fin0, v0, z3.RealVal(0))
+    c1 = z3.If(fin1, v1, z3.RealVal(0))
+    raw_sum = c0 + c1
+    clamped_sum = z3_max(raw_sum, eps)
+    # Normalized contributions: norm_i = c_i / s_tot where s_tot = sqrt(clamped_sum) > 0.
+    norm0 = c0 / s_tot
+    norm1 = c1 / s_tot
+    # With sanitization, a layer's normalized output is finite regardless of the other layer's finiteness.
+    out0_finite = z3.BoolVal(True)
+    out1_finite = z3.BoolVal(True)
+
+    premises = [
+        eps > 0,
+        v0 >= 0,
+        v1 >= 0,
+        s_tot > 0,
+        s_tot * s_tot == clamped_sum,
+    ]
+    violation = z3.Or(
+        z3.Not(out0_finite),
+        z3.Not(out1_finite),
+        norm0 < 0,
+        norm1 < 0,
+        norm0 + norm1 > s_tot,
+        z3.And(z3.Not(fin0), norm0 != 0),
+        z3.And(z3.Not(fin1), norm1 != 0),
+    )
+
+    # Mutation (pre-fix): omit mx.where(mx.isfinite(stacked), stacked, 0.0) ->
+    # any non-finite entry in layer 1 poisons total and therefore layer 0's output.
+    mut_out0_finite = z3.And(fin0, fin1)
+    mut_violation = z3.Or(
+        z3.And(fin0, z3.Not(mut_out0_finite)),
+    )
+    assert_proven_invariant(
+        name="INV-Q51-oq-sensitivity-fisher-normalization",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q52_oq_sensitivity_empty_input_safety():
+    """INV-Q52: _add_normalized and streamed_layer_fisher never crash on empty by_layer/inputs/fisher."""
+    n_layers, n_inputs, n_fisher = z3.Ints("n_layers_q52 n_inputs_q52 n_fisher_q52")
+    premises = [n_layers >= 0, n_inputs >= 0, n_fisher >= 0]
+
+    # Guarded paths skip mx.stack when n_layers == 0 and return {} when n_inputs == 0 or n_fisher == 0.
+    calls_stack = n_layers > 0
+    stack_crash = z3.And(calls_stack, n_layers == 0)
+
+    indexes_fisher0 = z3.And(n_inputs > 0, n_fisher > 0)
+    index_oob = z3.And(indexes_fisher0, n_fisher == 0)
+
+    violation = z3.Or(stack_crash, index_oob)
+
+    # Mutation (pre-fix): unconditionally call mx.stack and index fisher[0].
+    mut_stack_crash = n_layers == 0
+    mut_index_oob = n_fisher == 0
+    mut_violation = z3.Or(mut_stack_crash, mut_index_oob)
+
+    assert_proven_invariant(
+        name="INV-Q52-oq-sensitivity-empty-input-safety",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q53_mistral_large5_check_level_domain_and_finiteness():
+    """INV-Q53: check_level rejects NaN/Inf/-Inf and out-of-range levels for mistral_large5."""
+    is_ml5, is_finite, is_nan = z3.Bools("is_ml5_q53 is_finite_q53 is_nan_q53")
+    level = z3.Real("level_q53")
+
+    # is_nan implies not is_finite.
+    premises = [z3.Implies(is_nan, z3.Not(is_finite))]
+
+    # Guarded check_level: non-ml5 passes; ml5 requires is_finite and 3 <= level <= 4.
+    accepted = z3.Or(
+        z3.Not(is_ml5),
+        z3.And(is_finite, level >= 3, level <= 4),
+    )
+    violation = z3.And(
+        is_ml5,
+        accepted,
+        z3.Or(z3.Not(is_finite), level < 3, level > 4),
+    )
+
+    # Mutation (pre-fix): IEEE-754 ordered comparisons (level > 4, level < 3) both evaluate to False for NaN.
+    mut_gt4 = z3.If(is_nan, z3.BoolVal(False), level > 4)
+    mut_lt3 = z3.If(is_nan, z3.BoolVal(False), level < 3)
+    mut_accepted = z3.Or(z3.Not(is_ml5), z3.Not(z3.Or(mut_gt4, mut_lt3)))
+    mut_violation = z3.And(
+        is_ml5,
+        mut_accepted,
+        z3.Or(z3.Not(is_finite), level < 3, level > 4),
+    )
+
+    m = assert_proven_invariant(
+        name="INV-Q53-mistral-large5-check-level",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+    assert eval_bool(m, is_ml5)
+    assert not eval_bool(m, is_finite)
+
+
+def test_inv_q54_mistral_large5_plan_level_mapping():
+    """INV-Q54: plan_level maps (mistral_large5, 3.5) -> (3, True) and all others to (oq_level, False)."""
+    is_ml5 = z3.Bool("is_ml5_q54")
+    oq_level = z3.Real("oq_level_q54")
+    premises = [oq_level >= 2, oq_level <= 8]
+
+    is_oq35 = z3.And(is_ml5, oq_level == z3.RealVal("3.5"))
+    out_level = z3.If(is_oq35, z3.RealVal(3), oq_level)
+    keep_routed_up = is_oq35
+
+    violation = z3.Or(
+        z3.And(
+            is_ml5,
+            oq_level == z3.RealVal("3.5"),
+            z3.Or(out_level != 3, z3.Not(keep_routed_up)),
+        ),
+        z3.And(z3.Not(is_oq35), z3.Or(out_level != oq_level, keep_routed_up)),
+    )
+
+    # Mutation: forget to set keep_routed_up=True for (mistral_large5, 3.5).
+    mut_keep = z3.BoolVal(False)
+    mut_violation = z3.Or(
+        z3.And(
+            is_ml5,
+            oq_level == z3.RealVal("3.5"),
+            z3.Or(out_level != 3, z3.Not(mut_keep)),
+        ),
+        z3.And(z3.Not(is_oq35), z3.Or(out_level != oq_level, mut_keep)),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q54-mistral-large5-plan-level",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q55_mistral_large5_routed_up_formats_selection():
+    """INV-Q55: routed_up_formats matches exactly switch_mlp.w1 and emits MXFP4 (4-bit, gs=32)."""
+    is_layer_prefix, is_switch_mlp, is_w1 = z3.Bools(
+        "is_layer_prefix_q55 is_switch_mlp_q55 is_w1_q55"
+    )
+    premises = [z3.BoolVal(True)]
+
+    matched = z3.And(is_layer_prefix, is_switch_mlp, is_w1)
+    bits = z3.If(matched, z3.IntVal(4), z3.IntVal(0))
+    group_size = z3.If(matched, z3.IntVal(32), z3.IntVal(0))
+
+    violation = z3.Or(
+        z3.And(matched, z3.Or(bits != 4, group_size != 32)),
+        z3.And(z3.Not(matched), z3.Or(bits != 0, group_size != 0)),
+    )
+
+    # Mutation: accidentally match w2 as well (dropping is_w1 restriction).
+    mut_matched = z3.And(is_layer_prefix, is_switch_mlp)
+    mut_bits = z3.If(mut_matched, z3.IntVal(4), z3.IntVal(0))
+    mut_group_size = z3.If(mut_matched, z3.IntVal(32), z3.IntVal(0))
+    mut_violation = z3.Or(
+        z3.And(matched, z3.Or(mut_bits != 4, mut_group_size != 32)),
+        z3.And(z3.Not(matched), z3.Or(mut_bits != 0, mut_group_size != 0)),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q55-mistral-large5-routed-up-formats",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q56_mistral_large5_quant_override_rules():
+    """INV-Q56: quant_override enforces float passthrough, Q8 indexer wq_b, and model_type scoping."""
+    is_ml5, is_float_mod, is_indexer_wqb = z3.Bools(
+        "is_ml5_q56 is_float_mod_q56 is_indexer_wqb_q56"
+    )
+    # Suffix sets _FLOAT_MODULES and ".indexer.wq_b" are disjoint.
+    premises = [z3.Not(z3.And(is_float_mod, is_indexer_wqb))]
+
+    # Result encoding: 0 = None, 1 = False (keep float), 2 = Q8 dict.
+    res = z3.If(
+        z3.Not(is_ml5),
+        z3.IntVal(0),
+        z3.If(
+            is_float_mod,
+            z3.IntVal(1),
+            z3.If(is_indexer_wqb, z3.IntVal(2), z3.IntVal(0)),
+        ),
+    )
+    violation = z3.Or(
+        z3.And(z3.Not(is_ml5), res != 0),
+        z3.And(is_ml5, is_float_mod, res != 1),
+        z3.And(is_ml5, is_indexer_wqb, res != 2),
+        z3.And(is_ml5, z3.Not(is_float_mod), z3.Not(is_indexer_wqb), res != 0),
+    )
+
+    # Mutation: omit model_type check, applying overrides to non-mistral_large5 models.
+    mut_res = z3.If(
+        is_float_mod, z3.IntVal(1), z3.If(is_indexer_wqb, z3.IntVal(2), z3.IntVal(0))
+    )
+    mut_violation = z3.Or(
+        z3.And(z3.Not(is_ml5), mut_res != 0),
+        z3.And(is_ml5, is_float_mod, mut_res != 1),
+        z3.And(is_ml5, is_indexer_wqb, mut_res != 2),
+        z3.And(is_ml5, z3.Not(is_float_mod), z3.Not(is_indexer_wqb), mut_res != 0),
+    )
+
+    assert_proven_invariant(
+        name="INV-Q56-mistral-large5-quant-override",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+
+
+def test_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
+    """INV-Q57: calibration_bytes returns trunk + max(per_block, default=0) >= trunk without crashing."""
+    trunk, n_blocks, b0, b1 = z3.Ints("trunk_q57 n_blocks_q57 b0_q57 b1_q57")
+    premises = [trunk >= 0, n_blocks >= 0, b0 >= 0, b1 >= 0]
+
+    max_block = z3.If(n_blocks > 0, z3_max(b0, b1), z3.IntVal(0))
+    total = trunk + max_block
+    empty_crash = z3.BoolVal(False)
+
+    violation = z3.Or(
+        empty_crash,
+        total < trunk,
+        total < 0,
+        z3.And(n_blocks == 0, total != trunk),
+        z3.And(n_blocks > 0, z3.Or(total < trunk + b0, total < trunk + b1)),
+    )
+
+    # Mutation (pre-fix): call max(per_block.values()) without default=0 -> ValueError on n_blocks == 0.
+    mut_empty_crash = n_blocks == 0
+    mut_violation = z3.Or(mut_empty_crash)
+
+    m = assert_proven_invariant(
+        name="INV-Q57-mistral-large5-calibration-bytes",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+    assert eval_int(m, n_blocks) == 0

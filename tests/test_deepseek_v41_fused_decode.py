@@ -651,7 +651,9 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     assert mx.array_equal(block.reshape(single.shape), single).item()
     h = h.astype(mx.bfloat16)
     fused, by_ops = engram(h, ids), engram(h, ids, mx.zeros((batch, 1), mx.bool_))
-    np.testing.assert_allclose(fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6)
+    np.testing.assert_allclose(
+        fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6
+    )
     assert mx.array_equal(fused[1:2], engram(h[1:2], ids[1:2])).item()
 
 
@@ -685,8 +687,8 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     prompt = rng.integers(3, 60, prompt_length).tolist()
     tokens = rng.integers(3, 60, rows + 1).tolist()   # confirmed token, drafts, next step
     sequential, verified, accepted_only = (model.make_cache() for _ in range(3))
-    for cache in (sequential, verified, accepted_only):
-        mx.eval(model(mx.array([prompt]), cache=cache))
+    for mtp_cache in (sequential, verified, accepted_only):
+        mx.eval(model(mx.array([prompt]), cache=mtp_cache))
     expected = [model(mx.array([[t]]), cache=sequential)[0, -1] for t in tokens[:rows]]
     got = model(mx.array([tokens[:rows]]), cache=verified, n_confirmed=1)
     for j in range(rows):
@@ -736,8 +738,8 @@ def test_requests_verified_together_match_their_batched_decode():
     assert hidden.shape == (2, 3, 3 * model._config.dim)
     for j, want in enumerate(expected):
         assert mx.array_equal(logits[:, j], want).item(), f"row {j}"
-    for cache in together:
-        assert model.mtp_partial_rollback(cache, 1, 2)
+    for mtp_cache in together:
+        assert model.mtp_partial_rollback(mtp_cache, 1, 2)
     for j in range(2):
         decode(accepted_only, j)
     together = batch(together)
@@ -1062,15 +1064,21 @@ def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
     c = model._config
     rng = np.random.default_rng(12)
     taps = len(c.dspark_target_layer_ids) * c.dim
-    rows = mx.array(rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)).astype(mx.bfloat16)
+    rows = mx.array(
+        rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)
+    ).astype(mx.bfloat16)
     queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
-    for cache in (queued, plain):
-        model.dspark_append_context(rows[:, :-4], cache)
+    for mtp_cache in (queued, plain):
+        model.dspark_append_context(rows[:, :-4], mtp_cache)
     verified, anchor, count = rows[:, -4:], mx.array([7]), accepted + 1
-    build = model.dspark_prepare_block(None, verified, mx.array([accepted]), anchor, 3, 3, queued)
+    build = model.dspark_prepare_block(
+        None, verified, mx.array([accepted]), anchor, 3, 3, queued
+    )
     got = build()
     model.dspark_commit_block(queued, count)
-    want, _ = model.dspark_forward(verified[:, :count], anchor[None], plain, draft_length=3)
+    want, _ = model.dspark_forward(
+        verified[:, :count], anchor[None], plain, draft_length=3
+    )
     assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
     for ring, other in zip(queued, plain):
         assert ring.offset == other.offset
@@ -1376,7 +1384,9 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)])
+    ref = mx.stack(
+        [decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)]
+    )
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
@@ -1406,12 +1416,16 @@ def test_packed_head_keeps_every_bf16_value():
     w = mx.array(values).astype(mx.bfloat16)
     packed = head.PackedHead.pack(w)
     x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
-    np.testing.assert_allclose(packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5
+    )
     for rows in (1, 5):
         assert mx.array_equal(packed(x)[:rows], packed(x[:rows])).item()
     columns = mx.eye(256, dtype=mx.bfloat16)
     assert mx.array_equal(packed(columns), w.astype(mx.float32).T).item()
-    assert mx.allclose(packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4).item()
+    assert mx.allclose(
+        packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4
+    ).item()
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
@@ -1627,7 +1641,9 @@ def test_compress_block_remainder_carryover_and_verify_state():
         (5, 8, 1, 0),
     ):
         chunk = x[:, start:end]
-        got_rows, got_keys = decode_fused._compress_block(att, chunk, cache_fused, start)
+        got_rows, got_keys = decode_fused._compress_block(
+            att, chunk, cache_fused, start
+        )
         ref = comp(chunk, cache_ref, start)
         if expected_len is None:
             assert got_rows is None and got_keys is None and ref is None

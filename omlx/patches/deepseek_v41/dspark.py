@@ -18,6 +18,7 @@ from .quantization import pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
+
     def context_rows(self, main_x, start):
         positions = range(start, start + main_x.shape[1])
         kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
@@ -170,7 +171,9 @@ class DSparkBlock(Block):
             and decode_fused.supported(self, c)
         ):
             rings = [pack_activation(item.keys[0, 0]) for item in items]
-            trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
+            trig = decode_fused.draft_trig(
+                c, [item.offset for item in items], h.shape[1]
+            )
             return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
@@ -185,7 +188,8 @@ class DSparkBlock(Block):
     def queue_block(self, model, main_hidden, row, anchor, cache, depth):
         """proposal_forward for a verify whose last committed row (``row``, an array) the
         host does not know yet, from the first stage. Returns the draft logits and every
-        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+        stage's context rows of ``main_hidden``, or None where the fused stages do not run.
+        """
         c = model._config
         ready = all(
             item.keys is not None
@@ -193,11 +197,15 @@ class DSparkBlock(Block):
             and decode_fused.supported(stage, stage._config)
             for stage, item in zip(model.mtp, cache)
         )
-        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+        if not ready or not 1 <= depth <= min(
+            c.dspark_block_size, decode_fused.MAX_BATCH
+        ):
             return None
         start, rows = cache[0].offset, main_hidden.shape[1]
         projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
-        projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
+        projected = self.main_norm(
+            self.main_proj(main_hidden) if projected is None else projected
+        )
         cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
         at = row + mx.arange(depth)
         slots = mx.arange(c.window_size)

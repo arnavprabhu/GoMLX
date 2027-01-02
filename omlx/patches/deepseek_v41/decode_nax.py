@@ -717,9 +717,29 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16, sums=False):
     fa = raw_weight_format(a)
     if b is None:
         dummy = (_dummy(a.weight.dtype), _dummy(mx.uint8), _dummy(mx.float32))
-        return _run_pair(x, (fa, fa), _parts(a), dummy, (int(a.weight.shape[0]), 0), input_dims(a), out_dtype)[0], None
+        return (
+            _run_pair(
+                x,
+                (fa, fa),
+                _parts(a),
+                dummy,
+                (int(a.weight.shape[0]), 0),
+                input_dims(a),
+                out_dtype,
+            )[0],
+            None,
+        )
     rows = int(a.weight.shape[0]), int(b.weight.shape[0])
-    out = _run_pair(x, (fa, raw_weight_format(b)), _parts(a), _parts(b), rows, input_dims(a), out_dtype, sums)
+    out = _run_pair(
+        x,
+        (fa, raw_weight_format(b)),
+        _parts(a),
+        _parts(b),
+        rows,
+        input_dims(a),
+        out_dtype,
+        sums,
+    )
     return out if sums else out[:2]
 
 
@@ -728,7 +748,14 @@ def _run_pair(x, formats, a, b, rows, k, out_dtype, sums=False):
     s = _k_split(na + nb_rows, k // max(f[2] for f in formats))
     return _pair_kernel(formats)(
         inputs=[x.astype(mx.bfloat16), *a, *b],
-        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s), ("SUMS", sums)],
+        template=[
+            ("NA", na),
+            ("NB_ROWS", nb_rows),
+            ("K", k),
+            ("NB", nb_vecs),
+            ("S", s),
+            ("SUMS", sums),
+        ],
         grid=((na + nb_rows) // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs, na), (nb_vecs, max(nb_rows, 1))]
@@ -744,8 +771,22 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     fmt = raw_weight_format(att.wq_b)
     s = _k_split(nq, k // fmt[2])
     return _wqb_kernel(fmt)(
-        inputs=[qrq.astype(mx.bfloat16), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
-        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
+        inputs=[
+            qrq.astype(mx.bfloat16),
+            att.wq_b.weight,
+            att.wq_b.scales,
+            _biases(att.wq_b),
+            cos,
+            sin,
+        ],
+        template=[
+            ("N", nq),
+            ("K", k),
+            ("HD", c.head_dim),
+            ("RD", c.rope_head_dim),
+            ("NB", nb_vecs),
+            ("S", s),
+        ],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs, nq)],
@@ -761,7 +802,13 @@ def woa_nax(oq, wq, ws, c):
     s = _k_split(rows, k // 32)
     return _woa_kernel()(
         inputs=[oq.astype(mx.bfloat16), wq, ws],
-        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
+        template=[
+            ("R", c.o_lora_rank),
+            ("K", k),
+            ("G", c.o_groups),
+            ("NB", nb_vecs),
+            ("S", s),
+        ],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs, rows)],
@@ -803,7 +850,15 @@ def head_bf16_nax(x, weight):
     ):
         return None
     none = _dummy(mx.uint8), _dummy(mx.float32)
-    y = _run_pair(x.reshape(nb_vecs, width), (BF16, BF16), (weight, *none), (weight, *none), (rows, 0), width, mx.float32)
+    y = _run_pair(
+        x.reshape(nb_vecs, width),
+        (BF16, BF16),
+        (weight, *none),
+        (weight, *none),
+        (rows, 0),
+        width,
+        mx.float32,
+    )
     return y[0].reshape(*x.shape[:-1], rows)
 
 
@@ -1105,7 +1160,13 @@ def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, 
     )
     return _o_merge_local_kernel()(
         inputs=[pv, den, bmax, sink, meta, cos, sin],
-        template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024), ("NBLK", next((n for n in (4, 10) if nbmax <= n), nbmax))],
+        template=[
+            ("NH", h),
+            ("HD", d),
+            ("RD", rd),
+            ("TPG", 1024),
+            ("NBLK", next((n for n in (4, 10) if nbmax <= n), nbmax)),
+        ],
         grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1),
         threadgroup=(1024, 1, 1),
         output_shapes=[(b_n, h * d)],

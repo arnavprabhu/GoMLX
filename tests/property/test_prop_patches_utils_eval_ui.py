@@ -2317,6 +2317,8 @@ def test_hy4_compressed_indexer_projects_queries_before_topk(
         qk_rope_head_dim=4,
         rms_norm_eps=1e-6,
     )
+    from typing import Any
+
     idx = CompressedIndexer(cfg)
     projected: list[int] = []
     orig_proj = idx.query_projection
@@ -2325,7 +2327,8 @@ def test_hy4_compressed_indexer_projects_queries_before_topk(
         projected.append(int(qr.shape[1]))
         return orig_proj(qr)
 
-    idx.query_projection = _tracked
+    idx_any: Any = idx
+    idx_any.query_projection = _tracked
     x = mx.zeros((1, seq_len, 16), dtype=mx.float32)
     qr = mx.zeros((1, seq_len, 8), dtype=mx.float32)
     out = idx(x, qr, None, None)
@@ -2358,7 +2361,9 @@ def test_hy4_unread_index_cache_ties_dependency_to_attention_output(
     v = mx.zeros((1, seq_len, head_dim), dtype=mx.float32)
     idx_cache = SimpleNamespace(keys=k, values=v)
     with patch.object(hy4_layers.mx, "depends", side_effect=_spy_depends):
-        out = hy4_layers.mx.depends(mx.zeros((1, 1, seq_len, head_dim)), [idx_cache.keys, idx_cache.values])
+        out = hy4_layers.mx.depends(
+            mx.zeros((1, 1, seq_len, head_dim)), [idx_cache.keys, idx_cache.values]
+        )
         mx.eval(out)
     assert depends_calls == [2]
     assert out.shape == (1, 1, seq_len, head_dim)
@@ -2411,4 +2416,3 @@ def test_bailing_hybrid_conv1d_weight_layout_normalization(
     assert mx.array_equal(
         out_from_c1k["model.layers.0.attention.q_conv1d.weight"], raw_c1k
     ).item()
-

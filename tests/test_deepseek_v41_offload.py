@@ -79,7 +79,9 @@ def test_started_rows_match_and_never_serve_other_ids(tmp_path):
         for asked in ([[5, 1, 5, 0]], [[2, 3]]):
             assert disk.start([[5, 1, 5, 0]])
             rows, expected = disk(mx.array(asked)), resident(mx.array(asked))
-            np.testing.assert_array_equal(rows.astype(mx.float32), expected.astype(mx.float32))
+            np.testing.assert_array_equal(
+                rows.astype(mx.float32), expected.astype(mx.float32)
+            )
     finally:
         disk.close()
         resident.close()
@@ -87,7 +89,9 @@ def test_started_rows_match_and_never_serve_other_ids(tmp_path):
     for tag, dtype in storage.SAFETENSORS_NUMPY_DTYPES.items():
         by_host = storage.decode_array(raw.view(dtype), tag)
         by_mlx = storage.decode_array(mx.array(raw), tag)
-        assert mx.array_equal(by_host.astype(mx.float32), by_mlx.astype(mx.float32)).item(), tag
+        assert mx.array_equal(
+            by_host.astype(mx.float32), by_mlx.astype(mx.float32)
+        ).item(), tag
 
 
 @pytest.mark.skipif(storage._READ_ROWS is None, reason="needs the built extension")
@@ -108,7 +112,9 @@ def test_a_table_cut_short_fails_the_verify_even_when_its_read_ends_late(convert
         next(broken)
         table = model.language_model.layers[3].engram.embed
         os.truncate(path, table._weights.row_offsets(table._weight_key, [0])[1][0])
-        late = mx.sort(mx.random.uniform(shape=(1 << 23,), stream=mx.cpu), stream=mx.cpu)
+        late = mx.sort(
+            mx.random.uniform(shape=(1 << 23,), stream=mx.cpu), stream=mx.cpu
+        )
         mx.async_eval(late)
         with pytest.raises(RuntimeError, match="n-gram"):
             next(broken)
@@ -1083,7 +1089,9 @@ def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
     path = tmp_path / "scales.safetensors"
     raw = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64) % 120
     scales = np.arange(8192 * 2, dtype=np.uint8).reshape(8192, 2) % 100 + 60
-    raw_safetensors(path, {"a_weight": (raw, "F8_E4M3"), "b_scale": (scales, "F8_E8M0")})
+    raw_safetensors(
+        path, {"a_weight": (raw, "F8_E4M3"), "b_scale": (scales, "F8_E8M0")}
+    )
     embed = DiskEngramEmbedding(path, "a_weight", "b_scale")
     first_scale = embed._scales._start + raw.nbytes
     original, offsets = storage.os.pread, []

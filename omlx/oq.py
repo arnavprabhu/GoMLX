@@ -2592,11 +2592,11 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         "synchronize": mx.synchronize,
         "moveaxis": mx.moveaxis,
         "transpose": mx.transpose,
-        "swapaxes": getattr(mx, "swapaxes", None),
+        "swapaxes": mx.swapaxes,
         "expand_dims": mx.expand_dims,
-        "contiguous": getattr(mx, "contiguous", None),
-        "from_fp8": getattr(mx, "from_fp8", None),
-        "pad": getattr(mx, "pad", None),
+        "contiguous": mx.contiguous,
+        "from_fp8": mx.from_fp8,
+        "pad": mx.pad,
         "issubdtype": mx.issubdtype,
     }
 
@@ -2691,11 +2691,11 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
     def _fake_from_fp8(x, dtype=None, **kw):
         if isinstance(x, _TrackedTensor):
             return x._unreplayable(dtype=dtype or x.dtype)
-        return _orig["from_fp8"](x, dtype=dtype, **kw) if _orig["from_fp8"] else x
+        return _orig["from_fp8"](x, dtype=dtype, **kw)
 
     def _fake_pad(x, pad_width, **kw):
         if not isinstance(x, _TrackedTensor):
-            return _orig["pad"](x, pad_width, **kw) if _orig["pad"] else x
+            return _orig["pad"](x, pad_width, **kw)
         new_shape = []
         for i, d in enumerate(x.shape):
             if i < len(pad_width):
@@ -2706,14 +2706,21 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         return x._unreplayable(shape=new_shape)
 
     patches = {
-        "stack": _fake_stack, "concatenate": _fake_concatenate, "split": _fake_split,
-        "eval": _noop, "clear_cache": _noop, "synchronize": _noop,
-        "moveaxis": _fake_moveaxis, "transpose": _fake_transpose,
-        "expand_dims": _fake_expand_dims, "issubdtype": _fake_issubdtype,
+        "stack": _fake_stack,
+        "concatenate": _fake_concatenate,
+        "split": _fake_split,
+        "eval": _noop,
+        "clear_cache": _noop,
+        "synchronize": _noop,
+        "moveaxis": _fake_moveaxis,
+        "transpose": _fake_transpose,
+        "swapaxes": _fake_swapaxes,
+        "expand_dims": _fake_expand_dims,
+        "contiguous": _fake_contiguous,
+        "from_fp8": _fake_from_fp8,
+        "pad": _fake_pad,
+        "issubdtype": _fake_issubdtype,
     }
-    for opt, fn in (("swapaxes", _fake_swapaxes), ("contiguous", _fake_contiguous), ("from_fp8", _fake_from_fp8), ("pad", _fake_pad)):
-        if _orig[opt] is not None:
-            patches[opt] = fn
     for name, fn in patches.items():
         setattr(mx, name, fn)
 
@@ -2721,8 +2728,7 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
         result = sanitize_fn(tracked)
     finally:
         for name, fn in _orig.items():
-            if fn is not None:
-                setattr(mx, name, fn)
+            setattr(mx, name, fn)
 
     _REPLAYABLE_PREFIXES = (
         "passthrough", "literal", "stack", "concatenate", "add",
@@ -4384,11 +4390,6 @@ import numpy as _np
 def _metal_max_buffer_bytes() -> int:
     try:
         info = mx.device_info()
-    except AttributeError:
-        try:
-            info = mx.metal.device_info()
-        except Exception:
-            return 1 << 30
     except Exception:
         return 1 << 30
     return int(info.get("max_buffer_length", 1 << 30))
@@ -5278,6 +5279,7 @@ def _pack_affine_codes(w, scales, biases, group_size: int, bits: int):
     return packed.reshape(packed_shape)
 
 
+_FP16_MAX = 65504.0
 _LSQ_ROUNDS = 5
 _LSQ_START_FACTORS = (0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15)
 
@@ -5292,8 +5294,11 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
     """
     n_bins = mx.array((1 << bits) - 1, mx.float32)
     tiny = mx.array(1e-7, mx.float32)
+    fp16_max = mx.array(_FP16_MAX, mx.float32) if dtype == mx.float16 else None
 
     def stored(x):
+        if fp16_max is not None:
+            x = mx.clip(x, -fp16_max, fp16_max)
         return x.astype(dtype).astype(mx.float32)
 
     scale_floor = stored(
@@ -5340,6 +5345,8 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
             ok = (
                 (denom > 0)
                 & (mx.abs(new_s) > tiny)
+                & mx.isfinite(new_s)
+                & mx.isfinite(new_b)
                 & mx.isfinite(cand_s)
                 & (cand_s != 0)
                 & mx.isfinite(cand_b)
@@ -5352,8 +5359,14 @@ def _weighted_lsq_refit(grouped, imp, scales, biases, bits, dtype):
 
 _LSQ_REFIT_HEADER = """
 template <typename T>
-inline float _lsq_stored_scale(float x, float floor_val) {
-    const float v = float(T(x));
+inline float _lsq_stored(float x, bool clamp_fp16) {
+    const float clamped = clamp_fp16 ? clamp(x, -65504.0f, 65504.0f) : x;
+    return float(T(clamped));
+}
+
+template <typename T>
+inline float _lsq_stored_scale(float x, float floor_val, bool clamp_fp16) {
+    const float v = _lsq_stored<T>(x, clamp_fp16);
     return (v == 0.0f) ? (x < 0.0f ? -floor_val : floor_val) : v;
 }
 """
@@ -5369,8 +5382,9 @@ _LSQ_REFIT_SOURCE = """
     }
     const float nb = float(NB);
     const float tiny = 1e-7f;
+    const bool is_fp16 = (float(T(0x1p-25f)) == 0.0f);
     const float scale_floor =
-        (float(T(0x1p-25f)) == 0.0f) ? float(T(0x1p-24f)) : float(T(tiny));
+        is_fp16 ? float(T(0x1p-24f)) : float(T(tiny));
     float v[VPL];
     float w[VPL];
     float lo = INFINITY;
@@ -5391,8 +5405,8 @@ _LSQ_REFIT_SOURCE = """
     const float total = simd_sum(part_w);
     const float sum_v = simd_sum(part_v);
 
-    float best_s = _lsq_stored_scale<T>(s0[g], scale_floor);
-    float best_b = float(T(b0[g]));
+    float best_s = _lsq_stored_scale<T>(s0[g], scale_floor, is_fp16);
+    float best_b = _lsq_stored<T>(b0[g], is_fp16);
     float part = 0.0f;
     for (int k = 0; k < VPL; ++k) {
         const float c = clamp(rint((v[k] - best_b) / best_s), 0.0f, nb);
@@ -5410,8 +5424,8 @@ _LSQ_REFIT_SOURCE = """
             s = max((w_max - w_min) * FACTORS[start - 1] / nb, tiny);
             b = (w_max + w_min) * 0.5f - nb * 0.5f * s;
         }
-        s = _lsq_stored_scale<T>(s, scale_floor);
-        b = float(T(b));
+        s = _lsq_stored_scale<T>(s, scale_floor, is_fp16);
+        b = _lsq_stored<T>(b, is_fp16);
         for (int round = 0; round < ROUNDS; ++round) {
             float pe = 0.0f;
             float pc = 0.0f;
@@ -5437,12 +5451,15 @@ _LSQ_REFIT_SOURCE = """
             const float denom = sum_cc - sum_c * sum_c / total;
             const float new_s =
                 (sum_cv - sum_c * sum_v / total) / (denom > 0.0f ? denom : 1.0f);
-            if (denom > 0.0f && fabs(new_s) > tiny) {
-                const float cand_s = float(T(new_s));
-                const float cand_b = float(T((sum_v - new_s * sum_c) / total));
-                if (isfinite(cand_s) && cand_s != 0.0f && isfinite(cand_b)) {
-                    s = _lsq_stored_scale<T>(cand_s, scale_floor);
-                    b = cand_b;
+            if (denom > 0.0f && fabs(new_s) > tiny && isfinite(new_s)) {
+                const float new_b = (sum_v - new_s * sum_c) / total;
+                if (isfinite(new_b)) {
+                    const float cand_s = _lsq_stored<T>(new_s, is_fp16);
+                    const float cand_b = _lsq_stored<T>(new_b, is_fp16);
+                    if (isfinite(cand_s) && cand_s != 0.0f && isfinite(cand_b)) {
+                        s = _lsq_stored_scale<T>(cand_s, scale_floor, is_fp16);
+                        b = cand_b;
+                    }
                 }
             }
         }
@@ -5633,9 +5650,17 @@ def _refine_code_block(w, codes, scales, biases, h, bits, group_size):
                     r_group.reshape(n_exp * n_rows, group_size),
                     h[:, c0:c1, c0:c1],
                 ],
-                template=[("T", n_exp * n_rows), ("GS", group_size), ("ROWS", n_rows), ("QMAX", qmax), ("PASSES", _OQE_REFINE_PASSES)],
-                grid=(n_exp * n_rows, 1, 1), threadgroup=(min(256, n_exp * n_rows), 1, 1),
-                output_shapes=[(n_exp * n_rows, group_size)] * 2, output_dtypes=[mx.float32, mx.float32],
+                template=[
+                    ("T", n_exp * n_rows),
+                    ("GS", group_size),
+                    ("ROWS", n_rows),
+                    ("QMAX", qmax),
+                    ("PASSES", _OQE_REFINE_PASSES),
+                ],
+                grid=(n_exp * n_rows, 1, 1),
+                threadgroup=(min(256, n_exp * n_rows), 1, 1),
+                output_shapes=[(n_exp * n_rows, group_size)] * 2,
+                output_dtypes=[mx.float32, mx.float32],
             )
             deltas.append(delta.reshape(n_exp, n_rows, group_size))
             blocks.append(new_codes.reshape(n_exp, n_rows, group_size))
@@ -9093,7 +9118,7 @@ def _run_streamed_mtp_head(
             run_batch_fn(head, hidden, calib_data[lo:hi, 1:], embed, norm)
     finally:
         collector.restore(head)
-    return installed
+    return int(installed)
 
 
 def _collect_streamed_qwen4_mtp(source, config, collector, calib_data, working, ranges):
@@ -9698,6 +9723,8 @@ class _OQRefineWriter:
 
     def read(self, base: str):
         tensors = mx.load(str(self.output / self.weight_map[f"{base}.weight"]))
+        if not isinstance(tensors, dict):
+            raise TypeError("oQ refine shard must contain named tensors")
         return tuple(tensors[f"{base}.{p}"] for p in ("weight", "scales", "biases"))
 
     def write(self, base: str, packed) -> None:

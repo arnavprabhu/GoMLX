@@ -132,7 +132,7 @@ def sparse_topk_attention_nax(
     *,
     q_token_major: bool = False,
     p_lo: bool = True,
-    q_tail: Optional[mx.array] = None,
+    q_tail: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``wsdpa_topk_prefill`` on the tensor units, or None.
 

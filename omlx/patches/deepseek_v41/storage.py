@@ -541,7 +541,9 @@ class DiskEngramEmbedding(nn.Module):
                     (self._scales, self._bias_key),
                 )
                 pairs = [(reader, key) for reader, key in pairs if key is not None]
-                raw = _READ_ROWS([reader.row_offsets(key, host) for reader, key in pairs])
+                raw = _READ_ROWS(
+                    [reader.row_offsets(key, host) for reader, key in pairs]
+                )
                 mx.async_eval(raw)
                 tags = [reader.header[key]["dtype"] for reader, key in pairs]
                 self._started = host, list(zip(raw, tags))

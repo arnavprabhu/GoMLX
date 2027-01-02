@@ -148,11 +148,11 @@ final class UpdateControllerPrefsTests: XCTestCase {
 
     func testLegacyAutoDownloadPrefMigratesToAutoNotify() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-prefs-\(UUID().uuidString)")
+            .appending(path: "omlx-update-prefs-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let url = dir.appendingPathComponent("update-prefs.json")
+        let url = dir.appending(path: "update-prefs.json", directoryHint: .notDirectory)
         try Data(
             #"{"channel":"stable","autoCheck":true,"autoDownload":true}"#.utf8
         ).write(to: url)
@@ -173,17 +173,17 @@ final class UpdateControllerPrefsTests: XCTestCase {
     /// A saved `false` keeps it off, and prefs without either key default to on.
     func testBackgroundDownloadHonorsLegacyKeyAndDefaultsOn() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-prefs-\(UUID().uuidString)")
+            .appending(path: "omlx-update-prefs-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let legacy = dir.appendingPathComponent("legacy.json")
+        let legacy = dir.appending(path: "legacy.json", directoryHint: .notDirectory)
         try Data(
             #"{"channel":"stable","autoCheck":true,"autoDownload":false}"#.utf8
         ).write(to: legacy)
         XCTAssertFalse(UpdateController(storeURL: legacy, currentVersion: "0.0.0").backgroundDownload)
 
-        let current = dir.appendingPathComponent("current.json")
+        let current = dir.appending(path: "current.json", directoryHint: .notDirectory)
         try Data(
             #"{"channel":"stable","autoCheck":true,"autoNotify":false}"#.utf8
         ).write(to: current)
@@ -196,8 +196,8 @@ final class UpdateControllerPrefsTests: XCTestCase {
 
     func testFreshInstallDefaultsAutoUpdateOffWithoutSigningTeamID() {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-update-defaults-\(UUID().uuidString)")
-        let missing = dir.appendingPathComponent("update-prefs.json")
+            .appending(path: "omlx-update-defaults-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let missing = dir.appending(path: "update-prefs.json", directoryHint: .notDirectory)
 
         let unsignedController = UpdateController(
             storeURL: missing,

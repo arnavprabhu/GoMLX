@@ -185,9 +185,18 @@ class PackedHead(nn.Module):
     def pack(cls, weight, step=8192):
         """The packed form of a bf16 weight [N, K], or None where it does not apply."""
         rows, width = weight.shape
-        if weight.dtype != mx.bfloat16 or rows % 32 or width % 64 or rows < 4096 or not decode_nax.nax_enabled():
+        if (
+            weight.dtype != mx.bfloat16
+            or rows % 32
+            or width % 64
+            or rows < 4096
+            or not decode_nax.nax_enabled()
+        ):
             return None
-        bits = [weight[start : start + step].view(mx.uint16) for start in range(0, rows, step)]
+        bits = [
+            weight[start : start + step].view(mx.uint16)
+            for start in range(0, rows, step)
+        ]
         base = max(max(int(mx.max((part >> 7) & 255).item()) for part in bits) - 15, 0)
         parts, rare = [], []
         for start, part in zip(range(0, rows, step), bits):
@@ -195,10 +204,12 @@ class PackedHead(nn.Module):
             code = mx.where(tiny, 0, (part & 0x7FFF) - (base << 7)).astype(mx.uint16)
             sign = mx.where(tiny, 0, part >> 15).astype(mx.uint16)
             low = (code & 15).astype(mx.uint8)
-            parts.append((
-                ((sign << 7) | (code >> 4)).astype(mx.uint8).view(mx.uint32),
-                (low[:, ::2] | (low[:, 1::2] << 4)).view(mx.uint32),
-            ))
+            parts.append(
+                (
+                    ((sign << 7) | (code >> 4)).astype(mx.uint8).view(mx.uint32),
+                    (low[:, ::2] | (low[:, 1::2] << 4)).view(mx.uint32),
+                )
+            )
             mx.eval(parts[-1], tiny)
             at = np.flatnonzero(np.asarray(tiny))
             row, col = at // width, at % width
@@ -226,18 +237,33 @@ class PackedHead(nn.Module):
         out = [
             _packed_kernel()(
                 inputs=[part, self.high, self.low, self.rare, self.rare_at],
-                template=[("N", rows), ("K", width), ("NB", part.shape[0]), ("S", split), ("BASE", self._base), ("DRAFT", draft)],
+                template=[
+                    ("N", rows),
+                    ("K", width),
+                    ("NB", part.shape[0]),
+                    ("S", split),
+                    ("BASE", self._base),
+                    ("DRAFT", draft),
+                ],
                 grid=(rows // 32 * split * 32, 1, 1),
                 threadgroup=(split * 32, 1, 1),
                 output_shapes=[(part.shape[0], rows)],
                 output_dtypes=[mx.float32],
             )[0]
-            for part in (flat[i : i + MAX_ROWS] for i in range(0, flat.shape[0], MAX_ROWS))
+            for part in (
+                flat[i : i + MAX_ROWS] for i in range(0, flat.shape[0], MAX_ROWS)
+            )
         ]
-        return (out[0] if len(out) == 1 else mx.concatenate(out)).reshape(*x.shape[:-1], rows)
+        return (out[0] if len(out) == 1 else mx.concatenate(out)).reshape(
+            *x.shape[:-1], rows
+        )
 
 
 def head_logits(head, x, draft=False):
     """fp32 logits of x through a vocabulary head, packed or not. ``draft`` allows a packed
     head to round its weights to 8 bits: only proposals may come from it."""
-    return head(x, draft) if isinstance(head, PackedHead) else project_logits(x, head.weight)
+    return (
+        head(x, draft)
+        if isinstance(head, PackedHead)
+        else project_logits(x, head.weight)
+    )

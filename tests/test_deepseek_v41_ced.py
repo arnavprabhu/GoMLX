@@ -97,16 +97,24 @@ def test_skipped_decoder_tail_matches_running_it(follow):
             np.testing.assert_array_equal(x, y)
 
 
-@pytest.mark.parametrize("pool, limit", [(0, 1 << 29), (3 << 28, 3 << 28), (1 << 31, 1 << 30)])
+@pytest.mark.parametrize(
+    "pool, limit", [(0, 1 << 29), (3 << 28, 3 << 28), (1 << 31, 1 << 30)]
+)
 @pytest.mark.parametrize("last", [5, 2])
-def test_a_short_chunk_that_runs_the_held_tail_bounds_the_pool(last, pool, limit, monkeypatch):
+def test_a_short_chunk_that_runs_the_held_tail_bounds_the_pool(
+    last, pool, limit, monkeypatch
+):
     model = make_model().language_model
     cache = model.make_cache()
-    model._omlx_prefill(mx.array([[3, 9, 7, 12, 20, 7, 4]]), cache=cache, next_prefill_tokens=5)
+    model._omlx_prefill(
+        mx.array([[3, 9, 7, 12, 20, 7, 4]]), cache=cache, next_prefill_tokens=5
+    )
     limits = []
     real = mx.set_cache_limit
     monkeypatch.setattr(v41_lang, "_prefill_cache_limit", lambda: 1 << 30)
-    monkeypatch.setattr(v41_lang.mx, "set_cache_limit", lambda n: limits.append(n) or real(n))
+    monkeypatch.setattr(
+        v41_lang.mx, "set_cache_limit", lambda n: limits.append(n) or real(n)
+    )
     monkeypatch.setattr(v41_lang.mx, "get_cache_memory", lambda: pool)
     model._omlx_prefill(mx.array([[5, 9, 3, 12, 20][:last]]), cache=cache)
     assert limits[0] == limit and len(limits) == 2
