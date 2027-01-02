@@ -131,10 +131,6 @@ final class OMLXClient {
         try await post("/admin/api/web-search/test", body: settings, timeout: 60)
     }
 
-    func getServerInfo() async throws -> ServerInfoDTO {
-        try await get("/admin/api/server-info")
-    }
-
     func getUsage(range: String = "today", model: String = "") async throws -> UsageHistoryDTO {
         try await get(AdminAPI.usage, query: [
             URLQueryItem(name: "range", value: range),
