@@ -50,7 +50,7 @@ _DEQUANTIZE_LAUNCHABLE = {}
 
 @cache
 def _dequantize_rotated_kernel(bits: int = _BITS):
-    if not (hasattr(mx, "metal") and mx.metal.is_available()):
+    if not mx.metal.is_available():
         return None
     values_per_word = 32 // bits
     mask = (1 << bits) - 1
@@ -155,8 +155,7 @@ _FUSED_QUANTIZE_SOURCE = r"""
 @cache
 def _fused_quantize_kernel(dim: int, bits: int = _BITS):
     if (
-        not hasattr(mx, "metal")
-        or not mx.metal.is_available()
+        not mx.metal.is_available()
         or dim < 32
         or dim > 512
         or dim % 8
@@ -1224,7 +1223,7 @@ def _float_bits(value: float) -> int:
 @lru_cache(maxsize=1)
 def _tensor_ops_available() -> bool:
     # Systems without Metal TensorOps fail the first launch and use the portable path.
-    return hasattr(mx, "metal") and mx.metal.is_available()
+    return bool(mx.metal.is_available())
 
 
 def _padded_rows(active_rows: int) -> int:

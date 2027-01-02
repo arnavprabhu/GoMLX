@@ -2203,7 +2203,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         # Load VLM model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
-        from ..engine_core import get_mlx_executor
+        from ..engine_core import get_mlx_executor, get_ssd_io_executor
 
         def _load_vlm_sync():
             _patch_video_processor_bug()
@@ -2547,11 +2547,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
             scheduler_config=scheduler_config,
             stream_interval=self._stream_interval,
             prefill_eviction_callback=self._prefill_eviction_callback,
+            defer_ssd_cache_init=True,
         )
 
-        # Create engine with adapter as the "model" off the event loop.
-        # The adapter exposes .layers, .make_cache() for cache infrastructure.
-        self._engine = await loop.run_in_executor(
+        # Create engine with adapter on the MLX executor without running SSD
+        # disk scans, then initialize the paged SSD cache on the dedicated I/O
+        # executor so get_mlx_executor() stays free for concurrent MLX work.
+        engine_core = await loop.run_in_executor(
             get_mlx_executor(),
             lambda: AsyncEngineCore(
                 model=self._adapter,
@@ -2559,6 +2561,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 config=engine_config,
             ),
         )
+        init_ssd_cache = getattr(
+            getattr(getattr(engine_core, "engine", None), "scheduler", None),
+            "init_ssd_cache",
+            None,
+        )
+        if callable(init_ssd_cache):
+            await loop.run_in_executor(get_ssd_io_executor(), init_ssd_cache)
+        self._engine = engine_core
 
         await self._engine.engine.start()
 
@@ -2844,14 +2854,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
             raise asyncio.CancelledError
 
     def _inject_tool_calling(self, tokenizer) -> None:
-        """Inject tool calling attributes into VLM tokenizer.
-
-        mlx-vlm's TokenizerWrapper lacks tool calling support (has_tool_calling,
-        tool_parser, etc). We prefer mlx_vlm.tools.parsers which is a superset of
-        mlx_lm's — it recognises additional markers such as Gemma4's <|tool_call>
-        and loads the correct per-model parser.  Falls back to mlx_lm if the
-        mlx_vlm.tools.parsers package is not present.
-        """
         chat_template = getattr(tokenizer, "chat_template", None)
         if not chat_template:
             return
@@ -2872,7 +2874,6 @@ class VLMBatchedEngine(_BatchedEngineBase):
             logger.info("VLM tool calling enabled: parser=minimax_m3")
             return
 
-        # Prefer mlx_vlm.tools.parsers (superset; knows about Gemma4 etc.)
         try:
             from mlx_vlm.tools.registry import (
                 _infer_tool_parser,
@@ -2885,7 +2886,11 @@ class VLMBatchedEngine(_BatchedEngineBase):
             if tool_parser_type is None:
                 return
             try:
-                tool_module = load_tool_module(tool_parser_type)
+                # mlx-vlm: its mistral parser cuts tool names at the last hyphen.
+                if tool_parser_type == "mistral":
+                    tool_module = importlib.import_module("mlx_lm.tool_parsers.mistral")
+                else:
+                    tool_module = load_tool_module(tool_parser_type)
             except ImportError:
                 logger.warning(f"VLM tool parser module not found: {tool_parser_type}")
                 return
@@ -5995,7 +6000,8 @@ class VLMBatchedEngine(_BatchedEngineBase):
                         _parse_block(
                             "".join(block_text),
                             final=finish_reason is not None,
-                        )
+                        ),
+                        tokenizer,
                     )
                     full_text += new_text
                     completion_tokens = int(result_tokens or emitted_tokens)

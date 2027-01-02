@@ -730,6 +730,30 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(vm.lastError?.contains("cannot both be enabled") == true)
     }
 
+    func testCancelledLaterLoadKeepsTheEarlierLoad() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        let shown = Task { await vm.load(modelID: "m", client: client) }
+        await Task.yield()
+        let dismissed = Task { await vm.load(modelID: "m", client: client) }
+        dismissed.cancel()
+        await dismissed.value
+        await shown.value
+
+        XCTAssertEqual(vm.model?.id, "m")
+        XCTAssertNil(vm.lastError)
+
+        let late = Task { await vm.load(modelID: "m", client: client) }
+        late.cancel()
+        await late.value
+        XCTAssertNil(vm.lastError)
+    }
+
     func testLightningMtpAndDflashLockEachOther() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "qwen", configModelType: "qwen3_5")
@@ -1194,9 +1218,9 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/clear/settings":
                 let stream = try XCTUnwrap(request.httpBodyStream)
                 stream.open()
@@ -1262,9 +1286,9 @@ private final class PerModelSettingsURLProtocol: URLProtocol, @unchecked Sendabl
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/m/settings":
                 let patchBody = readBodyData(from: request)
                 Self.state.lock.withLock {

@@ -2092,16 +2092,16 @@ class ProcessMemoryEnforcer:
                 finally:
                     if not unload_completed:
                         async with self._engine_pool._lock:
-                            entry = self._engine_pool._entries.get(victim_target)
-                            if (
-                                entry is not None
-                                and entry.engine is not None
-                                and entry.pending_unload_reason
-                                == "memory pressure eviction"
+                            self._engine_pool._clear_pending_unload_locked(
+                                victim_target,
+                                reason="memory pressure eviction",
+                            )
+                            if self._engine_pool._can_claim_pending_unload_locked(
+                                victim_target
                             ):
-                                entry.pending_unload_reason = None
-                                entry.pending_unload_allow_pinned = False
-                                entry.abort_requested = False
+                                self._engine_pool._schedule_pending_unload_locked(
+                                    victim_target
+                                )
                 continue
 
             if busy_target is not None:

@@ -902,13 +902,14 @@
             hfSearchMaxParams: '',
             hfSearchMaxSize: '',
             hfSearchMinSize: '',
+            hfSearchCapabilities: [],
             // Table sort state for Browse Models
             hfTableSort: 'downloads',
             hfTableSortDir: 'desc',
 
             // Computed: check if any filters are active
             get hfSearchFiltersActive() {
-                return this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize;
+                return Boolean(this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize || this.hfSearchCapabilities.length > 0);
             },
 
             // Search history
@@ -972,6 +973,7 @@
             msSearchResults: [],
             msSearchLoading: false,
             msSearchLoaded: false,
+            msSearchCapabilities: [],
             msSearchHistory: JSON.parse(localStorage.getItem('msSearchHistory') || '[]'),
             msSearchHistoryOpen: false,
             msSearchDebounceTimer: null,
@@ -2689,6 +2691,36 @@
                 this.showGlobalResetNotice = false;
             },
 
+        removeModelDir(index, sourceEl = null) {
+            const dirs = this.globalSettings?.model?.model_dirs;
+            if (!Array.isArray(dirs) || dirs.length <= 1 || index < 0 || index >= dirs.length)
+                return;
+            const row = sourceEl?.closest?.('[data-model-dir-row]') || null;
+            const listEl =
+                row?.closest?.('[data-model-dir-list]') ||
+                (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+                    ? document.querySelector('[data-model-dir-list]')
+                    : null);
+            dirs.splice(index, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            const getTargetRow = () => {
+                if (!listEl || typeof listEl.querySelectorAll !== 'function') return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-model-dir-row]'));
+                if (!rows.length) return null;
+                return rows[Math.max(0, Math.min(index, rows.length - 1))] || null;
+            };
+            window.omlxRestoreFocus?.(
+                [
+                    () => getTargetRow()?.querySelector('[data-model-dir-remove]'),
+                    () => getTargetRow()?.querySelector('input[type="text"], input'),
+                    '[data-model-dir-add]',
+                    '#main-content',
+                ],
+                { nextTick },
+            );
+        },
+
             async loadGlobalSettings() {
                 this.loadingGlobalSettings = true;
                 try {
@@ -3093,8 +3125,6 @@
                     } else {
                         if (res.error) console.error('Failed to save global settings:', res.error);
                         this.saveError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
-                        // Reload settings to revert to server values
-                        await this.loadGlobalSettings();
                     }
                 } finally {
                     this.saving = false;
@@ -3120,18 +3150,28 @@
                     this.subKeyError = window.t('js.error.api_key_no_whitespace');
                     return;
                 }
+                const keyVal = this.newSubKeyValue;
+                const keyName = this.newSubKeyName;
                 const res = await this._apiJson('/admin/api/sub-keys', {
                     method: 'POST',
-                    body: { key: this.newSubKeyValue, name: this.newSubKeyName },
+                    body: { key: keyVal, name: keyName },
                     fallbackErrorKey: 'js.error.save_settings_failed',
                 });
                 if (res.redirected) return;
                 if (res.ok) {
+                    const createdSubKey = res.data?.sub_key || {
+                        key: keyVal,
+                        name: keyName || '',
+                        created_at: new Date().toISOString(),
+                    };
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = [...currentKeys, createdSubKey];
                     this.newSubKeyValue = '';
                     this.newSubKeyName = '';
                     this.showNewSubKeyForm = false;
                     this.showNewSubKey = false;
-                    await this.loadGlobalSettings();
                 } else {
                     this.subKeyError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                 }
@@ -3151,7 +3191,13 @@
                     alertError: true,
                 });
                 if (res.ok) {
-                    await this.loadGlobalSettings();
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = currentKeys.filter(sk => sk?.key !== key);
+                    if (this.showSubKeys && Object.hasOwn(this.showSubKeys, key)) {
+                        delete this.showSubKeys[key];
+                    }
                     window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                 } else if (res.error) {
                     console.error('Failed to delete sub key:', res.error);
@@ -3906,6 +3952,29 @@
                 }
                 return entries;
             },
+
+        removeCtKwargEntry(idx, sourceEl = null) {
+            const entries = this.modelSettings?.ctKwargEntries;
+            if (!Array.isArray(entries) || idx < 0 || idx >= entries.length) return;
+            const row = sourceEl?.closest?.('[data-ct-kwarg-row]') || null;
+            const root = row?.parentElement || (typeof document !== 'undefined' ? document : null);
+            entries.splice(idx, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            window.omlxRestoreFocus?.(
+                [
+                    () => {
+                        if (!root || typeof root.querySelectorAll !== 'function') return null;
+                        const rows = Array.from(root.querySelectorAll('[data-ct-kwarg-row]'));
+                        if (!rows.length) return null;
+                        const targetIdx = Math.max(0, Math.min(idx, rows.length - 1));
+                        return rows[targetIdx]?.querySelector('[data-ct-kwarg-remove]');
+                    },
+                    '#mms-add-kwarg-trigger',
+                ],
+                { nextTick },
+            );
+        },
 
             buildModelSettingsState(model, settings) {
                 const s = settings || {};
@@ -11941,6 +12010,7 @@
                         if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
                         if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
                         if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
+                        if (this.hfSearchCapabilities.length > 0) params.set('capabilities', this.hfSearchCapabilities.join(','));
                         if (this.hfSearchSort === 'largest') {
                             params.set('sort_by_size', 'true');
                             params.set('sort_ascending', 'false');
@@ -11954,11 +12024,37 @@
                 });
             },
 
+            toggleHFSearchCapability(cap) {
+                if (this.hfSearchCapabilities.includes(cap)) {
+                    this.hfSearchCapabilities = this.hfSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.hfSearchCapabilities = [...this.hfSearchCapabilities, cap];
+                }
+                if (this.hfSearchQuery.trim()) this.debounceSearch();
+            },
+
+            capabilityLabel(cap) {
+                const key = `models.capability.${cap}`;
+                const label = window.t(key);
+                return label && label !== key ? label : cap;
+            },
+
+            capabilityBadgeClass(cap) {
+                const classes = {
+                    vision: 'bg-sky-50 text-sky-700 border-sky-200',
+                    tools: 'bg-teal-50 text-teal-700 border-teal-200',
+                    reasoning: 'bg-violet-50 text-violet-700 border-violet-200',
+                    embedding: 'bg-amber-50 text-amber-700 border-amber-200',
+                };
+                return classes[cap] || 'bg-neutral-100 text-neutral-600 border-neutral-200';
+            },
+
             clearHFSearchFilters() {
                 this.hfSearchMinParams = '';
                 this.hfSearchMaxParams = '';
                 this.hfSearchMaxSize = '';
                 this.hfSearchMinSize = '';
+                this.hfSearchCapabilities = [];
                 if (this.hfSearchQuery.trim()) this.immediateSearch();
             },
 
@@ -12218,13 +12314,33 @@
             // MS Search
             async searchMSModels() {
                 return this._searchHubModels('ms', {
-                    buildParams: () => new URLSearchParams({
-                        q: this.msSearchQuery,
-                        sort: this.msSearchSort,
-                        limit: '50',
-                        mlx_only: this.msMlxOnly,
-                    }),
+                    buildParams: () => {
+                        const params = new URLSearchParams({
+                            q: this.msSearchQuery,
+                            sort: this.msSearchSort,
+                            limit: '50',
+                            mlx_only: this.msMlxOnly,
+                        });
+                        if (this.msSearchCapabilities.length > 0) {
+                            params.set('capabilities', this.msSearchCapabilities.join(','));
+                        }
+                        return params;
+                    },
                 });
+            },
+
+            toggleMSSearchCapability(cap) {
+                if (this.msSearchCapabilities.includes(cap)) {
+                    this.msSearchCapabilities = this.msSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.msSearchCapabilities = [...this.msSearchCapabilities, cap];
+                }
+                if (this.msSearchQuery.trim()) this.msDebounceSearch();
+            },
+
+            clearMSSearchFilters() {
+                this.msSearchCapabilities = [];
+                if (this.msSearchQuery.trim()) this.mImmediateSearch();
             },
 
             mImmediateSearch() { this._immediateHubSearch('ms'); },

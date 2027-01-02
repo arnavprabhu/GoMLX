@@ -132,13 +132,27 @@
         return rows;
     }
 
+    var rawFilterCache = null;
+
     /* Filter raw log text by minimum level and optional case-insensitive keyword,
        keeping continuation lines that belong to a matching record. */
     function filterRawText(text, minLevel, query) {
         var raw = String(text == null ? '' : text);
         var minimum = levelRank(minLevel);
         var needle = normalizeQuery(query);
+        if (!raw) {
+            rawFilterCache = null;
+            return '';
+        }
         if (minimum <= 0 && !needle) return raw;
+        if (
+            rawFilterCache &&
+            rawFilterCache.raw === raw &&
+            rawFilterCache.minimum === minimum &&
+            rawFilterCache.needle === needle
+        ) {
+            return rawFilterCache.result;
+        }
 
         var lines = raw.split('\n');
         var hadTrailing = lines.length > 0 && lines[lines.length - 1] === '';
@@ -168,8 +182,14 @@
             }
             for (var j = 0; j < group.lines.length; j++) out.push(group.lines[j]);
         }
-        if (!out.length) return '';
-        return out.join('\n') + (hadTrailing ? '\n' : '');
+        var result = out.length ? out.join('\n') + (hadTrailing ? '\n' : '') : '';
+        rawFilterCache = {
+            raw: raw,
+            minimum: minimum,
+            needle: needle,
+            result: result,
+        };
+        return result;
     }
 
     function numberField(text, pattern) {

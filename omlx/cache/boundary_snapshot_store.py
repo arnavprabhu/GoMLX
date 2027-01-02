@@ -1460,7 +1460,7 @@ class BoundarySnapshotSSDStore:
         """
         shape = getattr(tensor, "shape", ())
         dim = int(shape[-1]) if shape else 0
-        if _gdn_rht_dimension_supported(dim) and hasattr(mx, "hadamard_transform"):
+        if _gdn_rht_dimension_supported(dim):
             return True
         with self._gdn_dequant_lock:
             self._gdn_capability_fallbacks += 1
