@@ -2389,3 +2389,43 @@ class TestGrammarOffload:
         assert any(
             "json" in str(m.get("content", "")).lower() for m in updated_messages
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_partial", [False, True])
+    async def test_qwen4_exp_grammar_reasoning_parser_and_partial_thinking(
+        self, is_partial
+    ):
+        from unittest.mock import AsyncMock
+
+        from omlx.server import _grammar_reasoning_parser, _prepare_structured_output
+
+        engine = SimpleNamespace(
+            start=AsyncMock(),
+            is_diffusion_model=False,
+            grammar_compiler=object(),
+            tokenizer=SimpleNamespace(think_start=None, think_end=None),
+            model_type="qwen4_exp",
+        )
+        assert _grammar_reasoning_parser(engine, None) == "qwen_3_5"
+        assert _grammar_reasoning_parser(engine, "custom") == "custom"
+
+        captured: dict[str, object] = {}
+
+        async def _fake_compile(*args, **kwargs):
+            captured.update(kwargs)
+            return "compiled"
+
+        with patch("omlx.server._compile_grammar_off_loop", side_effect=_fake_compile):
+            _msgs, compiled, _native, _warn, rp = await _prepare_structured_output(
+                engine,
+                [{"role": "user", "content": "hi"}],
+                response_format={"type": "json_object"},
+                merged_ct_kwargs={"enable_thinking": True},
+                is_partial=is_partial,
+            )
+        assert compiled == "compiled"
+        assert rp == "qwen_3_5"
+        if is_partial:
+            assert captured["chat_template_kwargs"] == {"enable_thinking": False}
+        else:
+            assert captured["chat_template_kwargs"] == {"enable_thinking": True}

@@ -303,6 +303,23 @@ class TestApplyAndForward:
             assert cache.capacity == (full if restored else cache.floor)
             assert bool(mx.array_equal(got, ref_decode))
 
+    def test_non_affine_offload_switch_glu_disables_affine_verify_and_matches(
+        self, tmp_path
+    ):
+        glu = SwitchGLU(512, 320, E)
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=32, bits=4, mode="mxfp4")
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model = _MiniMoE([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        offloaded = model.layers[0].experts.switch_glu
+        assert offloaded._verify_dtype is None
+        assert not offloaded.can_use_affine_verify(mx.bfloat16)
+        x = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+        ids = mx.array([[[7, 9]]], dtype=mx.uint32)
+        got = offloaded(x, ids)
+        assert mx.array_equal(got, glu(x, ids)).item()
+
     def test_prefill_padding_preserves_small_chunk_kernel(self, tmp_path):
         glu = _make_glu(seed=42, d=128, inter=128)
         _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
