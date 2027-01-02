@@ -609,7 +609,12 @@ def launch_command(args, extra_args: list[str] | None = None):
     """
     from urllib.parse import urlparse
 
-    from .cli_models import CLIError, CLIModelClient, resolve_connection
+    from .cli_models import (
+        CLIError,
+        CLIModelClient,
+        print_empty_state,
+        resolve_connection,
+    )
     from .integrations import IntegrationContext, get_integration, list_integrations
     from .settings import GlobalSettings
 
@@ -718,7 +723,10 @@ def launch_command(args, extra_args: list[str] | None = None):
         ]
 
         if not models:
-            print("No models available. Load a model first.")
+            print_empty_state(
+                "No models installed.",
+                hint="Browse models with `omlx recommended` or download one with `omlx pull <repo_id>`.",
+            )
             sys.exit(1)
 
         if len(models) == 1:
