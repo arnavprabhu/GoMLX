@@ -441,7 +441,7 @@ final class ServerProcess: @unchecked Sendable {
     /// cap is set the server keeps this marker with its PID
     /// (omlx/utils/gpu_power.py); a marker from another server is left alone.
     private func removeLeftoverGPUPowerCap(serverPID: Int32) {
-        let marker = basePath.appendingPathComponent("gpu_power_cap.active")
+        let marker = basePath.appending(path: "gpu_power_cap.active", directoryHint: .notDirectory)
         guard let owner = try? String(contentsOf: marker, encoding: .utf8),
               Int32(owner.trimmingCharacters(in: .whitespacesAndNewlines)) == serverPID
         else { return }
@@ -496,7 +496,7 @@ final class ServerProcess: @unchecked Sendable {
             try? FileManager.default.removeItem(at: previous)
         }
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-startup-\(UUID().uuidString).txt")
+            .appending(path: "omlx-startup-\(UUID().uuidString).txt", directoryHint: .notDirectory)
         startupNoticeURL = url
         return url
     }
@@ -698,11 +698,11 @@ final class ServerProcess: @unchecked Sendable {
 
     static func defaultBasePath() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".omlx", isDirectory: true)
+            .appending(path: ".omlx", directoryHint: .isDirectory)
     }
 
     static func defaultLogURL() -> URL {
-        AppConfig.appSupportURL().appendingPathComponent("logs/server.log")
+        AppConfig.appSupportURL().appending(path: "logs/server.log", directoryHint: .notDirectory)
     }
 }
 
@@ -728,7 +728,7 @@ enum ServerLogRotation {
             formatter.dateFormat = "yyyy-MM-dd-HHmmss"
             try fm.moveItem(
                 at: logURL,
-                to: dir.appendingPathComponent(prefix + formatter.string(from: Date()))
+                to: dir.appending(path: prefix + formatter.string(from: Date()), directoryHint: .notDirectory)
             )
 
             let archives = try fm.contentsOfDirectory(atPath: dir.path)
@@ -741,7 +741,7 @@ enum ServerLogRotation {
                 }
                 .sorted()
             for stale in archives.prefix(max(0, archives.count - archiveLimit)) {
-                try fm.removeItem(atPath: dir.appendingPathComponent(stale).path)
+                try fm.removeItem(atPath: dir.appending(path: stale, directoryHint: .notDirectory).path)
             }
         } catch {
             NSLog("oMLX: server log rotation failed — \(error.localizedDescription)")

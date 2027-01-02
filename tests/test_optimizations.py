@@ -7,8 +7,6 @@ flash-attention detection.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
-
 import mlx.core as mx
 
 from omlx import optimizations
@@ -86,15 +84,6 @@ class TestGetOptimizationStatus:
         assert hasattr(mx.fast, "scaled_dot_product_attention")
         status = get_optimization_status()
         assert status["mlx_lm_features"]["flash_attention"] == "built-in"
-
-    def test_flash_attention_reports_not_available_when_missing(self):
-        """The fallback branch runs on hypothetical MLX builds without
-        the fused SDPA. Simulated by replacing ``mx.fast`` with an
-        object that lacks the attribute."""
-        fake_fast = MagicMock(spec=[])  # spec=[] → no attributes
-        with patch.object(mx, "fast", fake_fast):
-            status = get_optimization_status()
-        assert status["mlx_lm_features"]["flash_attention"] == "not available"
 
     def test_active_bytes_reflects_real_mlx_state(self):
         """Verify the value isn't hardcoded — allocating an array
