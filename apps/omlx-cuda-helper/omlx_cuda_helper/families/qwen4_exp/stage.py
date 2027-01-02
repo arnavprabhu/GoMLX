@@ -9,20 +9,18 @@ whole; a QSA layer's state is the rows the chunk appended.
 
 from __future__ import annotations
 
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import from_host, load, to_host
-from ...wire import HostArray
+from ...streaming import Arrays, LayerwiseStage
+from ...tensors import Embedding, from_host, load, to_host
 from .._stage_base import (
-    BaseStage,
     device_name,
-    load_embedding,
-    materialize_layer,
-    resident_layer_names,
     two_pass_warm,
 )
 from . import (
@@ -38,12 +36,10 @@ from .attention import QSACache
 from .layers import Layer, ple_rows
 from .ops import Weights
 
-Arrays = dict[str, HostArray]
 _QSA_SLOTS = ("k", "v", "ik", "ip")
 
 
-class Stage(BaseStage):
-    _kernels_mod = kernels
+class Stage(LayerwiseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
         config = checkpoint.load_config(model_dir)
         text = read_text_config(config)
@@ -61,27 +57,27 @@ class Stage(BaseStage):
         index = checkpoint.tensors(model_dir)
         embedding = next(n for n in index if n.endswith("embed_tokens.weight"))
         root = embedding.removesuffix("embed_tokens.weight")
-        names = resident_layer_names(index, resident, first, last)
+        names = [name for name in index if resident(name)]
         kinds, ple = layer_kinds(text), ple_layers(text)
 
         def load_layer(i: int) -> Layer:
             wanted = [n for n in names if n.startswith(f"{root}layers.{i}.")]
+            weights = Weights(load(model_dir, wanted), config, root)
+            sub: Any = weights.at(f"layers.{i}")
+            return Layer(sub, text, kinds[i], i in ple)
 
-            def build() -> Layer:
-                weights = Weights(load(model_dir, wanted), config, root)
-                return Layer(weights.at(f"layers.{i}"), text, kinds[i], i in ple)
-
-            return materialize_layer(build)
-
-        self._load_layer = load_layer
-        self.layers = [load_layer(i) for i in range(first, last)]
-        self.embedding, self.embedding_quant = load_embedding(
-            model_dir, names, config, f"{root}embed_tokens", first=first
-        )
+        self.load_layers(load_layer)
+        self.embedding = None
         if first == 0:
-            self.dtype = self._embed(mx.array([0])).dtype
+            name = f"{root}embed_tokens"
+            quant = checkpoint.quantization(config, name)
+            self.embedding = Embedding(model_dir, name, quant)
+            self.dtype = self.embedding(np.array([0])).dtype
         else:
             self.dtype = self.layers[0].attn_hc.down.weight.dtype
+
+    def new_job(self, layers: int) -> list:
+        return [layer.new_cache() for layer in self.layers[:layers]]
 
     def load_prefix(self, job: list, state: Arrays) -> None:
         for j, cache in enumerate(job):
@@ -106,10 +102,11 @@ class Stage(BaseStage):
         tokens: mx.array,
         h: mx.array | None,
         inputs: Arrays | None,
-    ) -> tuple[mx.array, dict[str, mx.array]]:
+    ) -> Generator[None, None, tuple[mx.array, dict[str, mx.array]]]:
         """Run the job's layers; ``inputs`` is None only for a warm-up chunk."""
         if h is None:
-            h = mx.tile(self._embed(tokens)[None], (1, 1, self.streams))
+            assert self.embedding is not None
+            h = mx.tile(self.embedding(tokens)[None], (1, 1, self.streams))
         state: dict[str, mx.array] = {}
         for j, cache in enumerate(job):
             layer, index = self.layers[j], self.first + j
@@ -127,7 +124,17 @@ class Stage(BaseStage):
                 )
             # Bound the lazy graph (and its temporaries) to one layer.
             mx.eval(h, *state.values(), *(cache.arrays() if layer.qsa else ()))
+            yield
         return h, state
+
+    def take_kernels(self, layer: Layer) -> None:
+        if kernels.available():
+            layer.enable_kernels()
+
+    def enable_kernels(self) -> None:
+        """Take the CUDA kernels whose results match the plain-ops reference."""
+        for layer in self.in_turn(len(self.layers)):
+            self.take_kernels(layer)
 
     def warm(self, tokens: int) -> float:
         self.enable_kernels()
@@ -137,11 +144,16 @@ class Stage(BaseStage):
             shape = (1, tokens, self.streams * self.hidden)
             h = mx.random.normal(shape).astype(self.dtype)
             mx.eval(h)
-        return two_pass_warm(
-            lambda: self._forward(self.new_job(len(self.layers)), ids, h, None)
-        )
 
-    def run(
+        def _step() -> None:
+            chunk = self._forward(self.new_job(len(self.layers)), ids, h, None)
+            for _ in self.in_turn(len(self.layers)):
+                next(chunk)
+            chunk.close()
+
+        return two_pass_warm(_step)
+
+    def steps(
         self,
         job: list,
         *,
@@ -151,9 +163,9 @@ class Stage(BaseStage):
         inputs: Arrays,
         following: int,
         capture: dict | None,
-    ) -> tuple[Arrays, Arrays]:
+    ) -> Iterator[tuple[Arrays, Arrays] | None]:
         # The host adapter of this family captures no layer outputs.
         h = None if boundary is None else from_host(boundary["h"])
         ids = mx.array(np.asarray(tokens, dtype=np.int32))
-        h, state = self._forward(job, ids, h, inputs)
-        return {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}
+        h, state = yield from self._forward(job, ids, h, inputs)
+        yield {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}

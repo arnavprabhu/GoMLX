@@ -1667,5 +1667,8 @@
   "modal.model_settings.remove_alias": "Удалить псевдоним",
   "settings.models.table.aliased": "С псевдонимом",
   "models.detail.weights_unchecked": "Вы сняли отметку с файла весов. Без него модель может не работать. Снимайте отметку только с тех файлов, которые модели точно не нужны.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "modal.model_settings.reasoning_parser_none": "None",
+  "cluster.accelerator.version_update_helper": "Требуется обновить помощника",
+  "modal.model_settings.prefill_helper_update_required": "Требуется обновить помощника. На этом помощнике версия {version}; для полной скорости этой версии {product_name} нужна {needed}. Выполните docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, удалите контейнер omlx-helper и запустите его снова той же командой docker run."
 }

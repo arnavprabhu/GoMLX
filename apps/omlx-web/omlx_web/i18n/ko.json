@@ -1764,5 +1764,8 @@
   "modal.model_settings.remove_alias": "별칭 삭제",
   "settings.models.table.aliased": "별칭 있음",
   "models.detail.weights_unchecked": "가중치 파일의 체크를 해제했어요. 이 파일이 없으면 모델이 제대로 작동하지 않을 수 있어요. 필요 없는 파일인지 정확히 아는 경우에만 해제하세요.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "cluster.accelerator.version_update_helper": "헬퍼 업데이트가 필요합니다",
+  "modal.model_settings.reasoning_parser_none": "None",
+  "modal.model_settings.prefill_helper_update_required": "헬퍼 업데이트가 필요합니다. 이 헬퍼는 {version} 버전이며, 이 {product_name}에서 최고 속도를 내려면 {needed} 버전이 필요합니다. docker pull ghcr.io/arnavprabhu/omlx-cuda-helper 명령을 실행하고 omlx-helper 컨테이너를 삭제한 뒤, 같은 docker run 명령으로 다시 시작하세요."
 }

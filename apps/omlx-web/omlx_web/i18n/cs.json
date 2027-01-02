@@ -2543,5 +2543,8 @@
   "modal.model_settings.remove_alias": "Odebrat alias",
   "settings.models.table.aliased": "S aliasem",
   "models.detail.weights_unchecked": "Zrušili jste zaškrtnutí souboru s váhami. Model bez něj nemusí fungovat. Zrušte zaškrtnutí jen u souborů, o kterých víte, že je nepotřebuje.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "modal.model_settings.reasoning_parser_none": "Žádný",
+  "cluster.accelerator.version_update_helper": "Je nutná aktualizace pomocníka",
+  "modal.model_settings.prefill_helper_update_required": "Je nutná aktualizace pomocníka. Tento pomocník má verzi {version}; toto {product_name} potřebuje pro plnou rychlost {needed}. Spusťte docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, odstraňte kontejner omlx-helper a spusťte ho znovu stejným příkazem docker run."
 }

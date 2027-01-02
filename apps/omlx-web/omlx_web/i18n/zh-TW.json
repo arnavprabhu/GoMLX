@@ -1671,5 +1671,8 @@
   "modal.model_settings.remove_alias": "移除別名",
   "settings.models.table.aliased": "有別名",
   "models.detail.weights_unchecked": "您取消勾選了權重檔案。缺少該檔案，模型可能無法正常運作。請僅取消勾選您確定模型不需要的檔案。",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "modal.model_settings.reasoning_parser_none": "None",
+  "cluster.accelerator.version_update_helper": "需要更新輔助裝置",
+  "modal.model_settings.prefill_helper_update_required": "需要更新輔助裝置。此輔助裝置執行 {version}；此 {product_name} 需要 {needed} 才能達到全速。請執行 docker pull ghcr.io/arnavprabhu/omlx-cuda-helper，刪除 omlx-helper 容器，然後用相同的 docker run 指令重新啟動。"
 }

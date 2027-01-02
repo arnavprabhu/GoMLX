@@ -13,6 +13,7 @@ def _get_adapters() -> dict[str, StageAdapter]:
         from .glm5_next import Glm5NextAdapter
         from .inkling2 import Inkling2Adapter
         from .minimax_m3 import MiniMaxM3Adapter
+        from .muse_glimmer import MuseGlimmerAdapter
         from .qwen3_5 import Qwen35Adapter
         from .qwen4_exp import Qwen4ExpAdapter
 
@@ -23,6 +24,7 @@ def _get_adapters() -> dict[str, StageAdapter]:
                 Glm5NextAdapter(),
                 Inkling2Adapter(),
                 MiniMaxM3Adapter(),
+                MuseGlimmerAdapter(),
                 Qwen35Adapter(),
                 Qwen4ExpAdapter(),
             )

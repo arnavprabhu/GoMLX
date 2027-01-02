@@ -2565,5 +2565,8 @@
   "modal.model_settings.remove_alias": "Alias entfernen",
   "settings.models.table.aliased": "Mit Alias",
   "models.detail.weights_unchecked": "Sie haben eine Gewichtsdatei abgewählt. Ohne sie funktioniert das Modell möglicherweise nicht. Wählen Sie nur Dateien ab, die das Modell sicher nicht benötigt.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "modal.model_settings.reasoning_parser_none": "Keiner",
+  "cluster.accelerator.version_update_helper": "Update des Helfers erforderlich",
+  "modal.model_settings.prefill_helper_update_required": "Update des Helfers erforderlich. Dieser Helfer läuft mit {version}; dieses {product_name} braucht {needed} für volle Geschwindigkeit. Führe docker pull ghcr.io/arnavprabhu/omlx-cuda-helper aus, entferne den Container omlx-helper und starte ihn mit demselben docker-run-Befehl neu."
 }

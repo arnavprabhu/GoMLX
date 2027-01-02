@@ -1569,5 +1569,8 @@
   "modal.model_settings.remove_alias": "Remover apelido",
   "settings.models.table.aliased": "Com apelido",
   "models.detail.weights_unchecked": "Você desmarcou um arquivo de pesos. O modelo pode não funcionar sem ele. Desmarque apenas os arquivos que você sabe que ele não precisa.",
-  "modal.model_settings.reasoning_parser_auto": "Auto"
+  "modal.model_settings.reasoning_parser_auto": "Auto",
+  "modal.model_settings.reasoning_parser_none": "None",
+  "cluster.accelerator.version_update_helper": "É preciso atualizar o auxiliar",
+  "modal.model_settings.prefill_helper_update_required": "É preciso atualizar o auxiliar. Este auxiliar usa a versão {version}; este {product_name} precisa da {needed} para a velocidade máxima. Execute docker pull ghcr.io/arnavprabhu/omlx-cuda-helper, remova o contêiner omlx-helper e inicie-o novamente com o mesmo comando docker run."
 }

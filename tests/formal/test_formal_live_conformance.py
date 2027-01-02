@@ -3075,7 +3075,7 @@ def test_live_inv_cac_10_batched_ssd_flush_and_reverse_rollback(tmp_path, monkey
 
 def test_live_inv_mem_01_three_component_hard_ceiling_composition():
     """Live conformance for INV-MEM-01: _get_hard_limit_bytes <= min(static, dynamic, metal)."""
-    GiB = 1024**3
+    GiB = 1024 ** 3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     with (
@@ -3115,7 +3115,7 @@ def test_live_inv_mem_02_release_credit_conservation_and_windowed_decay():
 
 def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
     """Live conformance for INV-MEM-04: get_residency_ceiling() vs get_final_ceiling() without dyn >= st."""
-    GiB = 1024**3
+    GiB = 1024 ** 3
     pool = SimpleNamespace()
 
     # Non-custom tier with dynamic < static (explicitly violates old artificial dyn >= st premise)
@@ -3149,7 +3149,7 @@ def test_live_inv_mem_04_residency_ceiling_vs_final_ceiling():
 
 def test_live_inv_mem_05_emergency_pressure_and_grace_poll_bound():
     """Live conformance for INV-MEM-05: _is_emergency_pressure triggers on spike or 2nd over-poll."""
-    GiB = 1024**3
+    GiB = 1024 ** 3
     pool = SimpleNamespace()
     enforcer = ProcessMemoryEnforcer(pool, memory_guard_tier="balanced")
     ceiling = 20 * GiB
@@ -3747,7 +3747,7 @@ def test_live_inv_q3_fwht_128_involution_and_orthogonality():
             a, b = y[..., 0, :], y[..., 1, :]
             y = mx.stack([a + b, a - b], axis=-2).reshape(*v.shape[:-1], 128)
             h *= 2
-        return y * (128.0**-0.5)
+        return y * (128.0 ** -0.5)
 
     rng = np.random.default_rng(13)
     x = mx.array(rng.standard_normal((2, 128)).astype(np.float32))
@@ -10837,6 +10837,128 @@ def test_live_inv_eng_09_residency_cache_key_isolation_and_invalidation():
             minimum_experts=8, containers=((bytes_next, 64),)
         ).admission_bytes(full_val, 0.25)
         assert val_after != val_f1
+
+
+def test_live_inv_clu_08_deepseek_v41_kv_growth_slot_bounds():
+    """Live conformance for INV-CLU-08: _deepseek_v41_kv_growth_slots allocates only on source layers."""
+    from omlx.cluster.planner import _deepseek_v41_kv_growth_slots
+
+    cfg = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "head_dim": 512,
+            "index_head_dim": 128,
+            "compress_ratios": [1, 2, 4, 8],
+            "kv_source_layer_ids": [0, 2],
+            "index_source_layer_ids": [1, 2],
+        },
+    }
+    slots = _deepseek_v41_kv_growth_slots(cfg, 4)
+    assert len(slots) == 4
+    assert slots[0] == ((512 // 2 + 512 // 16, 1),)
+    assert slots[1] == ()
+    assert slots[2] == ((512 // 2 + 512 // 16, 4), (128 // 2 + 128 // 32, 4))
+    assert slots[3] == ()
+
+
+def test_live_inv_clu_09_nat_pairing_verified_join_addrs_soundness(tmp_path):
+    """Live conformance for INV-CLU-09: _verified_join_addrs keeps only verified addrs plus source."""
+    from omlx.cluster.pairing import PairingManager, _PendingRequest
+
+    reachable = {"10.0.0.10"}
+
+    def fake_get(url: str, timeout: float) -> dict[str, str]:
+        del timeout
+        for ip in reachable:
+            if ip in url:
+                return {"node_id": "peer-node-1"}
+        raise OSError("unreachable")
+
+    mgr = PairingManager(
+        base_path=tmp_path,
+        identity={"node_id": "coord-1", "friendly_name": "Coord"},
+        http_get=fake_get,
+    )
+    pending = _PendingRequest(
+        node_id="peer-node-1",
+        friendly_name="Peer",
+        addrs=("10.0.0.10", "10.0.0.99"),
+        caps={},
+        ssh_public_key="",
+        ssh_host_public_key="",
+        code_salt="salt",
+        code_hash="hash",
+        created_at=0.0,
+        expires_at=300.0,
+        http_port=8850,
+        source_addr="192.168.1.5",
+    )
+    verified = mgr._verified_join_addrs(pending)
+    assert verified == ["10.0.0.10", "192.168.1.5"]
+    assert "10.0.0.99" not in verified
+
+
+def test_live_inv_clu_10_bounded_ssh_probe_retry_budget():
+    """Live conformance for INV-CLU-10: run_ssh_retrying stops at 3 attempts or first non-255 rc."""
+    import subprocess
+
+    from omlx.cluster.ssh_policy import _SSH_PROBE_ATTEMPTS, run_ssh_retrying
+
+    calls: list[float] = []
+
+    def fail_then_ok(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        rc = 255 if len(calls) < 2 else 0
+        return subprocess.CompletedProcess(argv, rc, "ok", "")
+
+    res = run_ssh_retrying(["ssh", "peer", "true"], timeout=5.0, runner=fail_then_ok)
+    assert res.returncode == 0
+    assert len(calls) == 2
+    assert all(t > 0 for t in calls)
+
+    calls.clear()
+
+    def always_255(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 255, "", "down")
+
+    res2 = run_ssh_retrying(["ssh", "peer", "true"], timeout=5.0, runner=always_255)
+    assert res2.returncode == 255
+    assert len(calls) == _SSH_PROBE_ATTEMPTS
+
+
+def test_live_inv_clu_11_layer_stream_partition_and_buffer_bounds():
+    """Live conformance for INV-CLU-11: streamed_layers returns strictly increasing in-bounds indices."""
+    from omlx.prefill_helper.streaming import BUFFERS, streamed_layers
+
+    assert BUFFERS == 3
+    for count in (1, 4, 16, 48):
+        for resident in (0, 1, count // 2, count):
+            indices = streamed_layers(count, resident)
+            assert len(indices) == max(0, count - resident)
+            assert all(0 <= idx < count for idx in indices)
+            assert indices == sorted(set(indices))
+
+
+def test_live_inv_clu_12_quantized_moe_bit_width_smem_bounds():
+    """Live conformance for INV-CLU-12: _AFFINE_FORMATS bit widths fit sm_86 shared memory."""
+    import sys
+    from pathlib import Path
+
+    helper_root = str(Path(__file__).resolve().parents[2] / "apps" / "omlx-cuda-helper")
+    if helper_root not in sys.path:
+        sys.path.insert(0, helper_root)
+    from omlx_cuda_helper.families.qwen4_exp import kernels
+
+    sm86_limit = 101376
+    bn, bk = 128, 64
+    ap = bk + 8
+    for bits, _groups in kernels._AFFINE_FORMATS:
+        bm = 176 if bits > 4 else 192
+        pack = bk * bits // 8
+        total_smem = 2 * bm * ap * 2 + 2 * bn * ap * 2 + 2 * bn * pack
+        assert (bk * bits) % 8 == 0
+        assert total_smem <= sm86_limit
 
 
 def test_live_inv_q51_oq_sensitivity_fisher_normalization_bounds_and_nonfinite_isolation():
