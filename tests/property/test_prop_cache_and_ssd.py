@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     Bundle,
