@@ -432,7 +432,7 @@
 {% endfor %}
 {%- endmacro %}
 
-{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex items-center justify-between', title_wrap_cls='flex items-center gap-3', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
+{% macro section_head(icon, label_key='', copy_id='', badge_key='', badge_cls='bg-green-50 text-green-700 border-green-200', pad_cls='px-6 py-4', cls='', label_expr='', icon_cls='w-4 h-4 text-neutral-500', attrs='', tag='div', layout_cls='flex flex-wrap items-center justify-between gap-y-2 gap-x-3', title_wrap_cls='flex items-center gap-3 min-w-0', title_cls='text-xs font-bold uppercase tracking-wider text-neutral-600', title_extra='') -%}
 {%- set inner_tag = 'span' if tag == 'summary' else 'div' -%}
 <{{ tag }} class="{% if layout_cls %}{{ layout_cls }} {% endif %}{{ pad_cls }} bg-neutral-100 border-b border-neutral-200{% if cls %} {{ cls }}{% endif %}"{% if attrs %} {{ attrs | safe }}{% endif %}>
     <{{ inner_tag }} class="{{ title_wrap_cls }}">
@@ -561,6 +561,7 @@
     {{ raise_template_error("credential_input autocomplete must be 'new-password', 'current-password' or 'off'") }}
 {%- endif -%}
 {%- set desc_error_expr = error_expr or invalid_expr -%}
+{%- set _cls = cls if 'min-w-0' in cls.split() else (('min-w-0 ' ~ cls) if cls else 'min-w-0') -%}
 <input
     {% if type_expr %}:type="{{ type_expr }}"{% else %}type="password"{% endif %}
     id="{{ id }}"
@@ -571,7 +572,7 @@
     {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}
     {% if invalid_expr %}:aria-invalid="{{ invalid_expr }} ? 'true' : 'false'"{% else %}aria-invalid="false"{% endif %}
     {% if hint_id and error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ hint_id }} {{ error_id }}' : '{{ hint_id }}'"{% elif error_id and desc_error_expr %}:aria-describedby="{{ desc_error_expr }} ? '{{ error_id }}' : null"{% elif hint_id %}aria-describedby="{{ hint_id }}"{% endif %}
-    {% if cls %}class="{{ cls }}"{% endif %}
+    class="{{ _cls }}"
     {% if style %}style="{{ style }}"{% endif %}
     {% if disabled_expr %}:disabled="{{ disabled_expr }}"{% endif %}
     {% if readonly_expr %}:readonly="{{ readonly_expr }}"{% endif %}
