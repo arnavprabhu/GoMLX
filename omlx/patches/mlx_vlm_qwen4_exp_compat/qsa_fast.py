@@ -572,10 +572,7 @@ def _fused_score_select_exact(dtype: mx.Dtype, heads: int, head_dim: int) -> boo
         blocks = 640
         iq = mx.random.normal((1, heads, 1, head_dim), key=k1).astype(dtype)
         pk = mx.random.normal((1, blocks, head_dim), key=k2).astype(dtype)
-        ref = (
-            iq.astype(mx.float32)
-            @ mx.expand_dims(pk, axis=1).astype(mx.float32).transpose(0, 1, 3, 2)
-        ).reshape(heads, blocks)
+        ref = indexer_products(iq[:, :, 0], pk)[0]
         got = _SCORE_PROBE_KERNEL(
             inputs=[iq.reshape(heads, head_dim), pk],
             template=[("D_IDX", head_dim)],
@@ -606,22 +603,17 @@ def batched_indexer_scores_exact(
         k1, k2 = mx.random.split(mx.random.key(0))
         max_blocks = 640
         iq = mx.random.normal((1, heads, rows, head_dim), key=k1).astype(dtype)
-        pk32 = (
-            mx.random.normal((1, 1, max_blocks, head_dim), key=k2)
-            .astype(dtype)
-            .astype(mx.float32)
-        )
-        batched = iq.astype(mx.float32) @ pk32.transpose(0, 1, 3, 2)
+        pk = mx.random.normal((1, max_blocks, head_dim), key=k2).astype(dtype)
+        batched = mx.unflatten(indexer_products(iq.flatten(1, 2), pk), 1, (heads, rows))
         refs = [
-            iq[:, :, r : r + 1].astype(mx.float32)
-            @ pk32[:, :, : max_blocks - rows + r + 1].transpose(0, 1, 3, 2)
+            indexer_products(iq[:, :, r], pk[:, : max_blocks - rows + r + 1])
             for r in range(rows)
         ]
         mx.eval(batched, *refs)
         exact = all(
             mx.array_equal(
                 refs[r].view(mx.uint32),
-                batched[:, :, r : r + 1, : max_blocks - rows + r + 1].view(mx.uint32),
+                batched[:, :, r, : max_blocks - rows + r + 1].view(mx.uint32),
             ).item()
             for r in range(rows)
         )
@@ -879,6 +871,12 @@ _DECODE_SDPA_PASS1_SOURCE = r"""
     if (simd_lid == 0) {
         sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
         maxs[o_offset * BLOCKS + block_idx] = max_score;
+    }
+    if constexpr (metal::is_same_v<T, half>) {
+        const U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+        for (int i = 0; i < v_per_thread; i++) {
+            o[i] *= inv;
+        }
     }
     for (int i = 0; i < v_per_thread; i++) {
         partials[o_offset * BLOCKS * V + block_idx * V + simd_lid * v_per_thread + i] =
@@ -1206,6 +1204,12 @@ _DECODE_SDPA_ROWS_PASS1_SOURCE = r"""
                 sums[o_offset * BLOCKS + block_idx] = sum_exp_score[r];
                 maxs[o_offset * BLOCKS + block_idx] = max_score[r];
             }
+            if constexpr (metal::is_same_v<T, half>) {
+                const U inv = sum_exp_score[r] > 0 ? 1.0f / sum_exp_score[r] : 0.0f;
+                for (int i = 0; i < v_per_thread; i++) {
+                    o[r][i] *= inv;
+                }
+            }
             for (int i = 0; i < v_per_thread; ++i) {
                 partials[o_offset * BLOCKS * V + block_idx * V + simd_lid * v_per_thread + i] =
                     static_cast<T>(o[r][i]);
@@ -1333,6 +1337,12 @@ def _gather_kv_rows_token_major(kv: mx.array, indices: mx.array) -> mx.array:
     return gathered.transpose(*axes)
 
 
+def indexer_products(queries: mx.array, pooled_keys: mx.array) -> mx.array:
+    # mlx: FP32 products of 2-12 rows take a kernel with other sums unless the left operand is transposed.
+    queries = mx.contiguous(queries.astype(mx.float32).swapaxes(-1, -2))
+    return queries.swapaxes(-1, -2) @ pooled_keys.astype(mx.float32).swapaxes(-1, -2)
+
+
 def _portable_indexer_head_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -1344,9 +1354,8 @@ def _portable_indexer_head_scores(
     # Flatten the query-token and index-head axes so MLX emits one FP32 GEMM
     # for the chunk instead of a broadcasted batch of tiny matmuls.  Each
     # output dot product and the following head reduction are unchanged.
-    return (
-        queries.astype(mx.float32).reshape(batch, query_tokens * query_heads, head_dim)
-        @ pooled_keys.astype(mx.float32).swapaxes(-1, -2)
+    return indexer_products(
+        queries.reshape(batch, query_tokens * query_heads, head_dim), pooled_keys
     ).reshape(batch, query_tokens, query_heads, pooled_keys.shape[1])
 
 

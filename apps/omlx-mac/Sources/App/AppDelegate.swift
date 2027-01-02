@@ -41,8 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var welcomeCloseObserver: NSObjectProtocol?
     private var welcomeOpenedAppView: Bool = false
 
-    private var dropDockIconOnNextClose: Bool = false
-
     /// Appearance → "Show Dock Icon". While true, every `.accessory` drop is
     /// suppressed so the Dock icon stays up with no window open.
     private var dockIconAlwaysVisible: Bool {
@@ -75,7 +73,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func hideWindowsAndDropDockIcon() {
-        dropDockIconOnNextClose = true
         var hidAny = false
         for win in NSApp.windows where win.styleMask.contains(.titled) && win.isVisible {
             win.close()
@@ -88,7 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !stillVisible, !dockIconAlwaysVisible {
             NSApp.setActivationPolicy(.accessory)
         }
-        dropDockIconOnNextClose = false
         _ = hidAny
     }
 
@@ -344,8 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        let anyVisible = NSApp.windows.contains { $0.isVisible && isAppOwnedWindow($0) }
-        if !anyVisible, NSApp.activationPolicy() != .accessory {
+        if !hasOpenWindow, NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -455,27 +450,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func windowWillCloseNotification(_ notif: Notification) {
         guard let win = notif.object as? NSWindow, isAppOwnedWindow(win) else { return }
-        let shouldDropDockIcon = dropDockIconOnNextClose
         // The closing window is still in NSApp.windows at notification time;
         // defer the visible-count check so it reflects post-close state.
         DispatchQueue.main.async {
-            let stillVisible = NSApp.windows.contains { other in
-                other !== win && other.isVisible && self.isAppOwnedWindow(other)
-            }
-            if !stillVisible, shouldDropDockIcon, !self.dockIconAlwaysVisible {
+            if !self.hasOpenWindow, !self.dockIconAlwaysVisible {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
     }
 
-    /// True for windows we own — excludes Sparkle's update windows, panel
-    /// chrome from system services, etc. Heuristic: must be titled
-    /// (so panel popovers don't count) and not excluded from the windows
-    /// menu (so system status windows don't count).
+    private var hasOpenWindow: Bool {
+        NSApp.windows.contains { isAppOwnedWindow($0) && ($0.isVisible || $0.isMiniaturized) }
+    }
+
     private func isAppOwnedWindow(_ win: NSWindow) -> Bool {
-        guard win.styleMask.contains(.titled) else { return false }
-        guard !win.isExcludedFromWindowsMenu else { return false }
-        return true
+        win.styleMask.contains(.titled)
     }
 
     // MARK: - Welcome wizard
@@ -583,11 +572,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Dock icon click while no window is visible: bring the main window
-    /// back. macOS calls this only when the user clicks the Dock icon of an
-    /// already-running app whose windows are all hidden. With our policy
-    /// of keeping the Dock icon up after a red-button close, this is the
-    /// canonical "re-open" path.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             presentAppView()

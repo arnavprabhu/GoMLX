@@ -4,6 +4,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from tokenizers import decoders
 
 # Lazy-import mlx.core — tests skip gracefully if unavailable.
 try:
@@ -13,12 +14,13 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx import server
 from omlx.adapter.output_parser import OutputParserFactory
+from omlx.api.openai_models import ChatCompletionRequest
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -736,9 +738,6 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._encode_thinking_marker = Scheduler._encode_thinking_marker.__get__(
             scheduler, Scheduler
         )
-        scheduler._token_piece_to_bytes = Scheduler._token_piece_to_bytes.__get__(
-            scheduler, Scheduler
-        )
         scheduler._resolve_output_parser_thinking_trailing_ids = (
             Scheduler._resolve_output_parser_thinking_trailing_ids.__get__(
                 scheduler, Scheduler
@@ -903,9 +902,31 @@ class TestParserBackedThinkingBudgetWiring:
         assert budget_processors[0]._think_end_ids == [101]
         assert budget_processors[0]._in_thinking is False
 
-    def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
+    def test_budget_waits_for_the_rest_of_a_split_emoji(self):
         scheduler = self._make_scheduler(None, {})
-        assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+        scheduler._get_chat_template_text = MagicMock(return_value="no close marker")
+        scheduler.tokenizer.backend_tokenizer.decoder = decoders.ByteLevel()
+        scheduler.tokenizer.convert_ids_to_tokens.side_effect = {
+            20: "ðŁ",
+            21: "¤",
+            22: "Ķ",
+        }.__getitem__
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 2
+        request.needs_think_prefix = True
+        request.think_end_token_id = 69
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        proc = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        proc(_make_tokens(10), _make_logits())
+        for history in ((10, 20), (10, 20, 21)):
+            logits = proc(_make_tokens(*history), _make_logits())
+            assert mx.array_equal(logits, _make_logits())
+
+        logits = proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert mx.argmax(logits).item() == 69
 
     def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
         factory = OutputParserFactory(
@@ -1182,7 +1203,9 @@ class TestResolveThinkingBudget:
         from types import SimpleNamespace
 
         import omlx.server as server_mod
-        from omlx.api.anthropic_models import MessagesRequest as AnthropicMessagesRequest
+        from omlx.api.anthropic_models import (
+            MessagesRequest as AnthropicMessagesRequest,
+        )
 
         ms = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048)
         monkeypatch.setattr(server_mod, "get_model_settings_for_request", lambda _: ms)
@@ -1268,6 +1291,28 @@ class TestCompletionsThinkingBudget:
 
         req = CompletionRequest(model="m", prompt="p")
         assert req.thinking_budget is None
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"reasoning_effort": "no_think"},
+            {"chat_template_kwargs": {"reasoning_effort": "off"}},
+        ],
+    )
+    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields):
+        settings = ModelSettings(
+            thinking_budget_enabled=True, thinking_budget_tokens=512
+        )
+        monkeypatch.setattr(
+            server, "get_model_settings_for_request", lambda _: settings
+        )
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], **fields
+        )
+
+        merged, _ = server._merge_chat_template_kwargs(request, settings)
+
+        assert merged["enable_thinking"] is False
 
     def test_resolve_thinking_budget_reads_completion_request(self):
         from omlx.api.openai_models import CompletionRequest

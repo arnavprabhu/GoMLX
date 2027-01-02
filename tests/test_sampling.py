@@ -27,8 +27,10 @@ from omlx.utils.sampling import (
     fused_topk_logprobs,
     make_sampler,
     make_shared_sampler,
+    seed_request_stream,
     select_logprobs,
 )
+
 
 def _capture_rng() -> tuple:
     """Materialize the global RNG state so it can be compared across calls."""
@@ -68,6 +70,14 @@ def test_categorical_advances_rng_state_each_call():
 
     for i in range(1, len(states)):
         assert states[i] != states[i - 1], f"RNG did not advance at step {i}"
+
+
+@pytest.mark.parametrize(("seed", "wrapped"), [(-1, 2**64 - 1), (2**64, 0)])
+def test_seed_outside_64_bits_wraps(seed, wrapped):
+    mx.random.seed(wrapped)
+    expected = _capture_rng()
+    seed_request_stream(seed)
+    assert _capture_rng() == expected
 
 
 def test_make_sampler_is_stochastic_with_top_p():
@@ -147,6 +157,12 @@ def test_apply_top_k_keeps_only_k_tokens():
     assert all(np.isinf(out_np[0, i]) and out_np[0, i] < 0 for i in (0, 1, 2))
 
 
+@pytest.mark.parametrize("top_k", [5, 1000])
+def test_apply_top_k_keeps_every_token_when_k_covers_the_vocab(top_k):
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0]])
+    assert apply_top_k(logits, top_k).tolist() == logits.tolist()
+
+
 def test_apply_min_p_masks_below_threshold():
     """apply_min_p should mask tokens below max(p) * min_p."""
     # Logits engineered so top token has prob ~ 0.99, others negligible
@@ -166,7 +182,9 @@ def test_apply_xtc_advances_rng_state():
     mx.eval(logits)
 
     pre = _capture_rng()
-    out = apply_xtc(logits, xtc_probability=0.5, xtc_threshold=0.1, xtc_special_tokens=[])
+    out = apply_xtc(
+        logits, xtc_probability=0.5, xtc_threshold=0.1, xtc_special_tokens=[]
+    )
     mx.eval(out)
     post = _capture_rng()
     assert pre != post, "apply_xtc did not advance RNG"
@@ -260,7 +278,9 @@ def test_shared_draft_filter_keeps_custom_and_greedy_sampler_contract():
     token, density = _sample_draft_with_logprobs(greedy, lp)
     assert token.item() == 1
     assert density is lp
-    assert not hasattr(make_sampler(temp=1, xtc_probability=0.5), "sample_with_logprobs")
+    assert not hasattr(
+        make_sampler(temp=1, xtc_probability=0.5), "sample_with_logprobs"
+    )
 
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])

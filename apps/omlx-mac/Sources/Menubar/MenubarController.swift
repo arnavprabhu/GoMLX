@@ -177,6 +177,9 @@ final class MenubarController: NSObject {
 
         metricItemsController = MenubarMetricItemsController(
             store: metricsStore,
+            serverIsRunning: { [weak self] in
+                self?.server?.state.isRunningLike ?? false
+            },
             openAppearanceSettings: { [weak self] in
                 self?.openAppearanceSettings()
             },
@@ -852,6 +855,10 @@ final class MenubarController: NSObject {
 
         guard let server else { return }
 
+        if !server.state.isRunningLike {
+            metricsStore.clearModelIsLoaded()
+        }
+
         // Drop cached model state when the server is no longer serving so a
         // stale list can't linger (or flash on the next start) and any in-flight
         // fetch is cancelled rather than landing against a dead endpoint.
@@ -903,7 +910,10 @@ final class MenubarController: NSObject {
             alltime: tickOK
                 ? MenubarMetricsStore.averageRates(from: statsPoller?.alltimeStats)
                 : nil,
-            serverRunning: serverIsRunning && tickOK
+            serverRunning: serverIsRunning && tickOK,
+            modelsLoaded: tickOK && server?.state.isRunningLike == true
+                ? statsPoller?.sessionStats?.modelsLoaded
+                : nil
         )
         metricItemsController.sync()
         refreshMenuState()
