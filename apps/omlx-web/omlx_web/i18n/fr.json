@@ -1473,5 +1473,10 @@
   "settings.search.status_many": "{count} paramètres correspondants.",
   "settings.search.status_empty": "Aucun paramètre ne correspond à « {query} ».",
   "settings.search.status_switched_tab": "Basculé vers {tab}.",
-  "settings.search.status_cleared": "Recherche effacée."
+  "settings.search.status_cleared": "Recherche effacée.",
+  "models.search.filter.capabilities_aria": "Filtrer par capacité",
+  "models.capability.vision": "Vision",
+  "models.capability.tools": "Outils",
+  "models.capability.reasoning": "Raisonnement",
+  "models.capability.embedding": "Plongement"
 }

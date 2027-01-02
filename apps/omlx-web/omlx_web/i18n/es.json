@@ -1480,5 +1480,10 @@
   "settings.search.status_many": "{count} ajustes coincidentes.",
   "settings.search.status_empty": "No hay ajustes que coincidan con \"{query}\".",
   "settings.search.status_switched_tab": "Cambiado a {tab}.",
-  "settings.search.status_cleared": "Búsqueda borrada."
+  "settings.search.status_cleared": "Búsqueda borrada.",
+  "models.search.filter.capabilities_aria": "Filtrar por capacidad",
+  "models.capability.vision": "Visión",
+  "models.capability.tools": "Herramientas",
+  "models.capability.reasoning": "Razonamiento",
+  "models.capability.embedding": "Incrustación"
 }
