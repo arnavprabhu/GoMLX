@@ -169,6 +169,59 @@ def test_triage_workflows_split_pr_trigger_without_pull_request_target() -> None
     assert "actions/checkout" not in trigger_yml
     assert "name: triage-pr-number" in trigger_yml
 
+    # triage-pr-trigger.yml must cancel superseded runs per pull request.
+    trigger_concurrency_match = re.search(
+        r"^concurrency:\n((?:[ \t]+.*\n?)+)", trigger_yml, flags=re.MULTILINE
+    )
+    assert (
+        trigger_concurrency_match is not None
+    ), "triage-pr-trigger.yml must define a top-level concurrency block"
+    trigger_concurrency = trigger_concurrency_match.group(1)
+    assert "github.event.pull_request.number" in trigger_concurrency
+    assert re.search(
+        r"^\s+cancel-in-progress:\s*true\b", trigger_concurrency, flags=re.MULTILINE
+    )
+
+    # triage.yml must serialize workflow_run jobs per PR (with a fork-safe fallback)
+    # without cancelling in-progress privileged mutations, while preserving
+    # schedule/workflow_dispatch and issue_comment concurrency grouping.
+    triage_concurrency_match = re.search(
+        r"^concurrency:\n((?:[ \t]+.*\n?)+)", triage_yml, flags=re.MULTILINE
+    )
+    assert (
+        triage_concurrency_match is not None
+    ), "triage.yml must define a top-level concurrency block"
+    triage_concurrency = triage_concurrency_match.group(1)
+    assert "github.event_name == 'schedule'" in triage_concurrency
+    assert "github.event_name == 'workflow_dispatch'" in triage_concurrency
+    assert "'daily'" in triage_concurrency
+    assert "github.event.issue.number" in triage_concurrency
+    assert "github.event_name == 'workflow_run'" in triage_concurrency
+    assert "github.event.workflow_run.pull_requests[0].number" in triage_concurrency
+    assert "github.event.workflow_run.head_repository.full_name" in triage_concurrency
+    assert "github.event.workflow_run.head_branch" in triage_concurrency
+    assert (
+        "github.event.pull_request.number || github.event.workflow_run.id"
+        not in triage_concurrency
+    )
+    assert (
+        triage_concurrency.index("github.event.workflow_run.pull_requests[0].number")
+        < triage_concurrency.index(
+            "github.event.workflow_run.head_repository.full_name"
+        )
+        < triage_concurrency.index("github.event.workflow_run.head_branch")
+    )
+    if "github.event.workflow_run.id" in triage_concurrency:
+        assert triage_concurrency.index(
+            "github.event.workflow_run.head_branch"
+        ) < triage_concurrency.index("github.event.workflow_run.id")
+    assert not re.search(
+        r"^\s+cancel-in-progress:\s*true\b", triage_concurrency, flags=re.MULTILINE
+    )
+    assert re.search(
+        r"^\s+cancel-in-progress:\s*false\b", triage_concurrency, flags=re.MULTILINE
+    )
+
     # triage.yml must watch the trigger workflow via workflow_run and validate PR number.
     assert 'workflows: ["Triage PR Trigger"]' in triage_yml
     assert "types: [completed]" in triage_yml

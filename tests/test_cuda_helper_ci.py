@@ -163,3 +163,106 @@ def test_mlx_build_scripts_pass_shellcheck_when_available() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def _get_release_cuda_jobs() -> dict[object, dict[object, object]]:
+    workflow = _load_workflow(RELEASE_CUDA_WORKFLOW_PATH)
+    jobs = workflow.get("jobs")
+    assert isinstance(jobs, dict)
+    result: dict[object, dict[object, object]] = {}
+    for name, job in jobs.items():
+        assert isinstance(job, dict)
+        result[name] = {key: value for key, value in job.items()}
+    return result
+
+
+def test_release_cuda_helper_splits_digest_upload_and_limits_permissions() -> None:
+    jobs = _get_release_cuda_jobs()
+
+    merge_job = jobs.get("merge-and-attest")
+    assert merge_job is not None
+    assert merge_job.get("permissions") == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+
+    merge_steps = merge_job.get("steps")
+    assert isinstance(merge_steps, list)
+    uploaded_artifact_name: str | None = None
+    for step in merge_steps:
+        assert isinstance(step, dict)
+        run_cmd = step.get("run")
+        if isinstance(run_cmd, str):
+            assert "gh release upload" not in run_cmd
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("actions/upload-artifact@"):
+            step_with = step.get("with")
+            assert isinstance(step_with, dict)
+            if step_with.get("path") == "CUDA_HELPER_DIGESTS.txt":
+                assert step_with.get("if-no-files-found") == "error"
+                assert step_with.get("retention-days") == 1
+                name = step_with.get("name")
+                assert isinstance(name, str) and name
+                uploaded_artifact_name = name
+    assert (
+        uploaded_artifact_name is not None
+    ), "merge-and-attest must upload CUDA_HELPER_DIGESTS.txt as an artifact"
+
+    attach_job = jobs.get("attach-digests-to-release")
+    assert attach_job is not None
+    assert attach_job.get("if") == "github.event_name == 'release'"
+    assert attach_job.get("needs") == "merge-and-attest"
+    assert attach_job.get("permissions") == {"contents": "write"}
+
+    attach_steps = attach_job.get("steps")
+    assert isinstance(attach_steps, list)
+    downloaded_artifact = False
+    uploaded_to_release = False
+    for step in attach_steps:
+        assert isinstance(step, dict)
+        uses = step.get("uses")
+        if isinstance(uses, str):
+            assert not uses.startswith(
+                "actions/checkout@"
+            ), "attach-digests-to-release must not check out the repository"
+            if uses.startswith("actions/download-artifact@"):
+                step_with = step.get("with")
+                assert isinstance(step_with, dict)
+                if step_with.get("name") == uploaded_artifact_name:
+                    downloaded_artifact = True
+        run_cmd = step.get("run")
+        if isinstance(run_cmd, str) and "gh release upload" in run_cmd:
+            assert "CUDA_HELPER_DIGESTS.txt" in run_cmd
+            assert "--clobber" in run_cmd
+            uploaded_to_release = True
+    assert (
+        downloaded_artifact
+    ), "attach-digests-to-release must download digest artifact"
+    assert uploaded_to_release, "attach-digests-to-release must run gh release upload"
+
+
+def test_release_cuda_helper_write_jobs_disable_checkout_persist_credentials() -> None:
+    jobs = _get_release_cuda_jobs()
+    for job_name in ("build", "merge-and-attest"):
+        job = jobs.get(job_name)
+        assert job is not None, f"missing {job_name} job"
+        steps = job.get("steps")
+        assert isinstance(steps, list)
+        checkout_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and isinstance(step.get("uses"), str)
+            and step["uses"].startswith("actions/checkout@")
+        ]
+        assert checkout_steps, f"{job_name} must contain an actions/checkout step"
+        for step in checkout_steps:
+            step_with = step.get("with")
+            assert isinstance(
+                step_with, dict
+            ), f"{job_name} actions/checkout must specify persist-credentials: false"
+            assert (
+                step_with.get("persist-credentials") is False
+            ), f"{job_name} actions/checkout must set persist-credentials: false"
