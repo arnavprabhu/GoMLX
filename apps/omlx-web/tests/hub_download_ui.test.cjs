@@ -492,3 +492,68 @@ test('_models.html wires paused badge, frozen progress bar, and pause/resume con
     assert.match(modelsHtml, /'pauseHFDownload', 'resumeHFDownload', 'cancelHFDownload'/);
     assert.match(modelsHtml, /'pauseMSDownload', 'resumeMSDownload', 'cancelMSDownload'/);
 });
+
+test('HF capability chips toggle state, debounce search, send capabilities param, and reset on clearHFSearchFilters', async () => {
+    const calls = [];
+    const { app, timeouts } = createParityHarness(async (url) => {
+        calls.push(url);
+        return { ok: true, status: 200, json: async () => ({ models: [], total: 0 }) };
+    });
+    app.syncTableSortToDropdown = () => {};
+    app.hfSearchQuery = 'qwen';
+
+    assert.equal(app.hfSearchFiltersActive, false);
+    app.toggleHFSearchCapability('vision');
+    assert.deepEqual(Array.from(app.hfSearchCapabilities), ['vision']);
+    assert.equal(app.hfSearchFiltersActive, true);
+    assert.equal(timeouts.size, 1);
+
+    app.toggleHFSearchCapability('tools');
+    assert.deepEqual(Array.from(app.hfSearchCapabilities), ['vision', 'tools']);
+
+    await app.searchHFModels();
+    assert.equal(calls.length, 1);
+    const parsedUrl = new URL(calls[0], 'http://localhost');
+    assert.equal(parsedUrl.pathname, '/admin/api/hf/search');
+    assert.equal(parsedUrl.searchParams.get('capabilities'), 'vision,tools');
+
+    app.hfSearchMaxSize = '4';
+    app.clearHFSearchFilters();
+    assert.deepEqual(Array.from(app.hfSearchCapabilities), []);
+    assert.equal(app.hfSearchMaxSize, '');
+    assert.equal(app.hfSearchFiltersActive, false);
+});
+
+test('MS capability chips toggle state, send capabilities param, and reset on clearMSSearchFilters', async () => {
+    const calls = [];
+    const { app, timeouts } = createParityHarness(async (url) => {
+        calls.push(url);
+        return { ok: true, status: 200, json: async () => ({ models: [], total: 0 }) };
+    });
+    app.msSearchQuery = 'qwen';
+
+    app.toggleMSSearchCapability('reasoning');
+    assert.deepEqual(Array.from(app.msSearchCapabilities), ['reasoning']);
+    assert.equal(timeouts.size, 1);
+
+    await app.searchMSModels();
+    assert.equal(calls.length, 1);
+    const parsedUrl = new URL(calls[0], 'http://localhost');
+    assert.equal(parsedUrl.pathname, '/admin/api/ms/search');
+    assert.equal(parsedUrl.searchParams.get('capabilities'), 'reasoning');
+
+    app.clearMSSearchFilters();
+    assert.deepEqual(Array.from(app.msSearchCapabilities), []);
+});
+
+test('_models.html wires inline capability filter chips and result badges for HF and MS', () => {
+    const modelsHtml = fs.readFileSync(
+        path.join(root, 'omlx_web/templates/dashboard/_models.html'),
+        'utf8',
+    );
+    assert.match(modelsHtml, /toggleHFSearchCapability\(/);
+    assert.match(modelsHtml, /toggleMSSearchCapability\(/);
+    assert.match(modelsHtml, /capabilityBadgeClass\(cap\)/);
+    assert.match(modelsHtml, /capabilityLabel\(cap\)/);
+    assert.match(modelsHtml, /x-show="hfSearchFiltersActive"/);
+});
