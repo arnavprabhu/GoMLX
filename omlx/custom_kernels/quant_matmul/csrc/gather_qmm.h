@@ -48,7 +48,7 @@ mx::array affine_gather_qmm_blocks(
     const mx::array& block_count,
     int group_size,
     int bits,
-    int variant = 0,
+    int variant = 1,
     mx::StreamOrDevice s = {});
 
 mx::array affine_gather_qmm_pair_concat_blocks(
@@ -63,7 +63,7 @@ mx::array affine_gather_qmm_pair_concat_blocks(
     const mx::array& block_count,
     int group_size,
     int bits,
-    int variant = 0,
+    int variant = 1,
     mx::StreamOrDevice s = {});
 
 mx::array nvfp4_gather_qmm_rhs(

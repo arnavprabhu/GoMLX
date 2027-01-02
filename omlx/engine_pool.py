@@ -775,11 +775,14 @@ class EnginePool:
                         ),
                     )
             elif qwen4_estimate is None:
-                base = self._cached_moe_offload_admission_bytes(
-                    entry,
-                    base,
-                    fraction,
-                    mtp_resident=mtp_resident,
+                base = max(
+                    0,
+                    self._cached_moe_offload_admission_bytes(
+                        entry,
+                        base,
+                        fraction,
+                        mtp_resident=mtp_resident,
+                    ),
                 )
         drafter_id = self._entry_dflash_draft_for(entry, runtime_settings)
         if drafter_id and _lazy_import('dflash_batched_supported')(

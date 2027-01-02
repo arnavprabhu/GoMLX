@@ -3573,7 +3573,9 @@
             del: src => src.startsWith('~~') ? false : undefined
         }
     });
-    marked.use(OmlxMarkdownHtml);
+    if (typeof OmlxMarkdownHtml !== 'undefined') {
+        marked.use(OmlxMarkdownHtml);
+    }
 
     if (typeof markedHighlight !== 'undefined') {
         marked.use(markedHighlight.markedHighlight({

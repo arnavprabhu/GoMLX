@@ -243,15 +243,21 @@ class Compressor(nn.Module):
         if ratio > 1:
             self.wgate = nn.Linear(c.dim, c.head_dim, bias=False)
 
-    def __call__(self, x, cache, start):
+    def remainder(self, cache, start):
+        rem = start % self.ratio
+        return (cache[4][:, :rem], cache[5][:, :rem]) if rem else None
+
+    @staticmethod
+    def concat_state(parts):
+        if len(parts) == 1:
+            return parts[0]
+        return tuple(mx.concatenate([p[i] for p in parts], 1) for i in (0, 1))
+
+    def pool(self, kv, gate, cache, start, dtype):
         r = self.ratio
-        if r == 1:
-            return self.norm(self.wkv(x))
-        kv, gate = self.wkv(x.astype(mx.float32)), self.wgate(x.astype(mx.float32))
-        rem = start % r
-        if rem:
-            kv = mx.concatenate([cache[4][:, :rem], kv], 1)
-            gate = mx.concatenate([cache[5][:, :rem], gate], 1)
+        prefix = self.remainder(cache, start)
+        if prefix is not None:
+            kv, gate = self.concat_state([prefix, (kv, gate)])
         verify_state = getattr(cache, "_mtp_verify_state", None)
         if verify_state is not None:
             verify_state["compressor"] = (kv, gate)
@@ -264,7 +270,13 @@ class Compressor(nn.Module):
             * mx.softmax(gate[:, :cutoff].reshape(1, -1, r, gate.shape[-1]), axis=2),
             axis=2,
         )
-        return self.norm(pooled.astype(x.dtype))
+        return self.norm(pooled.astype(dtype))
+
+    def __call__(self, x, cache, start):
+        if self.ratio == 1:
+            return self.norm(self.wkv(x))
+        x32 = x.astype(mx.float32)
+        return self.pool(self.wkv(x32), self.wgate(x32), cache, start, x.dtype)
 
 
 class Indexer(nn.Module):
@@ -279,8 +291,20 @@ class Indexer(nn.Module):
             self.k_norm = RMSNorm(c.index_head_dim, c.norm_eps)
         self._config, self._layer = c, layer
 
-    def update_keys(self, latent, cache, shared, start, end, ratio, dtype, latent_start=None):
-        """A kv-source layer's index keys of the rows start..end (cache[3], shared["index_k"]);
+    def update_keys(
+        self,
+        latent,
+        cache,
+        shared,
+        start,
+        end,
+        ratio,
+        dtype,
+        latent_start=None,
+        key_name="index_k",
+        wk_fn=None,
+    ):
+        """A kv-source layer's index keys of the rows start..end (cache[3], shared[key_name]);
         latent: their compressed rows (None when none completes)."""
         c = self._config
         if self._layer not in c.kv_source_layers:
@@ -301,11 +325,10 @@ class Indexer(nn.Module):
         )
         if latent is not None:
             pos = range(kv_start // ratio * ratio, kv_end // ratio * ratio, ratio)
-            key = pack_activation(
-                rope(self.k_norm(self.wk(latent)), pos, c, True), bits=4
-            )
+            proj = self.wk(latent) if wk_fn is None else wk_fn(latent)
+            key = pack_activation(rope(self.k_norm(proj), pos, c, True), bits=4)
             previous = growth.append(cache, 3, previous, key, kv_start // ratio)
-        shared["index_k"] = cache[3] = previous
+        shared[key_name] = cache[3] = previous
 
     def candidate_rows(self, blocks):
         """The candidate key ids [1, L, n * block] of candidate blocks [1, L, n] (-1 stays -1)."""

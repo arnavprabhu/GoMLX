@@ -21,13 +21,13 @@
                                 </div>
 
                                 <div class="flex items-center gap-2">
-                                    <button type="button"
+                                    <button id="logs-download-btn" type="button"
                                             @click="downloadLog()"
                                             :disabled="logDownloading"
                                             class="px-4 py-1.5 bg-white text-neutral-900 border border-neutral-300 text-xs font-medium rounded-full hover:bg-neutral-50 transition-all disabled:opacity-50">
                                         <span>{{ t('logs.download_log') }}</span>
                                     </button>
-                                    <button type="button"
+                                    <button id="logs-export-btn" type="button"
                                             @click="exportDiagnostics()"
                                             :disabled="logExporting"
                                             class="inline-flex items-center gap-1.5 px-4 py-1.5 bg-neutral-900 text-white text-xs font-medium rounded-full hover:bg-neutral-800 transition-all disabled:opacity-50">
@@ -45,6 +45,7 @@
                                 <div class="flex items-center gap-2">
                                     <label for="logs-lines-input" class="text-sm text-neutral-600">{{ t('logs.lines_label') }}</label>
                                     <input id="logs-lines-input" type="number" x-model.number="logLines" min="10" max="10000" step="100"
+                                           @change="loadLogs()"
                                            class="w-24 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent">
                                 </div>
 
@@ -79,7 +80,7 @@
 
                             <!-- Auto-scroll toggle -->
                             <div class="flex items-center gap-2">
-                                {{ ui.switch('logAutoScroll', 'logAutoScroll = !logAutoScroll', extra_cls='flex-shrink-0', id_attr='logs-auto-scroll', aria_labelledby='logs-auto-scroll-label') }}
+                                {{ ui.switch('logAutoScroll', 'toggleLogAutoScroll()', extra_cls='flex-shrink-0', id_attr='logs-auto-scroll', aria_labelledby='logs-auto-scroll-label') }}
                                 <label id="logs-auto-scroll-label" for="logs-auto-scroll" class="text-sm text-neutral-600">{{ t('logs.auto_scroll') }}</label>
                             </div>
                         </div>
@@ -249,9 +250,20 @@
 
                     <!-- Stats -->
                     <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-neutral-500">
-                        <div class="flex items-center gap-4">
+                        <div class="flex flex-wrap items-center gap-4">
                             <span x-show="logLastUpdated" x-text="window.t('logs.last_updated').replace('{time}', logLastUpdated)"></span>
-                            {% call ui.status_banner('logError', kind='alert', cls='text-red-600', attrs='x-text="logError"', tag='span') %}{% endcall %}
+                            {% call ui.status_banner('logError', kind='alert', cls='inline-flex items-center gap-2 text-red-600', tag='span') %}
+                                <span x-text="logError"></span>
+                                <button type="button"
+                                        @click="loadLogs()"
+                                        :disabled="logLoading"
+                                        class="px-2.5 py-0.5 text-xs font-medium rounded-full border border-red-200 bg-white text-red-700 hover:bg-red-50 transition-colors disabled:opacity-50">
+                                    {{ t('chat.error_card.retry') }}
+                                </button>
+                            {% endcall %}
+                            {% call ui.status_banner('logActionError', kind='alert', cls='inline-flex items-center gap-1.5 text-red-600', dismiss_expr="logActionError = ''", dismiss_focus_targets="['#logs-download-btn', '#logs-export-btn', '#logs-lines-input']", tag='span') %}
+                                <span x-text="logActionError"></span>
+                            {% endcall %}
                         </div>
                         <span class="text-xs text-neutral-400">{{ t('logs.redaction_notice') }}</span>
                     </div>

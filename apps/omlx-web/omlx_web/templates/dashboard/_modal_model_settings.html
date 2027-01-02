@@ -510,7 +510,7 @@
                                     <p x-show="!prefillHelper.loading && prefillHelper.candidates.length === 0" class="text-xs text-neutral-400 mt-1">
                                         {{ t('modal.model_settings.prefill_helper_no_macs') }}
                                         <button type="button" class="underline hover:text-neutral-700"
-                                                @click="closeModelSettings(); setMainTab('cluster')">{{ t('modal.model_settings.prefill_helper_open_cluster') }}</button>
+                                                @click="closeModelSettings().then((closed) => { if (closed) setMainTab('cluster'); })">{{ t('modal.model_settings.prefill_helper_open_cluster') }}</button>
                                     </p>
                                     <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.lending" class="text-xs text-amber-700 mt-1"
                                        x-text="prefillHelperTakeoverText(prefillHelperCandidate(modelSettings.prefill_helper_node_id))"></p>
@@ -1851,8 +1851,15 @@
                                 icon_cls='w-3.5 h-3.5'
                             ) }}
                         {% endcall %}
+                        <!-- Unsaved changes pill -->
+                        <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible && modelSettingsDirty"
+                             x-cloak
+                             class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium">
+                            <span class="w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0"></span>
+                            <span>{{ t('modal.model_settings.status.unsaved_changes') }}</span>
+                        </div>
                         <!-- Validated pill -->
-                        <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible"
+                        <div x-show="!(modelSettingsValidation.message || modelSettingsSaveError) && !modelSettingsStatusBanner.visible && !modelSettingsDirty"
                              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-medium">
                             <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 flex-shrink-0"></span>
                             <span>{{ t('modal.model_settings.status.all_validated') }}</span>

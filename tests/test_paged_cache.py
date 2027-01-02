@@ -540,8 +540,7 @@ class TestPagedCacheManager:
         manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
         block = manager.allocate_block()
         assert block is not None
-        block.token_count = 12
-        manager.stats.total_tokens_cached = 12
+        manager.set_block_token_count(block, 12)
 
         assert manager.evict_block_permanently(-1) is False
         assert manager.evict_block_permanently(-8) is False
@@ -1262,8 +1261,7 @@ class TestIdleBlockReclamation:
 
         for idx, blk in enumerate((b1, b2, b3), start=1):
             manager.register_block_hash(blk, [idx, idx + 1, idx + 2, idx + 3])
-            blk.token_count = 4
-            manager.stats.total_tokens_cached += 4
+            manager.set_block_token_count(blk, 4)
         h1, h2, h3 = b1.block_hash, b2.block_hash, b3.block_hash
 
         # Tie on last_access between b2 and b3 breaks deterministically by block_id.
@@ -1317,3 +1315,68 @@ class TestIdleBlockReclamation:
         assert [blk.block_hash for blk in tail_blocks] == [h1, h2]
         assert manager.cached_block_hash_to_block.get_block(h1) is not None
         assert manager.cached_block_hash_to_block.get_block(h2) is not None
+
+
+class TestTokenCountAccounting:
+    """Verify centralized block token count accounting in PagedCacheManager."""
+
+    def test_set_block_token_count_edge_cases_and_delta_updates(self):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=4, model_name="test-model", initial_blocks=4
+        )
+        block = manager.allocate_block()
+        assert block is not None
+
+        with pytest.raises(ValueError, match="non-negative"):
+            manager.set_block_token_count(block, -1)
+
+        # Null block and unallocated blocks are ignored.
+        free_block = manager.blocks[-1]
+        assert free_block.block_id not in manager.allocated_blocks
+        manager.set_block_token_count(manager.null_block, 4)
+        manager.set_block_token_count(free_block, 4)
+        assert manager.null_block.token_count == 0
+        assert free_block.token_count == 0
+        assert manager.stats.total_tokens_cached == 0
+
+        # Repeated updates on an allocated block apply signed deltas.
+        manager.set_block_token_count(block, 2)
+        assert block.token_count == 2
+        assert manager.stats.total_tokens_cached == 2
+
+        manager.set_block_token_count(block, 4)
+        assert block.token_count == 4
+        assert manager.stats.total_tokens_cached == 4
+
+        manager.set_block_token_count(block, 1)
+        assert block.token_count == 1
+        assert manager.stats.total_tokens_cached == 1
+
+    def test_store_lazy_restore_and_free_preserves_live_total_tokens_cached(self):
+        """Regression test: freeing a stored block must not zero out lazy-restored tokens."""
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=8, model_name="test-model", initial_blocks=8
+        )
+        h_restored = compute_block_hash(None, [10, 11, 12, 13], model_name="test-model")
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h == h_restored)
+        manager.set_paged_ssd_cache_manager(mock_ssd)
+
+        # 1. Store a block via allocate + set_block_token_count.
+        stored_block = manager.allocate_block()
+        assert stored_block is not None
+        manager.set_block_token_count(stored_block, 4)
+        manager.register_block_hash(stored_block, [1, 2, 3, 4])
+        assert manager.stats.total_tokens_cached == 4
+
+        # 2. Lazy-restore another block from SSD.
+        restored_blocks, num_tokens = manager.get_computed_blocks([10, 11, 12, 13])
+        assert num_tokens == 4
+        assert len(restored_blocks) == 1
+        assert manager.stats.total_tokens_cached == 8
+
+        # 3. Free the first block; live restored block tokens must remain accounted for.
+        assert manager.free_block(stored_block.block_id) is True
+        assert stored_block.token_count == 0
+        assert manager.stats.total_tokens_cached == 4
+        assert manager.get_memory_usage()["total_tokens_cached"] == 4

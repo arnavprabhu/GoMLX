@@ -31,7 +31,9 @@ function usageHistory() {
                     this.stopPolling();
                     return;
                 }
-                if (this.mainTab === 'status' && !document.hidden) this.load();
+                if (this.mainTab === 'status' && !document.hidden) {
+                    this.load({ background: true });
+                }
             }, 15000);
         },
         stopPolling() {
@@ -86,20 +88,29 @@ function usageHistory() {
             this.inspected = null;
             this.tooltipDismissed = false;
         },
-        async load() {
+        async load({ background = false } = {}) {
             this.request?.abort();
             const request = new AbortController();
             this.request = request;
-            this.loading = true;
+            const params = new URLSearchParams({ range: this.range, model: this.model });
+            const queryChanged = this.displayedQuery !== params.toString();
+            if (!background || !this.data || queryChanged) {
+                this.loading = true;
+            }
             try {
-                const params = new URLSearchParams({range: this.range, model: this.model});
-                const queryChanged = this.displayedQuery !== params.toString();
                 if (queryChanged) {
                     this.data = null;
                     this.resetNavigation();
                 }
                 this.displayedQuery = params.toString();
-                const response = await fetch('/admin/api/usage?' + params, {signal: request.signal});
+                const response = await fetch(`/admin/api/usage?${params}`, {
+                    signal: request.signal,
+                });
+                if (request.signal.aborted) return;
+                if (response.status === 401) {
+                    window.location.href = '/admin';
+                    return;
+                }
                 if (!response.ok) throw new Error('unavailable');
                 const data = await response.json();
                 if (request.signal.aborted) return;
@@ -124,9 +135,11 @@ function usageHistory() {
                 this.error = data.available && !data.dropped_requests ? '' : window.t('usage.delayed');
             } catch (error) {
                 if (error.name === 'AbortError' || request.signal.aborted) return;
-                this.data = null;
+                if (queryChanged) {
+                    this.data = null;
+                    this.resetNavigation();
+                }
                 this.disabled = false;
-                this.resetNavigation();
                 this.error = window.t('usage.unavailable');
             } finally {
                 if (this.request === request) this.loading = false;

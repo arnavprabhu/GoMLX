@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the decision models behind /v1/systemone (Clef, OpenJev, d3)."""
+"""Tests for the decision models behind /v1/systemone (Clef, OpenJev, d3, d1, Hindsight, Nemotron)."""
 
+import asyncio
 import copy
 import inspect
 import json
 import math
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,18 +14,34 @@ import pytest
 
 from omlx.api.systemone_models import SystemOneRequest
 
-mx = pytest.importorskip("mlx.core")
+try:
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.ministral3 import Fp8Linear
+    from mlx_lm.models.ministral3 import Model as Ministral3Model
+    from mlx_lm.models.ministral3 import ModelArgs as Ministral3Args
 
-import mlx.nn as nn  # noqa: E402
-from mlx.utils import tree_flatten  # noqa: E402
-
-from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
-from omlx.models.decision import (  # noqa: E402
-    DecisionBackbone,
-    DecisionContextLengthError,
-    DecisionRequestError,
-)
+    from omlx.engine import decision as decision_engine
+    from omlx.engine.decision import DecisionEngine
+    from omlx.exceptions import InvalidRequestError
+    from omlx.models import (
+        clef,
+        d1,
+        d3,
+        decision,
+        hindsight,
+        nemotron_decision,
+        openjev,
+    )
+    from omlx.models.decision import (
+        DecisionBackbone,
+        DecisionContextLengthError,
+        DecisionRequestError,
+    )
+    from omlx.scheduler import SchedulerConfig
+except ImportError as exc:
+    pytest.skip(f"MLX dependencies unavailable: {exc}", allow_module_level=True)
 
 
 def _chars(text: str) -> list[int]:
@@ -58,7 +76,7 @@ def test_clef_record_layout_and_spans():
             "urgent": {"type": "noul", "instructions": None, "criteria": None},
         },
     }
-    ids, fields = clef.encode_record(_chars, request)
+    ids, fields, _ = clef.encode_record(_chars, request)
     text = _text(ids)
 
     assert text.startswith(f"<|im_start|>system\n{clef.SYSTEM_PROMPT}<|im_end|>")
@@ -84,7 +102,7 @@ def test_clef_truncates_state_unless_disabled():
     questions = {"q": {"type": "noul", "instructions": "Is it?"}}
     fixed = len(clef.encode_record(_chars, {"state": "", "questions": questions})[0])
     request = {"state": "x" * 500, "questions": questions}
-    ids, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
+    ids, _, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
     assert len(ids) == fixed + 100
 
     with pytest.raises(DecisionContextLengthError):
@@ -428,6 +446,159 @@ def test_prefix_cache_copy_matches_full_prefill(tiny_backbone):
         assert np.allclose(np.array(last), np.array(full_last), atol=1e-4)
 
 
+class _ClefTokenizer:
+    special = {
+        "<|vision_start|>": _VISION_START,
+        "<|image_pad|>": _IMAGE,
+        "<|vision_end|>": _VISION_END,
+    }
+
+    def encode(self, text, add_special_tokens=False):
+        ids = []
+        for part in re.split(r"(<\|[a-z_]+\|>)", text):
+            if part in self.special:
+                ids.append(self.special[part])
+            else:
+                ids += [ord(c) % 250 + 1 for c in part]
+        return ids
+
+
+class _SeededImages:
+    merge_size = 2
+
+    def __call__(self, images):
+        pixels = [
+            np.random.default_rng(sum(map(ord, image))).normal(size=(16, 96))
+            for image in images
+        ]
+        return {
+            "pixel_values": np.concatenate(pixels).astype(np.float32),
+            "image_grid_thw": np.array([[1, 4, 4]] * len(images)),
+        }
+
+
+@pytest.fixture
+def tiny_clef(tiny_backbone, monkeypatch):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _ClefTokenizer())
+    monkeypatch.setattr(tiny_backbone, "image_processor", _SeededImages())
+    monkeypatch.setattr(clef, "decode_images", lambda urls: list(urls or []))
+    mx.random.seed(3)
+    head = clef.JointSchemaHead(
+        hidden_size=64, width=8, routing_layers=1, layers=1, heads=2, feedforward=16
+    )
+    mx.eval(head.parameters())
+    model = clef.ClefModel("tiny")
+    model.backbone = tiny_backbone
+    model.head = head
+    return model
+
+
+_PHOTO_QUESTIONS = {
+    "sharp": {"type": "noul", "instructions": "Is the photo sharp?"},
+    "subject": {
+        "type": "choice",
+        "instructions": "Main subject?",
+        "criteria": {"person": None, "landscape": None, "object": "A thing"},
+    },
+}
+_CROP_QUESTIONS = {
+    "cut": {"type": "noul", "instructions": "Is the subject cut off?"},
+    "overall": {
+        "type": "score",
+        "instructions": "How good is the crop?",
+        "criteria": ["poor", "okay", "good"],
+    },
+}
+
+
+def _probabilities(answers: dict) -> dict:
+    flat = {}
+    for question_id, answer in answers.items():
+        if answer["type"] == "noul":
+            flat[question_id] = answer["noul"]
+        else:
+            for option, p in answer["probabilities"].items():
+                flat[f"{question_id}={option}"] = p
+    return flat
+
+
+def test_clef_prefix_cache_reuses_the_state_across_question_sets(
+    tiny_clef, monkeypatch
+):
+    model = tiny_clef
+
+    def answer(questions, image="a"):
+        request = {
+            "state": {"caption": "a lake at dawn"},
+            "questions": questions,
+            "images": [image],
+        }
+        return _drain(model.run(model.encode(request), lambda: 16))
+
+    plain = {"photo": answer(_PHOTO_QUESTIONS), "crop": answer(_CROP_QUESTIONS)}
+    assert all(result["cached_tokens"] == 0 for result in plain.values())
+
+    store = decision.PrefixCache(1 << 30)
+    monkeypatch.setattr(model.backbone, "prefix_cache", store)
+    first = answer(_PHOTO_QUESTIONS)
+    second = answer(_CROP_QUESTIONS)
+    again = answer(_PHOTO_QUESTIONS)
+    prefix_length = model.encode(
+        {
+            "state": {"caption": "a lake at dawn"},
+            "questions": _CROP_QUESTIONS,
+            "images": ["a"],
+        }
+    ).prefix_length
+
+    assert first["cached_tokens"] == 0
+    assert second["cached_tokens"] == again["cached_tokens"] == prefix_length > 0
+    assert again["answers"] == first["answers"]
+    for result, plain_result in ((first, plain["photo"]), (second, plain["crop"])):
+        a = _probabilities(result["answers"])
+        b = _probabilities(plain_result["answers"])
+        assert a.keys() == b.keys()
+        assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
+        assert result["input_tokens"] == plain_result["input_tokens"]
+    assert answer(_CROP_QUESTIONS, image="b")["cached_tokens"] == 0
+
+
+def test_prefix_cache_evicts_least_recently_used_entries_by_size():
+    def entry(nbytes):
+        return decision._PrefixEntry([], None, None, nbytes)
+
+    store = decision.PrefixCache(100)
+    store.put("a", entry(40))
+    store.put("b", entry(40))
+    assert store.get("a") is not None
+    store.put("c", entry(40))
+    assert store.get("b") is None
+    store.put("big", entry(101))
+    assert store.get("big") is None
+    store.put("a", entry(30))
+    assert store.nbytes == 70
+
+
+async def test_decision_engine_keeps_a_prefix_cache_while_caching_is_enabled(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(decision_engine, "decision_kind", lambda path: "clef")
+    monkeypatch.setattr(clef.ClefModel, "load", lambda self: None)
+    cached = SchedulerConfig(paged_ssd_cache_dir=str(tmp_path / "cache"))
+    off = decision_engine.DecisionEngine(
+        str(tmp_path), scheduler_config=SchedulerConfig()
+    )
+    on = decision_engine.DecisionEngine(str(tmp_path), scheduler_config=cached)
+    await off.start()
+    await on.start()
+
+    assert off._model.backbone.prefix_cache is None
+    backbone = on._model.backbone
+    assert isinstance(backbone.prefix_cache, decision.PrefixCache)
+    await on.stop()
+    assert backbone.prefix_cache is None
+
+
 class _CharTokenizer:
     """Character tokenizer with a minimal chat template for OpenJev runs."""
 
@@ -479,6 +650,66 @@ def test_openjev_shared_prefix_matches_independent_readouts(tiny_backbone, monke
         independent["answers"]["angry"]["noul"], abs=2e-4
     )
     json.dumps(shared)
+
+
+def test_openjev_prefix_cache_reuses_the_state_across_requests(
+    tiny_backbone, monkeypatch
+):
+    monkeypatch.setattr(tiny_backbone, "tokenizer", _CharTokenizer())
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+    state = {"ticket": "charged twice, nobody replied"}
+    first_questions = {
+        "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+        "urgency": {
+            "type": "score",
+            "instructions": "How urgent?",
+            "criteria": ["later", "today", "now"],
+        },
+    }
+    second_questions = {
+        "team": {
+            "type": "choice",
+            "instructions": "Which team handles a double charge on a card?",
+            "criteria": {f"t{i}": None for i in range(60)},
+        }
+    }
+
+    def answer(questions):
+        steps = model.run(
+            model.encode({"state": state, "questions": questions}), lambda: 16
+        )
+        prefilled = 0
+        while True:
+            try:
+                prefilled += next(steps)
+            except StopIteration as stop:
+                return prefilled, stop.value
+
+    plain = [answer(first_questions), answer(second_questions)]
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
+    first, second, again = (
+        answer(first_questions),
+        answer(second_questions),
+        answer(first_questions),
+    )
+
+    assert first[1]["cached_tokens"] == 0
+    assert second[1]["cached_tokens"] == again[1]["cached_tokens"] > 0
+    assert first[0] == plain[0][0]
+    assert second[0] == plain[1][0] - second[1]["cached_tokens"]
+    plan = model.encode({"state": state, "questions": second_questions})
+    ids = plan.items[0].group_ids[0][: second[1]["cached_tokens"]]
+    prefix = "".join(chr(i - 1) for i in ids)
+    assert "charged twice, nobody replied" in prefix
+    assert prefix.endswith("\n\nQuestion: ")
+    assert again[1]["answers"] == first[1]["answers"]
+    for (_, result), (_, plain_result) in zip((first, second), plain, strict=True):
+        a = _probabilities(result["answers"])
+        b = _probabilities(plain_result["answers"])
+        assert a.keys() == b.keys()
+        assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
 
 
 def test_text_backbone_matches_patched_mlx_lm_logits():
@@ -1136,3 +1367,534 @@ def test_base_layout_weights_sanitize_once():
     twice = model.sanitize(dict(once))
     assert set(twice) == set(once)
     assert twice["language_model.model.norm.weight"].tolist() == [1.0] * 64
+
+
+_HS_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_HS_CODES = ["no", "yes", *map(str, range(10)), *_HS_LETTERS]
+_HS_CODES += [a + b for a in _HS_LETTERS for b in _HS_LETTERS]
+_HS_CHOICE = {
+    "type": "choice",
+    "instructions": "Which document gives the date?",
+    "criteria": {"D00": None, "D01": None},
+}
+_HS_REQUEST = {
+    "state": {"query": "When is the offsite?", "documents": {"D00": "moved to 17"}},
+    "questions": {
+        "latest": _HS_CHOICE,
+        "moved": {"type": "noul", "instructions": "Did the date change?"},
+        "D00": {
+            "type": "score",
+            "instructions": "How well does D00 answer?",
+            "criteria": ["about something else", "same topic", "helps", "answers"],
+        },
+    },
+}
+
+
+class _HindsightTokenizer:
+    def __init__(self):
+        words = {":", "\n", "  ", "Q1", "Q2", "Q3", *_HS_CODES}
+        words |= {" " + code for code in _HS_CODES}
+        self.vocab = sorted(words, key=len, reverse=True)
+        self.ids = {word: 1000 + index for index, word in enumerate(self.vocab)}
+
+    def encode(self, text, add_special_tokens=False):
+        ids, index = [], 0
+        while index < len(text):
+            word = next((w for w in self.vocab if text.startswith(w, index)), None)
+            if word is None:
+                ids.append(ord(text[index]))
+                index += 1
+            else:
+                ids.append(self.ids[word])
+                index += len(word)
+        return ids
+
+    def get_added_vocab(self):
+        return {}
+
+    def text(self, ids):
+        words = {token: word for word, token in self.ids.items()}
+        return "".join(words.get(i, chr(i)) for i in ids)
+
+
+def test_hindsight_prompt_layout_and_slots():
+    tokenizer = _HindsightTokenizer()
+    table = hindsight.TokenTable(tokenizer)
+    rendered = hindsight.render_request(table, _HS_REQUEST, 65536)
+    text = tokenizer.text(rendered.ids)
+    assert text.startswith("<|im_start|>user\nState:\n")
+    assert "[Q1] (choice) Which document gives the date?\n  A: D00\n  B: D01\n" in text
+    assert "[Q2] (noul) Did the date change?\n  no\n  yes\n" in text
+    assert "[Q3] (score) How well does D00 answer?\n  0: about something else\n" in text
+    assert text.endswith("<|im_end|>\n<|im_start|>assistant\nQ1:\nQ2:\nQ3:\n")
+    assert [q.id for q in rendered.questions] == ["latest", "moved", "D00"]
+    assert all(rendered.ids[q.slot] == tokenizer.ids[":"] for q in rendered.questions)
+    codes = table.pair_codes()
+    assert codes[25:27] == ("Z", "AA")
+    assert len(codes) == hindsight.MAX_CHOICE_OPTIONS
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        {"type": "choice", "instructions": "x", "criteria": {"only": None}},
+        {"type": "score", "instructions": "x", "criteria": ["one"]},
+        {"type": "noul", "instructions": "x", "criteria": ["not", "an", "object"]},
+    ],
+)
+def test_hindsight_rejects_malformed_questions(question):
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionRequestError):
+        hindsight.render_request(
+            table, {"state": "s", "questions": {"q": question}}, 65536
+        )
+
+
+def test_hindsight_refuses_a_request_over_its_limit():
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionContextLengthError):
+        hindsight.render_request(table, _HS_REQUEST, 32)
+
+
+def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
+    (tmp_path / "decision.json").write_text(
+        json.dumps({"prompt_version": 2, "typed": {"max_request_tokens": 4096}})
+    )
+    tokenizer = _HindsightTokenizer()
+    logits = {"A": 1, "B": 2, "yes": 3, "3": 4}
+    weights = {tokenizer.ids[code]: value for code, value in logits.items()}
+    model = hindsight.HindsightModel(str(tmp_path))
+    model.backbone = SimpleNamespace(
+        load=lambda: None,
+        tokenizer=tokenizer,
+        embed=lambda ids: (mx.zeros((1, len(ids), 1)), None),
+        make_cache=lambda: [],
+        prefill=lambda ids, *_, **__: _hs_prefill(len(ids)),
+        output_rows=lambda ids: mx.array([[weights.get(i, 0.0)] for i in ids.tolist()]),
+    )
+    model.load()
+    engine = DecisionEngine(str(tmp_path))
+    engine._model = model
+
+    async def run():
+        return await engine.systemone(await engine.encode(_HS_REQUEST))
+
+    answers = asyncio.run(run())["answers"]
+    assert answers["latest"]["choice"] == "D01"
+    assert answers["latest"]["probabilities"] == {
+        "D00": round(1 / (1 + math.e), 4),
+        "D01": round(math.e / (1 + math.e), 4),
+    }
+    assert answers["moved"] == {"type": "noul", "noul": round(1 / (1 + math.e**-3), 4)}
+    score = answers["D00"]["probabilities"]
+    assert max(score, key=score.get) == "3"
+    assert answers["D00"]["legend"]["2"] == "helps"
+
+
+def _hs_prefill(length):
+    yield length
+    return mx.ones((length, 1))
+
+
+_NEM_TEMPLATE = (
+    "{%- if decision_part != 'question' -%}S:{%- endif -%}"
+    "{{- decision_content -}}"
+    "{%- if decision_part != 'state' -%}R{%- endif -%}"
+)
+_NEM_REQUEST = {
+    "state": "Database latency spiked after deploy.",
+    "questions": {
+        "rollback": {"type": "noul", "instructions": "Should we roll back?"},
+        "owner": {
+            "type": "choice",
+            "instructions": "Which team owns this?",
+            "criteria": {"db": "Database", "app": "Application", "net": "Network"},
+        },
+        "severity": {
+            "type": "score",
+            "instructions": "How severe is it?",
+            "criteria": ["low", "medium", "high"],
+        },
+    },
+}
+
+
+class _NemotronTokenizer:
+    def __init__(self, readout_id=100, separator_id=101):
+        self.unk_token_id = 0
+        self.readout_id = readout_id
+        self.separator_id = separator_id
+        self.added_tokens_decoder = {readout_id: object(), separator_id: object()}
+        self.label_map = {code: 200 + i for i, code in enumerate("ABCDEFGH")}
+        self.calls = []
+
+    def encode(self, text, add_special_tokens=False):
+        if text in self.label_map:
+            return [self.label_map[text]]
+        return [1000 + ord(ch) for ch in text]
+
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        chat_template,
+        decision_content,
+        decision_part,
+        sanitize_control_tokens,
+        tokenize,
+        return_dict,
+        add_generation_prompt,
+    ):
+        assert tokenize is True and return_dict is False
+        assert add_generation_prompt is False
+        assert sanitize_control_tokens is True
+        self.calls.append((decision_part, decision_content))
+        ids = []
+        if decision_part != "question":
+            ids.extend([10, 11])
+        ids.extend(self.encode(decision_content))
+        if decision_part != "state":
+            ids.append(self.readout_id)
+        return ids
+
+
+def _nem_config_dict(**overrides):
+    base = {
+        "labels": {
+            "choice": ["A", "B", "C", "D"],
+            "score": ["A", "B", "C", "D"],
+            "noul": ["A", "B"],
+        },
+        "temperature": {"choice": 2.0, "score": 0.5, "noul": 1.0},
+        "noul_options": ["false", "true"],
+        "max_candidates_per_read": 4,
+        "max_questions": 8,
+        "max_input_tokens": 2048,
+        "readout_token_id": 100,
+        "state_end_token_id": 101,
+    }
+    base.update(overrides)
+    return base
+
+
+def _write_nem_files(tmp_path, **overrides):
+    (tmp_path / "decision.json").write_text(json.dumps(_nem_config_dict(**overrides)))
+    (tmp_path / "decision_template.jinja").write_text(_NEM_TEMPLATE)
+    return nemotron_decision.load_decision_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"noul_options": ["true", "false"]},
+        {"state_end_token_id": 100},
+        {"temperature": {"choice": 0.0, "score": 1.0, "noul": 1.0}},
+    ],
+)
+def test_nemotron_config_validation_rejects_bad_configs(tmp_path, overrides):
+    with pytest.raises(ValueError):
+        _write_nem_files(tmp_path, **overrides)
+
+
+@pytest.mark.parametrize(
+    "label_map,labels,match",
+    [
+        ({"A": [200, 201], "B": [202]}, ["A", "B"], "single known token"),
+        ({"A": [200], "B": [200]}, ["A", "B"], "same token id"),
+    ],
+)
+def test_nemotron_resolve_label_ids_rejects_bad_labels(label_map, labels, match):
+    tokenizer = _NemotronTokenizer()
+    tokenizer.encode = lambda text, add_special_tokens=False: label_map[text]
+    label_dict = {"choice": labels, "score": labels, "noul": labels}
+    with pytest.raises(ValueError, match=match):
+        nemotron_decision.resolve_label_ids(tokenizer, label_dict)
+
+
+def test_nemotron_prompt_layout_and_separator(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": "Disk full",
+        "questions": {
+            "n1": {
+                "type": "noul",
+                "instructions": "Urgent?",
+                "criteria": {"false": None},
+            },
+            "c1": {
+                "type": "choice",
+                "instructions": "Team?",
+                "criteria": {"ops": "Operations", "dev": "Engineering"},
+            },
+            "s1": {
+                "type": "score",
+                "instructions": "Impact?",
+                "criteria": ["none", "minor", "major"],
+            },
+        },
+    }
+    plan = nemotron_decision.encode_request(
+        tokenizer, template, cfg, label_ids, request, 4096
+    )
+    assert len(plan.sequences) == 3
+    for seq in plan.sequences:
+        ids = seq.ids.tolist()
+        assert ids[-1] == cfg.readout_token_id
+        assert ids.count(cfg.readout_token_id) == 1
+        assert ids.count(cfg.state_end_token_id) == 1
+        sep = ids.index(cfg.state_end_token_id)
+        assert ids[:sep] == [10, 11, *tokenizer.encode('{"state": "Disk full"')]
+        assert ids[sep + 1] != cfg.readout_token_id
+    assert tokenizer.calls[0] == ("state", '{"state": "Disk full"')
+    combined = json.loads(tokenizer.calls[0][1] + tokenizer.calls[1][1])
+    assert combined["state"] == "Disk full"
+    assert combined["question"] == "Urgent?"
+    assert combined["options"] == [
+        {"code": "A", "label": "false", "meaning": None},
+        {
+            "code": "B",
+            "label": "true",
+            "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["true"],
+        },
+    ]
+    choice_payload = json.loads("{" + tokenizer.calls[2][1][2:])
+    assert [(o["label"], o["meaning"]) for o in choice_payload["options"]] == [
+        ("ops", "Operations"),
+        ("dev", "Engineering"),
+    ]
+    score_payload = json.loads("{" + tokenizer.calls[3][1][2:])
+    assert [(o["label"], o["meaning"]) for o in score_payload["options"]] == [
+        ("0", "none"),
+        ("1", "minor"),
+        ("2", "major"),
+    ]
+
+
+def test_nemotron_prompt_layout_without_separator(tmp_path):
+    cfg, template = _write_nem_files(tmp_path, state_end_token_id=None)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": {"host": "nas"},
+        "questions": {"q": {"type": "noul", "instructions": "Healthy?"}},
+    }
+    plan = nemotron_decision.encode_request(
+        tokenizer, template, cfg, label_ids, request, 4096
+    )
+    assert len(plan.sequences) == 1
+    ids = plan.sequences[0].ids.tolist()
+    assert ids[-1] == cfg.readout_token_id
+    assert ids.count(cfg.readout_token_id) == 1
+    assert len(tokenizer.calls) == 1
+    assert tokenizer.calls[0][0] == "full"
+    payload = json.loads(tokenizer.calls[0][1])
+    assert payload == {
+        "state": {"host": "nas"},
+        "question": "Healthy?",
+        "options": [
+            {
+                "code": "A",
+                "label": "false",
+                "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["false"],
+            },
+            {
+                "code": "B",
+                "label": "true",
+                "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["true"],
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "state_ids,q_ids,match",
+    [
+        ([10, 101], [20, 100], "reserved readout or separator"),
+        ([10], [20, 101, 100], "reserved separator"),
+        ([10], [20, 21], "trailing readout"),
+    ],
+)
+def test_nemotron_rejects_reserved_and_bad_readout_tokens(
+    tmp_path, state_ids, q_ids, match
+):
+    cfg, template = _write_nem_files(tmp_path, state_end_token_id=101)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+
+    def _template(messages, *, decision_part, **kwargs):
+        return list(state_ids if decision_part == "state" else q_ids)
+
+    tokenizer.apply_chat_template = _template
+    request = {
+        "state": "ok",
+        "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+    }
+    with pytest.raises(DecisionRequestError, match=match):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, request, 4096
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"images": ["data:image/png;base64,AA=="]},
+        {"questions": {"q": {"type": "noul"}}},
+        {
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "instructions": "x",
+                    "criteria": {f"k{i}": f"v{i}" for i in range(5)},
+                }
+            }
+        },
+    ],
+)
+def test_nemotron_encode_rejects_invalid_requests(tmp_path, override):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = SystemOneRequest(model="m", **{**_NEM_REQUEST, **override}).model_dump()
+    with pytest.raises(DecisionRequestError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, request, 4096
+        )
+
+
+def test_nemotron_refuses_request_over_context_limit(tmp_path):
+    cfg, template = _write_nem_files(tmp_path, max_input_tokens=32)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    with pytest.raises(DecisionContextLengthError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, _NEM_REQUEST, 4096
+        )
+
+
+def test_nemotron_load_validation_and_tied_head(tmp_path, monkeypatch):
+    _write_nem_files(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 256}))
+    monkeypatch.setattr(
+        nemotron_decision, "maybe_apply_pre_load_patches", lambda p: None
+    )
+    monkeypatch.setattr(nemotron_decision, "materialize_lazy_state", lambda m: None)
+
+    embed = nn.Embedding(256, 8)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=embed), lm_head=None
+    )
+    tokenizer = _NemotronTokenizer()
+    monkeypatch.setattr(
+        nemotron_decision,
+        "lm_load_compat",
+        lambda path, trust_remote_code=False: (
+            fake_model,
+            SimpleNamespace(_tokenizer=tokenizer),
+        ),
+    )
+
+    loaded = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+    loaded.load()
+    assert loaded._lm_head is embed
+
+    tokenizer.added_tokens_decoder = {100: object()}
+    with pytest.raises(ValueError, match="added tokenizer token"):
+        nemotron_decision.NemotronDecisionModel(str(tmp_path)).load()
+
+    tokenizer.added_tokens_decoder = {100: object(), 101: object()}
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 150}))
+    with pytest.raises(ValueError, match="vocab_size"):
+        nemotron_decision.NemotronDecisionModel(str(tmp_path)).load()
+
+
+def test_output_rows_applies_fp8_output_scale():
+    ids = mx.array([0, 2], dtype=mx.int32)
+    base_weight = mx.ones((4, 32), dtype=mx.bfloat16)
+    linear = nn.Linear(32, 4, bias=False)
+    linear.weight = base_weight
+    quant = nn.QuantizedLinear.from_linear(linear, group_size=32, bits=8, mode="mxfp8")
+
+    scalar_head = Fp8Linear(32, 4, per_row=False)
+    scalar_head.weight = quant.weight
+    scalar_head.scales = quant.scales
+    scalar_head.output_scale = mx.array(2.5, dtype=mx.float32)
+    mx.eval(scalar_head.parameters())
+    assert mx.allclose(
+        decision.output_rows(scalar_head, ids), mx.full((2, 32), 2.5)
+    ).item()
+
+    row_head = Fp8Linear(32, 4, per_row=True)
+    row_head.weight = quant.weight
+    row_head.scales = quant.scales
+    row_head.output_scale = mx.array([1.0, 2.0, 3.0, 4.0], dtype=mx.float32)
+    mx.eval(row_head.parameters())
+    expected_rows = mx.array([[1.0] * 32, [3.0] * 32], dtype=mx.float32)
+    assert mx.allclose(decision.output_rows(row_head, ids), expected_rows).item()
+
+
+def test_nemotron_answers_match_a_forward_that_reads_every_token(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    mx.random.seed(7)
+    backbone = Ministral3Model(
+        Ministral3Args.from_dict(
+            {
+                "model_type": "ministral3",
+                "hidden_size": 64,
+                "num_hidden_layers": 3,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 2048,
+                "tie_word_embeddings": False,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 10000.0,
+                    "llama_4_scaling_beta": 0.5,
+                    "original_max_position_embeddings": 32,
+                },
+            }
+        )
+    )
+    mx.eval(backbone.parameters())
+    model = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+    model._text_model = backbone.model
+    model._lm_head = backbone.lm_head
+    model._tokenizer = _NemotronTokenizer()
+    model._config = cfg
+    model._template = template
+    model._label_ids = nemotron_decision.resolve_label_ids(model._tokenizer, cfg.labels)
+    plan = model.encode(_NEM_REQUEST)
+
+    def _probs(seq, mask):
+        hidden = backbone.model.embed_tokens(mx.array(seq.ids)[None])
+        for layer in backbone.model.layers:
+            hidden = layer(hidden, mask=mask)
+        logits = backbone.lm_head(backbone.model.norm(hidden[0, -1]))
+        chosen = logits[mx.array(seq.question.candidate_ids)]
+        return mx.softmax(chosen / cfg.temperature[seq.question.kind]).tolist()
+
+    engine = DecisionEngine(str(tmp_path))
+    engine._model = model
+    result = asyncio.run(engine.systemone(plan))
+    answers = result["answers"]
+    noul, choice, score = (
+        _probs(seq, mx.zeros((len(seq.ids), len(seq.ids)))) for seq in plan.sequences
+    )
+    assert result["input_tokens"] == sum(len(seq.ids) for seq in plan.sequences)
+    assert answers["rollback"]["noul"] == pytest.approx(noul[1], abs=2e-4)
+    assert abs(noul[1] - _probs(plan.sequences[0], "causal")[1]) > 1e-3
+    assert answers["owner"]["choice"] == ("db", "app", "net")[int(np.argmax(choice))]
+    assert list(answers["owner"]["probabilities"].values()) == pytest.approx(
+        choice, abs=2e-4
+    )
+    assert answers["severity"]["score"] == pytest.approx(
+        score[1] + 2 * score[2], abs=3e-4
+    )
+    assert answers["severity"]["legend"] == {"0": "low", "1": "medium", "2": "high"}
+    assert sum(model.run(plan, lambda: 1)) == result["input_tokens"]
