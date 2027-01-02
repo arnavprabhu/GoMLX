@@ -85,8 +85,7 @@ def _map_bounded(
     workers = max(1, min(max_workers, len(items)))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(contextvars.copy_context().run, fn, item)
-            for item in items
+            executor.submit(contextvars.copy_context().run, fn, item) for item in items
         ]
         return [future.result() for future in futures]
 
@@ -265,6 +264,33 @@ def _extract_tb_link_speed(ssh_hostname: str) -> int | None:
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
+def _run_ssh_retrying(
+    ssh_hostname: str,
+    *remote_args: str,
+    timeout: float,
+) -> subprocess.CompletedProcess[Any]:
+    """Retry an SSH probe within its timeout, through the shared SSH helper."""
+
+    def invoke(_argv: list[str], *, timeout: float, **_kwargs: Any) -> Any:
+        return run_ssh_command(
+            ssh_hostname,
+            *remote_args,
+            connect_timeout=10,
+            timeout=timeout,
+        )
+
+    return run_ssh_retrying(
+        [
+            "ssh",
+            *cluster_ssh_options(connect_timeout=10),
+            ssh_hostname,
+            *remote_args,
+        ],
+        timeout=timeout,
+        runner=invoke,
+    )
+
+
 def _rdma_devices(ssh_hostname: str) -> list[str]:
     """RDMA devices on one host, queried locally when the host is this machine.
 
@@ -284,32 +310,22 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
                 f"RDMA device probe failed for {ssh_hostname}: {exc}"
             ) from exc
     else:
-        result = run_ssh_retrying(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=10),
-                ssh_hostname,
-                "ibv_devices",
-            ],
-            timeout=30,
-        )
+        result = _run_ssh_retrying(ssh_hostname, "ibv_devices", timeout=30)
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
         raise RuntimeError(
             f"RDMA device probe failed for {ssh_hostname}"
             + (f": {detail[-400:]}" if detail else "")
         )
-    return [
-        token
-        for token in result.stdout.split()
-        if token.startswith("rdma_")
-    ]
+    return [token for token in result.stdout.split() if token.startswith("rdma_")]
 
 
 _DEFAULT_RDMA_DEVICES = _rdma_devices
 
 
-def _rdma_available(hosts: list[str] | tuple[str, ...], *, ssh_prefix: str = "") -> bool:
+def _rdma_available(
+    hosts: list[str] | tuple[str, ...], *, ssh_prefix: str = ""
+) -> bool:
     """True when every host reports at least one RDMA device."""
 
     if not hosts:
@@ -386,7 +402,9 @@ def detect_transports(
                 dict.fromkeys(f"{ssh_prefix}{hosts[i]}" for i, _ in tb_edges)
             )
             speeds_by_source = dict(
-                zip(unique_sources, _map_bounded(_extract_tb_link_speed, unique_sources))
+                zip(
+                    unique_sources, _map_bounded(_extract_tb_link_speed, unique_sources)
+                )
             )
             for i, j in tb_edges:
                 physical_edges.add((i, j))
@@ -805,15 +823,7 @@ def probe_host_interfaces(ssh_hostname: str) -> HostInterfaces:
                 f"Host interface probe failed for {ssh_hostname}: {exc}"
             ) from exc
     else:
-        result = run_ssh_retrying(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=10),
-                ssh_hostname,
-                shlex.join(command),
-            ],
-            timeout=30,
-        )
+        result = _run_ssh_retrying(ssh_hostname, shlex.join(command), timeout=30)
 
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
@@ -935,11 +945,7 @@ def _candidate_links(
 
     links = []
     for kind, source_address, peer_address in sorted(candidates, key=_preference):
-        label = (
-            kind
-            if link_speed_gbps is None
-            else f"{kind} at {link_speed_gbps} Gb/s"
-        )
+        label = kind if link_speed_gbps is None else f"{kind} at {link_speed_gbps} Gb/s"
         links.append(
             SharedLink(
                 source=LinkEndpoint(
@@ -1083,9 +1089,7 @@ def resolve_link_addresses(
     )
 
 
-LinkCommandRunner = Callable[
-    [str, Sequence[str]], subprocess.CompletedProcess[str]
-]
+LinkCommandRunner = Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def _run_link_command(
@@ -1184,9 +1188,7 @@ def _format_directional_failure(
         )
     selected = str(entry.get("selected") or "")
     detail = (
-        f"route uses {selected}"
-        if selected
-        else "the host reported no usable route"
+        f"route uses {selected}" if selected else "the host reported no usable route"
     )
     return (
         f"{local_host} cannot use {local_interface} to reach "
