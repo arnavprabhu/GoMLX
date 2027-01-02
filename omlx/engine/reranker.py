@@ -9,22 +9,18 @@ or chat completion.
 """
 
 import asyncio
-import gc
 import logging
-from concurrent.futures import Executor
 from typing import Any, Dict
 
-import mlx.core as mx
-
-from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.reranker import MLXRerankerModel, RerankOutput
-from .base import BaseNonStreamingEngine
+from ._encoder_engine_mixin import EncoderEngineDispatchMixin
+from .base import _DualBackendNonStreamingEngineBase
 from .transformers_engine import TorchRerankerModel
 
 logger = logging.getLogger(__name__)
 
 
-class RerankerEngine(BaseNonStreamingEngine):
+class RerankerEngine(EncoderEngineDispatchMixin, _DualBackendNonStreamingEngineBase):
     """
     Engine for document reranking.
 
@@ -34,6 +30,8 @@ class RerankerEngine(BaseNonStreamingEngine):
     Unlike BaseEngine, this doesn't support streaming or chat
     since reranking is computed in a single forward pass.
     """
+
+    _engine_label = "reranker"
 
     def __init__(
         self,
@@ -55,60 +53,21 @@ class RerankerEngine(BaseNonStreamingEngine):
         self._transformers = transformers
         self._model: MLXRerankerModel | None = None
 
-    def _executor(self) -> Executor:
-        return get_torch_executor() if self._transformers else get_mlx_executor()
-
-    @property
-    def model_name(self) -> str:
-        """Get the model name."""
-        return self._model_name
-
-    @property
-    def processor(self) -> Any:
-        """Get the processor/tokenizer."""
-        return self._model.processor if self._model else None
-
     @property
     def num_labels(self) -> int | None:
         """Get the number of classification labels."""
         return self._model.num_labels if self._model else None
 
-    async def start(self) -> None:
-        """Start the engine (load model if not loaded).
-
-        Model loading runs on the global MLX executor to avoid Metal
-        command buffer races with concurrent BatchGenerator steps.
-        """
-        if self._model is not None:
-            return
-
-        logger.info(f"Starting reranker engine: {self._model_name}")
+    def _create_model(self) -> Any:
         model_class = TorchRerankerModel if self._transformers else MLXRerankerModel
-        self._model = model_class(
-            self._model_name, trust_remote_code=self._trust_remote_code
-        )
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor(), self._model.load)
-        logger.info(f"Reranker engine started: {self._model_name}")
+        return model_class(self._model_name, trust_remote_code=self._trust_remote_code)
 
-    async def stop(self) -> None:
-        """Stop the engine and cleanup resources."""
-        if self._model is None:
-            return
-
-        logger.info(f"Stopping reranker engine: {self._model_name}")
-        model = self._model
-        loop = asyncio.get_running_loop()
+    async def _before_model_clear(
+        self, model: Any, loop: asyncio.AbstractEventLoop
+    ) -> None:
         close = getattr(model, "close", None)
         if callable(close):
             await loop.run_in_executor(self._executor(), close)
-        self._model = None
-
-        gc.collect()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"Reranker engine stopped: {self._model_name}")
 
     async def rerank(
         self,
@@ -176,17 +135,6 @@ class RerankerEngine(BaseNonStreamingEngine):
     def get_stats(self) -> Dict[str, Any]:
         """Get engine statistics."""
         return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
+            **super().get_stats(),
             "num_labels": self.num_labels,
         }
-
-    def get_model_info(self) -> Dict[str, Any]:
-        """Get information about the loaded model."""
-        if self._model is None:
-            return {"loaded": False, "model_name": self._model_name}
-        return self._model.get_model_info()
-
-    def __repr__(self) -> str:
-        status = "running" if self._model is not None else "stopped"
-        return f"<RerankerEngine model={self._model_name} status={status}>"

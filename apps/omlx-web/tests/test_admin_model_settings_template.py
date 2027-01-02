@@ -1388,9 +1388,16 @@ def test_progressive_model_settings_modal_structure_and_i18n():
         "modal.model_settings.experimental_warning_title",
         "modal.model_settings.experimental_warning_body",
         "modal.model_settings.status.all_validated",
+        "modal.model_settings.status.unsaved_changes",
         "modal.model_settings.status.dismiss",
         "modal.model_settings.close_modal",
+        "modal.model_settings.unsaved_dialog_title",
+        "modal.model_settings.unsaved_dialog_message",
+        "modal.model_settings.discard_changes",
+        "modal.model_settings.keep_editing",
     )
+    assert "modal.model_settings.status.unsaved_changes" in modal_html
+    assert "modelSettingsDirty" in modal_html
     from omlx_web import routes as webui
 
     for path in sorted((root / "omlx_web/i18n").glob("*.json")):

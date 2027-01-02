@@ -613,6 +613,8 @@
 
             // Model settings modal
             showModelSettingsModal: false,
+            _modelSettingsBaseline: null,
+            _closingModelSettings: false,
             selectedModel: null,
             moeOffloadFit: null,
             moeOffloadFitUrl: null,
@@ -818,6 +820,7 @@
             logAutoScroll: true,
             logLoading: false,
             logError: '',
+            logActionError: '',
             logFile: 'server.log',
             logAvailableFiles: ['server.log'],
             logTotalLines: 0,
@@ -833,6 +836,8 @@
             _logEtagKey: '',
             _logAnnounceTimer: null,
             _logDetailFocus: null,
+            _logProgrammaticScroll: false,
+            _logProgrammaticScrollTop: null,
 
             // Models sub-tab state
             modelsTab: 'manager',
@@ -864,6 +869,8 @@
             hfTokenInvalid: false,
             _hfRefreshTimer: null,
             hfDeleteConfirm: null,
+            deletingModels: {},
+            _timedErrorTimers: {},
             // Lowercased repo ID -> {files, size} from the last update check.
             hfUpdates: {},
             hfUpdatesChecking: false,
@@ -1273,7 +1280,7 @@
                 window.addEventListener('focus', () => this.refreshOpenModelSettings());
 
                 this._handleBeforeUnload = (event) => {
-                    if (!this.globalSettingsDirty) return;
+                    if (!this.globalSettingsDirty && !(this.showModelSettingsModal && this.modelSettingsDirty)) return;
                     event.preventDefault();
                     event.returnValue = '';
                 };
@@ -2303,7 +2310,7 @@
                     this.closePresetsDrawer();
                     return;
                 }
-                this.closeModelSettings();
+                return this.closeModelSettings();
             },
 
             modelSettingsPerformanceActiveCount() {
@@ -2918,7 +2925,6 @@
                     const ok = await this._mcpAction('/admin/api/mcp/reconnect', {
                         body: { server: serverName },
                         fallbackErrorKey: 'settings.mcp.reconnect_failed',
-                        successToastMessage: window.t('settings.mcp.reconnect_success').replace('{server}', serverName),
                     });
                     if (ok) {
                         const updated = this.mcpStatus.servers.find((s) => s.name === serverName);
@@ -2944,7 +2950,6 @@
                 try {
                     const ok = await this._mcpAction('/admin/api/mcp/refresh-tools', {
                         fallbackErrorKey: 'settings.mcp.refresh_tools_failed',
-                        successToastKey: 'settings.mcp.refresh_tools_success',
                     });
                     if (ok && !this.mcpError) {
                         const count = Number(this.mcpStatus.tools_count ?? this.mcpStatus.tools.length ?? 0);
@@ -3328,6 +3333,9 @@
                 this.clearModelActionError(modelId);
                 if (err && err.action === 'unload') {
                     return this.unloadModel(modelId);
+                }
+                if (err && err.action === 'delete') {
+                    return this.deleteHFModel(modelId);
                 }
                 return this.loadModel(modelId);
             },
@@ -4675,6 +4683,7 @@
                         return;
                     }
                     Object.assign(this.modelSettings, patch);
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                     const model = this.models.find(item => item.id === this.selectedModel.id);
                     if (model && res.data.settings) {
                         model.settings = { ...res.data.settings };
@@ -4918,24 +4927,64 @@
                 }
             },
 
+            get modelSettingsDirty() {
+                if (this.prefillHelper?.applied) return true;
+                if (!this._modelSettingsBaseline) return false;
+                return JSON.stringify(this.modelSettings) !== this._modelSettingsBaseline;
+            },
+
+            async confirmDiscardModelSettings() {
+                if (typeof window.omlxConfirm !== 'function') return true;
+                return Boolean(await window.omlxConfirm({
+                    title: window.t('modal.model_settings.unsaved_dialog_title'),
+                    message: window.t('modal.model_settings.unsaved_dialog_message'),
+                    confirmLabel: window.t('modal.model_settings.discard_changes'),
+                    cancelLabel: window.t('modal.model_settings.keep_editing'),
+                    variant: 'danger',
+                }));
+            },
+
             // Cancel undoes an applied helper choice; Save keeps it.
-            closeModelSettings() {
+            async closeModelSettings() {
+                if (this._closingModelSettings) return false;
+                if (this.modelSettingsDirty) {
+                    const confirmed = await this.confirmDiscardModelSettings();
+                    if (!confirmed) return false;
+                }
+                const model = this.selectedModel;
+                const body = this.prefillHelper.original;
+                if (this.prefillHelper.applied && model && body) {
+                    this._closingModelSettings = true;
+                    this.modelSettingsSaveError = '';
+                    try {
+                        const res = await this._apiJson(
+                            `/admin/api/models/${encodeURIComponent(model.id)}/settings`,
+                            {
+                                method: 'PUT',
+                                body,
+                                fallbackErrorKey: 'js.error.save_model_settings_failed',
+                            },
+                        );
+                        if (res.redirected) return false;
+                        if (!res.ok) {
+                            if (res.error) console.error('Failed to roll back prefill helper:', res.error);
+                            this.modelSettingsSaveError = res.errorMessage || window.t('js.error.save_model_settings_failed');
+                            return false;
+                        }
+                        model.settings = { ...(model.settings || {}), ...body };
+                        this.prefillHelper.applied = false;
+                    } finally {
+                        this._closingModelSettings = false;
+                    }
+                } else {
+                    this.prefillHelper.applied = false;
+                }
                 this.showModelSettingsModal = false;
                 this.clearModelSettingsSearch();
                 this.presetsDrawerOpen = false;
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
-                const model = this.selectedModel;
-                const body = this.prefillHelper.original;
-                if (!this.prefillHelper.applied || !model || !body) return;
-                this.prefillHelper.applied = false;
-                fetch(`/admin/api/models/${encodeURIComponent(model.id)}/settings`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                }).then((resp) => {
-                    if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
-                }).catch(() => { /* network error */ });
+                return true;
             },
 
             prefillHelperTakeoverText(device) {
@@ -5531,6 +5580,7 @@
                     if (res.ok) {
                         // Refresh the model list to update badges
                         await this.loadModels();
+                        this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                         this.prefillHelper.applied = false;
                         this.presetsDrawerOpen = false;
                         this._presetsDrawerOpener = null;
@@ -5695,6 +5745,7 @@
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
+                    this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                 }
                 await this.loadModels();
                 if (this.selectedModel) {
@@ -7026,9 +7077,10 @@
             async _clearCache(url, confirmField, errKey, sourceEl = null) {
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
-                    method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
+                    method: 'POST', redirectOn401: true, fallbackErrorKey: errKey, alertError: true,
                 });
                 this[confirmField] = false;
+                if (res.redirected) return;
                 if (res.ok) await this.loadStats();
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
@@ -7039,11 +7091,11 @@
             },
 
             async clearStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', 'js.error.clear_stats_failed', sourceEl);
             },
 
             async clearAlltimeStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', 'js.error.clear_alltime_stats_failed', sourceEl);
             },
 
             async clearSsdCache(sourceEl = null) {
@@ -7051,7 +7103,7 @@
             },
 
             async clearHotCache(sourceEl = null) {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', 'js.error.clear_hot_cache_failed', sourceEl);
             },
 
             isTelemetryPaused() {
@@ -9149,6 +9201,7 @@
                 if (this.logFile) params.append('file', this.logFile);
                 await this._downloadAdminBlob(`/admin/api/logs/download?${params}`, {
                     busyField: 'logDownloading',
+                    errorField: 'logActionError',
                     fallbackFilename: this.logFile || 'server.log',
                     fallbackErrorKey: 'js.error.download_log_failed',
                 });
@@ -9157,6 +9210,7 @@
             async exportDiagnostics() {
                 await this._downloadAdminBlob('/admin/api/diagnostics/bundle', {
                     busyField: 'logExporting',
+                    errorField: 'logActionError',
                     fallbackFilename: 'omlx-diagnostics.zip',
                     fallbackErrorKey: 'js.error.export_diagnostics_failed',
                 });
@@ -9259,17 +9313,57 @@
                 if (row && row.offsetHeight) this.logRowHeight = row.offsetHeight;
             },
 
+            toggleLogAutoScroll() {
+                this.logAutoScroll = !this.logAutoScroll;
+                if (this.logAutoScroll) {
+                    this.$nextTick(() => this.scrollLogToEdge());
+                }
+            },
+
             onLogScroll(event) {
-                this.logScrollTop = event.target.scrollTop;
-                if (event.target.clientHeight) this.logViewportHeight = event.target.clientHeight;
+                const target = event.target;
+                this.logScrollTop = target.scrollTop;
+                if (target.clientHeight) this.logViewportHeight = target.clientHeight;
+                if (this._logProgrammaticScroll) return;
+                if (this._logProgrammaticScrollTop !== null) {
+                    const expectedTop = this._logProgrammaticScrollTop;
+                    this._logProgrammaticScrollTop = null;
+                    if (target.scrollTop === expectedTop) return;
+                }
+                if (
+                    this.logAutoScroll &&
+                    target.clientHeight > 0 &&
+                    typeof target.scrollHeight === 'number' &&
+                    target.scrollHeight > target.clientHeight
+                ) {
+                    const threshold = this.logRowHeight || 30;
+                    const distanceFromBottom =
+                        target.scrollHeight - (target.scrollTop + target.clientHeight);
+                    if (distanceFromBottom > threshold) {
+                        this.logAutoScroll = false;
+                    }
+                }
             },
 
             // Bottom while auto-scroll is on, otherwise the top.
             scrollLogToEdge() {
-                for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
-                    if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                this._logProgrammaticScroll = true;
+                try {
+                    for (const el of [this.$refs.logViewport, this.$refs.logTextarea]) {
+                        if (el) el.scrollTop = this.logAutoScroll ? el.scrollHeight : 0;
+                    }
+                    if (this.$refs.logViewport) {
+                        this.logScrollTop = this.$refs.logViewport.scrollTop;
+                        this._logProgrammaticScrollTop = this.$refs.logViewport.scrollTop;
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => {
+                                this._logProgrammaticScrollTop = null;
+                            });
+                        }
+                    }
+                } finally {
+                    this._logProgrammaticScroll = false;
                 }
-                if (this.$refs.logViewport) this.logScrollTop = this.$refs.logViewport.scrollTop;
             },
 
             async loadLogs({ background = false } = {}) {
@@ -9279,8 +9373,10 @@
 
                 const reqSeq = ++this._logRequestSeq;
                 this._logInFlight = true;
-                this.logLoading = true;
-                this.logError = '';
+                if (!background) {
+                    this.logLoading = true;
+                    this.logError = '';
+                }
 
                 try {
                     const currentFile = this.logFile || 'server.log';
@@ -9314,6 +9410,7 @@
                             this._logEtag = nextEtag;
                             this._logEtagKey = etagKey;
                         }
+                        this.logError = '';
                         this.logLastUpdated = new Date().toLocaleTimeString();
                         return;
                     }
@@ -9323,6 +9420,7 @@
                         const nextEtag = res.headers?.get?.('ETag');
                         this._logEtag = nextEtag || null;
                         this._logEtagKey = etagKey;
+                        this.logError = '';
                         this.logContent = data.logs || '';
                         this.logTotalLines = data.total_lines;
                         this.logAvailableFiles = data.available_files || ['server.log'];
@@ -10502,6 +10600,7 @@
             },
 
             async deleteHFModel(modelName, sourceEl = null) {
+                if (!modelName || this.deletingModels[modelName]) return;
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const row = sourceEl?.closest?.('[data-model-row]') || null;
                 const listEl = row?.closest?.('[data-model-list]')
@@ -10511,27 +10610,41 @@
                 const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
                 const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
                 const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
-                this.hfDeleteConfirm = null;
+                this.clearModelActionError(modelName);
+                if (this.hfDeleteConfirm === modelName) {
+                    this.hfDeleteConfirm = null;
+                }
+                this.deletingModels = { ...this.deletingModels, [modelName]: true };
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     '#main-content',
                 ], { nextTick });
+                let redirected = false;
                 try {
-                    const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
+                    const res = await this._apiJson(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
+                        redirectOn401: true,
+                        fallbackErrorKey: 'js.error.delete_model_failed',
                     });
-                    if (response.ok) {
+                    if (res.redirected) {
+                        redirected = true;
+                        return;
+                    }
+                    if (res.ok) {
                         await this.refreshManagerModels({ silent: true });
                     } else {
-                        const data = await response.json();
-                        this.hfError = data.detail || window.t('js.error.delete_model_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        this.setModelActionError(
+                            modelName,
+                            'delete',
+                            res.errorMessage || window.t('js.error.delete_model_failed'),
+                        );
                     }
-                } catch (err) {
-                    console.error('Failed to delete model:', err);
-                    this.hfError = window.t('js.error.delete_model_connection');
-                    setTimeout(() => { this.hfError = ''; }, 5000);
+                } finally {
+                    const next = { ...this.deletingModels };
+                    delete next[modelName];
+                    this.deletingModels = next;
                 }
+                if (redirected) return;
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     () => {
@@ -11246,8 +11359,18 @@
             // =================================================================
 
             setTimedError(field, message) {
+                if (!this._timedErrorTimers) this._timedErrorTimers = {};
+                if (this._timedErrorTimers[field]) {
+                    clearTimeout(this._timedErrorTimers[field]);
+                    delete this._timedErrorTimers[field];
+                }
                 this[field] = message;
-                setTimeout(() => { this[field] = ''; }, 5000);
+                if (message) {
+                    this._timedErrorTimers[field] = setTimeout(() => {
+                        delete this._timedErrorTimers[field];
+                        this[field] = '';
+                    }, 5000);
+                }
             },
 
             async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {

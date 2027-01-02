@@ -1525,8 +1525,9 @@ class OffloadAdmissionSummary:
 
     def admission_bytes(self, full_size: int, resident_fraction: float = 0.25) -> int:
         """Compute admission-time bytes in memory for a resident fraction."""
+        clamped_full = max(0, full_size)
         if not self.containers and not self.fixed_saved:
-            return full_size
+            return clamped_full
         try:
             saved = float(self.fixed_saved)
             for total_bytes, n in self.containers:
@@ -1535,11 +1536,11 @@ class OffloadAdmissionSummary:
                 )
                 saved += total_bytes * (1.0 - capacity / n)
             if saved <= 0:
-                return full_size
-            return full_size - int(saved)
+                return clamped_full
+            return max(0, clamped_full - int(saved))
         except Exception:
             logger.debug("offload admission estimate failed", exc_info=True)
-            return full_size
+            return clamped_full
 
 
 _EMPTY_ADMISSION_SUMMARY = OffloadAdmissionSummary(minimum_experts=8, containers=())

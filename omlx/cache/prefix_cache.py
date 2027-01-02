@@ -1715,7 +1715,7 @@ class BlockAwarePrefixCache:
                     break
 
             # Set block metadata
-            block.token_count = len(block_tokens)
+            self.paged_cache.set_block_token_count(block, len(block_tokens))
             block_table.block_ids.append(block.block_id)
             block_table.num_tokens += len(block_tokens)
 
@@ -2121,7 +2121,9 @@ class BlockAwarePrefixCache:
                         cached_block = self.paged_cache.allocate_block()
                         if cached_block is not None:
                             cached_block.block_hash = block_hash
-                            cached_block.token_count = token_count
+                            self.paged_cache.set_block_token_count(
+                                cached_block, token_count
+                            )
                             cached_block.ref_count = 0
                             self.paged_cache.cached_block_hash_to_block.insert(
                                 block_hash, cached_block
@@ -3221,8 +3223,7 @@ class BlockAwarePrefixCache:
         if type(tensor) is mx.array:
             return mx.array(tensor)
         try:
-            if hasattr(mx, "copy"):
-                return mx.copy(tensor)
+            return mx.copy(tensor)
         except Exception:
             pass
 

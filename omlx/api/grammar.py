@@ -26,6 +26,7 @@ The processor supports two usage modes:
 
 import logging
 import re
+from collections.abc import Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -51,6 +52,105 @@ def with_tool_call_alternative(
         ],
     }
     return {"type": "or", "elements": [fmt, tool_branch]}
+
+
+def forced_tool_call_format(
+    tool_names: Sequence[str],
+    tool_call_start: str,
+    tool_call_end: str | None = None,
+) -> dict:
+    """Build an xgrammar structural-tag format requiring a tool call from ``tool_names``."""
+    names = sorted({name for name in tool_names if isinstance(name, str) and name})
+    if not names:
+        raise ValueError("forced_tool_call_format requires at least one tool name")
+
+    escaped_names = "|".join(re.escape(name) for name in names)
+    ws = {"type": "regex", "pattern": r"[ \t\r\n]*"}
+    properties = {
+        "name": {"type": "string", "enum": names},
+        "arguments": {"type": "object"},
+    }
+    json_object_schemas = [
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "type": "object",
+                "properties": {key: properties[key] for key in order},
+                "required": ["name"],
+            },
+        }
+        for order in (("name", "arguments"), ("arguments", "name"))
+    ]
+    json_array_schema = {
+        "type": "json_schema",
+        "json_schema": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": names},
+                    "arguments": {"type": "object"},
+                },
+                "required": ["name"],
+            },
+        },
+    }
+
+    if tool_call_end:
+        end_ws: dict = {
+            "type": "regex",
+            "pattern": rf"[ \t\r\n]*{re.escape(tool_call_end)}",
+        }
+        xml_tail: dict = {
+            "type": "tag",
+            "begin": "",
+            "content": {"type": "any_text"},
+            "end": tool_call_end,
+        }
+    else:
+        end_ws = ws
+        xml_tail = {"type": "any_text"}
+
+    json_branches = [
+        {"type": "sequence", "elements": [schema, end_ws]}
+        for schema in (*json_object_schemas, json_array_schema)
+    ]
+    non_json_branch: dict = {
+        "type": "sequence",
+        "elements": [
+            {
+                "type": "regex",
+                "pattern": (
+                    rf"(?:<function=(?:{escaped_names})>"
+                    rf"|<[^>\n]*invoke[ \t]+name=\"(?:{escaped_names})\"[^>]*>"
+                    rf"|call:(?:{escaped_names})\{{"
+                    rf"|(?:{escaped_names})[ \t\r\n]*<arg_key>)"
+                ),
+            },
+            xml_tail,
+        ],
+    }
+    body_branches: list[dict] = [*json_branches, non_json_branch]
+    if tool_call_end:
+        body_branches.append(
+            {
+                "type": "regex",
+                "pattern": rf"(?:{escaped_names})[ \t\r\n]*{re.escape(tool_call_end)}",
+            }
+        )
+
+    call: dict = {
+        "type": "sequence",
+        "elements": [
+            {
+                "type": "regex",
+                "pattern": rf"[ \t\r\n]*{re.escape(tool_call_start)}[ \t\r\n]*",
+            },
+            {"type": "or", "elements": body_branches},
+        ],
+    }
+    return {"type": "sequence", "elements": [{"type": "plus", "content": call}, ws]}
 
 
 def create_grammar_compiler(

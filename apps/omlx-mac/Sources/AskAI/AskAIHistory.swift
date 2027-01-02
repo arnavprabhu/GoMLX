@@ -373,11 +373,13 @@ actor AskAIHistoryPersistence {
         guard !batch.upserts.isEmpty || !batch.deletes.isEmpty || !batch.isPartialIndex else { return }
         ensureDirectories()
 
+        let previousEntries: [IndexEntry]
         let finalEntries: [IndexEntry]
         var deletedIDs = batch.deletes
 
         if batch.isPartialIndex {
-            var merged = loadIndexEntries()
+            previousEntries = loadIndexEntries()
+            var merged = previousEntries
             merged.removeAll { deletedIDs.contains($0.id) }
             for thread in batch.upserts {
                 let entry = IndexEntry(from: thread)
@@ -392,7 +394,20 @@ actor AskAIHistoryPersistence {
             let afterIDs = Set(finalEntries.map(\.id))
             deletedIDs.formUnion(beforeIDs.subtracting(afterIDs))
         } else {
+            previousEntries = (deletedIDs.isEmpty && !batch.upserts.isEmpty) ? readExistingIndexEntries() : []
             finalEntries = normalizeEntries(batch.indexEntries)
+        }
+
+        let previousByID = Dictionary(
+            previousEntries.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let droppedBlobs = batch.upserts.contains { thread in
+            guard let previous = previousByID[thread.id] else { return false }
+            let previousBlobs = Set(previous.referencedBlobNames)
+            guard !previousBlobs.isEmpty else { return false }
+            let currentBlobs = Set(IndexEntry(from: thread).referencedBlobNames)
+            return !previousBlobs.isSubset(of: currentBlobs)
         }
 
         let activeIDs = Set(finalEntries.map(\.id))
@@ -407,7 +422,7 @@ actor AskAIHistoryPersistence {
 
         writeIndex(finalEntries)
 
-        if !deletedIDs.isEmpty {
+        if !deletedIDs.isEmpty || droppedBlobs {
             garbageCollect(activeEntries: finalEntries, activeIDs: activeIDs)
         }
     }
@@ -509,6 +524,15 @@ actor AskAIHistoryPersistence {
     func barrier() {}
 
     // MARK: - Private Disk Helpers
+
+    private func readExistingIndexEntries() -> [IndexEntry] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: indexURL.path),
+              let data = try? Data(contentsOf: indexURL),
+              let index = try? makeDecoder().decode(HistoryIndex.self, from: data)
+        else { return [] }
+        return normalizeEntries(index.threads)
+    }
 
     private func loadIndexEntries() -> [IndexEntry] {
         let fm = FileManager.default
@@ -704,14 +728,25 @@ actor AskAIHistoryPersistence {
 @MainActor
 @Observable
 final class AskAIHistoryStore {
+    struct PendingDeletion: Equatable, Sendable {
+        let thread: AskAIHistoryThread
+        let originalIndex: Int
+        fileprivate let wasHydrated: Bool
+        fileprivate let pendingUpsert: AskAIHistoryThread?
+    }
+
     nonisolated static let maxThreads = 50
+    nonisolated static let defaultUndoGraceDuration: Duration = .seconds(6)
 
     private(set) var threads: [AskAIHistoryThread] = []
     private(set) var hasLoaded = false
+    private(set) var pendingDeletion: PendingDeletion?
 
     @ObservationIgnored let url: URL
     @ObservationIgnored let persistence: AskAIHistoryPersistence
+    @ObservationIgnored let undoGraceDuration: Duration
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var undoTimerTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var hydratedThreadIDs = Set<UUID>()
     @ObservationIgnored private var threadVersions: [UUID: Int] = [:]
@@ -721,8 +756,12 @@ final class AskAIHistoryStore {
     @ObservationIgnored private var indexDirty = false
     @ObservationIgnored private var inFlightWriteCount = 0
 
-    init(url: URL = AppConfig.appSupportURL().appendingPathComponent("ask-ai-history.json")) {
+    init(
+        url: URL = AppConfig.appSupportURL().appendingPathComponent("ask-ai-history.json"),
+        undoGraceDuration: Duration = AskAIHistoryStore.defaultUndoGraceDuration
+    ) {
         self.url = url
+        self.undoGraceDuration = undoGraceDuration
         self.persistence = AskAIHistoryPersistence(legacyURL: url, maxThreads: Self.maxThreads)
     }
 
@@ -743,6 +782,11 @@ final class AskAIHistoryStore {
 
     func upsert(_ thread: AskAIHistoryThread) {
         guard !thread.turns.isEmpty else { return }
+        if pendingDeletion?.thread.id == thread.id {
+            undoTimerTask?.cancel()
+            undoTimerTask = nil
+            pendingDeletion = nil
+        }
         if let index = threads.firstIndex(where: { $0.id == thread.id }) {
             if hydratedThreadIDs.contains(thread.id), threads[index] == thread {
                 return
@@ -779,10 +823,71 @@ final class AskAIHistoryStore {
     }
 
     func delete(_ id: UUID) {
-        let before = threads.count
-        threads.removeAll { $0.id == id }
-        guard threads.count != before else { return }
-        hydratedThreadIDs.remove(id)
+        commitPendingDeletion()
+        guard let index = threads.firstIndex(where: { $0.id == id }) else { return }
+        let removed = threads.remove(at: index)
+        let wasHydrated = hydratedThreadIDs.remove(id) != nil
+        let stagedUpsert = pendingUpserts.removeValue(forKey: id)
+        pendingDeletion = PendingDeletion(
+            thread: removed,
+            originalIndex: index,
+            wasHydrated: wasHydrated,
+            pendingUpsert: stagedUpsert
+        )
+        let graceDuration = undoGraceDuration
+        undoTimerTask?.cancel()
+        undoTimerTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: graceDuration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.undoTimerTask = nil
+            guard self.stagePendingDeletionForDisk() else { return }
+            self.saveTask?.cancel()
+            self.saveTask = nil
+            await self.writePendingInBackground()
+        }
+    }
+
+    @discardableResult
+    func undoPendingDeletion() -> AskAIHistoryThread? {
+        undoTimerTask?.cancel()
+        undoTimerTask = nil
+        guard let staged = pendingDeletion else { return nil }
+        pendingDeletion = nil
+
+        let insertIndex = min(staged.originalIndex, threads.count)
+        threads.insert(staged.thread, at: insertIndex)
+        threads = Self.normalized(threads)
+
+        if staged.wasHydrated {
+            hydratedThreadIDs.insert(staged.thread.id)
+        }
+        if let upsert = staged.pendingUpsert {
+            pendingUpserts[staged.thread.id] = upsert
+            indexDirty = true
+            scheduleSave()
+        }
+        return staged.thread
+    }
+
+    func commitPendingDeletion() {
+        undoTimerTask?.cancel()
+        undoTimerTask = nil
+        guard stagePendingDeletionForDisk() else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        Task { [weak self] in
+            await self?.writePendingInBackground()
+        }
+    }
+
+    private func stagePendingDeletionForDisk() -> Bool {
+        guard let staged = pendingDeletion else { return false }
+        pendingDeletion = nil
+        let id = staged.thread.id
         threadVersions[id, default: 0] += 1
         pendingUpserts.removeValue(forKey: id)
         pendingDeletes.insert(id)
@@ -790,7 +895,7 @@ final class AskAIHistoryStore {
             deletedBeforeLoad.insert(id)
         }
         indexDirty = true
-        scheduleSave()
+        return true
     }
 
     /// Returns a hydrated thread immediately when it is already in memory and
@@ -829,6 +934,9 @@ final class AskAIHistoryStore {
 
     /// Writes pending changes now. Called synchronously on app termination.
     func flush() {
+        undoTimerTask?.cancel()
+        undoTimerTask = nil
+        _ = stagePendingDeletionForDisk()
         saveTask?.cancel()
         saveTask = nil
         let snapshot = takePendingBatch()
@@ -854,6 +962,9 @@ final class AskAIHistoryStore {
 
     /// Async flush for callers and tests that can await background persistence.
     func flushAsync() async {
+        undoTimerTask?.cancel()
+        undoTimerTask = nil
+        _ = stagePendingDeletionForDisk()
         saveTask?.cancel()
         saveTask = nil
         let snapshot = takePendingBatch()
@@ -882,7 +993,9 @@ final class AskAIHistoryStore {
         var diskIDs = Set<UUID>()
         for diskThread in diskThreads {
             diskIDs.insert(diskThread.id)
-            if deletedBeforeLoad.contains(diskThread.id) || localByID[diskThread.id] != nil {
+            if deletedBeforeLoad.contains(diskThread.id)
+                || pendingDeletion?.thread.id == diskThread.id
+                || localByID[diskThread.id] != nil {
                 continue
             }
             merged.append(diskThread)
@@ -890,7 +1003,10 @@ final class AskAIHistoryStore {
         deletedBeforeLoad.removeAll()
 
         let normalized = Self.normalized(merged)
-        let keptIDs = Set(normalized.map(\.id))
+        var keptIDs = Set(normalized.map(\.id))
+        if let stagedID = pendingDeletion?.thread.id {
+            keptIDs.insert(stagedID)
+        }
         let evictedDiskIDs = diskIDs.subtracting(keptIDs)
         threads = normalized
 
@@ -923,7 +1039,11 @@ final class AskAIHistoryStore {
         guard !pendingUpserts.isEmpty || !pendingDeletes.isEmpty || indexDirty else { return nil }
         let upserts = Array(pendingUpserts.values)
         let deletes = pendingDeletes
-        let entries = threads.map { IndexEntry(from: $0) }
+        var persistedThreads = threads
+        if let staged = pendingDeletion {
+            persistedThreads.append(staged.thread)
+        }
+        let entries = persistedThreads.map { IndexEntry(from: $0) }
         var versions: [UUID: Int] = [:]
         for thread in upserts {
             versions[thread.id] = threadVersions[thread.id, default: 0]
