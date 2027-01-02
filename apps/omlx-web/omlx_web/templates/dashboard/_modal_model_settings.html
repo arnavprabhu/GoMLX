@@ -1210,14 +1210,9 @@
                                                 {{ t('modal.model_settings.qwen_ane_tune_again') }}
                                             </button>
                                     </div>
-                                    <p x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason"
-                                       x-cloak
-                                       :class="aneTuning.status?.status === 'error' ? 'text-red-600' : 'text-amber-700'"
-                                       class="text-xs"
-                                       x-text="aneTuning.status?.termination_reason"></p>
-
-                                    <p x-show="aneTuningForSelectedModel() && aneTuning.error"
-                                       x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></p>
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'", kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'", kind='status', cls='text-xs text-amber-700', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner('aneTuningForSelectedModel() && aneTuning.error', kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.error"') %}{% endcall %}
                                 </div>
 {% endmacro %}
                                 {{ ane_tuning_controls() }}

@@ -6007,3 +6007,219 @@ def test_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety():
         mutated_violation=mut_violation,
     )
     assert eval_int(m, n_blocks) == 0
+
+
+def test_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():
+    """INV-Q58: _search_wls_scales scores init_scales first and rejects non-finite updates."""
+    e_init, e_cand, e_refit = z3.Reals("e_init_q58 e_cand_q58 e_refit_q58")
+    init_fin, cand_fin, refit_fin = z3.Bools("init_fin_q58 cand_fin_q58 refit_fin_q58")
+    s_cand_fin, s_refit_fin = z3.Bools("s_cand_fin_q58 s_refit_fin_q58")
+
+    # Extended-real error representation: (is_finite, val) where is_finite=False
+    # covers +inf, -inf, or NaN; init_err non-finite maps to +inf sentinel.
+    base_premises = [
+        e_init >= 0,
+        e_cand >= 0,
+        e_refit >= 0,
+    ]
+
+    # Post-fix model: best_err initialized from _score(best_s) when finite, else +inf.
+    best_fin_0 = init_fin
+    best_err_0 = e_init
+
+    take_cand = z3.And(
+        s_cand_fin,
+        cand_fin,
+        z3.Or(z3.Not(best_fin_0), e_cand < best_err_0),
+    )
+    best_fin_1 = z3.If(take_cand, z3.BoolVal(True), best_fin_0)
+    best_err_1 = z3.If(take_cand, e_cand, best_err_0)
+
+    take_refit = z3.And(
+        s_refit_fin,
+        refit_fin,
+        z3.Or(z3.Not(best_fin_1), e_refit < best_err_1),
+    )
+    best_fin_2 = z3.If(take_refit, z3.BoolVal(True), best_fin_1)
+    best_err_2 = z3.If(take_refit, e_refit, best_err_1)
+
+    violation = z3.Or(
+        z3.And(init_fin, z3.Not(best_fin_2)),
+        z3.And(init_fin, best_err_2 > e_init),
+        z3.And(s_cand_fin, cand_fin, z3.Not(best_fin_2)),
+        z3.And(s_cand_fin, cand_fin, best_err_2 > e_cand),
+        z3.And(s_refit_fin, refit_fin, z3.Not(best_fin_2)),
+        z3.And(s_refit_fin, refit_fin, best_err_2 > e_refit),
+    )
+
+    # Mutation A (pre-fix): leave init_scales unscored (best_err initialized to +inf),
+    # so the first finite candidate overwrites an exact/better init_scales.
+    mut_take_cand = z3.And(s_cand_fin, cand_fin)
+    mut_fin_1 = z3.If(mut_take_cand, z3.BoolVal(True), z3.BoolVal(False))
+    mut_err_1 = z3.If(mut_take_cand, e_cand, e_init)
+    mut_take_refit = z3.And(
+        s_refit_fin,
+        refit_fin,
+        z3.Or(z3.Not(mut_fin_1), e_refit < mut_err_1),
+    )
+    mut_fin_2 = z3.If(mut_take_refit, z3.BoolVal(True), mut_fin_1)
+    mut_err_2 = z3.If(mut_take_refit, e_refit, mut_err_1)
+    mut_violation_init = z3.Or(
+        z3.And(init_fin, z3.Not(mut_fin_2)),
+        z3.And(init_fin, mut_err_2 > e_init),
+    )
+    m_init = assert_proven_invariant(
+        name="INV-Q58-wls-initial-scale-scoring",
+        premises=base_premises,
+        violation=violation,
+        mutated_violation=mut_violation_init,
+    )
+    assert eval_bool(m_init, init_fin)
+
+    # Mutation B (pre-fix): omit finiteness guard on candidate update, allowing a
+    # non-finite candidate error (e.g. -inf) to overwrite a finite best_err.
+    cand_is_neg_inf = z3.Bool("cand_is_neg_inf_q58")
+    mut_b_take = z3.Or(cand_is_neg_inf, z3.And(cand_fin, e_cand < best_err_0))
+    mut_b_fin = z3.If(mut_b_take, cand_fin, best_fin_0)
+    assert_proven_invariant(
+        name="INV-Q58-wls-nonfinite-guard",
+        premises=[
+            *base_premises,
+            init_fin,
+            z3.Implies(cand_is_neg_inf, z3.Not(cand_fin)),
+        ],
+        violation=z3.And(init_fin, z3.Not(best_fin_1)),
+        mutated_violation=z3.And(init_fin, z3.Not(mut_b_fin)),
+    )
+
+
+def test_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
+    """INV-Q59: _validate_cd_sweep_step and _run_gpu_cd_refinement._decode_q match rounded LUT commits."""
+    n_lev = z3.Int("n_lev_q59")
+    k = z3.Int("k_q59")
+    frac = z3.Real("frac_q59")
+    w_target, last_obj = z3.Reals("w_target_q59 last_obj_q59")
+
+    # Fractional candidate c = k + frac in [0, n_lev - 1], with strictly increasing LUT(i) = i.
+    c_val = z3.ToReal(k) + frac
+    idx_trunc = z3_clamp(k, 0, n_lev - 1)
+    idx_round = z3_clamp(
+        z3.If(
+            frac > z3.RealVal("0.5"),
+            k + 1,
+            z3.If(
+                frac < z3.RealVal("0.5"),
+                k,
+                z3.If(k % 2 == 1, k + 1, k),
+            ),
+        ),
+        0,
+        n_lev - 1,
+    )
+
+    # Post-fix: validation, _decode_q, and commit paths all use idx_round.
+    idx_val = idx_round
+    idx_decode = idx_round
+    idx_commit = idx_round
+
+    # Quadratic objective with s=1, H=I: (lut[idx] - w)^2 where lut[i] = i.
+    obj_val = (z3.ToReal(idx_val) - w_target) * (z3.ToReal(idx_val) - w_target)
+    obj_commit = (z3.ToReal(idx_commit) - w_target) * (z3.ToReal(idx_commit) - w_target)
+
+    premises = [
+        n_lev >= 2,
+        n_lev <= 16,
+        k >= 0,
+        k <= n_lev - 1,
+        frac >= 0,
+        frac < 1,
+        c_val <= z3.ToReal(n_lev - 1),
+        last_obj >= 0,
+        obj_val <= last_obj,
+    ]
+    violation = z3.Or(
+        idx_val < 0,
+        idx_val >= n_lev,
+        idx_val != idx_commit,
+        idx_decode != idx_commit,
+        obj_commit > last_obj,
+    )
+
+    # Mutation (pre-fix): validation truncates (idx_trunc) while commit rounds (idx_round).
+    mut_obj_val = (z3.ToReal(idx_trunc) - w_target) * (z3.ToReal(idx_trunc) - w_target)
+    mut_premises = [
+        n_lev >= 2,
+        n_lev <= 16,
+        k >= 0,
+        k <= n_lev - 1,
+        frac >= 0,
+        frac < 1,
+        c_val <= z3.ToReal(n_lev - 1),
+        last_obj >= 0,
+        mut_obj_val <= last_obj,
+    ]
+    mut_violation = z3.Or(
+        idx_trunc != idx_commit,
+        obj_commit > last_obj,
+    )
+    m = assert_proven_invariant(
+        name="INV-Q59-gpu-cd-lut-rounding-parity",
+        premises=premises,
+        violation=violation,
+        mutated_premises=mut_premises,
+        mutated_violation=mut_violation,
+    )
+    assert eval_int(m, idx_trunc) != eval_int(m, idx_commit)
+
+
+def test_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
+    """INV-Q60: _hessian_refine_codes rejects non-finite d_obj (including -inf) and preserves q."""
+    s_j, step, d_val = z3.Reals("s_j_q60 step_q60 d_val_q60")
+    d_is_neg_inf, d_is_pos_inf, d_is_nan = z3.Bools(
+        "d_neg_inf_q60 d_pos_inf_q60 d_nan_q60"
+    )
+
+    # Extended-real classification: mutually exclusive non-finite flags.
+    is_finite = z3.And(z3.Not(d_is_neg_inf), z3.Not(d_is_pos_inf), z3.Not(d_is_nan))
+    lt_zero = z3.If(
+        d_is_nan,
+        z3.BoolVal(False),
+        z3.If(
+            d_is_neg_inf,
+            z3.BoolVal(True),
+            z3.If(d_is_pos_inf, z3.BoolVal(False), d_val < 0),
+        ),
+    )
+
+    # Post-fix predicate from _hessian_refine_codes:
+    # (s_j > 0.0) & (step != 0.0) & mx.isfinite(d_obj) & (d_obj < 0.0)
+    accept = z3.And(s_j > 0, step != 0, is_finite, lt_zero)
+    eff_step = z3.If(accept, step, z3.RealVal(0))
+
+    premises = [
+        z3.Not(z3.And(d_is_neg_inf, d_is_pos_inf)),
+        z3.Not(z3.And(d_is_neg_inf, d_is_nan)),
+        z3.Not(z3.And(d_is_pos_inf, d_is_nan)),
+    ]
+    violation = z3.Or(
+        z3.And(accept, z3.Not(is_finite)),
+        z3.And(accept, d_val >= 0),
+        z3.And(z3.Not(is_finite), eff_step != 0),
+    )
+
+    # Mutation (pre-fix): omit mx.isfinite(d_obj) -> d_obj == -inf satisfies d_obj < 0.0.
+    mut_accept = z3.And(s_j > 0, step != 0, lt_zero)
+    mut_eff_step = z3.If(mut_accept, step, z3.RealVal(0))
+    mut_violation = z3.Or(
+        z3.And(mut_accept, z3.Not(is_finite)),
+        z3.And(z3.Not(is_finite), mut_eff_step != 0),
+    )
+
+    m = assert_proven_invariant(
+        name="INV-Q60-cpu-cd-nonfinite-d-obj-rejection",
+        premises=premises,
+        violation=violation,
+        mutated_violation=mut_violation,
+    )
+    assert eval_bool(m, d_is_neg_inf)
+    assert eval_bool(m, mut_accept)

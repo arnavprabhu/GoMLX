@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -91,40 +92,47 @@ from .utils.proc_memory import get_phys_footprint
 logger = logging.getLogger(__name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    'BaseEngine': ('.engine', 'BaseEngine'),
-    'BatchedEngine': ('.engine', 'BatchedEngine'),
-    'DecisionEngine': ('.engine.decision', 'DecisionEngine'),
-    'EXTERNAL_ENGINES': ('.engine.splash', 'EXTERNAL_ENGINES'),
-    'EmbeddingEngine': ('.engine.embedding', 'EmbeddingEngine'),
-    'OCR_MODEL_GENERATION_DEFAULTS': ('.engine.vlm', 'OCR_MODEL_GENERATION_DEFAULTS'),
-    'RerankerEngine': ('.engine.reranker', 'RerankerEngine'),
-    'STSEngine': ('.engine.sts', 'STSEngine'),
-    'STTEngine': ('.engine.stt', 'STTEngine'),
-    'SplashEngine': ('.engine.splash', 'SplashEngine'),
-    'SplashOptions': ('.engine.splash', 'SplashOptions'),
-    'SplashTarget': ('.engine.splash', 'SplashTarget'),
-    'TRANSFORMERS_ENGINE': ('.engine.transformers_engine', 'TRANSFORMERS_ENGINE'),
-    'TTSEngine': ('.engine.tts', 'TTSEngine'),
-    'TransformersLLMEngine': ('.engine.transformers_llm', 'TransformersLLMEngine'),
-    'VLMBatchedEngine': ('.engine.vlm', 'VLMBatchedEngine'),
-    'attach_specprefill_draft': ('.specprefill.draft', 'attach_specprefill_draft'),
-    'bundled_dflash_draft': ('.utils.model_loading', 'bundled_dflash_draft'),
-    'bundled_dspark_path': ('.patches.minimax_m3_dspark', 'bundled_dspark_path'),
-    'context_bytes_per_row': ('.speculative.dflash', 'context_bytes_per_row'),
-    'dflash_batched_supported': ('.utils.model_loading', 'dflash_batched_supported'),
-    'dflash_draft_for': ('.utils.model_loading', 'dflash_draft_for'),
-    'ernie5_5_draft_head_bytes': ('.patches.ernie5_5.loading', 'draft_head_bytes'),
-    'find_splash_binary': ('.engine.splash', 'find_splash_binary'),
-    'lightning_mtp_supported': ('.utils.model_loading', 'lightning_mtp_supported'),
-    'load_dflash_drafter': ('.speculative.dflash', 'load_dflash_drafter'),
-    'load_minimax_dspark_drafter': ('.patches.minimax_m3_dspark', 'load_minimax_dspark_drafter'),
-    'resolve_splash_target': ('.engine.splash', 'resolve_splash_target'),
-    'scan_splash_ssd_cache': ('.engine.splash', 'scan_ssd_cache'),
-    'splash_draft_to_download': ('.engine.splash', 'splash_draft_to_download'),
-    'splash_memory_estimate': ('.engine.splash', 'splash_memory_estimate'),
-    'splash_repo_id': ('.engine.splash', 'splash_repo_id'),
-    'transformers_engine_problem': ('.engine.transformers_engine', 'transformers_engine_problem'),
-    'yarn_factor': ('.patches.qwen35_yarn', 'yarn_factor'),
+    "BaseEngine": (".engine", "BaseEngine"),
+    "BatchedEngine": (".engine", "BatchedEngine"),
+    "DecisionEngine": (".engine.decision", "DecisionEngine"),
+    "EXTERNAL_ENGINES": (".engine.splash", "EXTERNAL_ENGINES"),
+    "EmbeddingEngine": (".engine.embedding", "EmbeddingEngine"),
+    "OCR_MODEL_GENERATION_DEFAULTS": (".engine.vlm", "OCR_MODEL_GENERATION_DEFAULTS"),
+    "RerankerEngine": (".engine.reranker", "RerankerEngine"),
+    "STSEngine": (".engine.sts", "STSEngine"),
+    "STTEngine": (".engine.stt", "STTEngine"),
+    "SplashEngine": (".engine.splash", "SplashEngine"),
+    "SplashOptions": (".engine.splash", "SplashOptions"),
+    "SplashTarget": (".engine.splash", "SplashTarget"),
+    "TRANSFORMERS_ENGINE": (".engine.transformers_engine", "TRANSFORMERS_ENGINE"),
+    "TTSEngine": (".engine.tts", "TTSEngine"),
+    "TransformersLLMEngine": (".engine.transformers_llm", "TransformersLLMEngine"),
+    "VLMBatchedEngine": (".engine.vlm", "VLMBatchedEngine"),
+    "attach_specprefill_draft": (".specprefill.draft", "attach_specprefill_draft"),
+    "bundled_dflash_draft": (".utils.model_loading", "bundled_dflash_draft"),
+    "bundled_dspark_path": (".patches.minimax_m3_dspark", "bundled_dspark_path"),
+    "context_bytes_per_row": (".speculative.dflash", "context_bytes_per_row"),
+    "dflash_batched_supported": (".utils.model_loading", "dflash_batched_supported"),
+    "dflash_draft_for": (".utils.model_loading", "dflash_draft_for"),
+    "ernie5_5_draft_head_bytes": (".patches.ernie5_5.loading", "draft_head_bytes"),
+    "EXPERT_STREAM_FAMILIES": (".engine.splash", "EXPERT_STREAM_FAMILIES"),
+    "find_splash_binary": (".engine.splash", "find_splash_binary"),
+    "lightning_mtp_supported": (".utils.model_loading", "lightning_mtp_supported"),
+    "load_dflash_drafter": (".speculative.dflash", "load_dflash_drafter"),
+    "load_minimax_dspark_drafter": (
+        ".patches.minimax_m3_dspark",
+        "load_minimax_dspark_drafter",
+    ),
+    "resolve_splash_target": (".engine.splash", "resolve_splash_target"),
+    "scan_splash_ssd_cache": (".engine.splash", "scan_ssd_cache"),
+    "splash_draft_to_download": (".engine.splash", "splash_draft_to_download"),
+    "splash_memory_estimate": (".engine.splash", "splash_memory_estimate"),
+    "splash_repo_id": (".engine.splash", "splash_repo_id"),
+    "transformers_engine_problem": (
+        ".engine.transformers_engine",
+        "transformers_engine_problem",
+    ),
+    "yarn_factor": (".patches.qwen35_yarn", "yarn_factor"),
 }
 
 
@@ -360,6 +368,19 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         logger.warning("Live decode cap update failed", exc_info=True)
 
 
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            pending += (current.__cause__, current.__context__)
+
+
 @dataclass
 class _EntryResidencyCache:
     qwen4_estimate: Qwen4ExpResidencyEstimate | None = None
@@ -576,6 +597,7 @@ class EnginePool:
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
         self.single_model_mode: bool = bool(single_model_mode)
+        self._latest_model_id = ""
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -2045,11 +2067,10 @@ class EnginePool:
         for model_id, info in discovered.items():
             existing = self._entries.get(model_id)
             if existing is not None and (
-                existing.engine is not None or existing.is_loading
+                existing.engine is not None
+                or existing.is_loading
+                or model_id in self._unloading_models
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
                 existing.sym_block = getattr(info, "sym_block", existing.sym_block)
                 existing.clear_residency_cache()
@@ -2082,7 +2103,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded nor loading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
@@ -2091,6 +2111,7 @@ class EnginePool:
             and self._entries[mid].source_type != "cluster"
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
+            and mid not in self._unloading_models
         ]
         for mid in stale:
             del self._entries[mid]
@@ -2906,12 +2927,21 @@ class EnginePool:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
         kv_format = target.kv_format_for(integrations.splash_kv_format)
-        if requested_context and budget < _lazy_import("splash_memory_estimate")(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            kv_format,
-            target.binary.version,
+        splash_decides = (
+            target.family in _lazy_import("EXPERT_STREAM_FAMILIES")
+            and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < _lazy_import("splash_memory_estimate")(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2956,6 +2986,7 @@ class EnginePool:
                 sparse_kv_memory_bytes=int(
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
+                exact_cached_states=integrations.splash_exact_cached_states,
             ),
         )
 
@@ -3882,6 +3913,7 @@ class EnginePool:
                 self._validate_llm_engine_ready(model_id, loaded.engine)
                 if _lease:
                     loaded.in_use += 1
+                self._latest_model_id = model_id
                 return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
@@ -4015,7 +4047,7 @@ class EnginePool:
         finally:
             await self.release_engine(model_id)
 
-    def _find_lru_victim(self) -> str | None:
+    def _find_lru_victim(self, exclude_model_id: str | None = None) -> str | None:
         """
         Find the least recently used non-pinned loaded model.
 
@@ -4028,7 +4060,8 @@ class EnginePool:
         candidates = []
         for mid, e in self._entries.items():
             if (
-                e.engine is None
+                mid == exclude_model_id
+                or e.engine is None
                 or e.effective_is_pinned
                 or mid in self._unloading_models
             ):
@@ -4043,6 +4076,23 @@ class EnginePool:
             return None
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
+
+    def single_model_swap_pending(self, model_id: str) -> bool:
+        return self.single_model_mode and any(
+            e.engine is not None
+            and not e.effective_is_pinned
+            and self._entry_is_busy(e)
+            for mid, e in self._entries.items()
+            if mid != model_id
+        )
+
+    async def _unload_idle_models_except(self, model_id: str) -> list[str]:
+        unloaded = []
+        while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
+            logger.info(f"Single model mode: unloading '{victim}' for '{model_id}'")
+            await self._unload_engine(victim)
+            unloaded.append(victim)
+        return unloaded
 
     @staticmethod
     def _resolve_scheduler_from_engine(engine: object) -> object | None:
@@ -5233,11 +5283,14 @@ class EnginePool:
             async def _fallback_start(
                 fallback_cls: type, start_error: Exception, warn_msg: str, err_prefix: str
             ) -> object:
+                nonlocal engine
                 logger.warning(warn_msg, model_id, start_error)
                 try:
                     await engine.stop()
                 except Exception:
                     pass
+                engine = None
+                _clear_traceback_locals(start_error)
                 gc.collect()
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(
@@ -6016,5 +6069,16 @@ class EnginePool:
             if should_unload:
                 await self._unload_engine(model_id)
                 expired.append(model_id)
+
+        if self.single_model_mode:
+            async with self._lock:
+                latest = self._entries.get(self._latest_model_id)
+                latest_id = (
+                    latest.model_id
+                    if latest is not None and latest.engine is not None
+                    else None
+                )
+            if latest_id is not None:
+                expired += await self._unload_idle_models_except(latest_id)
 
         return expired

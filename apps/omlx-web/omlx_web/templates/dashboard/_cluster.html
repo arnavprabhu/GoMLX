@@ -661,8 +661,8 @@
                     </div>
                 </div>
 
-                <p x-show="accelerator.running" class="mt-4 text-xs text-neutral-500">{{ t('cluster.accelerator.running') }}</p>
-                <p x-show="accelerator.error" class="mt-4 text-xs text-red-700" x-text="accelerator.error"></p>
+                {% call ui.status_banner('accelerator.running', kind='status', cls='mt-4 text-xs text-neutral-500') %}{{ t('cluster.accelerator.running') }}{% endcall %}
+                {% call ui.status_banner('accelerator.error', kind='alert', cls='mt-4 text-xs text-red-700', attrs='x-text="accelerator.error"') %}{% endcall %}
                 <ul x-show="!accelerator.running && acceleratorRows().length"
                     class="mt-4 divide-y divide-neutral-100 border border-neutral-200 rounded-xl overflow-hidden">
                     <template x-for="row in acceleratorRows()" :key="row.key">

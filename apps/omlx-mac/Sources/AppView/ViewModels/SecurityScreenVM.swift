@@ -10,7 +10,17 @@ final class SecurityScreenVM {
     var isLoopbackBindHost: Bool = true
     var subKeys: [SubKeyDTO] = []
     var revokingSubKeys: Set<String> = []
-    var lastError: String?
+    let bannerError = BannerErrorState()
+    var lastError: String? {
+        get { bannerError.displayedError }
+        set {
+            if let newValue {
+                bannerError.setValidationError(newValue)
+            } else {
+                bannerError.dismiss()
+            }
+        }
+    }
 
     func load(client: OMLXClient) async {
         do {
@@ -21,9 +31,12 @@ final class SecurityScreenVM {
                 settings.auth?.allowUnauthenticatedInference ?? false
             self.isLoopbackBindHost = Self.isLoopbackBind(settings.server.host)
             self.subKeys = settings.auth?.subKeys ?? []
-            self.lastError = nil
+            bannerError.clearPollError()
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setPollError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.load(client: client)
+            }
         }
     }
 
@@ -33,10 +46,14 @@ final class SecurityScreenVM {
             // Re-bootstrap the client so subsequent /admin/api/* calls auth
             // with the new key.
             client.configure(host: client.host, port: client.port, apiKey: key)
+            bannerError.clearActionError()
             await load(client: client)
             return true
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                _ = await self.setupApiKey(key: key, confirm: confirm, client: client)
+            }
             return false
         }
     }
@@ -51,10 +68,14 @@ final class SecurityScreenVM {
                     GlobalSettingsPatch(apiKey: key)
                 )
                 client.configure(host: client.host, port: client.port, apiKey: key)
+                bannerError.clearActionError()
                 await load(client: client)
                 return true
             } catch {
-                self.lastError = error.omlxDescription
+                bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                    guard let self, let client else { return }
+                    _ = await self.applyApiKey(key, client: client)
+                }
                 return false
             }
         } else {
@@ -74,10 +95,13 @@ final class SecurityScreenVM {
             _ = try await client.updateGlobalSettings(
                 GlobalSettingsPatch(skipApiKeyVerification: enabled)
             )
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             skipApiKeyVerification = previous
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.setSkipApiKeyVerification(enabled, client: client)
+            }
         }
     }
 
@@ -88,20 +112,27 @@ final class SecurityScreenVM {
             _ = try await client.updateGlobalSettings(
                 GlobalSettingsPatch(allowUnauthenticatedInference: enabled)
             )
-            self.lastError = nil
+            bannerError.clearActionError()
         } catch {
             allowUnauthenticatedInference = previous
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.setAllowUnauthenticatedInference(enabled, client: client)
+            }
         }
     }
 
     func createSubKey(key: String, name: String, client: OMLXClient) async -> Bool {
         do {
             _ = try await client.createSubKey(key: key, name: name)
+            bannerError.clearActionError()
             await load(client: client)
             return true
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                _ = await self.createSubKey(key: key, name: name, client: client)
+            }
             return false
         }
     }
@@ -112,9 +143,13 @@ final class SecurityScreenVM {
         defer { revokingSubKeys.remove(key) }
         do {
             _ = try await client.deleteSubKey(key: key)
+            bannerError.clearActionError()
             await load(client: client)
         } catch {
-            self.lastError = error.omlxDescription
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak client] in
+                guard let self, let client else { return }
+                await self.deleteSubKey(key: key, client: client)
+            }
         }
     }
 

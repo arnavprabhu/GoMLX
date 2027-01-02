@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_map
+from mlx_lm.generate import GenerationBatch, StopSequences
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -1137,8 +1138,16 @@ def test_decode_steps_match_the_ops_path_bit_for_bit(monkeypatch, key_len):
         65537,  # 's': first 1024-partition length
     ],
 )
-@pytest.mark.parametrize("kind", ["qsa", "sparse_head", "all"])
-def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
+@pytest.mark.parametrize(
+    "kind,dtype",
+    [
+        ("qsa", mx.bfloat16),
+        ("sparse_head", mx.bfloat16),
+        ("all", mx.bfloat16),
+        ("qsa", mx.float16),
+    ],
+)
+def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind, dtype):
     if qsa_fast._two_pass_blocks(12, key_len) is None:
         assert qsa_fast._gpu_class() != "d" and not (
             qsa_fast._gpu_class() == "s" and key_len > 8192
@@ -1147,15 +1156,11 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     rng = np.random.default_rng(key_len)
     capacity = key_len + 777
     # Cache-shaped views: a prefix of a larger buffer, as update_and_fetch returns.
-    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(
-        mx.bfloat16
-    )
-    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(
-        mx.bfloat16
-    )
+    keys = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(1)).astype(dtype)
+    values = mx.random.normal((1, 2, capacity, 256), key=mx.random.key(2)).astype(dtype)
     keys, values = keys[:, :, :key_len], values[:, :, :key_len]
     queries = (4 * mx.random.normal((1, 24, 1, 256), key=mx.random.key(3))).astype(
-        mx.bfloat16
+        dtype
     )
     selected = np.zeros(key_len, dtype=bool)
     if kind == "qsa":
@@ -1177,6 +1182,17 @@ def test_masked_decode_sdpa_matches_mlx_bit_for_bit(key_len, kind):
     assert actual is not None
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_indexer_products_do_not_depend_on_the_row_count():
+    bank = mx.random.normal((1, 2048, HEAD_DIM), key=mx.random.key(1))
+    queries = mx.random.normal((1, 4, 4, HEAD_DIM), key=mx.random.key(2))
+    together = qsa_fast._portable_indexer_head_scores(queries, bank, HEAD_DIM)
+    alone = [
+        qsa_fast._portable_indexer_head_scores(queries[:, r : r + 1], bank, HEAD_DIM)
+        for r in range(4)
+    ]
+    assert mx.array_equal(together, mx.concatenate(alone, axis=1)).item()
 
 
 def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
@@ -1723,7 +1739,8 @@ def _make_stub_metal_kernel():
     return _stub
 
 
-def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch, dtype):
     real_gpu_class = qsa_fast._gpu_class()
     monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "s")
     assert qsa_fast._two_pass_blocks_rows(8, 1023) is None
@@ -1741,12 +1758,12 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
     def call_at(past_len):
         n_last = past_len + rows
         mx.random.seed(past_len)
-        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(mx.bfloat16)
-        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
-        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
+        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(dtype)
+        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
+        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(dtype)
         masks = mx.ones((rows, n_last), dtype=mx.bool_)
         gate = mx.sigmoid(mx.random.normal((1, rows, query_heads * head_dim))).astype(
-            mx.bfloat16
+            dtype
         )
         out = qsa_fast.masked_decode_sdpa_rows(q, k, v, masks, gate, scale, past_len)
         return out, q, k, v, masks, gate
@@ -2402,6 +2419,7 @@ def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(monkeypatch, bit
         batch_cache.filter(mx.array([0]))
 
 
+@pytest.mark.native_kernel
 @pytest.mark.parametrize("bits", [8, 4])
 def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     if not (
@@ -2539,3 +2557,136 @@ def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
     diff = (actual - reference).astype(mx.float32)
     rel_err = mx.linalg.norm(diff) / mx.linalg.norm(reference.astype(mx.float32))
     assert rel_err.item() < 1e-2
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_gather_dequant_affine_kv_rows_bit_exact_strided(bits):
+    mx.random.seed(11)
+    for batch, indices in (
+        (1, mx.array([[0, 7, 15, 255, 511, 3]], dtype=mx.int32)),
+        (2, mx.array([[0, 9, 128, 510], [5, 19, 300, 511]], dtype=mx.int32)),
+        (1, mx.array([[[0, 2, 17, 500], [1, 3, 250, 511]]], dtype=mx.int32)),
+    ):
+        raw = mx.random.normal((batch, 2, 768, 256)).astype(mx.bfloat16)
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
+        strided_kv = (w[..., :512, :], s[..., :512, :], b[..., :512, :])
+        actual = qsa_fast._gather_dequant_affine_kv_rows(
+            strided_kv, indices, out_dtype=mx.bfloat16
+        )
+        expected = mx.dequantize(
+            *(qsa_fast._gather_kv_rows(p, indices) for p in strided_kv),
+            group_size=64,
+            bits=bits,
+            dtype=mx.bfloat16,
+        )
+        assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_quantized_batch_join_has_capacity_for_first_append(bits):
+    mx.random.seed(124 + bits)
+    lengths = (2101, 73)
+    rows = [
+        language.QSAQuantizedKVCache(group_size=64, bits=bits),
+        language.QSAQuantizedKVCache(group_size=64, bits=bits),
+    ]
+    for length, row in zip(lengths, rows, strict=True):
+        keys = mx.random.normal((1, 2, length, 256)).astype(mx.bfloat16)
+        values = mx.random.normal((1, 2, length, 256)).astype(mx.bfloat16)
+        row.update_and_fetch(keys, values)
+
+    host = rows[0].to_batch([0]).kv_cache
+    donor = rows[1].to_batch([0]).kv_cache
+    host.extend(donor)
+    before = host.keys[0].shape[2]
+    assert host.offset.tolist() == list(lengths)
+    assert host.left_padding.tolist() == [0, lengths[0] - lengths[1]]
+    assert host.state[0][0].shape[2] == lengths[0]
+
+    keys = mx.random.normal((2, 2, 1, 256)).astype(mx.bfloat16)
+    values = mx.random.normal((2, 2, 1, 256)).astype(mx.bfloat16)
+    host.update_and_fetch(keys, values)
+    assert host.keys[0].shape[2] == before
+    assert host.state[0][0].shape[2] == lengths[0] + 1
+
+    for index, row in enumerate(rows):
+        row.update_and_fetch(keys[index : index + 1], values[index : index + 1])
+        survivor = host.extract(index)
+        assert survivor.offset == lengths[index] + 1
+        actual = (*survivor.state[0], *survivor.state[1])
+        expected = (*row.state[0], *row.state[1])
+        assert all(
+            mx.array_equal(left, right).item()
+            for left, right in zip(actual, expected, strict=True)
+        )
+
+
+@pytest.mark.parametrize("mode", ["float_dense", "quant8"])
+def test_qsa_generation_batch_filter_to_singleton_unwraps_and_matches(
+    monkeypatch, mode
+):
+    attention, hidden = _quantized_qsa_attention(
+        16, 811, [11, 11, 10], head_dim=256, indexer_head_dim=128
+    )
+    quant = mode == "quant8"
+    cache_cls = (
+        (lambda: language.QSAQuantizedKVCache(group_size=64, bits=8))
+        if quant
+        else language.QSAKVCache
+    )
+    long_cache, short_cache = cache_cls(), cache_cls()
+    for length, cache in ((79, long_cache), (29, short_cache)):
+        prompt = (mx.random.normal((1, length, hidden)) * 0.08).astype(mx.bfloat16)
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+    reference = long_cache.extract(0)
+
+    batch_cls = language.BatchQSAQuantizedKVCache if quant else language.BatchQSAKVCache
+    batch_cache = batch_cls.merge([long_cache, short_cache])
+
+    step0 = (mx.random.normal((2, 1, hidden)) * 0.08).astype(mx.bfloat16)
+    mx.eval(attention(step0[:1], mask="causal", cache=reference))
+
+    def model(_, cache):
+        mask = language._create_qwen3_5_attention_mask(step0, cache[0])
+        return attention(step0, mask=mask, cache=cache[0])
+
+    gen_batch = GenerationBatch(
+        model=model,
+        uids=[0, 1],
+        inputs=mx.zeros((2,), dtype=mx.int32),
+        prompt_cache=[batch_cache],
+        tokens=[[], []],
+        samplers=[None, None],
+        fallback_sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
+        logits_processors=[[], []],
+        stop_sequences=[StopSequences(), StopSequences()],
+        max_tokens=[64, 64],
+    )
+
+    gen_batch.filter([0])
+    survivor = gen_batch.prompt_cache[0]
+    expected_type = language.QSAQuantizedKVCache if quant else language.QSAKVCache
+    assert type(survivor) is expected_type
+    assert survivor.offset == 80
+    assert survivor._pooled_index_offset == 20
+    if mode == "float_dense":
+        assert survivor.keys.shape == (1, 2, language.QSAKVCache.step, 256)
+
+    def _forbid_dense(*args, **kwargs):
+        raise AssertionError("unwrapped singleton fell back to dense attention")
+
+    monkeypatch.setattr(language._VERIFIER, "_attention", _forbid_dense)
+    monkeypatch.setattr(language.Qwen3_5Attention, "__call__", _forbid_dense)
+
+    for width, verify in ((1, False), (3, True)):
+        monkeypatch.setattr(language, "_row_exact_verify_armed", lambda v=verify: v)
+        x = (mx.random.normal((1, width, hidden)) * 0.08).astype(mx.bfloat16)
+        pos = mx.arange(survivor.offset, survivor.offset + width, dtype=mx.int32)[None]
+        got, want = (
+            attention(
+                x, mask="causal", cache=cache, position_ids=pos, target_verify=verify
+            )
+            for cache in (survivor, reference)
+        )
+        assert mx.array_equal(got, want).item()
+    assert survivor.offset == reference.offset == 84

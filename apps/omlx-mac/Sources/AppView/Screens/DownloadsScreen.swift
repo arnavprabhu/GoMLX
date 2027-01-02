@@ -165,6 +165,9 @@ struct DownloadsScreen: View {
             }
         }
         .task { await vm.start(client: services.client) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.handleAppDidBecomeActive()
+        }
         .onDisappear { vm.stop() }
         .sheet(item: $vm.modelCardTarget) { target in
             ModelCardSheet(

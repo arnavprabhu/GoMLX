@@ -9976,6 +9976,210 @@ def test_live_inv_spec_17_mistral_large5_gdp_state_history_rollback():
 
 
 # ---------------------------------------------------------------------------
+# Qwen4 Phased Port Invariants (INV-Q4-01 .. INV-Q4-08)
+# ---------------------------------------------------------------------------
+
+
+def test_live_inv_q4_01_affine_gather_dequant_bitpacking_bounds() -> None:
+    """INV-Q4-01 live: _gather_qsa_kv matches dense mx.dequantize for 4-bit and 8-bit affine KV caches."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_fast
+
+    rng = np.random.default_rng(401)
+    for bits in (4, 8):
+        raw = mx.array(
+            rng.standard_normal((1, 2, 8, 256)).astype(np.float32),
+            dtype=mx.bfloat16,
+        )
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
+        indices = mx.array([[0, 3, 5, 7]], dtype=mx.int32)
+        got = qsa_fast._gather_qsa_kv(
+            (w, s, b),
+            indices,
+            quantized_kv=True,
+            group_size=64,
+            bits=bits,
+            dtype=mx.bfloat16,
+        )
+        ref = mx.take(
+            mx.dequantize(w, s, b, group_size=64, bits=bits, dtype=mx.bfloat16),
+            indices[0],
+            axis=2,
+        )
+        mx.eval(got, ref)
+        assert int(w.shape[-1]) == 8 * bits
+        assert got.shape == (1, 2, 4, 256)
+        assert bool(mx.allclose(got, ref, atol=1e-2, rtol=1e-2).item())
+
+
+def test_live_inv_q4_02_batch_qsa_to_singleton_preservation() -> None:
+    """INV-Q4-02 live: BatchQSAKVCache.to_singleton preserves KV offset, indexer offset, and pooled bank."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    batch_qsa_cls = lang.BatchQSAKVCache
+    qsa_cls = lang.QSAKVCache
+
+    caches = []
+    for i in range(2):
+        c = qsa_cls()
+        c.update_and_fetch(
+            mx.full((1, 2, 8, 16), float(i + 1), dtype=mx.float32),
+            mx.full((1, 2, 8, 16), float(i + 10), dtype=mx.float32),
+        )
+        c.update_indexer(
+            mx.full((1, 8, 8), float(i + 2), dtype=mx.float32),
+            mx.arange(8, dtype=mx.int32).reshape(1, 8),
+        )
+        caches.append(c)
+
+    batch = batch_qsa_cls.merge(caches)
+    batch.filter(mx.array([1], dtype=mx.int32))
+    singleton = batch.to_singleton()
+    assert isinstance(singleton, qsa_cls)
+    assert singleton.offset == 8
+    assert singleton._index_offset == 8
+
+
+def test_live_inv_q4_03_weakref_pooled_index_tag_identity_isolation() -> None:
+    """INV-Q4-03 live: QSAKVCache.pooled_indexer_keys holds a weakref tag that invalidates after GC."""
+    import copy
+    import gc
+    import importlib
+    import weakref
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    qsa_cls = lang.QSAKVCache
+
+    class _Tag:
+        pass
+
+    cache = qsa_cls()
+    cache.update_indexer(
+        mx.ones((1, 8, 8), dtype=mx.float32),
+        mx.arange(8, dtype=mx.int32).reshape(1, 8),
+    )
+    tag = _Tag()
+    pooled = cache.pooled_indexer_keys(
+        compress_ratio=4,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        cache_tag=tag,
+    )
+    mx.eval(pooled)
+    assert isinstance(cache._pooled_index_tag, weakref.ref)
+    assert cache._pooled_index_tag() is tag
+    cloned = copy.deepcopy(cache)
+    assert cloned._pooled_index_tag() is tag
+    del tag
+    gc.collect()
+    assert cache._pooled_index_tag() is None
+    assert cloned._pooled_index_tag() is None
+
+
+def test_live_inv_q4_04_wide_window_copy_alignment_bounds() -> None:
+    """INV-Q4-04 live: _widest_copy enforces MAX_COPY floor and commit alignment remainder cap."""
+    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+
+    sampler = SimpleNamespace(temp=0.7)
+    model = SimpleNamespace(_omlx_mtp_wide_copy_rows=512, _omlx_mtp_commit_align=64)
+    gen_batch = SimpleNamespace(
+        model=model,
+        tokens=[[0] * 40],
+        samplers=[sampler],
+        fallback_sampler=sampler,
+    )
+    state = SimpleNamespace(batch_rows=1)
+    widest = batch_generator._widest_copy(gen_batch, state, [1, 2])
+    assert context_copy.MAX_COPY <= widest <= (64 - 42 % 64) - 1
+    assert widest == 21
+
+
+def test_live_inv_q4_05_qsa_prefill_sample_rank_bounds() -> None:
+    """INV-Q4-05 live: qsa_prefill_select._sample_rank stays within [1, SAMPLES] for blocks >= MIN_BLOCKS."""
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import qsa_prefill_select
+
+    for blocks in (
+        qsa_prefill_select.MIN_BLOCKS,
+        qsa_prefill_select.MIN_BLOCKS * 2,
+        65_536,
+        262_144,
+    ):
+        rank = qsa_prefill_select._sample_rank(blocks)
+        assert 1 <= rank <= qsa_prefill_select.SAMPLES
+
+
+def test_live_inv_q4_06_mtp_lazy_verify_front_resume_and_commit_ordering() -> None:
+    """INV-Q4-06 live: _VerifyFront.resumes rejects non-empty records, mismatched rows, and swapped arrays."""
+    import importlib
+
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    lang = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    verify_front_cls = lang._VerifyFront
+
+    arr = mx.zeros((1, 2, 4), dtype=mx.float32)
+    pre_cache = lang.ArraysCache(1)
+    pre_cache.cache = [arr]
+    pre_cache._speculation = {"length": 4, "records": []}
+    tail_cache = lang.ArraysCache(1)
+
+    front = verify_front_cls(
+        rows=4,
+        pre=[[arr]],
+        caches=[lang.ArraysCache(1)],
+        hidden=mx.zeros((1, 4, 4)),
+        write=None,
+    )
+    assert front.resumes([pre_cache, tail_cache], 4) is True
+    assert front.resumes([pre_cache, tail_cache], 5) is False
+    pre_cache._speculation["records"] = [("rec",)]
+    assert front.resumes([pre_cache, tail_cache], 4) is False
+
+
+def test_live_inv_q4_07_qwen4_exp_grammar_reasoning_parser_dispatch() -> None:
+    """INV-Q4-07 live: _grammar_reasoning_parser dispatches qwen4_exp to qwen_3_5 and keeps explicit overrides."""
+    from omlx.server import _grammar_reasoning_parser
+
+    q4 = SimpleNamespace(model_type="qwen4_exp")
+    other = SimpleNamespace(model_type="llama")
+    assert _grammar_reasoning_parser(q4, None) == "qwen_3_5"
+    assert _grammar_reasoning_parser(q4, "deepseek_r1") == "deepseek_r1"
+    assert _grammar_reasoning_parser(other, None) is None
+
+
+def test_live_inv_q4_08_non_affine_offload_switch_glu_fallback() -> None:
+    """INV-Q4-08 live: OffloadSwitchGLU.can_use_affine_verify returns False for non-affine modes."""
+    from omlx.patches import moe_expert_offload
+
+    for mode, expected in (("mxfp4", False), ("nvfp4", False), ("mxfp8", False)):
+        obj = moe_expert_offload.OffloadSwitchGLU.__new__(
+            moe_expert_offload.OffloadSwitchGLU
+        )
+        obj._quantized = True
+        obj._mode = mode
+        obj._bits = 4
+        obj._group_size = 64
+        obj._gate_is_resident = False
+        obj._up_is_resident = False
+        obj._down_is_resident = False
+        obj._scales_dtype = mx.bfloat16
+        assert obj.can_use_affine_verify(mx.bfloat16) is expected
+
+
+# ---------------------------------------------------------------------------
 # SystemOne Decision Models & PrefixCache (INV-DEC-01 .. INV-DEC-06)
 # ---------------------------------------------------------------------------
 
@@ -10717,3 +10921,140 @@ def test_live_inv_q57_mistral_large5_calibration_bytes_bounds_and_empty_safety()
     )
     # Pattern "M-M*E": sublayers 0,1 -> block 0 (400+800=1200); sublayer 2 -> block 1 (300).
     assert calibration_bytes(mixed_idx, cfg) == 500 + 1200
+
+
+def test_live_inv_q58_wls_scale_search_initial_baseline_and_finite_monotonicity():
+    """INV-Q58 live: _search_wls_scales scores init_scales first and rejects non-finite updates."""
+    from omlx.sym_block_int import _search_wls_scales
+
+    s = z3.Solver()
+    e_init, e_cand = z3.Reals("e_init_live e_cand_live")
+    s.add(e_init == 0, e_cand > e_init)
+    assert_sat_counterexample(s, "INV-Q58-live-synth")
+
+    # 1. Exact init_scales (zero error) must not be overwritten by worse or non-finite candidates.
+    wf = mx.array([[1.0, 2.0, -1.0, -2.0], [3.0, -3.0, 1.5, -1.5]], dtype=mx.float32)
+    init_scales = mx.array([1.0, 1.5], dtype=mx.float32)
+    worse = mx.array([2.0, 3.0], dtype=mx.float32)
+    nan_cand = mx.array([float("nan"), float("nan")], dtype=mx.float32)
+    inf_cand = mx.array([float("inf"), float("inf")], dtype=mx.float32)
+
+    def _qfn(x: mx.array) -> mx.array:
+        return mx.clip(mx.round(x), -7.0, 7.0)
+
+    out_s = _search_wls_scales(
+        wf,
+        init_scales,
+        [worse, nan_cand, inf_cand],
+        mx.float32,
+        _qfn,
+        refit_iters=2,
+    )
+    mx.eval(out_s)
+    assert mx.allclose(
+        out_s, init_scales, atol=1e-6
+    ).item(), f"INV-Q58 violated: exact init_scales {init_scales.tolist()} overwritten by {out_s.tolist()}"
+
+    # 2. Suboptimal init_scales must still accept strictly better finite candidate.
+    subopt = mx.array([4.0, 6.0], dtype=mx.float32)
+    better = mx.array([1.0, 1.5], dtype=mx.float32)
+    out_better = _search_wls_scales(wf, subopt, [better], mx.float32, _qfn)
+    mx.eval(out_better)
+    assert mx.allclose(out_better, better, atol=1e-6).item()
+
+
+def test_live_inv_q59_gpu_cd_lut_rounding_parity_and_monotonic_rollback():
+    """INV-Q59 live: _validate_cd_sweep_step and _run_gpu_cd_refinement decode rounded LUT indices."""
+    from omlx.sym_block_int import _run_gpu_cd_refinement, _validate_cd_sweep_step
+
+    s = z3.Solver()
+    k = z3.Int("k_live_q59")
+    frac = z3.Real("frac_live_q59")
+    s.add(k == 0, frac == z3.RealVal("0.75"))
+    m = assert_sat_counterexample(s, "INV-Q59-live-synth")
+    cand_scalar = float(eval_int(m, k)) + 0.75
+
+    # LUT = [-1.0, 0.0, 1.0, 2.0]; cand=0.75 -> trunc=0 (-1.0), round=1 (0.0).
+    lut = mx.array([-1.0, 0.0, 1.0, 2.0], dtype=mx.float32)
+    w = mx.full((1, 1, 128), -1.0, dtype=mx.float32)
+    s_full = mx.ones((1, 1, 128), dtype=mx.float32)
+    cand = mx.full((1, 1, 128), cand_scalar, dtype=mx.float32)
+
+    # Residual consistent with rounded index (err = 0.0 - (-1.0) = 1.0), H = I.
+    r_round = s_full * lut[mx.round(cand).astype(mx.int32)] - w
+    accepted, should_stop, updated_last = _validate_cd_sweep_step(
+        cand, s_full, w, r_round, last=1.0, base_scale=1.0, lut=lut
+    )
+    assert not accepted and should_stop and updated_last == 1.0, (
+        f"INV-Q59 violated: fractional LUT candidate accepted via truncation: "
+        f"{(accepted, should_stop, updated_last)}"
+    )
+
+    # Verify _run_gpu_cd_refinement._decode_q also rounds initial codes and rolls back
+    # when a fractional sweep candidate's rounded LUT objective exceeds baseline.
+    init_codes = mx.zeros(
+        (1, 1, 128), dtype=mx.float32
+    )  # exact match: lut[0] = -1.0 -> obj = 0
+    cur_s = mx.ones((1, 1, 1), dtype=mx.float32)
+    h_b = mx.eye(128, dtype=mx.float32)[None]
+
+    def _fractional_step(c_g, s_g, r_g, h_gg, _vi, _vs):
+        new_c = mx.full(c_g.shape, cand_scalar, dtype=mx.float32)
+        dw = (
+            lut[mx.round(new_c).astype(mx.int32)] - lut[mx.round(c_g).astype(mx.int32)]
+        ) * s_g[:, None]
+        return (new_c, dw)
+
+    out_codes, out_s, _, _ = _run_gpu_cd_refinement(
+        w,
+        init_codes,
+        cur_s,
+        h_b,
+        rounds=1,
+        sweeps_for_round=1,
+        eval_every=1,
+        group_step=_fractional_step,
+        lut=lut,
+    )
+    mx.eval(out_codes, out_s)
+    assert mx.allclose(
+        out_codes, init_codes, atol=1e-6
+    ).item(), "INV-Q59 violated: _run_gpu_cd_refinement accepted a non-monotonic fractional LUT sweep"
+
+
+def test_live_inv_q60_cpu_cd_nonfinite_d_obj_rejection():
+    """INV-Q60 live: _hessian_refine_codes rejects float32 -inf d_obj overflow and preserves q."""
+    from omlx.sym_block_int import _hessian_refine_codes
+
+    s = z3.Solver()
+    d_neg_inf = z3.Bool("d_neg_inf_live_q60")
+    s.add(d_neg_inf)
+    assert_sat_counterexample(s, "INV-Q60-live-synth")
+
+    # Construct inputs where g_j = 1e37 and denom = 1e36 are finite, raw_step = +1,
+    # dw = 1e18, and d_obj = dw * (hd_j * dw - 2 * g_j) overflows float32 to -inf.
+    wf = mx.full((1, 1, 4), 1e19, dtype=mx.float32)
+    scales_f = mx.array([[1e18]], dtype=mx.float32)
+    q_init = mx.zeros((1, 1, 4), dtype=mx.int32)
+    hessian = mx.eye(4, dtype=mx.float32)[None] * 1e18
+
+    q_out = _hessian_refine_codes(wf, scales_f, q_init, hessian, qmax=7.0, sweeps=1)
+    mx.eval(q_out)
+    assert mx.array_equal(
+        q_out, q_init
+    ).item(), f"INV-Q60 violated: _hessian_refine_codes accepted -inf d_obj update: {q_out.tolist()}"
+
+    # On well-conditioned finite inputs, quadratic objective must not increase.
+    wf_ok = mx.array([[[0.7, -1.4, 2.3, -0.6]]], dtype=mx.float32)
+    scales_ok = mx.array([[0.5]], dtype=mx.float32)
+    q_ok_init = mx.array([[[0, 0, 0, 0]]], dtype=mx.int32)
+    h_ok = mx.eye(4, dtype=mx.float32)[None]
+    q_ok_out = _hessian_refine_codes(
+        wf_ok, scales_ok, q_ok_init, h_ok, qmax=7.0, sweeps=2
+    )
+    mx.eval(q_ok_out)
+    err0 = wf_ok - q_ok_init.astype(mx.float32) * scales_ok[..., None]
+    err1 = wf_ok - q_ok_out.astype(mx.float32) * scales_ok[..., None]
+    obj0 = float(mx.sum(err0 * err0).item())
+    obj1 = float(mx.sum(err1 * err1).item())
+    assert math.isfinite(obj1) and obj1 <= obj0 + 1e-6

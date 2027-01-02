@@ -240,7 +240,7 @@ def test_exclude_newer_resolution_invokes_uv_without_git_urls(tmp_path: Path) ->
     assert cmd[6] == "aarch64-apple-darwin"
     assert cmd[7:9] == ["--python-version", "3.11"]
     assert cmd[9] == "--exclude-newer"
-    assert cmd[10] == "2026-12-14T00:00:00Z"
+    assert cmd[10] == "2026-12-19T00:00:00Z"
 
     env = captured["env"]
     assert isinstance(env, dict)
@@ -248,7 +248,7 @@ def test_exclude_newer_resolution_invokes_uv_without_git_urls(tmp_path: Path) ->
 
     reqs = captured["reqs"]
     assert isinstance(reqs, list)
-    assert "mlx==0.32.5" in reqs
+    assert "mlx==0.33.0" in reqs
     assert "ddgs==9.16.1" in reqs
     assert "wsproto==1.3.2" in reqs
     assert "zeroconf==0.154.1" in reqs
@@ -266,7 +266,7 @@ def test_fails_when_exclude_newer_cutoff_is_stale(
     stale_cutoff = "2026-04-23T00:00:00Z"
     template.write_text(
         template.read_text(encoding="utf-8").replace(
-            'exclude-newer = "2026-12-14T00:00:00Z"',
+            'exclude-newer = "2026-12-19T00:00:00Z"',
             f'exclude-newer = "{stale_cutoff}"',
         ),
         encoding="utf-8",
@@ -303,7 +303,7 @@ def test_fails_when_exclude_newer_is_invalid_even_offline(tmp_path: Path) -> Non
     template = repo / "packaging" / "venvstacks.toml"
     template.write_text(
         template.read_text(encoding="utf-8").replace(
-            'exclude-newer = "2026-12-14T00:00:00Z"',
+            'exclude-newer = "2026-12-19T00:00:00Z"',
             'exclude-newer = "not-a-date"',
         ),
         encoding="utf-8",
