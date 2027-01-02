@@ -662,6 +662,9 @@ def _patch_muse_glimmer_a8() -> bool:
     if not muse_compat_applied():
         return False
 
+    from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
+
+    apply_muse_glimmer_q4_prefill_patch()
     module_name = "mlx_vlm.models.muse_glimmer.language"
     module = importlib.import_module(module_name)
     patched = _patch_mlp_class(module_name, "MLP")
@@ -717,6 +720,7 @@ def apply_qwen35_oq_a8_patch(
     if model is not None:
         # The routed-expert Gate+Up follows the same per-model opt-in.
         tag_routed_a8_modules(model, floor)
+        getattr(model, "language_model", model).prefills_last_token = False
 
     if not _MLP_PATCHED:
         patched = False

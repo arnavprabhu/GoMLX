@@ -9,12 +9,14 @@ import logging
 import shutil
 import struct
 import threading
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from fastapi import HTTPException
 
 import omlx.engine_pool as engine_pool_module
 from omlx.engine.batched import BatchedEngine
@@ -40,6 +42,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     Qwen4ExpResidencyEstimate,
 )
 from omlx.scheduler import PrefillEvictionRequest, SchedulerConfig
+from omlx.server import _load_or_wait
 from tests.test_cluster_engine_pool import _deployment
 
 
@@ -298,6 +301,32 @@ class TestDiscoverModelsMerge:
 
         entry_b = pool.get_entry("model-b")
         entry_b.is_loading = True
+
+        shutil.rmtree(small_mock_model_dir / "model-b")
+
+        pool.discover_models(str(small_mock_model_dir))
+
+        assert pool.get_entry("model-b") is entry_b
+
+    def test_rediscover_preserves_unloading_entry(self, small_mock_model_dir):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_a = pool.get_entry("model-a")
+        pool._unloading_models["model-a"] = MagicMock()
+
+        pool.discover_models(str(small_mock_model_dir))
+
+        assert pool.get_entry("model-a") is entry_a
+
+    def test_rediscover_keeps_unloading_entry_missing_from_disk(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_b = pool.get_entry("model-b")
+        pool._unloading_models["model-b"] = MagicMock()
 
         shutil.rmtree(small_mock_model_dir / "model-b")
 
@@ -995,7 +1024,7 @@ class TestQwenCpuShareMemoryEstimate:
         pool._entries[entry.model_id] = entry
 
         with patch(
-            "omlx.patches.deepseek_v41.residency." "deepseek_v41_residency_estimate",
+            "omlx.patches.deepseek_v41.residency.deepseek_v41_residency_estimate",
             return_value=estimate,
         ):
             projected = pool._entry_runtime_resident_size(entry, settings)
@@ -1012,8 +1041,12 @@ class TestQwenCpuShareMemoryEstimate:
 
         pool = _make_pool(ceiling=500)
         entry = EngineEntry(
-            model_id="v41", model_path=str(tmp_path), model_type="vlm",
-            engine_type="vlm", config_model_type="deepseek_v41", estimated_size=100,
+            model_id="v41",
+            model_path=str(tmp_path),
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="deepseek_v41",
+            estimated_size=100,
         )
         pool._entries[entry.model_id] = entry
         settings = ModelSettings()
@@ -1031,8 +1064,11 @@ class TestQwenCpuShareMemoryEstimate:
 
         pool = _make_pool(ceiling=500)
         entry = EngineEntry(
-            model_id="m", model_path=str(tmp_path), model_type="llm",
-            engine_type="batched", estimated_size=100,
+            model_id="m",
+            model_path=str(tmp_path),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=100,
         )
         pool._entries[entry.model_id] = entry
         settings = ModelSettings()
@@ -1080,8 +1116,7 @@ class TestQwenCpuShareMemoryEstimate:
             patch("omlx.engine_pool.get_phys_footprint", return_value=0),
             patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
             patch(
-                "omlx.patches.deepseek_v41.residency."
-                "deepseek_v41_residency_estimate",
+                "omlx.patches.deepseek_v41.residency.deepseek_v41_residency_estimate",
                 return_value=estimate,
             ),
         ):
@@ -1539,6 +1574,56 @@ class TestVLMFallback:
         assert isinstance(excinfo.value.__cause__, RuntimeError)
         assert isinstance(excinfo.value.__cause__.__cause__, TypeError)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True])
+    async def test_fallback_starts_after_failed_load_is_freed(
+        self, small_mock_model_dir, force_lm
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+
+        class Weights:
+            pass
+
+        loaded = []
+        alive_at_cache_clear = []
+
+        class FailedEngine:
+            def __init__(self, **kwargs):
+                loaded.append(weakref.ref(self))
+
+            async def start(self):
+                weights = Weights()
+                loaded.append(weakref.ref(weights))
+                try:
+                    _ = weights.language_model
+                except AttributeError as e:
+                    raise RuntimeError("load failed") from e
+
+            async def stop(self):
+                raise RuntimeError("stop failed")
+
+        def clear_cache():
+            alive_at_cache_clear.append([ref() is not None for ref in loaded])
+
+        fallback = MagicMock()
+        fallback.start = AsyncMock()
+        fallback_factory = MagicMock(return_value=fallback)
+        engines = (FailedEngine, fallback_factory)
+        batched, vlm = engines if force_lm else reversed(engines)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", batched),
+            patch("omlx.engine_pool.VLMBatchedEngine", vlm),
+            patch("omlx.engine_pool.mx.clear_cache", side_effect=clear_cache),
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert alive_at_cache_clear[0] == [False, False]
+
 
 class TestEnginePoolLRU:
     """Tests for LRU eviction logic."""
@@ -1845,10 +1930,7 @@ class TestEnginePoolAsync:
 
         assert engine is mock_engine
         mock_engine.start.assert_called_once()
-        assert any(
-            "no draft model is set" in r.getMessage()
-            for r in caplog.records
-        )
+        assert any("no draft model is set" in r.getMessage() for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_dflash_bare_draft_name_resolves_to_local_path(
@@ -1969,9 +2051,7 @@ class TestEnginePoolAsync:
         )
         assert pool._entry_runtime_resident_size(
             entry, ModelSettings(mtp_enabled=True)
-        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
-            437_846_016
-        )
+        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (437_846_016)
 
     @pytest.mark.asyncio
     async def test_minimax_bundled_dspark_is_charged_and_takes_the_mtp_depth(
@@ -2797,9 +2877,7 @@ class TestEnginePoolEviction:
             hwm["v"] = max(hwm["v"], pool._current_model_memory)
             return hwm["v"]
 
-        monkeypatch.setattr(
-            "omlx.engine_pool.get_phys_footprint", lagging_footprint
-        )
+        monkeypatch.setattr("omlx.engine_pool.get_phys_footprint", lagging_footprint)
         monkeypatch.setattr("omlx.engine_pool.mx.get_active_memory", lambda: 0)
         return pool
 
@@ -2891,6 +2969,38 @@ class TestEnginePoolEviction:
             with pytest.raises(InsufficientMemoryError):
                 await pool.get_engine("model-b")
 
+    @pytest.mark.asyncio
+    async def test_load_releases_a_kept_turn_cache_of_a_pinned_model(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=3500)
+        pool.discover_models(str(small_mock_model_dir))
+        pool._entries["model-a"].is_pinned = True
+        kept = [0]
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.scheduler._reclaim_prefill_headroom.side_effect = lambda: (
+            kept.__setitem__(0, 0)
+        )
+
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch(
+                "omlx.engine_pool.get_phys_footprint",
+                side_effect=lambda: pool._current_model_memory + kept[0],
+            ),
+        ):
+            engine._mlx_executor = executor
+            await pool.get_engine("model-a")
+            kept[0] = 500
+            engine.scheduler.holds_kept_turn_cache = True
+            await pool.get_engine("model-b")
+
+        assert pool._entries["model-a"].engine is not None
+        assert pool._entries["model-b"].engine is not None
+
 
 class TestAdmissionSoftTargetEviction:
     """#2319: idle-model eviction starts at the soft watermark, before load.
@@ -2921,9 +3031,7 @@ class TestAdmissionSoftTargetEviction:
         return pool
 
     @pytest.mark.asyncio
-    async def test_soft_band_swap_evicts_idle_model_before_load(
-        self, soft_band_pool
-    ):
+    async def test_soft_band_swap_evicts_idle_model_before_load(self, soft_band_pool):
         """Projected total in the soft..ceiling band must evict the idle
         LRU model before the new one loads, not admit both."""
         pool = soft_band_pool
@@ -3050,9 +3158,7 @@ class TestGuardOffBestEffortAdmission:
         assert pool._entries["model-b"].engine is not None
 
     @pytest.mark.asyncio
-    async def test_nothing_evictable_admits_over_ceiling(
-        self, guard_off_pool, caplog
-    ):
+    async def test_nothing_evictable_admits_over_ceiling(self, guard_off_pool, caplog):
         """Guard off + nothing to evict: warn and load anyway, never raise."""
         pool = guard_off_pool
         pool._entries["model-a"].is_pinned = True
@@ -3172,6 +3278,48 @@ class TestEnginePoolPrefillEviction:
         assert pool._entries["target"].engine is not None
 
     @pytest.mark.asyncio
+    async def test_prefill_releases_a_kept_turn_cache_before_an_idle_model(self):
+        gb = 1024**3
+        pool = _make_pool(ceiling=0)
+        phys = [35 * gb]
+        scheduler = self._reclaim_scheduler(lambda: phys.__setitem__(0, 25 * gb))
+        scheduler.holds_kept_turn_cache = True
+        scheduler.running = scheduler.waiting = scheduler.prefilling = ()
+        scheduler.requests = {}
+        busy_scheduler = self._reclaim_scheduler(lambda: None)
+        busy_scheduler.holds_kept_turn_cache = True
+        pool._unload_engine = AsyncMock(side_effect=AssertionError("unloaded"))
+        req = PrefillEvictionRequest(
+            request_id="req-1",
+            model_id="target",
+            current_bytes=35 * gb,
+            target_cap_bytes=40 * gb,
+            predicted_transient_bytes=10 * gb,
+            requested_tokens=2048,
+            reason="adaptive_prefill_throttle",
+        )
+
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+            patch("omlx.engine_pool.mx.get_active_memory", return_value=0),
+            patch("omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]),
+        ):
+            pool._entries = {
+                "idle": self._entry(
+                    "idle", 10 * gb, scheduler=scheduler, executor=executor
+                ),
+                "busy": self._entry(
+                    "busy", 0, active=True, scheduler=busy_scheduler, executor=executor
+                ),
+                "target": self._entry("target", 15 * gb),
+            }
+            admitted = await pool._evict_idle_lru_for_prefill("target", req)
+
+        assert admitted is True
+        scheduler._reclaim_prefill_headroom.assert_called_once()
+        busy_scheduler._reclaim_prefill_headroom.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_prefill_eviction_skips_active_pinned_loading_and_current(self):
         gb = 1024**3
         pool = _make_pool(ceiling=0)
@@ -3277,7 +3425,9 @@ class TestEnginePoolPrefillEviction:
                 patch(
                     "omlx.engine_pool.mx.get_cache_memory", side_effect=lambda: pool[0]
                 ),
-                patch("omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]),
+                patch(
+                    "omlx.engine_pool.get_phys_footprint", side_effect=lambda: phys[0]
+                ),
             ):
                 admitted = await pool_obj._evict_idle_lru_for_prefill("target", req)
 
@@ -3468,6 +3618,7 @@ class TestEnginePoolPrefillEviction:
 
         async def unload(model_id):
             pool_obj._entries[model_id].engine = None
+
         req = PrefillEvictionRequest(
             request_id="req-1",
             model_id="target",
@@ -3629,14 +3780,10 @@ class TestEnginePoolPrefillEviction:
                 ),
             ):
                 # Pass 1: the marginal reclaim satisfies the target check.
-                first = await pool._evict_idle_lru_for_prefill(
-                    "target", make_req()
-                )
+                first = await pool._evict_idle_lru_for_prefill("target", make_req())
                 # KV growth brings the pressure back on the same request.
                 phys[0] = 45 * gb
-                second = await pool._evict_idle_lru_for_prefill(
-                    "target", make_req()
-                )
+                second = await pool._evict_idle_lru_for_prefill("target", make_req())
 
         assert first is True and second is True
         # One reclaim (pass 1 only); pass 2 escalated straight to release.
@@ -3900,6 +4047,85 @@ class TestEnginePoolStatusIsLoading:
         for model in status["models"]:
             assert "is_loading" in model
             assert model["is_loading"] is False
+
+
+class TestSingleModelMode:
+    @pytest.fixture
+    def pool(self, small_mock_model_dir):
+        pool = _make_pool()
+        pool.discover_models(str(small_mock_model_dir))
+        pool.single_model_mode = True
+        return pool
+
+    @staticmethod
+    def _engine_factory():
+        engines = {}
+
+        def create_engine(*args, **kwargs):
+            name = str(kwargs.get("model_name", args[0] if args else ""))
+            engine = MagicMock()
+            engine.start = AsyncMock()
+            engine.stop = AsyncMock()
+            engine.has_active_requests.return_value = False
+            engines["model-a" if "model-a" in name else "model-b"] = engine
+            return engine
+
+        return engines, create_engine
+
+    @pytest.mark.asyncio
+    async def test_unloads_idle_model_before_loading_another(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_awaited_once()
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    async def test_busy_model_unloads_after_it_finishes(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            engines["model-a"].has_active_requests.return_value = True
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_not_awaited()
+        assert pool.get_loaded_model_ids() == ["model-a", "model-b"]
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value.ttl_seconds = None
+        engines["model-a"].has_active_requests.return_value = False
+        expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert expired == ["model-a"]
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_gone", [False, True])
+    async def test_request_waits_for_busy_model_unless_client_left(
+        self, pool, client_gone
+    ):
+        for entry in pool._entries.values():
+            entry.estimated_size = 3 * 1024**3 // 2
+        pool._get_final_ceiling = lambda: 2 * 1024**3
+        request = MagicMock()
+        request.is_disconnected = AsyncMock(return_value=False)
+        _, create_engine = self._engine_factory()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine),
+            patch("omlx.engine_pool._settled_phys_footprint", return_value=0),
+        ):
+            async with pool.acquire("model-a"):
+                load = asyncio.create_task(_load_or_wait(pool, "model-b", request))
+                await asyncio.wait({load}, timeout=0.3)
+                assert not load.done()
+                assert pool.get_loaded_model_ids() == ["model-a"]
+                request.is_disconnected.return_value = client_gone
+            await asyncio.wait({load}, timeout=5)
+
+        assert isinstance(load.exception(), HTTPException) is client_gone
+        assert pool.get_loaded_model_ids() == ["model-a" if client_gone else "model-b"]
 
 
 class TestEnginePoolTTL:
@@ -4355,7 +4581,9 @@ class TestMemorySettleBarrier:
                 entry, settings
             )
             entry.runtime_settle_size = pool._entry_runtime_resident_size(
-                entry, settings, include_ane_reservation=False,
+                entry,
+                settings,
+                include_ane_reservation=False,
             )
         charge = (50 if offload else 80) * gib
         assert entry.runtime_estimated_size == charge
@@ -5468,9 +5696,7 @@ class TestFailedLoadReclaim:
                     side_effect=_drop_on_clear,
                 ),
                 patch("omlx.engine_pool.get_phys_footprint", return_value=0),
-                patch(
-                    "omlx.engine_pool.get_mlx_executor", return_value=executor
-                ),
+                patch("omlx.engine_pool.get_mlx_executor", return_value=executor),
                 patch(
                     "omlx.engine_pool.asyncio.sleep",
                     new=AsyncMock(return_value=None),
@@ -5479,9 +5705,7 @@ class TestFailedLoadReclaim:
                 pool._schedule_failed_load_reclaim(
                     "model-x", pre_load_memory=1 * 1024**3
                 )
-                await asyncio.wait_for(
-                    pool._failed_load_reclaim_task, timeout=10
-                )
+                await asyncio.wait_for(pool._failed_load_reclaim_task, timeout=10)
         finally:
             executor.shutdown(wait=False)
 
@@ -5504,9 +5728,7 @@ class TestFailedLoadReclaim:
                 patch("omlx.engine_pool.mx.synchronize"),
                 patch("omlx.engine_pool.mx.clear_cache"),
                 patch("omlx.engine_pool.get_phys_footprint", return_value=0),
-                patch(
-                    "omlx.engine_pool.get_mlx_executor", return_value=executor
-                ),
+                patch("omlx.engine_pool.get_mlx_executor", return_value=executor),
                 patch(
                     "omlx.engine_pool.asyncio.sleep",
                     new=AsyncMock(return_value=None),
@@ -5515,9 +5737,7 @@ class TestFailedLoadReclaim:
                 pool._schedule_failed_load_reclaim(
                     "model-x", pre_load_memory=1 * 1024**3
                 )
-                await asyncio.wait_for(
-                    pool._failed_load_reclaim_task, timeout=10
-                )
+                await asyncio.wait_for(pool._failed_load_reclaim_task, timeout=10)
         finally:
             executor.shutdown(wait=False)
 
@@ -5562,7 +5782,9 @@ class TestSchedulerConfigModelId:
             await pool.get_engine("model-a")
 
         assert pool._scheduler_config.model_name == "model-a"
-        assert pool._scheduler_config.model_path == str(small_mock_model_dir / "model-a")
+        assert pool._scheduler_config.model_path == str(
+            small_mock_model_dir / "model-a"
+        )
 
 
 class _StubEnforcer:
@@ -5813,8 +6035,7 @@ def test_qwen4_ple_resident_load_must_leave_room_to_serve(tmp_path, headroom, fo
             _prefill_headroom_safety=headroom
         )
     with patch(
-        "omlx.patches.mlx_vlm_qwen4_exp_compat.residency."
-        "qwen4_exp_residency_estimate",
+        "omlx.patches.mlx_vlm_qwen4_exp_compat.residency.qwen4_exp_residency_estimate",
         return_value=estimate,
     ):
         _, is_forced, _ = pool._qwen4_ple_offload_status(
@@ -6128,11 +6349,18 @@ class TestIsMetalOutOfMemory:
         assert is_metal_out_of_memory(a) is False
 
     def test_out_of_memory_found_down_the_chain(self):
-        oom = RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory")
+        oom = RuntimeError(
+            "[METAL] Command buffer execution failed: Insufficient Memory"
+        )
         outer = RuntimeError("load failed")
         outer.__cause__ = oom
 
         assert is_metal_out_of_memory(outer) is True
+
+    def test_splash_memory_refusal(self):
+        exc = RuntimeError("Splash exited with code 1: not enough free memory to start")
+
+        assert is_metal_out_of_memory(exc) is True
 
 
 class TestColdImportLazyLoading:
@@ -6176,7 +6404,9 @@ class TestColdImportLazyLoading:
             check=True,
         )
         loaded = json.loads(proc.stdout.strip())
-        assert loaded == [], f"{import_stmt!r} eagerly loaded heavy modules: {loaded[:10]}"
+        assert (
+            loaded == []
+        ), f"{import_stmt!r} eagerly loaded heavy modules: {loaded[:10]}"
 
     def test_lazy_exports_and_affine4_dir(self):
         import omlx.affine4 as affine4_mod
@@ -6255,7 +6485,9 @@ class TestColdImportLazyLoading:
 
 
 @pytest.mark.asyncio
-async def test_single_model_mode_evicts_idle_loaded_model_before_loading(small_mock_model_dir):
+async def test_single_model_mode_evicts_idle_loaded_model_before_loading(
+    small_mock_model_dir,
+):
     """When single_model_mode is True, loading model-b evicts idle model-a even under ceiling."""
     pool = _make_pool(ceiling=100 * 1024**3)
     pool.single_model_mode = True

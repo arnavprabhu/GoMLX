@@ -7,6 +7,37 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+/// Temporary sampling and structured output overrides for the current Ask AI session.
+struct AskAISessionParameterOverrides: Equatable, Sendable {
+    /// `nil` inherits from the profile; `.some(nil)` explicitly clears to model default.
+    var temperature: Double?? = nil
+    var topP: Double?? = nil
+    var maxTokens: Int?? = nil
+    var structuredOutput: AskAIStructuredOutput? = nil
+
+    var hasOverrides: Bool {
+        temperature != nil || topP != nil || maxTokens != nil || structuredOutput != nil
+    }
+
+    var activeCount: Int {
+        var count = 0
+        if temperature != nil { count += 1 }
+        if topP != nil { count += 1 }
+        if maxTokens != nil { count += 1 }
+        if structuredOutput != nil { count += 1 }
+        return count
+    }
+
+    func applying(to profile: AskAIProfile) -> AskAIProfile {
+        var out = profile
+        if let temperature { out.temperature = AskAISampling.clampedTemperature(temperature) }
+        if let topP { out.topP = AskAISampling.clampedTopP(topP) }
+        if let maxTokens { out.maxTokens = AskAISampling.clampedMaxTokens(maxTokens) }
+        if let structuredOutput { out.structuredOutput = structuredOutput }
+        return out
+    }
+}
+
 @MainActor
 @Observable
 final class AskAIController {
@@ -26,6 +57,7 @@ final class AskAIController {
         let threadID: UUID
         let hydrated: AskAIHydratedThread
         let sessionModelOverride: String?
+        let sessionParameterOverrides: AskAISessionParameterOverrides
     }
 
     var draft = "" {
@@ -37,6 +69,7 @@ final class AskAIController {
     }
     var selectedSuggestion = 0
     var sessionModelOverride: String?
+    var sessionParameterOverrides = AskAISessionParameterOverrides()
     private(set) var availableModels: [ModelDTO] = []
     private(set) var attachments: [AskAIImage] = []
     private(set) var fileAttachments: [AskAIFile] = []
@@ -47,6 +80,7 @@ final class AskAIController {
             }
         }
     }
+    var showsParameters = false
     private(set) var isPickingFiles = false
     private(set) var isSubmitting = false
     private(set) var editingTurnID: UUID?
@@ -59,12 +93,15 @@ final class AskAIController {
     /// panel controller.
     private(set) var panelWidth = CGFloat(AskAIPrefs.defaultPanelWidth)
     private(set) var maxPanelHeight: CGFloat = 600
+    private var modelNames: [String: String] = [:]
 
     /// True while a popover or file picker owns focus over the floating panel.
-    var suppressesAutoHide: Bool { showsHistory || isPickingFiles }
+    var suppressesAutoHide: Bool { showsHistory || showsParameters || isPickingFiles }
     var hasAttachments: Bool { !attachments.isEmpty || !fileAttachments.isEmpty }
 
     @ObservationIgnored let inputFocus = AskAIInputFocus()
+    @ObservationIgnored var endpointOverride: AskAIEndpoint?
+    @ObservationIgnored var chatClientFactory: ((AskAIEndpoint, URL) -> any ChatStreaming)?
     @ObservationIgnored let editInputFocus = AskAIInputFocus()
     @ObservationIgnored private let hotKey = GlobalHotKey()
     @ObservationIgnored private var panel: AskAIPanelController?
@@ -204,18 +241,21 @@ final class AskAIController {
             archiveCurrentConversation()
             clearEditingState()
             sessionModelOverride = nil
+            sessionParameterOverrides = AskAISessionParameterOverrides()
             conversation.reset()
         }
     }
 
     func hidePanel() {
         showsHistory = false
+        showsParameters = false
         panel?.hide()
     }
 
     /// Called by the panel controller on every hide, whatever the cause.
     func panelDidHide() {
         showsHistory = false
+        showsParameters = false
         lastClosedAt = Date()
     }
 
@@ -248,10 +288,16 @@ final class AskAIController {
 
     func toggleHistory() {
         archiveCurrentConversation()
+        showsParameters = false
         showsHistory.toggle()
         if showsHistory {
             Task { [weak self] in await self?.loadHistoryIfNeeded(restoreLatest: false) }
         }
+    }
+
+    func toggleParameters() {
+        showsHistory = false
+        showsParameters.toggle()
     }
 
     func selectHistoryThread(_ id: UUID) {
@@ -263,12 +309,14 @@ final class AskAIController {
         }
         notice = nil
         showsHistory = false
+        showsParameters = false
         clearEditingState()
         inputFocus.focus()
 
         if let immediate = historyStore.immediateHydratedThread(for: id) {
             conversation.restore(from: immediate)
             sessionModelOverride = immediate.thread.profile.model.isEmpty ? nil : immediate.thread.profile.model
+            sessionParameterOverrides = AskAISessionParameterOverrides()
             return
         }
         Task { [weak self] in
@@ -307,6 +355,7 @@ final class AskAIController {
         }
         conversation.restore(from: hydrated)
         sessionModelOverride = hydrated.thread.profile.model.isEmpty ? nil : hydrated.thread.profile.model
+        sessionParameterOverrides = AskAISessionParameterOverrides()
     }
 
     func deleteHistoryThread(_ id: UUID) {
@@ -317,7 +366,8 @@ final class AskAIController {
             activeSnapshot = DeletedActiveConversation(
                 threadID: id,
                 hydrated: hydrated,
-                sessionModelOverride: sessionModelOverride
+                sessionModelOverride: sessionModelOverride,
+                sessionParameterOverrides: sessionParameterOverrides
             )
         } else {
             activeSnapshot = nil
@@ -333,6 +383,7 @@ final class AskAIController {
         if conversation.id == id, !conversation.isStreaming {
             clearEditingState()
             sessionModelOverride = nil
+            sessionParameterOverrides = AskAISessionParameterOverrides()
             conversation.reset()
         }
     }
@@ -349,6 +400,7 @@ final class AskAIController {
         historyRestoreGeneration += 1
         conversation.restore(from: active.hydrated)
         sessionModelOverride = active.sessionModelOverride
+        sessionParameterOverrides = active.sessionParameterOverrides
     }
 
     func commitPendingHistoryDeletion() {
@@ -399,6 +451,80 @@ final class AskAIController {
 
     func resetSessionModel() {
         sessionModelOverride = nil
+    }
+
+    // MARK: - Session Parameter Overrides
+
+    /// Active base profile before per-session parameter overrides.
+    var effectiveBaseProfile: AskAIProfile {
+        if case .preset(let preset, _) = AskAIInput.parse(draft, presets: store.prefs.presets) {
+            return preset.profile
+        }
+        if let profile = conversation.profile {
+            let latest = if let command = conversation.command {
+                store.prefs.presets.first { $0.command == command }?.profile
+            } else {
+                store.prefs.defaultProfile
+            }
+            return (latest.flatMap { !$0.model.isEmpty ? $0 : nil }) ?? profile
+        }
+        return store.prefs.defaultProfile
+    }
+
+    /// Active profile with per-session sampling and structured output overrides applied.
+    var effectiveParametersProfile: AskAIProfile {
+        sessionParameterOverrides.applying(to: effectiveBaseProfile)
+    }
+
+    var hasSessionParameterOverrides: Bool {
+        sessionParameterOverrides.hasOverrides
+    }
+
+    var hasActiveSamplingOrSchema: Bool {
+        let profile = effectiveParametersProfile
+        return profile.temperature != nil
+            || profile.topP != nil
+            || profile.maxTokens != nil
+            || profile.structuredOutput.isActive
+    }
+
+    func setSessionTemperature(_ value: Double?) {
+        let clamped = AskAISampling.clampedTemperature(value)
+        if clamped == effectiveBaseProfile.temperature {
+            sessionParameterOverrides.temperature = nil
+        } else {
+            sessionParameterOverrides.temperature = .some(clamped)
+        }
+    }
+
+    func setSessionTopP(_ value: Double?) {
+        let clamped = AskAISampling.clampedTopP(value)
+        if clamped == effectiveBaseProfile.topP {
+            sessionParameterOverrides.topP = nil
+        } else {
+            sessionParameterOverrides.topP = .some(clamped)
+        }
+    }
+
+    func setSessionMaxTokens(_ value: Int?) {
+        let clamped = AskAISampling.clampedMaxTokens(value)
+        if clamped == effectiveBaseProfile.maxTokens {
+            sessionParameterOverrides.maxTokens = nil
+        } else {
+            sessionParameterOverrides.maxTokens = .some(clamped)
+        }
+    }
+
+    func setSessionStructuredOutput(_ value: AskAIStructuredOutput) {
+        if value == effectiveBaseProfile.structuredOutput {
+            sessionParameterOverrides.structuredOutput = nil
+        } else {
+            sessionParameterOverrides.structuredOutput = value
+        }
+    }
+
+    func resetSessionParameters() {
+        sessionParameterOverrides = AskAISessionParameterOverrides()
     }
 
     func switchToVisionModel(_ modelID: String) {
@@ -473,6 +599,7 @@ final class AskAIController {
             archiveCurrentConversation()
             clearEditingState()
             sessionModelOverride = nil
+            sessionParameterOverrides = AskAISessionParameterOverrides()
             conversation.reset()
             notice = nil
         case .copyLastAnswer: copyLastAnswer()
@@ -553,20 +680,33 @@ final class AskAIController {
                 notice = Self.missingModelNotice
                 return nil
             }
+            if let schemaError = preset.structuredOutput.validationError {
+                notice = Notice(text: schemaError.message, offersSettings: true)
+                return nil
+            }
             return PendingSend(profile: preset.profile, command: preset.command,
                                text: body, startsConversation: true)
         case .plain(let text):
             guard !text.isEmpty || hasAttachments else { return nil }
             if let profile = conversation.profile {
-                return PendingSend(profile: currentProfile(command: conversation.command, fallback: profile),
+                let resolved = currentProfile(command: conversation.command, fallback: profile)
+                if let schemaError = resolved.structuredOutput.validationError {
+                    notice = Notice(text: schemaError.message)
+                    return nil
+                }
+                return PendingSend(profile: resolved,
                                    command: conversation.command, text: text, startsConversation: false)
             }
-            var profile = store.prefs.defaultProfile
+            var profile = sessionParameterOverrides.applying(to: store.prefs.defaultProfile)
             if let override = effectiveSessionModel {
                 profile.model = override
             }
             guard !profile.model.isEmpty else {
                 notice = Self.noDefaultModelNotice
+                return nil
+            }
+            if let schemaError = profile.structuredOutput.validationError {
+                notice = Notice(text: schemaError.message)
                 return nil
             }
             return PendingSend(profile: profile, command: nil, text: text, startsConversation: true)
@@ -575,8 +715,8 @@ final class AskAIController {
 
     /// Latest settings for the conversation's preset, or the default profile
     /// for a plain conversation, so a toggle such as Auto Copy changed
-    /// mid-conversation applies to the next follow-up while respecting an
-    /// inline model switch in the footer.
+    /// mid-conversation applies to the next follow-up while respecting inline
+    /// footer overrides.
     private func currentProfile(command: String?, fallback: AskAIProfile) -> AskAIProfile {
         let latest = if let command {
             store.prefs.presets.first { $0.command == command }?.profile
@@ -587,13 +727,18 @@ final class AskAIController {
         if let override = effectiveSessionModel {
             resolved.model = override
         }
-        return resolved
+        return sessionParameterOverrides.applying(to: resolved)
     }
 
     /// Nil when "another server" is chosen but its address is empty or invalid.
     func currentEndpoint() -> AskAIEndpoint? {
+        if let endpointOverride { return endpointOverride }
         guard let config = services?.config else { return nil }
         return store.prefs.currentEndpoint(local: config)
+    }
+
+    private func makeChatClient(endpoint: AskAIEndpoint, url: URL) -> any ChatStreaming {
+        chatClientFactory?(endpoint, url) ?? ChatCompletionClient(url: url, apiKey: endpoint.apiKey)
     }
 
     func listModels(on endpoint: AskAIEndpoint) async throws -> [ModelDTO] {
@@ -602,10 +747,22 @@ final class AskAIController {
         return try await client.listModels().models
     }
 
+    func displayName(for modelID: String) -> String {
+        modelNames[modelID] ?? modelID
+    }
+
+    func updateModelMetadata(from models: [ModelDTO]) {
+        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        modelNames = Dictionary(models.map { ($0.id, $0.apiModelName) },
+                                uniquingKeysWith: { first, _ in first })
+    }
+
     private func dropModelTypesIfServerChanged() {
         let current = currentEndpoint()
         if current != modelTypesSource {
             modelTypes = [:]
+            modelNames = [:]
             availableModels = []
             modelTypesSource = current
         }
@@ -635,6 +792,9 @@ final class AskAIController {
         if pending.startsConversation {
             historyRestoreGeneration += 1
             archiveCurrentConversation()
+            if pending.command != nil {
+                sessionParameterOverrides = AskAISessionParameterOverrides()
+            }
             conversation.begin(profile: pending.profile, command: pending.command,
                                context: PromptContext(app: sourceApp))
         } else {
@@ -647,7 +807,7 @@ final class AskAIController {
         guard conversation.send(pending.text, images: images, files: files,
                                 gpuPowerLimitW: store.prefs.requestGPUPowerLimit,
                                 tools: tools,
-                                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                                using: makeChatClient(endpoint: endpoint, url: url),
                                 runner: runner)
         else { return }
         if draft == submittedDraft { draft = "" }
@@ -670,6 +830,10 @@ final class AskAIController {
         clearEditingState()
         dropModelTypesIfServerChanged()
         let latestProfile = currentProfile(command: conversation.command, fallback: profile)
+        if let schemaError = latestProfile.structuredOutput.validationError {
+            notice = Notice(text: schemaError.message)
+            return
+        }
         let performRetry: @MainActor () -> Void = {
             self.conversation.updateProfile(latestProfile, context: PromptContext(app: self.sourceApp))
             let (tools, mcpToolNames) = self.resolvedTools(for: latestProfile)
@@ -678,7 +842,7 @@ final class AskAIController {
                 turnID,
                 gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
                 tools: tools,
-                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                using: self.makeChatClient(endpoint: endpoint, url: url),
                 runner: runner
             )
         }
@@ -730,7 +894,7 @@ final class AskAIController {
                 question: trimmed,
                 gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
                 tools: tools,
-                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                using: self.makeChatClient(endpoint: endpoint, url: url),
                 runner: runner
             ) {
                 self.clearEditingState()
@@ -751,7 +915,7 @@ final class AskAIController {
                 turnID,
                 gpuPowerLimitW: self.store.prefs.requestGPUPowerLimit,
                 tools: tools,
-                using: ChatCompletionClient(url: url, apiKey: endpoint.apiKey),
+                using: self.makeChatClient(endpoint: endpoint, url: url),
                 runner: runner
             )
         }
@@ -771,6 +935,10 @@ final class AskAIController {
         notice = nil
         dropModelTypesIfServerChanged()
         let latestProfile = currentProfile(command: conversation.command, fallback: profile)
+        if let schemaError = latestProfile.structuredOutput.validationError {
+            notice = Notice(text: schemaError.message)
+            return
+        }
         let model = latestProfile.model
         let needsModelType = latestProfile.tools.enabled && latestProfile.tools.screenCapture
             && modelTypes[model] == nil
@@ -813,20 +981,21 @@ final class AskAIController {
         if modelTypes[model] == nil {
             await refreshAvailableModels()
         }
+        let name = displayName(for: model)
         switch modelTypes[model] {
         case .some("vlm"):
             return nil
         case .none:
             return Notice(text: String(
                 localized: "askai.notice.model_type_unknown",
-                defaultValue: "Couldn't check whether \(model) reads images. Make sure the server is running.",
+                defaultValue: "Couldn't check whether \(name) reads images. Make sure the server is running.",
                 comment: "Shown when the model list cannot be loaded to check image support"
             ))
         default:
             let visionModel = Self.preferredVisionModel(in: availableModels)?.id
             return Notice(text: String(
                 localized: "askai.notice.model_no_images",
-                defaultValue: "\(model) can't read images. Use a vision (VLM) model for questions with images.",
+                defaultValue: "\(name) can't read images. Use a vision (VLM) model for questions with images.",
                 comment: "Shown when an image is pasted or sent but the target model is not a vision model"
             ), offersSettings: visionModel == nil, suggestedVisionModel: visionModel)
         }
@@ -834,14 +1003,14 @@ final class AskAIController {
 
     func applyFetchedModels(_ models: [ModelDTO]) {
         availableModels = models.filter { Self.isChatModel($0) }
-        modelTypes = Dictionary(models.map { ($0.id, $0.modelType ?? "") },
-                                uniquingKeysWith: { first, _ in first })
+        updateModelMetadata(from: models)
     }
 
     func refreshAvailableModels() async {
         dropModelTypesIfServerChanged()
         guard let endpoint = currentEndpoint(),
               let models = try? await listModels(on: endpoint) else { return }
+        guard currentEndpoint() == endpoint else { return }
         modelTypesSource = endpoint
         applyFetchedModels(models)
     }
@@ -904,11 +1073,6 @@ final class AskAIController {
             loadImages(from: imageSources)
         }
         return true
-    }
-
-    /// Backwards-compatible wrapper for callers that only referenced image pasting.
-    func attachImages(from pasteboard: NSPasteboard) -> Bool {
-        attach(from: pasteboard)
     }
 
     /// Opens a file picker for images, PDFs, Office documents, Markdown, and source code.
@@ -1049,7 +1213,9 @@ final class AskAIController {
     }
 
     private func escape() {
-        if showsHistory {
+        if showsParameters {
+            showsParameters = false
+        } else if showsHistory {
             showsHistory = false
         } else if editingTurnID != nil {
             cancelEditing()

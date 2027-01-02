@@ -1456,19 +1456,11 @@ def test_cancel_request_epoch_advances_past_an_existing_clock_jump(tmp_path):
     assert payload["epoch"] == 10_000_000_000_000
 
 
-def _fake_mlx_core(calls: list[str], *, with_metal: bool = True) -> SimpleNamespace:
-    metal = (
-        SimpleNamespace(clear_cache=lambda: calls.append("metal.clear_cache"))
-        if with_metal
-        else None
-    )
-    fake = SimpleNamespace(
+def _fake_mlx_core(calls: list[str]) -> SimpleNamespace:
+    return SimpleNamespace(
         set_wired_limit=lambda limit: calls.append(f"set_wired_limit({limit})"),
         clear_cache=lambda: calls.append("clear_cache"),
     )
-    if with_metal:
-        fake.metal = metal
-    return fake
 
 
 def _install_fake_mlx_core(monkeypatch, fake_core: SimpleNamespace) -> None:
@@ -1490,19 +1482,6 @@ def test_release_metal_memory_unwires_before_clearing(monkeypatch):
 
     # Unwiring is the load-bearing call — the cache flush alone leaves the
     # wired model weights stranded when os._exit skips every cleanup handler.
-    assert calls == [
-        "set_wired_limit(0)",
-        "clear_cache",
-        "metal.clear_cache",
-    ]
-
-
-def test_release_metal_memory_tolerates_a_missing_metal_module(monkeypatch):
-    calls: list[str] = []
-    _install_fake_mlx_core(monkeypatch, _fake_mlx_core(calls, with_metal=False))
-
-    inference_worker._release_metal_memory("test")
-
     assert calls == ["set_wired_limit(0)", "clear_cache"]
 
 
@@ -1513,7 +1492,6 @@ def test_release_metal_memory_survives_failures(monkeypatch):
     fake = SimpleNamespace(
         set_wired_limit=fail,
         clear_cache=fail,
-        metal=SimpleNamespace(clear_cache=fail),
     )
     _install_fake_mlx_core(monkeypatch, fake)
 
@@ -1820,23 +1798,19 @@ def test_install_thinking_budget_support_does_not_need_the_http_stack():
     assert result.returncode == 0, result.stderr[-2000:]
 
 
-def test_thinking_close_pattern_and_utf8_piece_match_scheduler_rules():
+def test_thinking_close_pattern_matches_scheduler_rules():
     class Tokenizer:
         chat_template = r"{%- if '</think>' in content %}{{ '\n</think>\n\n' }}"
 
         def encode(self, text, add_special_tokens=False):
             return {"\n": [10], "\n\n": [11, 12]}[text]
 
-        def convert_ids_to_tokens(self, token_id):
-            return {1: "<0xE3>", 2: "ordinary"}[token_id]
-
-    tokenizer = Tokenizer()
-    leading, trailing = inference_worker._thinking_close_pattern(tokenizer, "</think>")
+    leading, trailing = inference_worker._thinking_close_pattern(
+        Tokenizer(), "</think>"
+    )
 
     assert leading == [10]
     assert trailing == [11, 12]
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 1) == b"\xe3"
-    assert inference_worker._thinking_budget_token_to_piece(tokenizer, 2) == "ordinary"
 
 
 def test_install_thinking_budget_support_is_noop_without_think_tokens():

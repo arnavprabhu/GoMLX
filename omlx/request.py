@@ -203,15 +203,19 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
 
     # Prefix cache fields
     prompt_cache: Optional[List[Any]] = None  # Cached KV state from prefix cache
+    _live_cache: Any = None
+    _extracted_cache_start: int | None = None
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache
@@ -270,16 +274,23 @@ class Request:
     )
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
+    # Multi-LoRA adapter routing & cache isolation
+    lora_adapter: str | None = None
+    lora_cache_keys: tuple[str, ...] | None = None
+
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash wrapped as extra_keys tuple."""
+        """Adapter cache keys prepended to whole-request image hash."""
+        prefix = self.lora_cache_keys or ()
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return None
+            return (*prefix, self.vlm_image_hash)
+        return prefix if prefix else None
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
-        """Token index where image-specific cache keying begins."""
+        """Token index where extra cache keying begins."""
+        if self.lora_cache_keys:
+            return 0
         if self.vlm_image_hash:
             return self.vlm_cache_key_start
         return None
@@ -288,12 +299,17 @@ class Request:
     def vlm_extra_key_ranges_for_cache(
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
-        """Segmented VLM cache key ranges for per-image-turn keying."""
+        """Segmented VLM cache key ranges with adapter keys prepended."""
         if not self.vlm_cache_key_ranges:
             return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
+        prefix = self.lora_cache_keys or ()
+        ranges = [
+            (start, (*prefix, image_hash))
+            for start, image_hash in self.vlm_cache_key_ranges
         ]
+        if prefix and ranges[0][0] > 0:
+            ranges.insert(0, (0, prefix))
+        return ranges
 
     # Metadata
     finish_reason: Optional[str] = None
@@ -337,6 +353,10 @@ class Request:
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
+    # Prefill abort bookkeeping carried from the external prefill loop to the
+    # requeue/abort handler.
+    _prefill_saved_rope_deltas: Any | None = None
+    _abort_store_prepared: Any | None = None
 
     def __post_init__(self) -> None:
         if self.bypass_prefix_cache:

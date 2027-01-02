@@ -16,7 +16,6 @@ Supported model families (mlx-audio >=0.4.0):
 """
 
 import asyncio
-import gc
 import logging
 import os
 import tempfile
@@ -29,7 +28,7 @@ import numpy as np
 from ..engine_core import get_mlx_executor
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
-from .base import BaseNonStreamingEngine
+from .base import _NonStreamingEngineBase
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +251,7 @@ _FAMILY_PROCESSORS = {
 }
 
 
-class STSEngine(BaseNonStreamingEngine):
+class STSEngine(_NonStreamingEngineBase):
     """
     Engine for speech-to-speech / audio processing (Speech-to-Speech).
 
@@ -267,6 +266,8 @@ class STSEngine(BaseNonStreamingEngine):
     - sam_audio: text-guided sound separation
     - lfm2: multimodal speech-to-speech generation
     """
+
+    _engine_label = "STS"
 
     def __init__(self, model_name: str, config_model_type: str = "", **kwargs):
         """
@@ -283,11 +284,6 @@ class STSEngine(BaseNonStreamingEngine):
         self._model = None  # For lfm2, this is (model, processor) tuple
         self._family = _detect_sts_family(model_name, config_model_type)
         self._kwargs = kwargs
-
-    @property
-    def model_name(self) -> str:
-        """Get the model name."""
-        return self._model_name
 
     async def start(self) -> None:
         """Start the engine (load model if not loaded).
@@ -324,21 +320,6 @@ class STSEngine(BaseNonStreamingEngine):
         loop = asyncio.get_running_loop()
         self._model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
         logger.info(f"STS engine started: {self._model_name}")
-
-    async def stop(self) -> None:
-        """Stop the engine and cleanup resources."""
-        if self._model is None:
-            return
-
-        logger.info(f"Stopping STS engine: {self._model_name}")
-        self._model = None
-
-        gc.collect()
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"STS engine stopped: {self._model_name}")
 
     async def process(self, audio_path: str, **kwargs) -> bytes:
         """
@@ -412,8 +393,7 @@ class STSEngine(BaseNonStreamingEngine):
     def get_stats(self) -> Dict[str, Any]:
         """Get engine statistics."""
         return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
+            **super().get_stats(),
             "family": self._family,
         }
 

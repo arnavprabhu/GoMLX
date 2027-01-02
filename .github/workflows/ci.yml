@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -368,13 +368,49 @@ jobs:
       - name: Run web UI Playwright browser tests
         if: steps.changes.outputs.run == 'true'
         run: |
+          export OMLX_PW_ARTIFACT_DIR="$RUNNER_TEMP/web-ui-browser-artifacts"
           python -m pytest -o addopts="" --noconftest -v -m integration \
-            -k "not test_dashboard_cluster_dark_has_zero_contrast_violations" \
             --junitxml="$RUNNER_TEMP/web-ui-browser.xml" \
             apps/omlx-web/tests/test_admin_a11y_changes.py \
             apps/omlx-web/tests/test_feedback_and_chat_errors.py \
             apps/omlx-web/tests/ui
-          python -c "import os, xml.etree.ElementTree as ET; root = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'web-ui-browser.xml')).getroot(); skipped = sum(int(s.attrib.get('skipped', 0)) for s in root.iter('testsuite')); tests = sum(int(s.attrib.get('tests', 0)) for s in root.iter('testsuite')); assert tests > 0 and skipped == 0, f'Expected 0 skipped browser tests, got tests={tests}, skipped={skipped}'"
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          junit_path = os.path.join(os.environ["RUNNER_TEMP"], "web-ui-browser.xml")
+          root = ET.parse(junit_path).getroot()
+          tests = sum(int(s.attrib.get("tests", 0)) for s in root.iter("testsuite"))
+          skipped_attr = sum(
+              int(s.attrib.get("skipped", 0)) for s in root.iter("testsuite")
+          )
+          skipped_elems = list(root.iter("skipped"))
+          xfailed = sum(
+              1 for el in skipped_elems if el.attrib.get("type") == "pytest.xfail"
+          )
+          unexpected_skips = sum(
+              1 for el in skipped_elems if el.attrib.get("type") != "pytest.xfail"
+          )
+          print(
+              f"Web UI browser tests: tests={tests}, xfailed={xfailed}, "
+              f"unexpected_skips={unexpected_skips}"
+          )
+          assert tests > 0 and unexpected_skips == 0 and skipped_attr == xfailed, (
+              "Expected 0 unexpected skipped browser tests, got "
+              f"tests={tests}, xfailed={xfailed}, "
+              f"unexpected_skips={unexpected_skips}, skipped_attr={skipped_attr}"
+          )
+          PY
+
+      - name: Upload web UI browser test results
+        if: always() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-ui-browser-test-results
+          path: |
+            ${{ runner.temp }}/web-ui-browser.xml
+            ${{ runner.temp }}/web-ui-browser-artifacts
+          retention-days: 14
 
   lint:
     runs-on: ubuntu-latest
@@ -394,22 +430,17 @@ jobs:
         id: pip-deps
         run: |
           python - <<'PY'
-          import hashlib, os, pathlib, tomllib
+          import hashlib, os, pathlib, re, tomllib
 
           with open("pyproject.toml", "rb") as f:
               groups = tomllib.load(f)["dependency-groups"]
           reqs = sorted(
-              [
-                  "uv==0.13.5",
-                  *(
-                      r
-                      for g in ("dev", "test")
-                      for r in groups[g]
-                      if isinstance(r, str)
-                      and r.split(">")[0].split("<")[0].split("=")[0].strip()
-                      in {"black", "ruff", "mypy", "pytest", "pre-commit"}
-                  ),
-              ]
+              r
+              for g in ("dev", "test")
+              for r in groups[g]
+              if isinstance(r, str)
+              and re.split(r"[<>=!~;\[ ]", r, maxsplit=1)[0].strip().lower()
+              in {"black", "ruff", "mypy", "pytest", "pre-commit", "uv"}
           )
           assert len(reqs) == 6, reqs
           payload = "\n".join(reqs) + "\n"
@@ -445,6 +476,9 @@ jobs:
       - name: Test static check runner
         run: python -m pytest -o addopts="" --noconftest -v tests/test_check_static.py
 
+      - name: Test Swift static check runner
+        run: python -m pytest -o addopts="" --noconftest -v tests/test_check_swift.py
+
       - name: Check packaging pin parity
         run: python scripts/check_packaging_parity.py
 
@@ -475,15 +509,17 @@ jobs:
           fi
           python scripts/check_static.py --check all --base "$BASE_SHA" --head HEAD
 
-      - name: Run diff-scoped pre-commit hygiene and schema hooks
+      - name: Run diff-scoped pre-commit hygiene, schema, and secret-scan hooks
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
+          SKIP: gomlx-static-checks,gomlx-js-static-checks,gomlx-swift-static-checks,gomlx-governance-guardrails,omlx-web-i18n,omlx-web-css
         run: |
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             pre-commit run check-github-workflows --all-files --show-diff-on-failure
+            pre-commit run actionlint --all-files --show-diff-on-failure
+            pre-commit run gitleaks --all-files --show-diff-on-failure
           else
             if [ "$EVENT_NAME" = "pull_request" ]; then
               BASE_SHA="$PR_BASE_SHA"
@@ -541,9 +577,9 @@ jobs:
               for r in groups["test"]
               if isinstance(r, str)
               and r.split(">")[0].split("<")[0].split("=")[0].strip()
-              in {"pytest", "z3-solver"}
+              in {"pytest", "pytest-timeout", "z3-solver"}
           )
-          assert len(reqs) == 2, reqs
+          assert len(reqs) == 3, reqs
           payload = "\n".join(reqs) + "\n"
           pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
               payload, encoding="utf-8"
@@ -569,7 +605,16 @@ jobs:
       - name: Run formal registry gate and Z3 proofs
         run: >-
           python -m pytest -o addopts="" --noconftest -v
+          --timeout=60 --durations=25 --junitxml=formal-test-results.xml
           tests/formal --ignore=tests/formal/test_formal_live_conformance.py
+
+      - name: Upload formal test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-test-results
+          path: formal-test-results.xml
+          retention-days: 14
 
   test:
     runs-on: macos-15
@@ -658,12 +703,13 @@ jobs:
     timeout-minutes: 5
     outputs:
       mac_app: ${{ steps.detect.outputs.mac_app }}
+      custom_kernels: ${{ steps.detect.outputs.custom_kernels }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Detect macOS app changes
+      - name: Detect macOS app and kernel changes
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -673,6 +719,7 @@ jobs:
           if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "Unconditional run for event: $EVENT_NAME"
             echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            echo "custom_kernels=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -688,29 +735,61 @@ jobs:
           fi
 
           if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" > /dev/null; then
-            echo "Base ref '$BASE_REF' not available; running macOS app build and tests."
+            echo "Base ref '$BASE_REF' not available; running macOS app and kernel checks."
             echo "mac_app=true" >> "$GITHUB_OUTPUT"
+            echo "custom_kernels=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           changed_files="$(git -c core.quotepath=false diff --name-only "$DIFF_SPEC")"
-          matched=false
+          mac_app_matched=false
+          custom_kernels_matched=false
           while IFS= read -r path; do
             [ -z "$path" ] && continue
-            case "$path" in
-              apps/omlx-mac/*|.github/workflows/ci.yml)
-                matched=true
-                echo "Matched macOS app-relevant path: $path"
-                break
-                ;;
-            esac
+            if [ "$mac_app_matched" = "false" ]; then
+              case "$path" in
+                apps/omlx-mac/*|scripts/check_swift.py|.swiftlint.yml|.swift-format|.github/workflows/ci.yml|.github/scripts/summarize_xcresult.py)
+                  mac_app_matched=true
+                  echo "Matched macOS app-relevant path: $path"
+                  ;;
+              esac
+            fi
+            if [ "$custom_kernels_matched" = "false" ]; then
+              case "$path" in
+                omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
+                omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
+                omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
+                setup.py | pyproject.toml | pytest.ini | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
+                tests/property/conftest.py)
+                  custom_kernels_matched=true
+                  echo "Matched kernel-relevant path: $path"
+                  ;;
+                tests/*.py)
+                  if { [ -f "$path" ] && grep -q 'native_kernel' "$path"; } || \
+                     git grep -q 'native_kernel' "$BASE_REF" -- "$path"; then
+                    custom_kernels_matched=true
+                    echo "Matched native_kernel test path: $path"
+                  fi
+                  ;;
+              esac
+            fi
+            if [ "$mac_app_matched" = "true" ] && [ "$custom_kernels_matched" = "true" ]; then
+              break
+            fi
           done <<< "$changed_files"
 
-          if [ "$matched" = "true" ]; then
+          if [ "$mac_app_matched" = "true" ]; then
             echo "mac_app=true" >> "$GITHUB_OUTPUT"
           else
             echo "No macOS app changes detected; skipping macOS app build and tests."
             echo "mac_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$custom_kernels_matched" = "true" ]; then
+            echo "custom_kernels=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No kernel-relevant changes detected; skipping native kernel build and tests."
+            echo "custom_kernels=false" >> "$GITHUB_OUTPUT"
           fi
 
   mac-app-build-run:
@@ -722,6 +801,29 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Cache SwiftLint CLI
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/omlx/swiftlint
+          key: ${{ runner.os }}-swiftlint-${{ hashFiles('scripts/check_swift.py') }}
+
+      - name: Check Swift lint and format (diff-scoped)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          else
+            BASE_SHA="HEAD~1"
+          fi
+          python3 scripts/check_swift.py --check all --base "$BASE_SHA" --head HEAD
 
       - name: Cache SwiftPM packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -732,19 +834,45 @@ jobs:
             ${{ runner.os }}-spm-
 
       - name: Build and test the macOS app
+        id: xcodebuild
         # The percentage-label assertions expect US formatting.
+        run: |
+          set -o pipefail
+          rm -rf "$RUNNER_TEMP/oMLX.xcresult"
+          xcodebuild \
+            -project apps/omlx-mac/oMLX.xcodeproj \
+            -scheme oMLX \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -testLanguage en \
+            -testRegion US \
+            -quiet \
+            -resultBundlePath "$RUNNER_TEMP/oMLX.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Summarize macOS build and test results
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.xcodebuild.outcome }}
         run: >-
-          xcodebuild
-          -project apps/omlx-mac/oMLX.xcodeproj
-          -scheme oMLX
-          -configuration Debug
-          -destination 'platform=macOS,arch=arm64'
-          -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages
-          -onlyUsePackageVersionsFromResolvedFile
-          -testLanguage en
-          -testRegion US
-          CODE_SIGNING_ALLOWED=NO
-          test
+          python3 .github/scripts/summarize_xcresult.py
+          --xcresult "$RUNNER_TEMP/oMLX.xcresult"
+          --log "$RUNNER_TEMP/xcodebuild.log"
+          --summary-file "$GITHUB_STEP_SUMMARY"
+          --outcome "${BUILD_OUTCOME:-unknown}"
+
+      - name: Upload macOS app test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-app-test-results
+          path: |
+            ${{ runner.temp }}/oMLX.xcresult
+            ${{ runner.temp }}/xcodebuild.log
+          retention-days: 14
 
   mac-app-build:
     needs: [changes, mac-app-build-run]
@@ -776,130 +904,101 @@ jobs:
           echo "::error::mac-app-build-run did not succeed (mac_app=$MAC_APP_CHANGED, mac-app-build-run=$BUILD_RESULT)."
           exit 1
 
-  custom-kernels:
+  custom-kernels-run:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.custom_kernels == 'true' }}
     runs-on: macos-26
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Detect kernel-relevant changes
-        id: changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "Unconditional run for event: $EVENT_NAME"
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE_REF="$PR_BASE_SHA"
-            DIFF_SPEC="${BASE_REF}...HEAD"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            BASE_REF="$PUSH_BEFORE_SHA"
-            DIFF_SPEC="${BASE_REF}..HEAD"
-          else
-            BASE_REF="HEAD~1"
-            DIFF_SPEC="${BASE_REF}..HEAD"
-          fi
-
-          if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" > /dev/null; then
-            echo "Base ref '$BASE_REF' not available; running kernel checks."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          changed_files="$(git -c core.quotepath=false diff --name-only "$DIFF_SPEC")"
-          matched=false
-          while IFS= read -r path; do
-            [ -z "$path" ] && continue
-            case "$path" in
-              omlx/custom_kernels/* | omlx/patches/* | omlx/oq.py | omlx/sym_block_int.py | omlx/_sym_streaming.py | omlx/_sym_vq.py | omlx/oqh/* | \
-              omlx/utils/fast_attention.py | omlx/utils/nax_attention.py | omlx/utils/model_loading.py | \
-              omlx/diagnostics.py | omlx/cli.py | omlx/scheduler.py | \
-              setup.py | pyproject.toml | pytest.ini | Makefile | .github/workflows/ci.yml | .github/workflows/build-wheels.yml | scripts/verify_custom_kernels.py | \
-              tests/property/conftest.py)
-                matched=true
-                echo "Matched kernel-relevant path: $path"
-                break
-                ;;
-              tests/*.py)
-                if { [ -f "$path" ] && grep -q 'native_kernel' "$path"; } || \
-                   git grep -q 'native_kernel' "$BASE_REF" -- "$path"; then
-                  matched=true
-                  echo "Matched native_kernel test path: $path"
-                  break
-                fi
-                ;;
-            esac
-          done <<< "$changed_files"
-
-          if [ "$matched" = "true" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No kernel-relevant changes detected; skipping native kernel build and tests."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Set up Python 3.11
-        if: steps.changes.outputs.run == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
 
       - name: Install build and test dependencies
-        if: steps.changes.outputs.run == 'true'
         run: |
           python -m pip install --upgrade pip
           python -c "import subprocess, sys, tomllib; reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *reqs])"
           python -m pip install --no-build-isolation -e ".[mcp]" --group test
 
       - name: Build native custom kernels
-        if: steps.changes.outputs.run == 'true'
         env:
           OMLX_WITH_CUSTOM_KERNEL: "1"
         run: |
           trap 'rm -rf build/temp.*' EXIT
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
-          export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          export CMAKE_ARGS
           python setup.py build_ext --inplace --force
 
       - name: Verify native custom kernels and NAX library
-        if: steps.changes.outputs.run == 'true'
         run: python scripts/verify_custom_kernels.py
 
       - name: Run targeted native kernel tests
-        if: steps.changes.outputs.run == 'true'
         env:
           HYPOTHESIS_PROFILE: >-
             ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
             && 'deep' || 'ci' }}
-        run: >-
-          python -m pytest
-          -m "native_kernel and not slow and not integration"
-          -n 3 --dist loadgroup --no-loadscope-reorder
-          --durations=50 --junitxml=custom-kernels-test-results.xml
-          $(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
+        run: |
+          test_files=()
+          while IFS= read -r test_file; do
+            test_files+=("$test_file")
+          done < <(grep -rl --include='*.py' 'pytest\.mark\.native_kernel' tests/ | sort)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "No native_kernel test files found." >&2
+            exit 1
+          fi
+          python -m pytest \
+            -m "native_kernel and not slow and not integration" \
+            -n 3 --dist loadgroup --no-loadscope-reorder \
+            --durations=50 --junitxml=custom-kernels-test-results.xml \
+            "${test_files[@]}"
 
       - name: Verify native kernel property test execution
-        if: steps.changes.outputs.run == 'true'
         run: >-
           python scripts/verify_custom_kernels.py
           --property-junit custom-kernels-test-results.xml
 
       - name: Upload custom-kernels test results
-        if: always() && steps.changes.outputs.run == 'true'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: custom-kernels-test-results
           path: custom-kernels-test-results.xml
           retention-days: 14
+
+  custom-kernels:
+    needs: [changes, custom-kernels-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify custom kernels gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CUSTOM_KERNELS_CHANGED: ${{ needs.changes.outputs.custom_kernels }}
+          KERNELS_RESULT: ${{ needs.custom-kernels-run.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Change detection failed or was cancelled (changes=$CHANGES_RESULT)."
+            exit 1
+          fi
+
+          if [ "$KERNELS_RESULT" = "success" ]; then
+            echo "Native custom kernels build and tests succeeded."
+            exit 0
+          fi
+
+          if [ "$CUSTOM_KERNELS_CHANGED" = "false" ] && [ "$KERNELS_RESULT" = "skipped" ]; then
+            echo "No kernel-relevant changes detected; custom-kernels-run skipped."
+            exit 0
+          fi
+
+          echo "::error::custom-kernels-run did not succeed (custom_kernels=$CUSTOM_KERNELS_CHANGED, custom-kernels-run=$KERNELS_RESULT)."
+          exit 1

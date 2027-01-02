@@ -1,3 +1,4 @@
+    // biome-ignore-all format: legacy 4-space base indentation
     // OCR model types that require temperature=0.0 (deterministic output)
     const OCR_CONFIG_MODEL_TYPES = new Set([
         'deepseekocr', 'deepseekocr_2', 'dots_ocr', 'glm_ocr',
@@ -77,6 +78,252 @@
         'reasoning_effort',
         'preserve_thinking',
     ]);
+    // Canonical per-model settings defaults (UI state representation).
+    // Initial state, hydration, serialization fallbacks, diffusion overrides,
+    // preset resets, and generation-default resets all derive from this table.
+    const MODEL_SETTINGS_DEFAULTS = Object.freeze({
+        model_alias: '',
+        additional_aliases: [],
+        model_type_override: '',
+        max_context_window: null,
+        max_tokens: null,
+        temperature: null,
+        top_p: null,
+        top_k: null,
+        repetition_penalty: null,
+        min_p: null,
+        presence_penalty: null,
+        force_sampling: false,
+        enable_thinking: null,
+        thinking_default: null,
+        qwen4_ple_ssd_offload: false,
+        qwen4_ple_ssd_offload_requested: false,
+        qwen4_ple_ssd_offload_supported: false,
+        qwen4_ple_ssd_offload_forced: false,
+        prefill_helper_supported: false,
+        prefill_helper_node_id: '',
+        prefill_helper_layers: '',
+        // Unset means on; only a saved false is off.
+        deepseek_v41_ced_prefill_enabled: true,
+        deepseek_v41_ced_prefill_supported: false,
+        activation_fp16_enabled: false,
+        activation_fp16_supported: false,
+        deepseek_v41_engram_ssd_offload: false,
+        deepseek_v41_engram_ssd_offload_requested: false,
+        deepseek_v41_engram_ssd_offload_supported: false,
+        deepseek_v41_engram_ssd_offload_forced: false,
+        hy4_engram_ssd_offload: false,
+        hy4_engram_ssd_offload_supported: false,
+        skip_vision_encoder: false,
+        enableThinkingBudget: false,
+        thinking_budget_tokens: null,
+        enableGpuPowerLimit: false,
+        gpu_power_limit_w: null,
+        gpu_power_limit_supported: false,
+        guided_grammar_enabled: false,
+        guided_grammar: '',
+        enableToolResultLimit: false,
+        max_tool_result_tokens: null,
+        reasoning_parser: '',
+        ttl_seconds: null,
+        enableIndexCache: false,
+        index_cache_freq: null,
+        turboquant_kv_enabled: false,
+        turboquant_kv_scheme: 'turboquant',
+        turboquant_kv_bits: 4,
+        moe_expert_offload_enabled: false,
+        moe_expert_offload_resident_fraction: 0.25,
+        moe_expert_offload_resident_percent: 25,
+        moe_expert_offload_resident_touched: false,
+        moe_offload_allows_mtp: false,
+        a8_prefill_enabled: false,
+        a8_prefill_min_tokens: 128,
+        qwen35_ane_prefill_enabled: false,
+        qwen35_ane_prefill_sequence_length: 2048,
+        qwen35_ane_prefill_tail_padding_min_tokens: 0,
+        qwen35_ane_prefill_fraction: 0.53,
+        qwen35_ane_prefill_fused_down: false,
+        qwen35_ane_prefill_max_layers: 64,
+        qwen35_ane_prefill_dual_ane: true,
+        qwen35_ane_prefill_gdn: true,
+        qwen35_ane_prefill_gdn_fraction: 0.5,
+        qwen35_ane_prefill_gdn_max_layers: 48,
+        qwen35_ane_prefill_cpu_enabled: false,
+        qwen35_ane_prefill_cpu_fraction: 0.135,
+        qwen35_ane_prefill_cpu_down_fraction: 0,
+        qwen35_ane_prefill_cpu_gdn_fraction: 0,
+        qwen35_ane_prefill_cpu_threads: 8,
+        qwen35_ane_prefill_cpu_shared_resource: true,
+        specprefill_enabled: false,
+        specprefill_draft_model: '',
+        specprefill_keep_pct: '0.2',
+        specprefill_threshold: null,
+        dflash_enabled: false,
+        dflash_draft_model: '',
+        dflash_draft_quant_enabled: true,
+        dflash_draft_quant_weight_bits: 4,
+        dflash_draft_quant_group_size: 64,
+        dflash_draft_window_size: null,
+        dflash_block_size: null,
+        dflash_verify_mode: 'adaptive',
+        dflash_compatible: true,
+        dflash_compatibility_reason: '',
+        mtp_enabled: false,
+        mtp_adaptive_max_depth: '',
+        mtp_compatible: false,
+        mtp_compatibility_reason: '',
+        is_paroquant: false,
+        paroquant_reason: '',
+        qwen35_ane_prefill_shared_fraction: 1,
+        vlm_mtp_enabled: false,
+        vlm_mtp_draft_model: '',
+        vlm_mtp_draft_block_size: null,
+        lora_adapter: '',
+        loopcd_enabled: false,
+        loopcd_skip_thinking: false,
+        is_diffusion_model: false,
+        external_engine: '',
+        model_format: null,
+        trust_remote_code: false,
+        embedding_audio_enabled: false,
+        embedding_audio_max_seconds: null,
+    });
+    const PRESET_APPLICABLE_RESET_KEYS = [
+        'temperature',
+        'top_p',
+        'top_k',
+        'min_p',
+        'repetition_penalty',
+        'presence_penalty',
+        'force_sampling',
+        'max_context_window',
+        'max_tokens',
+        'reasoning_parser',
+        'guided_grammar_enabled',
+        'guided_grammar',
+        'ttl_seconds',
+        'enable_thinking',
+        'enableThinkingBudget',
+        'thinking_budget_tokens',
+        'enableGpuPowerLimit',
+        'gpu_power_limit_w',
+        'enableToolResultLimit',
+        'max_tool_result_tokens',
+    ];
+    const DIFFUSION_PAYLOAD_DEFAULT_KEYS = [
+        'top_p',
+        'top_k',
+        'repetition_penalty',
+        'min_p',
+        'presence_penalty',
+        'force_sampling',
+        'enable_thinking',
+        'guided_grammar_enabled',
+        'turboquant_kv_enabled',
+        'turboquant_kv_scheme',
+        'turboquant_kv_bits',
+        'qwen35_ane_prefill_enabled',
+        'qwen35_ane_prefill_sequence_length',
+        'qwen35_ane_prefill_tail_padding_min_tokens',
+        'qwen35_ane_prefill_fraction',
+        'qwen35_ane_prefill_max_layers',
+        'qwen35_ane_prefill_dual_ane',
+        'qwen35_ane_prefill_gdn',
+        'qwen35_ane_prefill_gdn_fraction',
+        'qwen35_ane_prefill_gdn_max_layers',
+        'qwen35_ane_prefill_cpu_enabled',
+        'qwen35_ane_prefill_cpu_fraction',
+        'qwen35_ane_prefill_cpu_down_fraction',
+        'qwen35_ane_prefill_cpu_gdn_fraction',
+        'qwen35_ane_prefill_cpu_threads',
+        'qwen35_ane_prefill_cpu_shared_resource',
+        'specprefill_enabled',
+        'specprefill_threshold',
+        'dflash_enabled',
+        'dflash_draft_window_size',
+        'dflash_block_size',
+        'mtp_enabled',
+        'vlm_mtp_enabled',
+        'vlm_mtp_draft_block_size',
+    ];
+    const DIFFUSION_PAYLOAD_NULL_KEYS = [
+        'reasoning_parser',
+        'guided_grammar',
+        'specprefill_draft_model',
+        'specprefill_keep_pct',
+        'external_engine',
+        'dflash_draft_model',
+        'dflash_draft_quant_enabled',
+        'dflash_draft_quant_weight_bits',
+        'dflash_draft_quant_group_size',
+        'dflash_verify_mode',
+        'mtp_adaptive_max_depth',
+        'mtp_fixed_depth',
+        'vlm_mtp_draft_model',
+        'lora_adapter',
+    ];
+    function isDiffusionModelConfig(model) {
+        const modelType = String(model?.config_model_type || '')
+            .toLowerCase()
+            .replace(/-/g, '_');
+        return DIFFUSION_CONFIG_MODEL_TYPES.has(modelType);
+    }
+    function createDefaultModelSettings(model) {
+        const isDiffusion = isDiffusionModelConfig(model);
+        const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
+        return {
+            ...MODEL_SETTINGS_DEFAULTS,
+            additional_aliases: [...MODEL_SETTINGS_DEFAULTS.additional_aliases],
+            temperature: isOcr ? 0.0 : MODEL_SETTINGS_DEFAULTS.temperature,
+            thinking_default: model?.thinking_default ?? null,
+            qwen4_ple_ssd_offload: model?.qwen4_ple_ssd_offload_forced === true,
+            qwen4_ple_ssd_offload_supported: model?.qwen4_ple_ssd_offload_supported === true,
+            qwen4_ple_ssd_offload_forced: model?.qwen4_ple_ssd_offload_forced === true,
+            prefill_helper_supported: model?.prefill_helper_supported === true,
+            deepseek_v41_ced_prefill_supported:
+                String(model?.config_model_type || '')
+                    .toLowerCase()
+                    .replaceAll('-', '_') === 'deepseek_v41',
+            activation_fp16_supported: model?.activation_fp16_supported === true,
+            deepseek_v41_engram_ssd_offload: model?.deepseek_v41_engram_ssd_offload_forced === true,
+            deepseek_v41_engram_ssd_offload_supported:
+                model?.deepseek_v41_engram_ssd_offload_supported === true,
+            deepseek_v41_engram_ssd_offload_forced:
+                model?.deepseek_v41_engram_ssd_offload_forced === true,
+            hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+            gpu_power_limit_supported: model?.gpu_power_limit_supported === true,
+            moe_offload_allows_mtp: model?.moe_offload_allows_mtp === true,
+            qwen35_ane_prefill_fraction:
+                model?.ane_prefill_default_fraction ??
+                MODEL_SETTINGS_DEFAULTS.qwen35_ane_prefill_fraction,
+            dflash_compatible: model?.dflash_compatible !== false,
+            dflash_compatibility_reason: model?.dflash_compatibility_reason || '',
+            mtp_compatible: model?.mtp_compatible === true,
+            mtp_compatibility_reason: model?.mtp_compatibility_reason || '',
+            is_paroquant: model?.is_paroquant === true,
+            paroquant_reason: model?.paroquant_reason || '',
+            ctKwargEntries: [],
+            additional_aliases: [],
+            is_diffusion_model: isDiffusion,
+            external_engines: Array.isArray(model?.external_engines) ? [...model.external_engines] : [],
+            model_format: model?.model_format || null,
+        };
+    }
+    function createDiffusionPayloadOverrides() {
+        const overrides = {
+            index_cache_freq: 0,
+            thinking_budget_enabled: false,
+            thinking_budget_tokens: 0,
+            max_tool_result_tokens: 0,
+        };
+        for (const key of DIFFUSION_PAYLOAD_DEFAULT_KEYS) {
+            overrides[key] = MODEL_SETTINGS_DEFAULTS[key];
+        }
+        for (const key of DIFFUSION_PAYLOAD_NULL_KEYS) {
+            overrides[key] = null;
+        }
+        return overrides;
+    }
     const REASONING_EFFORT_PRESETS = new Set([
         'low', 'medium', 'high', 'xhigh', 'max',
     ]);
@@ -539,6 +786,7 @@
                     splash_sparse_kv_memory_gb: null,
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
+                    splash_exact_cached_states: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -618,49 +866,7 @@
             selectedModel: null,
             moeOffloadFit: null,
             moeOffloadFitUrl: null,
-            modelSettings: {
-                model_alias: '',
-                model_type_override: '',
-                max_context_window: null,
-                max_tokens: null,
-                temperature: null,
-                top_p: null,
-                top_k: null,
-                repetition_penalty: null,
-                min_p: null,
-                presence_penalty: null,
-                force_sampling: false,
-                enableToolResultLimit: false,
-                max_tool_result_tokens: null,
-                ctKwargEntries: [],
-                is_diffusion_model: false,
-                qwen35_ane_prefill_enabled: false,
-                qwen35_ane_prefill_sequence_length: 2048,
-                qwen35_ane_prefill_tail_padding_min_tokens: 0,
-                qwen35_ane_prefill_fraction: 0.53,
-                qwen35_ane_prefill_fused_down: false,
-                qwen35_ane_prefill_max_layers: 64,
-                qwen35_ane_prefill_dual_ane: true,
-                qwen35_ane_prefill_gdn: true,
-                qwen35_ane_prefill_gdn_fraction: 0.5,
-                qwen35_ane_prefill_gdn_max_layers: 48,
-                qwen35_ane_prefill_cpu_enabled: false,
-                qwen35_ane_prefill_cpu_fraction: 0.135,
-                qwen35_ane_prefill_cpu_down_fraction: 0,
-                qwen35_ane_prefill_cpu_gdn_fraction: 0,
-                qwen35_ane_prefill_cpu_threads: 8,
-                qwen35_ane_prefill_cpu_shared_resource: true,
-                moe_expert_offload_enabled: false,
-                moe_expert_offload_resident_fraction: 0.25,
-                a8_prefill_enabled: false,
-                a8_prefill_min_tokens: 128,
-                external_engine: '',
-                external_engines: [],
-                model_format: null,
-                trust_remote_code: false,
-                embedding_audio_enabled: false,
-                embedding_audio_max_seconds: null,
-            },
+            modelSettings: createDefaultModelSettings(null),
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
             importingMtplx: false,
@@ -869,6 +1075,8 @@
             hfTokenInvalid: false,
             _hfRefreshTimer: null,
             hfDeleteConfirm: null,
+            deletingModels: {},
+            _timedErrorTimers: {},
             // Lowercased repo ID -> {files, size} from the last update check.
             hfUpdates: {},
             hfUpdatesChecking: false,
@@ -900,13 +1108,14 @@
             hfSearchMaxParams: '',
             hfSearchMaxSize: '',
             hfSearchMinSize: '',
+            hfSearchCapabilities: [],
             // Table sort state for Browse Models
             hfTableSort: 'downloads',
             hfTableSortDir: 'desc',
 
             // Computed: check if any filters are active
             get hfSearchFiltersActive() {
-                return this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize;
+                return Boolean(this.hfSearchMinParams || this.hfSearchMaxParams || this.hfSearchMaxSize || this.hfSearchMinSize || this.hfSearchCapabilities.length > 0);
             },
 
             // Search history
@@ -941,8 +1150,7 @@
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
-            msAvailable: false,
-            msInitialized: false,
+            msAvailable: null,
             msRepoId: '',
             msToken: '',
             msDownloading: false,
@@ -970,6 +1178,7 @@
             msSearchResults: [],
             msSearchLoading: false,
             msSearchLoaded: false,
+            msSearchCapabilities: [],
             msSearchHistory: JSON.parse(localStorage.getItem('msSearchHistory') || '[]'),
             msSearchHistoryOpen: false,
             msSearchDebounceTimer: null,
@@ -1353,9 +1562,7 @@
                     if (this.modelsTab === 'uploader' || this.uploadTasks.some(t => ['pending', 'uploading'].includes(t.status))) {
                         loads.push(this.loadUploadTasks());
                     }
-                    if (this.msInitialized && this.msAvailable) {
-                        loads.push(this.loadMSTasks());
-                    }
+                    loads.push(this.msAvailable ? this.loadMSTasks() : this.initMsDownloader());
                     await Promise.all(loads);
                     const hasActive = this.hfTasks.some(t =>
                         t.status === 'pending' || t.status === 'downloading');
@@ -2687,6 +2894,36 @@
                 this.showGlobalResetNotice = false;
             },
 
+        removeModelDir(index, sourceEl = null) {
+            const dirs = this.globalSettings?.model?.model_dirs;
+            if (!Array.isArray(dirs) || dirs.length <= 1 || index < 0 || index >= dirs.length)
+                return;
+            const row = sourceEl?.closest?.('[data-model-dir-row]') || null;
+            const listEl =
+                row?.closest?.('[data-model-dir-list]') ||
+                (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+                    ? document.querySelector('[data-model-dir-list]')
+                    : null);
+            dirs.splice(index, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            const getTargetRow = () => {
+                if (!listEl || typeof listEl.querySelectorAll !== 'function') return null;
+                const rows = Array.from(listEl.querySelectorAll('[data-model-dir-row]'));
+                if (!rows.length) return null;
+                return rows[Math.max(0, Math.min(index, rows.length - 1))] || null;
+            };
+            window.omlxRestoreFocus?.(
+                [
+                    () => getTargetRow()?.querySelector('[data-model-dir-remove]'),
+                    () => getTargetRow()?.querySelector('input[type="text"], input'),
+                    '[data-model-dir-add]',
+                    '#main-content',
+                ],
+                { nextTick },
+            );
+        },
+
             async loadGlobalSettings() {
                 this.loadingGlobalSettings = true;
                 try {
@@ -3091,8 +3328,6 @@
                     } else {
                         if (res.error) console.error('Failed to save global settings:', res.error);
                         this.saveError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
-                        // Reload settings to revert to server values
-                        await this.loadGlobalSettings();
                     }
                 } finally {
                     this.saving = false;
@@ -3118,18 +3353,28 @@
                     this.subKeyError = window.t('js.error.api_key_no_whitespace');
                     return;
                 }
+                const keyVal = this.newSubKeyValue;
+                const keyName = this.newSubKeyName;
                 const res = await this._apiJson('/admin/api/sub-keys', {
                     method: 'POST',
-                    body: { key: this.newSubKeyValue, name: this.newSubKeyName },
+                    body: { key: keyVal, name: keyName },
                     fallbackErrorKey: 'js.error.save_settings_failed',
                 });
                 if (res.redirected) return;
                 if (res.ok) {
+                    const createdSubKey = res.data?.sub_key || {
+                        key: keyVal,
+                        name: keyName || '',
+                        created_at: new Date().toISOString(),
+                    };
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = [...currentKeys, createdSubKey];
                     this.newSubKeyValue = '';
                     this.newSubKeyName = '';
                     this.showNewSubKeyForm = false;
                     this.showNewSubKey = false;
-                    await this.loadGlobalSettings();
                 } else {
                     this.subKeyError = res.error ? window.t('js.error.save_settings_failed') : res.errorMessage;
                 }
@@ -3149,7 +3394,13 @@
                     alertError: true,
                 });
                 if (res.ok) {
-                    await this.loadGlobalSettings();
+                    const currentKeys = Array.isArray(this.globalSettings.auth.sub_keys)
+                        ? this.globalSettings.auth.sub_keys
+                        : [];
+                    this.globalSettings.auth.sub_keys = currentKeys.filter(sk => sk?.key !== key);
+                    if (this.showSubKeys && Object.hasOwn(this.showSubKeys, key)) {
+                        delete this.showSubKeys[key];
+                    }
                     window.omlxToast?.('success', window.t('js.success.sub_key_deleted'));
                 } else if (res.error) {
                     console.error('Failed to delete sub key:', res.error);
@@ -3331,6 +3582,9 @@
                 this.clearModelActionError(modelId);
                 if (err && err.action === 'unload') {
                     return this.unloadModel(modelId);
+                }
+                if (err && err.action === 'delete') {
+                    return this.deleteHFModel(modelId);
                 }
                 return this.loadModel(modelId);
             },
@@ -3724,10 +3978,7 @@
             },
 
             isDiffusionModel(model) {
-                const modelType = String(model?.config_model_type || '')
-                    .toLowerCase()
-                    .replace(/-/g, '_');
-                return DIFFUSION_CONFIG_MODEL_TYPES.has(modelType);
+                return isDiffusionModelConfig(model);
             },
 
             isDiffusionUnsupportedProfileField(field) {
@@ -3902,137 +4153,168 @@
                 return entries;
             },
 
+        removeCtKwargEntry(idx, sourceEl = null) {
+            const entries = this.modelSettings?.ctKwargEntries;
+            if (!Array.isArray(entries) || idx < 0 || idx >= entries.length) return;
+            const row = sourceEl?.closest?.('[data-ct-kwarg-row]') || null;
+            const root = row?.parentElement || (typeof document !== 'undefined' ? document : null);
+            entries.splice(idx, 1);
+            const nextTick =
+                typeof this.$nextTick === 'function' ? (fn) => this.$nextTick(fn) : undefined;
+            window.omlxRestoreFocus?.(
+                [
+                    () => {
+                        if (!root || typeof root.querySelectorAll !== 'function') return null;
+                        const rows = Array.from(root.querySelectorAll('[data-ct-kwarg-row]'));
+                        if (!rows.length) return null;
+                        const targetIdx = Math.max(0, Math.min(idx, rows.length - 1));
+                        return rows[targetIdx]?.querySelector('[data-ct-kwarg-remove]');
+                    },
+                    '#mms-add-kwarg-trigger',
+                ],
+                { nextTick },
+            );
+        },
+
             buildModelSettingsState(model, settings) {
                 const s = settings || {};
-                const isDiffusion = this.isDiffusionModel(model);
-                const ctKwargEntries = this.buildCtKwargEntries(
-                    s.chat_template_kwargs,
-                    s.forced_ct_kwargs,
-                    isDiffusion,
-                );
+                const base = createDefaultModelSettings(model);
+                const isDiffusion = base.is_diffusion_model;
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
-                return {
-                    model_alias: s.model_alias || '',
-                    model_type_override: s.model_type_override || '',
-                    max_context_window: s.max_context_window || null,
-                    max_tokens: s.max_tokens || null,
-                    temperature: isOcr ? 0.0 : (s.temperature ?? null),
-                    top_p: s.top_p ?? null,
-                    top_k: s.top_k ?? null,
-                    repetition_penalty: s.repetition_penalty ?? null,
-                    min_p: s.min_p ?? null,
-                    presence_penalty: s.presence_penalty ?? null,
-                    force_sampling: s.force_sampling || false,
-                    enable_thinking: s.enable_thinking ?? null,
-                    thinking_default: model?.thinking_default ?? null,
-                    qwen4_ple_ssd_offload: model?.qwen4_ple_ssd_offload_forced === true
-                        || s.qwen4_ple_ssd_offload === true,
-                    qwen4_ple_ssd_offload_requested:
-                        s.qwen4_ple_ssd_offload === true,
-                    qwen4_ple_ssd_offload_supported:
-                        model?.qwen4_ple_ssd_offload_supported === true,
-                    qwen4_ple_ssd_offload_forced:
-                        model?.qwen4_ple_ssd_offload_forced === true,
-                    prefill_helper_supported: model?.prefill_helper_supported === true,
-                    prefill_helper_node_id: s.prefill_helper_node_id || '',
-                    prefill_helper_layers: s.prefill_helper_layers ? String(s.prefill_helper_layers) : '',
-                    // Unset means on; only a saved false is off.
-                    deepseek_v41_ced_prefill_enabled:
-                        s.deepseek_v41_ced_prefill_enabled !== false,
-                    deepseek_v41_ced_prefill_supported:
-                        String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_') === 'deepseek_v41',
-                    activation_fp16_enabled: s.activation_fp16_enabled === true,
-                    activation_fp16_supported: model?.activation_fp16_supported === true,
-                    deepseek_v41_engram_ssd_offload: model?.deepseek_v41_engram_ssd_offload_forced === true
-                        || s.deepseek_v41_engram_ssd_offload === true,
+                const residentFraction =
+                    s.moe_expert_offload_resident_fraction ?? base.moe_expert_offload_resident_fraction;
+                const turboBlocked = isDiffusion || base.is_paroquant;
+                const state = {
+                    ...base,
+                    additional_aliases: [...(s.additional_aliases || [])],
+                    drafter_error: model?.drafter_error || '',
+                    profile_load_failures: model?.profile_load_failures || {},
+                    temperature: isOcr ? 0.0 : (s.temperature ?? base.temperature),
+                    qwen4_ple_ssd_offload:
+                        base.qwen4_ple_ssd_offload || s.qwen4_ple_ssd_offload === true,
+                    qwen4_ple_ssd_offload_requested: s.qwen4_ple_ssd_offload === true,
+                    prefill_helper_layers: s.prefill_helper_layers
+                        ? String(s.prefill_helper_layers)
+                        : base.prefill_helper_layers,
+                    deepseek_v41_engram_ssd_offload:
+                        base.deepseek_v41_engram_ssd_offload ||
+                        s.deepseek_v41_engram_ssd_offload === true,
                     deepseek_v41_engram_ssd_offload_requested:
                         s.deepseek_v41_engram_ssd_offload === true,
-                    deepseek_v41_engram_ssd_offload_supported:
-                        model?.deepseek_v41_engram_ssd_offload_supported === true,
-                    deepseek_v41_engram_ssd_offload_forced:
-                        model?.deepseek_v41_engram_ssd_offload_forced === true,
-                    hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
-                    hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
-                    skip_vision_encoder: s.skip_vision_encoder === true,
-                    enableThinkingBudget: !!(s.thinking_budget_tokens),
-                    thinking_budget_tokens: s.thinking_budget_tokens || null,
-                    enableGpuPowerLimit: !!(s.gpu_power_limit_w),
-                    gpu_power_limit_w: s.gpu_power_limit_w || null,
-                    gpu_power_limit_supported: model?.gpu_power_limit_supported === true,
-                    guided_grammar_enabled: s.guided_grammar_enabled || false,
-                    guided_grammar: s.guided_grammar || '',
-                    enableToolResultLimit: !!(s.max_tool_result_tokens),
-                    max_tool_result_tokens: s.max_tool_result_tokens || null,
-                    reasoning_parser: s.reasoning_parser || '',
-                    ttl_seconds: s.ttl_seconds ?? null,
-                    enableIndexCache: !!(s.index_cache_freq),
-                    index_cache_freq: s.index_cache_freq || null,
-                    turboquant_kv_enabled: !isDiffusion && !model?.is_paroquant
-                        && (s.turboquant_kv_enabled || false),
-                    turboquant_kv_scheme: isDiffusion || model?.is_paroquant
-                        ? 'turboquant' : (s.turboquant_kv_scheme || 'turboquant'),
-                    turboquant_kv_bits: isDiffusion || model?.is_paroquant
-                        ? 4 : (s.turboquant_kv_bits || 4),
-                    moe_expert_offload_enabled: !isDiffusion && model?.moe_expert_offload_supported === true && !!s.moe_expert_offload_enabled,
-                    moe_expert_offload_resident_fraction: s.moe_expert_offload_resident_fraction ?? 0.25,
-                    moe_expert_offload_resident_percent: Number(((s.moe_expert_offload_resident_fraction ?? 0.25) * 100).toPrecision(15)),
-                    moe_expert_offload_resident_touched: false,
-                    moe_offload_allows_mtp: model?.moe_offload_allows_mtp === true,
-                    a8_prefill_enabled: s.a8_prefill_enabled || false,
-                    a8_prefill_min_tokens: s.a8_prefill_min_tokens ?? 128,
-                    qwen35_ane_prefill_enabled: s.qwen35_ane_prefill_enabled || false,
-                    qwen35_ane_prefill_sequence_length: s.qwen35_ane_prefill_sequence_length || 2048,
-                    qwen35_ane_prefill_tail_padding_min_tokens: s.qwen35_ane_prefill_tail_padding_min_tokens ?? 0,
-                    qwen35_ane_prefill_fraction: s.qwen35_ane_prefill_fraction ?? model?.ane_prefill_default_fraction ?? 0.53,
-                    qwen35_ane_prefill_fused_down: s.qwen35_ane_prefill_fused_down || false,
-                    qwen35_ane_prefill_max_layers: s.qwen35_ane_prefill_max_layers || 64,
-                    qwen35_ane_prefill_dual_ane: s.qwen35_ane_prefill_dual_ane !== false,
-                    qwen35_ane_prefill_gdn: s.qwen35_ane_prefill_gdn !== false,
-                    qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? 0.5,
-                    qwen35_ane_prefill_gdn_max_layers: s.qwen35_ane_prefill_gdn_max_layers ?? 48,
-                    qwen35_ane_prefill_cpu_enabled: s.qwen35_ane_prefill_cpu_enabled || false,
-                    qwen35_ane_prefill_cpu_fraction: s.qwen35_ane_prefill_cpu_fraction ?? 0.135,
-                    qwen35_ane_prefill_cpu_down_fraction: s.qwen35_ane_prefill_cpu_down_fraction ?? 0,
-                    qwen35_ane_prefill_cpu_gdn_fraction: s.qwen35_ane_prefill_cpu_gdn_fraction ?? 0,
-                    qwen35_ane_prefill_cpu_threads: s.qwen35_ane_prefill_cpu_threads ?? 8,
-                    qwen35_ane_prefill_cpu_shared_resource: s.qwen35_ane_prefill_cpu_shared_resource !== false,
-                    specprefill_enabled: s.specprefill_enabled || false,
-                    specprefill_draft_model: s.specprefill_draft_model || '',
-                    specprefill_keep_pct: s.specprefill_keep_pct ? String(s.specprefill_keep_pct) : '0.2',
-                    specprefill_threshold: s.specprefill_threshold || null,
-                    dflash_enabled: s.dflash_enabled || false,
-                    dflash_draft_model: s.dflash_draft_model || '',
-                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled !== false,
-                    dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
-                    dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
-                    dflash_draft_window_size: s.dflash_draft_window_size ?? null,
-                    dflash_block_size: s.dflash_block_size ?? null,
-                    dflash_verify_mode: s.dflash_verify_mode || 'adaptive',
-                    dflash_compatible: model?.dflash_compatible !== false,
-                    dflash_compatibility_reason: model?.dflash_compatibility_reason || '',
-                    mtp_enabled: s.mtp_enabled || false,
+                    enableThinkingBudget: !!s.thinking_budget_tokens,
+                    enableGpuPowerLimit: !!s.gpu_power_limit_w,
+                    enableToolResultLimit: !!s.max_tool_result_tokens,
+                    enableIndexCache: !!s.index_cache_freq,
+                    turboquant_kv_enabled:
+                        !turboBlocked && (s.turboquant_kv_enabled || base.turboquant_kv_enabled),
+                    turboquant_kv_scheme: turboBlocked
+                        ? base.turboquant_kv_scheme
+                        : s.turboquant_kv_scheme || base.turboquant_kv_scheme,
+                    turboquant_kv_bits: turboBlocked
+                        ? base.turboquant_kv_bits
+                        : s.turboquant_kv_bits || base.turboquant_kv_bits,
+                    moe_expert_offload_enabled:
+                        !isDiffusion &&
+                        model?.moe_expert_offload_supported === true &&
+                        !!s.moe_expert_offload_enabled,
+                    moe_expert_offload_resident_fraction: residentFraction,
+                    moe_expert_offload_resident_percent: Number(
+                        (residentFraction * 100).toPrecision(15),
+                    ),
+                    specprefill_keep_pct: s.specprefill_keep_pct
+                        ? String(s.specprefill_keep_pct)
+                        : base.specprefill_keep_pct,
                     mtp_adaptive_max_depth: [3, 4, 5, 6, 7, 8].includes(s.mtp_adaptive_max_depth)
-                        ? String(s.mtp_adaptive_max_depth) : '',
-                    mtp_compatible: model?.mtp_compatible === true,
-                    mtp_compatibility_reason: model?.mtp_compatibility_reason || '',
-                    is_paroquant: model?.is_paroquant === true,
-                    paroquant_reason: model?.paroquant_reason || '',
-                    qwen35_ane_prefill_shared_fraction: s.qwen35_ane_prefill_shared_fraction ?? 1,
-                    vlm_mtp_enabled: s.vlm_mtp_enabled || false,
-                    vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
-                    vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
-                    lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
-                    loopcd_enabled: s.loopcd_enabled === true,
-                    loopcd_skip_thinking: s.loopcd_skip_thinking === true,
-                    ctKwargEntries,
-                    is_diffusion_model: isDiffusion,
-                    external_engine: s.external_engine || '',
-                    external_engines: model?.external_engines || [],
-                    model_format: model?.model_format || null,
-                    trust_remote_code: s.trust_remote_code || false,
-                    embedding_audio_enabled: s.embedding_audio_enabled || false,
-                    embedding_audio_max_seconds: s.embedding_audio_max_seconds ?? null,
+                        ? String(s.mtp_adaptive_max_depth)
+                        : base.mtp_adaptive_max_depth,
+                    lora_adapter: isDiffusion ? base.lora_adapter : s.lora_adapter || base.lora_adapter,
+                    ctKwargEntries: this.buildCtKwargEntries(
+                        s.chat_template_kwargs,
+                        s.forced_ct_kwargs,
+                        isDiffusion,
+                    ),
                 };
+                for (const k of [
+                    'model_alias',
+                    'model_type_override',
+                    'max_context_window',
+                    'max_tokens',
+                    'force_sampling',
+                    'prefill_helper_node_id',
+                    'thinking_budget_tokens',
+                    'gpu_power_limit_w',
+                    'guided_grammar_enabled',
+                    'guided_grammar',
+                    'max_tool_result_tokens',
+                    'reasoning_parser',
+                    'index_cache_freq',
+                    'a8_prefill_enabled',
+                    'qwen35_ane_prefill_enabled',
+                    'qwen35_ane_prefill_sequence_length',
+                    'qwen35_ane_prefill_fused_down',
+                    'qwen35_ane_prefill_max_layers',
+                    'qwen35_ane_prefill_cpu_enabled',
+                    'specprefill_enabled',
+                    'specprefill_draft_model',
+                    'specprefill_threshold',
+                    'dflash_enabled',
+                    'dflash_draft_model',
+                    'dflash_draft_quant_weight_bits',
+                    'dflash_draft_quant_group_size',
+                    'dflash_verify_mode',
+                    'mtp_enabled',
+                    'vlm_mtp_enabled',
+                    'vlm_mtp_draft_model',
+                    'external_engine',
+                    'trust_remote_code',
+                    'embedding_audio_enabled',
+                ]) {
+                    state[k] = s[k] || base[k];
+                }
+                for (const k of [
+                    'top_p',
+                    'top_k',
+                    'repetition_penalty',
+                    'min_p',
+                    'presence_penalty',
+                    'enable_thinking',
+                    'ttl_seconds',
+                    'a8_prefill_min_tokens',
+                    'qwen35_ane_prefill_tail_padding_min_tokens',
+                    'qwen35_ane_prefill_fraction',
+                    'qwen35_ane_prefill_gdn_fraction',
+                    'qwen35_ane_prefill_gdn_max_layers',
+                    'qwen35_ane_prefill_cpu_fraction',
+                    'qwen35_ane_prefill_cpu_down_fraction',
+                    'qwen35_ane_prefill_cpu_gdn_fraction',
+                    'qwen35_ane_prefill_cpu_threads',
+                    'qwen35_ane_prefill_shared_fraction',
+                    'dflash_draft_window_size',
+                    'dflash_block_size',
+                    'vlm_mtp_draft_block_size',
+                    'embedding_audio_max_seconds',
+                ]) {
+                    state[k] = s[k] ?? base[k];
+                }
+                for (const k of [
+                    'deepseek_v41_ced_prefill_enabled',
+                    'qwen35_ane_prefill_dual_ane',
+                    'qwen35_ane_prefill_gdn',
+                    'qwen35_ane_prefill_cpu_shared_resource',
+                    'dflash_draft_quant_enabled',
+                ]) {
+                    state[k] = s[k] !== false;
+                }
+                for (const k of [
+                    'activation_fp16_enabled',
+                    'hy4_engram_ssd_offload',
+                    'skip_vision_encoder',
+                    'loopcd_enabled',
+                    'loopcd_skip_thinking',
+                ]) {
+                    state[k] = s[k] === true;
+                }
+                return state;
             },
 
             moeExpertOffloadResidentInvalid() {
@@ -4107,26 +4389,9 @@
                 // stale values. Intentionally does NOT touch model_alias / model_type_override
                 // / is_pinned / is_default / turboquant_* / dflash_* / specprefill_* / index_cache_*.
                 const ms = this.modelSettings;
-                ms.temperature = null;
-                ms.top_p = null;
-                ms.top_k = null;
-                ms.min_p = null;
-                ms.repetition_penalty = null;
-                ms.presence_penalty = null;
-                ms.force_sampling = false;
-                ms.max_context_window = null;
-                ms.max_tokens = null;
-                ms.reasoning_parser = null;
-                ms.guided_grammar_enabled = false;
-                ms.guided_grammar = '';
-                ms.ttl_seconds = null;
-                ms.enable_thinking = null;
-                ms.enableThinkingBudget = false;
-                ms.thinking_budget_tokens = null;
-                ms.enableGpuPowerLimit = false;
-                ms.gpu_power_limit_w = null;
-                ms.enableToolResultLimit = false;
-                ms.max_tool_result_tokens = null;
+                PRESET_APPLICABLE_RESET_KEYS.forEach((key) => {
+                    ms[key] = MODEL_SETTINGS_DEFAULTS[key];
+                });
                 ms.ctKwargEntries = [];
             },
 
@@ -4561,6 +4826,12 @@
                     }
                     this.aneTuning.tuningId = data.tuning_id;
                     this.aneTuning.total = Number(data.total || 0);
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(
+                        window.t('modal.model_settings.qwen_ane_tune_preparing'),
+                        'polite',
+                    );
+                }
                     await this.pollANETuning();
                 } catch (error) {
                     this.aneTuning.running = false;
@@ -4610,6 +4881,9 @@
                     this.aneTuning.error = data.detail || error?.message || window.t('js.error.cancel_ane_tuning_failed');
                     return;
                 }
+            if (typeof window.omlxAnnounce === 'function') {
+                window.omlxAnnounce(window.t('bench.progress.cancelling'), 'polite');
+            }
                 await this.pollANETuning();
             },
 
@@ -4684,6 +4958,12 @@
                         model.settings = { ...res.data.settings };
                     }
                     this.aneTuning.applied = true;
+                if (typeof window.omlxAnnounce === 'function') {
+                    window.omlxAnnounce(
+                        window.t('modal.model_settings.qwen_ane_tune_applied'),
+                        'polite',
+                    );
+                }
                 } finally {
                     this.aneTuning.applying = false;
                 }
@@ -4880,6 +5160,7 @@
                 } else if (device.layers_fit > 0) {
                     parts.push(window.t('modal.model_settings.prefill_helper_fits')
                         .replace('{n}', device.layers_fit));
+                    if (device.update_to) parts.push(window.t('modal.model_settings.prefill_helper_update'));
                 } else {
                     parts.push(window.t('modal.model_settings.prefill_helper_no_memory'));
                 }
@@ -4980,6 +5261,13 @@
                 this._presetsDrawerOpener = null;
                 this.settingsApply.open = false;
                 return true;
+            },
+
+            prefillHelperUpdateText(device) {
+                if (!device?.update_to) return '';
+                return window.t('modal.model_settings.prefill_helper_update_required')
+                    .replace('{version}', device.version || '?')
+                    .replace('{needed}', device.update_to);
             },
 
             prefillHelperTakeoverText(device) {
@@ -5086,10 +5374,21 @@
             },
 
             isA8PrefillModel(model) {
-                const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
+                const type = String(model?.config_model_type || '')
+                    .toLowerCase()
+                    .replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
-                    || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
+                return (
+                    [
+                        'qwen4_exp',
+                        'qwen4_moe',
+                        'deepseek_v41',
+                        'minimax_m3',
+                        'minimax_m3_vl',
+                        'mistral_large5',
+                    ].includes(type) ||
+                    ['qwen3_5', 'qwen3_6', 'qwen3_8'].some((prefix) => type.startsWith(prefix))
+                );
             },
 
             // The kernels need native INT8 tensor ops (M5-series or newer),
@@ -5265,9 +5564,7 @@
                         if (entry.force) forcedCtKwargs.push('enable_thinking');
                     } else if (entry.type === 'reasoning_effort') {
                         if (isDiffusion) continue;
-                        const rawEffort = entry.custom
-                            ? entry.customValue
-                            : entry.value;
+                        const rawEffort = entry.custom ? entry.customValue : entry.value;
                         const effort = this.coerceKwargValue(rawEffort);
                         if (String(effort).trim() !== '') {
                             chatTemplateKwargs.reasoning_effort = effort;
@@ -5283,137 +5580,160 @@
                         if (entry.force) forcedCtKwargs.push(key);
                     }
                 }
+                const d = MODEL_SETTINGS_DEFAULTS;
+                const finiteOr = (val, fallback) => {
+                    const n = Number(val);
+                    return Number.isFinite(n) ? n : fallback;
+                };
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: (ms.additional_aliases || []).map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
                     temperature: Number.isFinite(ms.temperature) ? ms.temperature : null,
                     top_p: Number.isFinite(ms.top_p) ? ms.top_p : null,
                     top_k: Number.isFinite(ms.top_k) ? ms.top_k : null,
-                    repetition_penalty: Number.isFinite(ms.repetition_penalty) ? ms.repetition_penalty : null,
+                    repetition_penalty: Number.isFinite(ms.repetition_penalty)
+                        ? ms.repetition_penalty
+                        : null,
                     min_p: Number.isFinite(ms.min_p) ? ms.min_p : null,
                     presence_penalty: Number.isFinite(ms.presence_penalty) ? ms.presence_penalty : null,
                     force_sampling: ms.force_sampling,
                     reasoning_parser: ms.reasoning_parser || null,
                     ttl_seconds: ms.ttl_seconds || null,
-                    index_cache_freq: ms.enableIndexCache
-                        ? (ms.index_cache_freq || 4)
-                        : 0,
+                    index_cache_freq: ms.enableIndexCache ? ms.index_cache_freq || 4 : 0,
                     enable_thinking: this.selectedModel?.thinking_forced ? null : ms.enable_thinking,
-                    qwen4_ple_ssd_offload:
-                        ms.qwen4_ple_ssd_offload_forced
-                            ? !!ms.qwen4_ple_ssd_offload_requested
-                            : !!ms.qwen4_ple_ssd_offload,
+                    qwen4_ple_ssd_offload: ms.qwen4_ple_ssd_offload_forced
+                        ? !!ms.qwen4_ple_ssd_offload_requested
+                        : !!ms.qwen4_ple_ssd_offload,
                     prefill_helper_node_id: ms.prefill_helper_node_id || null,
-                    prefill_helper_layers: ms.prefill_helper_node_id && ms.prefill_helper_layers
-                        ? parseInt(ms.prefill_helper_layers, 10)
-                        : null,
+                    prefill_helper_layers:
+                        ms.prefill_helper_node_id && ms.prefill_helper_layers
+                            ? parseInt(ms.prefill_helper_layers, 10)
+                            : null,
                     activation_fp16_enabled: !!ms.activation_fp16_enabled,
-                    deepseek_v41_engram_ssd_offload:
-                        ms.deepseek_v41_engram_ssd_offload_forced
-                            ? !!ms.deepseek_v41_engram_ssd_offload_requested
-                            : !!ms.deepseek_v41_engram_ssd_offload,
+                    deepseek_v41_engram_ssd_offload: ms.deepseek_v41_engram_ssd_offload_forced
+                        ? !!ms.deepseek_v41_engram_ssd_offload_requested
+                        : !!ms.deepseek_v41_engram_ssd_offload,
                     hy4_engram_ssd_offload: !!ms.hy4_engram_ssd_offload,
                     thinking_budget_enabled: ms.enableThinkingBudget,
                     thinking_budget_tokens: ms.enableThinkingBudget
-                        ? (ms.thinking_budget_tokens || null)
+                        ? ms.thinking_budget_tokens || null
                         : 0,
-                    gpu_power_limit_w: ms.enableGpuPowerLimit
-                        ? (Number(ms.gpu_power_limit_w) || 0)
-                        : 0,
+                        gpu_power_limit_w: ms.enableGpuPowerLimit
+                            ? (Number(ms.gpu_power_limit_w) || 0)
+                            : 0,
                     guided_grammar_enabled: ms.guided_grammar_enabled,
-                    guided_grammar: ms.guided_grammar_enabled
-                        ? (ms.guided_grammar || null)
-                        : null,
+                    guided_grammar: ms.guided_grammar_enabled ? ms.guided_grammar || null : null,
                     max_tool_result_tokens: ms.enableToolResultLimit
-                        ? (ms.max_tool_result_tokens || null)
+                        ? ms.max_tool_result_tokens || null
                         : 0,
-                    chat_template_kwargs: Object.keys(chatTemplateKwargs).length > 0
-                        ? chatTemplateKwargs : null,
-                    forced_ct_kwargs: forcedCtKwargs.length > 0
-                        ? forcedCtKwargs : null,
+                    chat_template_kwargs:
+                        Object.keys(chatTemplateKwargs).length > 0 ? chatTemplateKwargs : null,
+                    forced_ct_kwargs: forcedCtKwargs.length > 0 ? forcedCtKwargs : null,
                     turboquant_kv_enabled: ms.turboquant_kv_enabled,
                     turboquant_kv_scheme: ms.turboquant_kv_scheme,
                     // Affine formats have fixed widths, also while compression is off.
-                    turboquant_kv_bits: ms.turboquant_kv_scheme === 'affine8' ? 8
-                        : ms.turboquant_kv_scheme === 'affine4' ? 4
-                        : ms.turboquant_kv_enabled ? (parseFloat(ms.turboquant_kv_bits) || 4)
-                        : 4,
-                    moe_expert_offload_enabled: !isDiffusion && this.selectedModel?.moe_expert_offload_supported === true && !!ms.moe_expert_offload_enabled,
-                    moe_expert_offload_resident_fraction: ms.moe_expert_offload_resident_fraction ?? 0.25,
+                    turboquant_kv_bits:
+                        ms.turboquant_kv_scheme === 'affine8'
+                            ? 8
+                            : ms.turboquant_kv_scheme === 'affine4'
+                              ? 4
+                              : ms.turboquant_kv_enabled
+                                ? parseFloat(ms.turboquant_kv_bits) || d.turboquant_kv_bits
+                                : d.turboquant_kv_bits,
+                    moe_expert_offload_enabled:
+                        !isDiffusion &&
+                        this.selectedModel?.moe_expert_offload_supported === true &&
+                        !!ms.moe_expert_offload_enabled,
+                    moe_expert_offload_resident_fraction:
+                        ms.moe_expert_offload_resident_fraction ??
+                        d.moe_expert_offload_resident_fraction,
                     qwen35_ane_prefill_enabled: !!ms.qwen35_ane_prefill_enabled,
                     // Validation only runs when the feature is enabled, so a
                     // blank numeric input must fall back to the server default
                     // instead of coercing to 0 and failing an unrelated save.
-                    qwen35_ane_prefill_sequence_length: Number(ms.qwen35_ane_prefill_sequence_length) || 2048,
-                    qwen35_ane_prefill_tail_padding_min_tokens: Number.isFinite(Number(ms.qwen35_ane_prefill_tail_padding_min_tokens))
-                        ? Number(ms.qwen35_ane_prefill_tail_padding_min_tokens)
-                        : 0,
+                    qwen35_ane_prefill_sequence_length:
+                        Number(ms.qwen35_ane_prefill_sequence_length) ||
+                        d.qwen35_ane_prefill_sequence_length,
+                    qwen35_ane_prefill_tail_padding_min_tokens: finiteOr(
+                        ms.qwen35_ane_prefill_tail_padding_min_tokens,
+                        d.qwen35_ane_prefill_tail_padding_min_tokens,
+                    ),
                     qwen35_ane_prefill_fraction: Number(ms.qwen35_ane_prefill_fraction),
-                    qwen35_ane_prefill_max_layers: Number(ms.qwen35_ane_prefill_max_layers) || 64,
+                    qwen35_ane_prefill_max_layers:
+                        Number(ms.qwen35_ane_prefill_max_layers) || d.qwen35_ane_prefill_max_layers,
                     qwen35_ane_prefill_dual_ane: !!ms.qwen35_ane_prefill_dual_ane,
                     qwen35_ane_prefill_gdn: !!ms.qwen35_ane_prefill_gdn,
-                    qwen35_ane_prefill_gdn_fraction: Number(ms.qwen35_ane_prefill_gdn_fraction) || 0.5,
-                    qwen35_ane_prefill_gdn_max_layers: Number.isFinite(Number(ms.qwen35_ane_prefill_gdn_max_layers))
-                        ? Number(ms.qwen35_ane_prefill_gdn_max_layers)
-                        : 48,
+                    qwen35_ane_prefill_gdn_fraction:
+                        Number(ms.qwen35_ane_prefill_gdn_fraction) || d.qwen35_ane_prefill_gdn_fraction,
+                    qwen35_ane_prefill_gdn_max_layers: finiteOr(
+                        ms.qwen35_ane_prefill_gdn_max_layers,
+                        d.qwen35_ane_prefill_gdn_max_layers,
+                    ),
                     qwen35_ane_prefill_cpu_enabled: !!ms.qwen35_ane_prefill_cpu_enabled,
                     qwen35_ane_prefill_cpu_fraction: Number(ms.qwen35_ane_prefill_cpu_fraction),
-                    qwen35_ane_prefill_cpu_down_fraction: Number.isFinite(Number(ms.qwen35_ane_prefill_cpu_down_fraction))
-                        ? Number(ms.qwen35_ane_prefill_cpu_down_fraction)
-                        : 0,
-                    qwen35_ane_prefill_cpu_gdn_fraction: Number.isFinite(Number(ms.qwen35_ane_prefill_cpu_gdn_fraction))
-                        ? Number(ms.qwen35_ane_prefill_cpu_gdn_fraction)
-                        : 0,
-                    qwen35_ane_prefill_cpu_threads: Number.isFinite(Number(ms.qwen35_ane_prefill_cpu_threads))
-                        ? Number(ms.qwen35_ane_prefill_cpu_threads)
-                        : 8,
+                    qwen35_ane_prefill_cpu_down_fraction: finiteOr(
+                        ms.qwen35_ane_prefill_cpu_down_fraction,
+                        d.qwen35_ane_prefill_cpu_down_fraction,
+                    ),
+                    qwen35_ane_prefill_cpu_gdn_fraction: finiteOr(
+                        ms.qwen35_ane_prefill_cpu_gdn_fraction,
+                        d.qwen35_ane_prefill_cpu_gdn_fraction,
+                    ),
+                    qwen35_ane_prefill_cpu_threads: finiteOr(
+                        ms.qwen35_ane_prefill_cpu_threads,
+                        d.qwen35_ane_prefill_cpu_threads,
+                    ),
                     qwen35_ane_prefill_cpu_shared_resource: !!ms.qwen35_ane_prefill_cpu_shared_resource,
                     specprefill_enabled: ms.specprefill_enabled,
                     specprefill_draft_model: ms.specprefill_draft_model || null,
                     specprefill_keep_pct: ms.specprefill_enabled
-                        ? parseFloat(ms.specprefill_keep_pct) || 0.2
+                        ? parseFloat(ms.specprefill_keep_pct) || parseFloat(d.specprefill_keep_pct)
                         : null,
                     specprefill_threshold: ms.specprefill_enabled
-                        ? (ms.specprefill_threshold || null)
+                        ? ms.specprefill_threshold || null
                         : null,
                     dflash_enabled: ms.dflash_enabled,
                     dflash_draft_model: ms.dflash_draft_model || null,
-                    dflash_draft_quant_enabled: ms.dflash_enabled ? !!ms.dflash_draft_quant_enabled : null,
-                    dflash_draft_quant_weight_bits: ms.dflash_enabled && ms.dflash_draft_quant_enabled
-                        ? parseInt(ms.dflash_draft_quant_weight_bits)
+                    dflash_draft_quant_enabled: ms.dflash_enabled
+                        ? !!ms.dflash_draft_quant_enabled
                         : null,
-                    dflash_draft_quant_group_size: ms.dflash_enabled && ms.dflash_draft_quant_enabled
-                        ? parseInt(ms.dflash_draft_quant_group_size)
-                        : null,
+                    dflash_draft_quant_weight_bits:
+                        ms.dflash_enabled && ms.dflash_draft_quant_enabled
+                            ? parseInt(ms.dflash_draft_quant_weight_bits, 10)
+                            : null,
+                    dflash_draft_quant_group_size:
+                        ms.dflash_enabled && ms.dflash_draft_quant_enabled
+                            ? parseInt(ms.dflash_draft_quant_group_size, 10)
+                            : null,
                     // Long-context tuning. Empty → oMLX default.
-                    dflash_draft_window_size: ms.dflash_enabled
-                        && ms.dflash_draft_window_size
-                        ? parseInt(ms.dflash_draft_window_size)
-                        : null,
-                    dflash_block_size: ms.dflash_enabled
-                        && ms.dflash_block_size
-                        ? parseInt(ms.dflash_block_size)
-                        : null,
+                    dflash_draft_window_size:
+                        ms.dflash_enabled && ms.dflash_draft_window_size
+                            ? parseInt(ms.dflash_draft_window_size, 10)
+                            : null,
+                    dflash_block_size:
+                        ms.dflash_enabled && ms.dflash_block_size
+                            ? parseInt(ms.dflash_block_size, 10)
+                            : null,
                     dflash_verify_mode: ms.dflash_enabled
-                        ? (ms.dflash_verify_mode || 'adaptive')
+                        ? ms.dflash_verify_mode || d.dflash_verify_mode
                         : null,
                     mtp_enabled: !!ms.mtp_enabled,
                     // Empty -> the model's own default ceiling.
-                    mtp_adaptive_max_depth: ms.mtp_enabled && ms.mtp_adaptive_max_depth
-                        ? parseInt(ms.mtp_adaptive_max_depth)
-                        : null,
+                    mtp_adaptive_max_depth:
+                        ms.mtp_enabled && ms.mtp_adaptive_max_depth
+                            ? parseInt(ms.mtp_adaptive_max_depth, 10)
+                            : null,
                     mtp_fixed_depth: null,
                     qwen35_ane_prefill_shared_fraction: Number(ms.qwen35_ane_prefill_shared_fraction),
                     vlm_mtp_enabled: !!ms.vlm_mtp_enabled,
-                    vlm_mtp_draft_model: ms.vlm_mtp_enabled
-                        ? (ms.vlm_mtp_draft_model || null)
-                        : null,
-                    vlm_mtp_draft_block_size: ms.vlm_mtp_enabled
-                        && ms.vlm_mtp_draft_block_size
-                        ? parseInt(ms.vlm_mtp_draft_block_size)
-                        : null,
+                    vlm_mtp_draft_model: ms.vlm_mtp_enabled ? ms.vlm_mtp_draft_model || null : null,
+                    vlm_mtp_draft_block_size:
+                        ms.vlm_mtp_enabled && ms.vlm_mtp_draft_block_size
+                            ? parseInt(ms.vlm_mtp_draft_block_size, 10)
+                            : null,
                     lora_adapter: ms.lora_adapter || null,
                     loopcd_enabled: !!ms.loopcd_enabled,
                     loopcd_skip_thinking: !!ms.loopcd_skip_thinking,
@@ -5426,66 +5746,14 @@
                 }
                 if (this.showsA8Prefill(this.selectedModel)) {
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
-                    payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
+                    payload.a8_prefill_min_tokens =
+                        Number(ms.a8_prefill_min_tokens) || d.a8_prefill_min_tokens;
                 }
                 if (this.selectedModel?.skip_vision_encoder_supported) {
                     payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
-                    Object.assign(payload, {
-                        top_p: null,
-                        top_k: null,
-                        repetition_penalty: null,
-                        min_p: null,
-                        presence_penalty: null,
-                        force_sampling: false,
-                        reasoning_parser: null,
-                        index_cache_freq: 0,
-                        enable_thinking: null,
-                        thinking_budget_enabled: false,
-                        thinking_budget_tokens: 0,
-                        guided_grammar_enabled: false,
-                        guided_grammar: null,
-                        max_tool_result_tokens: 0,
-                        turboquant_kv_enabled: false,
-                        turboquant_kv_scheme: 'turboquant',
-                        turboquant_kv_bits: 4,
-                        qwen35_ane_prefill_enabled: false,
-                        qwen35_ane_prefill_sequence_length: 2048,
-                        qwen35_ane_prefill_tail_padding_min_tokens: 0,
-                        qwen35_ane_prefill_fraction: 0.53,
-                        qwen35_ane_prefill_max_layers: 64,
-                        qwen35_ane_prefill_dual_ane: true,
-                        qwen35_ane_prefill_gdn: true,
-                        qwen35_ane_prefill_gdn_fraction: 0.5,
-                        qwen35_ane_prefill_gdn_max_layers: 48,
-                        qwen35_ane_prefill_cpu_enabled: false,
-                        qwen35_ane_prefill_cpu_fraction: 0.135,
-                        qwen35_ane_prefill_cpu_down_fraction: 0,
-                        qwen35_ane_prefill_cpu_gdn_fraction: 0,
-                        qwen35_ane_prefill_cpu_threads: 8,
-                        qwen35_ane_prefill_cpu_shared_resource: true,
-                        specprefill_enabled: false,
-                        specprefill_draft_model: null,
-                        specprefill_keep_pct: null,
-                        specprefill_threshold: null,
-                        external_engine: null,
-                        dflash_enabled: false,
-                        dflash_draft_model: null,
-                        dflash_draft_quant_enabled: null,
-                        dflash_draft_quant_weight_bits: null,
-                        dflash_draft_quant_group_size: null,
-                        dflash_draft_window_size: null,
-                        dflash_block_size: null,
-                        dflash_verify_mode: null,
-                        mtp_enabled: false,
-                        mtp_adaptive_max_depth: null,
-                        mtp_fixed_depth: null,
-                        vlm_mtp_enabled: false,
-                        vlm_mtp_draft_model: null,
-                        vlm_mtp_draft_block_size: null,
-                        lora_adapter: null,
-                    });
+                    Object.assign(payload, createDiffusionPayloadOverrides());
                 }
                 if (this.selectedModel?.embedding_audio_supported) {
                     const audioSeconds = Number(ms.embedding_audio_max_seconds);
@@ -5549,17 +5817,22 @@
                             JSON.parse(this._modelSettingsBaseline),
                         );
                         for (const key of Object.keys(payload)) {
-                            if (key !== 'mtp_fixed_depth'
-                                && JSON.stringify(payload[key]) === JSON.stringify(initial[key])) {
+                            if (
+                                key !== 'mtp_fixed_depth' &&
+                                JSON.stringify(payload[key]) === JSON.stringify(initial[key])
+                            ) {
                                 delete payload[key];
                             }
                         }
                     }
-                    const res = await this._apiJson(`/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`, {
-                        method: 'PUT',
-                        body: payload,
-                        fallbackErrorKey: 'js.error.save_model_settings_failed',
-                    });
+                    const res = await this._apiJson(
+                        `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`,
+                        {
+                            method: 'PUT',
+                            body: payload,
+                            fallbackErrorKey: 'js.error.save_model_settings_failed',
+                        },
+                    );
                     if (res.redirected) return;
                     if (res.ok) {
                         // Refresh the model list to update badges
@@ -5573,7 +5846,9 @@
                         this.notifyModelReloadStatus(res.data, { inModal: false });
                     } else {
                         if (res.error) console.error('Failed to save model settings:', res.error);
-                        this.modelSettingsSaveError = res.error ? window.t('js.error.save_model_settings_failed') : res.errorMessage;
+                        this.modelSettingsSaveError = res.error
+                            ? window.t('js.error.save_model_settings_failed')
+                            : res.errorMessage;
                     }
                 } finally {
                     this.savingModelSettings = false;
@@ -5752,64 +6027,17 @@
                         },
                     );
                     if (res.ok) {
-                        const data = res.data;
-                        // Set values from config, clear everything else to Default (null)
-                        this.modelSettings.max_context_window = data.max_context_window ?? null;
-                        this.modelSettings.temperature = data.temperature ?? null;
-                        this.modelSettings.top_p = data.top_p ?? null;
-                        this.modelSettings.top_k = data.top_k ?? null;
-                        this.modelSettings.repetition_penalty = data.repetition_penalty ?? null;
-                        this.modelSettings.max_tokens = null;
-                        this.modelSettings.min_p = null;
-                        this.modelSettings.presence_penalty = null;
-                        this.modelSettings.force_sampling = false;
-                        this.modelSettings.reasoning_parser = null;
-                        this.modelSettings.guided_grammar_enabled = false;
-                        this.modelSettings.guided_grammar = '';
-                        this.modelSettings.ttl_seconds = null;
-                        this.modelSettings.enableIndexCache = false;
-                        this.modelSettings.index_cache_freq = 0;
-                        this.modelSettings.enable_thinking = false;
-                        this.modelSettings.enableThinkingBudget = false;
-                        this.modelSettings.thinking_budget_tokens = 0;
-                        this.modelSettings.enableGpuPowerLimit = false;
-                        this.modelSettings.gpu_power_limit_w = null;
-                        this.modelSettings.enableToolResultLimit = false;
-                        this.modelSettings.max_tool_result_tokens = 0;
-                        this.modelSettings.ctKwargEntries = [];
-                        this.modelSettings.turboquant_kv_enabled = false;
-                        this.modelSettings.turboquant_kv_scheme = 'turboquant';
-                        this.modelSettings.turboquant_kv_bits = 4;
-                        this.modelSettings.qwen35_ane_prefill_enabled = false;
-                        this.modelSettings.qwen35_ane_prefill_sequence_length = 2048;
-                        this.modelSettings.qwen35_ane_prefill_tail_padding_min_tokens = 0;
-                        this.modelSettings.qwen35_ane_prefill_fraction = this.selectedModel?.ane_prefill_default_fraction ?? 0.53;
-                        this.modelSettings.qwen35_ane_prefill_max_layers = 64;
-                        this.modelSettings.qwen35_ane_prefill_dual_ane = true;
-                        this.modelSettings.qwen35_ane_prefill_gdn = true;
-                        this.modelSettings.qwen35_ane_prefill_gdn_fraction = 0.5;
-                        this.modelSettings.qwen35_ane_prefill_gdn_max_layers = 48;
-                        this.modelSettings.qwen35_ane_prefill_cpu_enabled = false;
-                        this.modelSettings.qwen35_ane_prefill_cpu_fraction = 0.135;
-                        this.modelSettings.qwen35_ane_prefill_cpu_down_fraction = 0;
-                        this.modelSettings.qwen35_ane_prefill_cpu_gdn_fraction = 0;
-                        this.modelSettings.qwen35_ane_prefill_cpu_threads = 8;
-                        this.modelSettings.qwen35_ane_prefill_cpu_shared_resource = true;
-                        this.modelSettings.specprefill_enabled = false;
-                        this.modelSettings.specprefill_draft_model = null;
-                        this.modelSettings.specprefill_keep_pct = 0.2;
-                        this.modelSettings.specprefill_threshold = null;
-                        this.modelSettings.dflash_enabled = false;
-                        this.modelSettings.dflash_draft_model = null;
-                        this.modelSettings.dflash_draft_quant_enabled = true;
-                        this.modelSettings.dflash_draft_quant_weight_bits = 4;
-                        this.modelSettings.dflash_draft_quant_group_size = 64;
-                        this.modelSettings.dflash_draft_window_size = null;
-                        this.modelSettings.dflash_block_size = null;
-                        this.modelSettings.dflash_verify_mode = 'adaptive';
-                        this.modelSettings.mtp_enabled = false;
-                        this.modelSettings.mtp_adaptive_max_depth = '';
-                        this.modelSettings.trust_remote_code = false;
+                        const data = res.data || {};
+                        const defaults = createDefaultModelSettings(this.selectedModel);
+                        // Rebuild from canonical defaults and overlay generation_config keys.
+                        this.modelSettings = {
+                            ...defaults,
+                            max_context_window: data.max_context_window ?? defaults.max_context_window,
+                            temperature: data.temperature ?? defaults.temperature,
+                            top_p: data.top_p ?? defaults.top_p,
+                            top_k: data.top_k ?? defaults.top_k,
+                            repetition_penalty: data.repetition_penalty ?? defaults.repetition_penalty,
+                        };
                     } else if (res.status === 404) {
                         window.omlxToast?.('warning', window.t('js.error.no_config_defaults'));
                     } else if (res.error) {
@@ -6676,6 +6904,7 @@
                     splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
                     splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                     splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
+                    splash_exact_cached_states: this.globalSettings.integrations.splash_exact_cached_states,
                 }, {
                     redirectOn401: true,
                     fallbackErrorKey: 'settings.integrations.save_failed',
@@ -7061,9 +7290,10 @@
             async _clearCache(url, confirmField, errKey, sourceEl = null) {
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const res = await this._apiJson(url, {
-                    method: 'POST', redirectOn401: false, fallbackErrorKey: errKey, alertError: !!errKey,
+                    method: 'POST', redirectOn401: true, fallbackErrorKey: errKey, alertError: true,
                 });
                 this[confirmField] = false;
+                if (res.redirected) return;
                 if (res.ok) await this.loadStats();
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
@@ -7074,11 +7304,11 @@
             },
 
             async clearStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear', 'showClearStatsConfirm', 'js.error.clear_stats_failed', sourceEl);
             },
 
             async clearAlltimeStats(sourceEl = null) {
-                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/stats/clear-alltime', 'showClearAlltimeConfirm', 'js.error.clear_alltime_stats_failed', sourceEl);
             },
 
             async clearSsdCache(sourceEl = null) {
@@ -7086,7 +7316,7 @@
             },
 
             async clearHotCache(sourceEl = null) {
-                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', undefined, sourceEl);
+                await this._clearCache('/admin/api/hot-cache/clear', 'showClearHotCacheConfirm', 'js.error.clear_hot_cache_failed', sourceEl);
             },
 
             isTelemetryPaused() {
@@ -7227,13 +7457,14 @@
 
             formatDurationShort(seconds) {
                 if (seconds == null || !Number.isFinite(seconds)) return '—';
-                if (seconds < 1) return seconds.toFixed(1) + 's';
-                if (seconds < 60) return Math.round(seconds) + 's';
-                const minutes = Math.floor(seconds / 60);
-                const rem = Math.round(seconds % 60);
-                if (minutes < 60) return minutes + 'm ' + rem + 's';
+                if (seconds < 1) return `${seconds.toFixed(1)}s`;
+                const rounded = Math.round(seconds);
+                if (rounded < 60) return `${rounded}s`;
+                const minutes = Math.floor(rounded / 60);
+                const rem = rounded % 60;
+                if (minutes < 60) return `${minutes}m ${rem}s`;
                 const hours = Math.floor(minutes / 60);
-                return hours + 'h ' + (minutes % 60) + 'm';
+                return `${hours}h ${minutes % 60}m`;
             },
 
             formatActivityAge(seconds) {
@@ -10583,6 +10814,7 @@
             },
 
             async deleteHFModel(modelName, sourceEl = null) {
+                if (!modelName || this.deletingModels[modelName]) return;
                 const container = sourceEl?.closest?.('[data-inline-confirm]') || null;
                 const row = sourceEl?.closest?.('[data-model-row]') || null;
                 const listEl = row?.closest?.('[data-model-list]')
@@ -10592,27 +10824,41 @@
                 const rowsBefore = listEl ? Array.from(listEl.querySelectorAll('[data-model-row]')) : [];
                 const deletedIndex = row ? rowsBefore.indexOf(row) : -1;
                 const nextTick = typeof this.$nextTick === 'function' ? fn => this.$nextTick(fn) : undefined;
-                this.hfDeleteConfirm = null;
+                this.clearModelActionError(modelName);
+                if (this.hfDeleteConfirm === modelName) {
+                    this.hfDeleteConfirm = null;
+                }
+                this.deletingModels = { ...this.deletingModels, [modelName]: true };
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     '#main-content',
                 ], { nextTick });
+                let redirected = false;
                 try {
-                    const response = await fetch(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
+                    const res = await this._apiJson(`/admin/api/hf/models/${encodeURIComponent(modelName)}`, {
                         method: 'DELETE',
+                        redirectOn401: true,
+                        fallbackErrorKey: 'js.error.delete_model_failed',
                     });
-                    if (response.ok) {
+                    if (res.redirected) {
+                        redirected = true;
+                        return;
+                    }
+                    if (res.ok) {
                         await this.refreshManagerModels({ silent: true });
                     } else {
-                        const data = await response.json();
-                        this.hfError = data.detail || window.t('js.error.delete_model_failed');
-                        setTimeout(() => { this.hfError = ''; }, 5000);
+                        this.setModelActionError(
+                            modelName,
+                            'delete',
+                            res.errorMessage || window.t('js.error.delete_model_failed'),
+                        );
                     }
-                } catch (err) {
-                    console.error('Failed to delete model:', err);
-                    this.hfError = window.t('js.error.delete_model_connection');
-                    setTimeout(() => { this.hfError = ''; }, 5000);
+                } finally {
+                    const next = { ...this.deletingModels };
+                    delete next[modelName];
+                    this.deletingModels = next;
                 }
+                if (redirected) return;
                 window.omlxRestoreFocus?.([
                     () => container?.querySelector('[data-inline-confirm-trigger]'),
                     () => {
@@ -11327,8 +11573,18 @@
             // =================================================================
 
             setTimedError(field, message) {
+                if (!this._timedErrorTimers) this._timedErrorTimers = {};
+                if (this._timedErrorTimers[field]) {
+                    clearTimeout(this._timedErrorTimers[field]);
+                    delete this._timedErrorTimers[field];
+                }
                 this[field] = message;
-                setTimeout(() => { this[field] = ''; }, 5000);
+                if (message) {
+                    this._timedErrorTimers[field] = setTimeout(() => {
+                        delete this._timedErrorTimers[field];
+                        this[field] = '';
+                    }, 5000);
+                }
             },
 
             async _fetchHubJson(url, { timeoutMs = 20000, errorField = 'hfError', fallbackErrorKey, timeoutKey, connectKey, headers, onError } = {}) {
@@ -11910,6 +12166,7 @@
                         if (this.hfSearchMaxParams) params.set('max_params', (parseFloat(this.hfSearchMaxParams) * 1e9).toString());
                         if (this.hfSearchMaxSize) params.set('max_size', (parseFloat(this.hfSearchMaxSize) * GIB).toString());
                         if (this.hfSearchMinSize) params.set('min_size', (parseFloat(this.hfSearchMinSize) * GIB).toString());
+                        if (this.hfSearchCapabilities.length > 0) params.set('capabilities', this.hfSearchCapabilities.join(','));
                         if (this.hfSearchSort === 'largest') {
                             params.set('sort_by_size', 'true');
                             params.set('sort_ascending', 'false');
@@ -11923,11 +12180,37 @@
                 });
             },
 
+            toggleHFSearchCapability(cap) {
+                if (this.hfSearchCapabilities.includes(cap)) {
+                    this.hfSearchCapabilities = this.hfSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.hfSearchCapabilities = [...this.hfSearchCapabilities, cap];
+                }
+                if (this.hfSearchQuery.trim()) this.debounceSearch();
+            },
+
+            capabilityLabel(cap) {
+                const key = `models.capability.${cap}`;
+                const label = window.t(key);
+                return label && label !== key ? label : cap;
+            },
+
+            capabilityBadgeClass(cap) {
+                const classes = {
+                    vision: 'bg-sky-50 text-sky-700 border-sky-200',
+                    tools: 'bg-teal-50 text-teal-700 border-teal-200',
+                    reasoning: 'bg-violet-50 text-violet-700 border-violet-200',
+                    embedding: 'bg-amber-50 text-amber-700 border-amber-200',
+                };
+                return classes[cap] || 'bg-neutral-100 text-neutral-600 border-neutral-200';
+            },
+
             clearHFSearchFilters() {
                 this.hfSearchMinParams = '';
                 this.hfSearchMaxParams = '';
                 this.hfSearchMaxSize = '';
                 this.hfSearchMinSize = '';
+                this.hfSearchCapabilities = [];
                 if (this.hfSearchQuery.trim()) this.immediateSearch();
             },
 
@@ -12002,11 +12285,21 @@
             },
 
             isHfFileLocked(file) {
-                return file.required || file.local;
+                return file.local || (file.required && file.kind !== 'weights');
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (this.isHfFileLocked(file) || !!this.hfSelectedFiles[file.name]);
+            },
+
+            hfSkipsRequired() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && !file.local && !this.isHfFileSelected(file));
+            },
+
+            hfLacksWeights() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && file.kind === 'weights' && !file.local && !file.outdated);
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -12037,8 +12330,13 @@
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 
-            hfUpdateSize() {
+            hfUpdateNames() {
                 const names = new Set(this.hfModelDetail?.update_files || []);
+                return this.hfSelectedNames().filter(name => names.has(name));
+            },
+
+            hfUpdateSize() {
+                const names = new Set(this.hfUpdateNames());
                 return (this.hfModelDetail?.files || [])
                     .filter(file => names.has(file.name))
                     .reduce((total, file) => total + (file.size || 0), 0);
@@ -12090,21 +12388,17 @@
             // =================================================================
 
             async initMsDownloader() {
-                if (this.msInitialized) return;
-                this.msInitialized = true;
+                if (this.msAvailable !== null) return;
                 try {
                     const response = await fetch('/admin/api/ms/status');
                     if (response.ok) {
                         const data = await response.json();
-                        this.msAvailable = data.available === true;
-                    } else {
-                        this.msAvailable = false;
+                        if (typeof data.available === 'boolean') this.msAvailable = data.available;
                     }
                 } catch (err) {
-                    this.msAvailable = false;
                     console.error('Failed to check MS status:', err);
                 }
-                if (this.msAvailable) {
+                if (this.msAvailable !== false) {
                     await this.loadMSTasks();
                 }
             },
@@ -12187,13 +12481,33 @@
             // MS Search
             async searchMSModels() {
                 return this._searchHubModels('ms', {
-                    buildParams: () => new URLSearchParams({
-                        q: this.msSearchQuery,
-                        sort: this.msSearchSort,
-                        limit: '50',
-                        mlx_only: this.msMlxOnly,
-                    }),
+                    buildParams: () => {
+                        const params = new URLSearchParams({
+                            q: this.msSearchQuery,
+                            sort: this.msSearchSort,
+                            limit: '50',
+                            mlx_only: this.msMlxOnly,
+                        });
+                        if (this.msSearchCapabilities.length > 0) {
+                            params.set('capabilities', this.msSearchCapabilities.join(','));
+                        }
+                        return params;
+                    },
                 });
+            },
+
+            toggleMSSearchCapability(cap) {
+                if (this.msSearchCapabilities.includes(cap)) {
+                    this.msSearchCapabilities = this.msSearchCapabilities.filter(c => c !== cap);
+                } else {
+                    this.msSearchCapabilities = [...this.msSearchCapabilities, cap];
+                }
+                if (this.msSearchQuery.trim()) this.msDebounceSearch();
+            },
+
+            clearMSSearchFilters() {
+                this.msSearchCapabilities = [];
+                if (this.msSearchQuery.trim()) this.mImmediateSearch();
             },
 
             mImmediateSearch() { this._immediateHubSearch('ms'); },

@@ -114,6 +114,42 @@ def test_focus_ring_contrasts_with_login_backgrounds():
     assert _contrast_ratio(dark_ring, dark_control) >= 3
 
 
+@pytest.mark.parametrize("mode", [r":root", r'\[data-theme="dark"\]'])
+def test_syntax_colours_contrast_with_the_code_background(mode):
+    hljs = (ROOT / "omlx_web/static/css/hljs-theme.css").read_text(encoding="utf-8")
+    code_bg = _css_color(THEME, mode, "--code-bg")
+    for token in set(re.findall(r"(?<![-\w])color:\s*var\(--([a-z-]+)\)", hljs)):
+        colour = _css_color(THEME, mode, f"--{token}")
+        assert _contrast_ratio(colour, code_bg) >= 4.3, token
+
+
+class _ColorStepParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.offenders = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = " ".join(v or "" for name, v in attrs if name in ("class", ":class"))
+        steps = set(re.findall(r"[\w:-]+", classes))
+        if (
+            ("text-red-500" in steps and tag not in ("i", "button", "svg"))
+            or {"bg-neutral-900", "hover:bg-neutral-700"} <= steps
+            or "hover:bg-neutral-150" in steps
+        ):
+            self.offenders.append(f"line {self.getpos()[0]}: <{tag}> {classes}")
+
+
+def test_error_text_and_hovers_use_a_readable_color_step():
+    offenders = []
+    for page in PAGES:
+        if page.suffix != ".html":
+            continue
+        parser = _ColorStepParser()
+        parser.feed(page.read_text(encoding="utf-8"))
+        offenders += [f"{page.relative_to(ROOT)} {item}" for item in parser.offenders]
+    assert not offenders, "\n".join(offenders)
+
+
 def test_no_low_contrast_important_focus_overrides():
     low_contrast_shadow = re.compile(
         r":focus[^{]*\{[^}]*box-shadow:[^;]*rgb\(var\(--palette-(?:white|black)\)\s*/\s*0\.1\)[^;]*!important",
@@ -472,6 +508,7 @@ def test_syntax_highlight_tokens_meet_aa_contrast_on_code_bg():
 def test_login_dark_text_overrides_use_semantic_tokens():
     assert "--palette-zinc-500" not in LOGIN
     assert "--palette-zinc-600" not in LOGIN
+    assert "placeholder-neutral-400" not in LOGIN
     assert (
         '[data-theme="dark"] .text-neutral-500 { color: var(--text-tertiary) !important; }'
         in LOGIN
@@ -480,16 +517,60 @@ def test_login_dark_text_overrides_use_semantic_tokens():
         '[data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }'
         in LOGIN
     )
-    assert (
-        '[data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }'
-        in LOGIN
-    )
     dark_tertiary = _css_color(THEME, r'\[data-theme="dark"\]', "--text-tertiary")
     dark_muted = _css_color(THEME, r'\[data-theme="dark"\]', "--text-muted")
     for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
         bg = _css_color(THEME, r'\[data-theme="dark"\]', surface)
         assert _contrast_ratio(dark_tertiary, bg) >= 4.5
         assert _contrast_ratio(dark_muted, bg) >= 4.5
+
+
+def test_global_placeholder_token_and_rule_meet_wcag_aa():
+    assert "--text-placeholder: var(--text-muted);" in THEME
+    assert (
+        ":root input::placeholder,\n"
+        ":root textarea::placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+    assert (
+        ":root input::-moz-placeholder,\n"
+        ":root textarea::-moz-placeholder {\n"
+        "    color: var(--text-placeholder);\n"
+        "    opacity: 1;\n"
+        "}"
+    ) in THEME
+
+    # Verify --text-muted (which --text-placeholder aliases) meets >= 4.5:1 on
+    # primary, secondary, and tertiary surfaces in both light and dark modes.
+    for selector in (r":root", r'\[data-theme="dark"\]'):
+        placeholder_fg = _css_color(THEME, selector, "--text-muted")
+        for surface in ("--bg-primary", "--bg-secondary", "--bg-tertiary"):
+            bg = _css_color(THEME, selector, surface)
+            ratio = _contrast_ratio(placeholder_fg, bg)
+            assert (
+                ratio >= 4.5
+            ), f"{selector} --text-placeholder ({placeholder_fg}) on {surface} ({bg}) = {ratio:.2f}:1"
+
+    # Zero templates or scripts may apply the failing placeholder-neutral-400 class.
+    for page in PAGES:
+        source = page.read_text(encoding="utf-8")
+        assert (
+            "placeholder-neutral-400" not in source
+        ), f"failing placeholder-neutral-400 utility found in {page.relative_to(ROOT)}"
+
+    # Redundant local overrides removed; component-specific overrides preserved.
+    assert ".settings-rail__search-input::placeholder" not in DASHBOARD
+    assert ".input-container textarea::placeholder" not in CHAT
+    assert (
+        ".theme-editor .theme-mode-cell .theme-hex-input::placeholder { color: var(--theme-cell-placeholder); }"
+        in DASHBOARD
+    )
+    assert (
+        "[data-enhanced-readability] ::placeholder { color: var(--text-primary) !important; opacity: 1 !important; }"
+        in BASE
+    )
 
 
 # docs/web-ui-design.md spells out the ramp: caption 10, xs 12, sm 14, base/lg
@@ -1093,6 +1174,8 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('planFitFailure'",
             "ui.status_banner('stagingError'",
             "ui.status_banner('membershipError'",
+            "ui.status_banner('accelerator.running'",
+            "ui.status_banner('accelerator.error'",
         ],
         "omlx_web/templates/dashboard/_settings.html": [
             "ui.status_banner('subKeyError'",
@@ -1129,6 +1212,12 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
             "ui.status_banner('profileError'",
             "ui.status_banner(\"settingsApply.phase === 'error'\"",
             "ui.status_banner('modelSettingsValidation.message || modelSettingsSaveError'",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\"",
+            "ui.status_banner(\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\"",
+            "ui.status_banner('aneTuningForSelectedModel() && aneTuning.error'",
+        ],
+        "omlx_web/templates/dashboard/blocks/_cache_observability.html": [
+            "ui.status_banner('stats.runtime_cache?.ssd_cache_unavailable'",
         ],
         "omlx_web/templates/dashboard/_bench.html": ["ui.status_banner('benchError'"],
         "omlx_web/templates/dashboard/_bench_context.html": [
@@ -1140,7 +1229,9 @@ def test_status_banners_and_inline_errors_use_persistent_live_regions():
         "omlx_web/templates/chat.html": [
             "ui.status_banner('apiKeyError'",
             "ui.status_banner('isTemporaryChat()'",
-            "ui.status_banner('chatSearchQuery && filteredChatHistory().length === 0'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchError'",
+            "ui.status_banner('chatSearchQuery.trim() && chatSearchLoading'",
+            "ui.status_banner('chatSearchQuery.trim() && !chatSearchLoading && filteredChatHistory().length === 0'",
             "ui.status_banner(\"modelsLoadState === 'empty' || modelsLoadState === 'error'\"",
             "ui.status_banner(\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false && Boolean(msg._error)\"",
         ],
@@ -2694,13 +2785,43 @@ def test_unified_menus_and_popovers_contract():
     assert "ui.dropdown_panel(" in modal_ms
     assert CHAT.count("ui.dropdown_panel(") >= 5
 
+    allowed_menu_child_roles = {
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "separator",
+        "group",
+        "none",
+        "presentation",
+    }
+    void_tags = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
     class _MenuAuditParser(HTMLParser):
         def __init__(self):
             super().__init__()
             self.invalid_menuitem_pressed: list[tuple[int, dict[str, str]]] = []
+            self.invalid_menu_children: list[tuple[int, str, str, str]] = []
             self.menus: list[dict[str, str]] = []
             self.triggers_by_controls: dict[str, dict[str, str]] = {}
             self.dialogs_by_id: dict[str, dict[str, str]] = {}
+            self.menu_descendants: dict[str, list[tuple[str, dict[str, str]]]] = {}
+            self._stack: list[tuple[str, str, bool]] = []
+            self._active_menus: list[str] = []
 
         def handle_starttag(self, tag, attrs):
             attr_map = {k: (v or "") for k, v in attrs}
@@ -2709,13 +2830,44 @@ def test_unified_menus_and_popovers_contract():
                 "aria-pressed" in attr_map or ":aria-pressed" in attr_map
             ):
                 self.invalid_menuitem_pressed.append((self.getpos()[0], attr_map))
+            if self._active_menus:
+                menu_key = self._active_menus[-1]
+                self.menu_descendants.setdefault(menu_key, []).append((tag, attr_map))
+                if tag != "template":
+                    parent_role = ""
+                    for p_tag, p_role, _ in reversed(self._stack):
+                        if p_tag != "template":
+                            parent_role = p_role
+                            break
+                    if (
+                        parent_role in {"menu", "group", "none"}
+                        and role not in allowed_menu_child_roles
+                    ):
+                        self.invalid_menu_children.append(
+                            (self.getpos()[0], menu_key, tag, role)
+                        )
+            is_managed_menu = False
             if role == "menu":
                 self.menus.append(attr_map)
+                menu_id = attr_map.get("id") or attr_map.get(":id")
+                if menu_id and "handleMenuKeydown(" in attr_map.get("@keydown", ""):
+                    is_managed_menu = True
+                    self._active_menus.append(menu_id)
             if role == "dialog" and attr_map.get("id"):
                 self.dialogs_by_id[attr_map["id"]] = attr_map
             controls = attr_map.get("aria-controls") or attr_map.get(":aria-controls")
             if controls and tag == "button":
                 self.triggers_by_controls[controls] = attr_map
+            if tag not in void_tags:
+                self._stack.append((tag, role, is_managed_menu))
+
+        def handle_endtag(self, tag):
+            while self._stack:
+                open_tag, _, is_managed_menu = self._stack.pop()
+                if is_managed_menu and self._active_menus:
+                    self._active_menus.pop()
+                if open_tag == tag:
+                    break
 
     for template_name in ("dashboard.html", "chat.html"):
         parser = _MenuAuditParser()
@@ -2723,6 +2875,10 @@ def test_unified_menus_and_popovers_contract():
         assert not parser.invalid_menuitem_pressed, (
             f"{template_name} pairs role='menuitem' with aria-pressed: "
             f"{parser.invalid_menuitem_pressed}"
+        )
+        assert not parser.invalid_menu_children, (
+            f"{template_name} has invalid ARIA owned children inside role='menu': "
+            f"{parser.invalid_menu_children}"
         )
         menus_by_id = {
             (m.get("id") or m.get(":id")): m
@@ -2760,6 +2916,48 @@ def test_unified_menus_and_popovers_contract():
                 menu = menus_by_id.get(menu_key)
                 assert menu is not None, f"Missing role='menu' panel for {menu_key}"
                 assert "handleMenuKeydown(" in menu.get("@keydown", "")
+
+            attach_descendants = parser.menu_descendants.get("chat-attach-menu", [])
+            doc_buttons = [
+                attrs
+                for tag, attrs in attach_descendants
+                if tag == "button"
+                and attrs.get("role") == "menuitem"
+                and attrs.get("aria-describedby") == "chat-attach-doc-hint"
+            ]
+            assert len(doc_buttons) == 1, (
+                "chat-attach-menu must link Upload document menuitem to "
+                "chat-attach-doc-hint via aria-describedby"
+            )
+            assert doc_buttons[0].get("aria-labelledby") == "chat-attach-doc-label"
+            attach_ids = {attrs.get("id") for _, attrs in attach_descendants}
+            assert "chat-attach-doc-label" in attach_ids
+            assert "chat-attach-doc-hint" in attach_ids
+
+            regen_descendants = parser.menu_descendants.get(
+                "'assistant-msg-menu-' + index", []
+            )
+            regen_groups = [
+                attrs
+                for _, attrs in regen_descendants
+                if attrs.get("role") == "group"
+                and attrs.get(":aria-labelledby")
+                == "'assistant-msg-regen-label-' + index"
+            ]
+            assert len(regen_groups) == 1, (
+                "assistant-msg-menu must wrap model regeneration items in "
+                "role='group' labelled by assistant-msg-regen-label-{index}"
+            )
+            regen_labels = [
+                attrs
+                for _, attrs in regen_descendants
+                if attrs.get(":id") == "'assistant-msg-regen-label-' + index"
+                and attrs.get("role") == "presentation"
+            ]
+            assert len(regen_labels) == 1, (
+                "assistant-msg-menu regeneration heading must use "
+                "role='presentation' with matching :id"
+            )
 
             for pop_id in ("chat-settings-popover", "chat-reasoning-popover"):
                 trigger = parser.triggers_by_controls.get(pop_id)
@@ -3250,8 +3448,12 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
             "data-inline-confirm-yes",
             "data-inline-confirm-cancel",
             "window.omlxRestoreFocus?.",
+            "min-w-6 min-h-6 inline-flex items-center justify-center",
         ):
             assert marker in html, f"Missing {marker} in inline_confirm ({mode_name})"
+        assert (
+            html.count("min-w-6 min-h-6 inline-flex items-center justify-center") == 3
+        )
 
     assert '<template x-if="!(confirming)">' in rendered_if
     assert '<template x-if="confirming">' in rendered_if
@@ -3271,3 +3473,229 @@ def test_copy_button_and_inline_confirm_macros_preserve_accessibility_contracts(
     assert macro_body.count('<button type="button" data-inline-confirm-trigger') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-yes') == 1
     assert macro_body.count('<button type="button" data-inline-confirm-cancel') == 1
+
+    # 4. ui.inline_switch enforces min-w-6 min-h-6 on its interactive button
+    rendered_switch = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{{ ui.inline_switch("allowSvg", "setAllowSvg(!allowSvg)", '
+        'track_cls="svg-allow-switch", knob_cls="svg-allow-switch-knob", '
+        'aria_label="Allow SVG") }}'
+    ).render()
+    assert 'class="min-w-6 min-h-6 svg-allow-switch"' in rendered_switch
+
+    # 5. ui.icon_button supports optional caller() block alongside Lucide fallback
+    rendered_icon_caller = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        '{% call ui.icon_button(click_expr="doCopy()", aria_label="Copy") %}'
+        '<svg aria-hidden="true"></svg>'
+        "{% endcall %}"
+    ).render()
+    assert (
+        "min-w-6 min-h-6 inline-flex items-center justify-center"
+        in rendered_icon_caller
+    )
+    assert '<svg aria-hidden="true"></svg>' in rendered_icon_caller
+    assert "data-lucide=" not in rendered_icon_caller
+
+
+def test_cluster_ane_and_cache_observability_status_banners_render_persistent_live_regions():
+    rendered_cluster = _render_template("dashboard/_cluster.html")
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        '    <div x-show="accelerator.running" x-cloak class="mt-4 text-xs text-neutral-500">'
+    ) in rendered_cluster
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="accelerator.error" x-cloak class="mt-4 text-xs text-red-700" x-text="accelerator.error"></div>'
+    ) in rendered_cluster
+
+    rendered_modal = _render_template("dashboard/_modal_model_settings.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'\""
+        ' x-cloak class="text-xs text-red-600" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="status" aria-live="polite" aria-atomic="true">\n'
+        "    <div x-show=\"aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'\""
+        ' x-cloak class="text-xs text-amber-700" x-text="aneTuning.status?.termination_reason"></div>'
+    ) in rendered_modal
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="aneTuningForSelectedModel() && aneTuning.error" x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></div>'
+    ) in rendered_modal
+
+    rendered_cache = _render_template("dashboard/blocks/_cache_observability.html")
+    assert (
+        '<div role="alert" aria-live="assertive" aria-atomic="true">\n'
+        '    <div x-show="stats.runtime_cache?.ssd_cache_unavailable" x-cloak'
+        ' class="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl flex items-center gap-2">'
+    ) in rendered_cache
+    assert (
+        '<i data-lucide="alert-triangle" class="w-4 h-4 shrink-0" aria-hidden="true"></i>'
+    ) in rendered_cache
+
+
+def test_chat_workflows_adopt_shared_focus_helpers():
+    """Verify chat recovery banners and dynamic workflows reuse ui.status_banner and omlxRestoreFocus."""
+    env = Environment(loader=FileSystemLoader(str(ROOT / "omlx_web/templates")))
+    banner = env.from_string(
+        '{% import "components/ui.html" as ui %}'
+        "{% call ui.status_banner('err', kind='alert', dismiss_expr=\"err = ''\", "
+        "dismiss_label='Dismiss', dismiss_focus_targets=\"['#picker', '#main-content']\") %}"
+        "Error{% endcall %}"
+    ).render()
+    assert (
+        "window.omlxRestoreFocus(['#picker', '#main-content'], { nextTick: $nextTick })"
+        in banner
+    )
+    assert (
+        "window.omlxCommon?.focusFirstAvailable(['#picker', '#main-content'])" in banner
+    )
+
+    # Recovery banners in chat.html use ui.status_banner with dismiss_focus_targets
+    for banner_expr in ("'chatLoadError'", "'legacyMigrationError'"):
+        match = re.search(
+            rf"\{{% call ui\.status_banner\({re.escape(banner_expr)},([^%]*?)%\}}",
+            CHAT,
+        )
+        assert match is not None, f"Missing ui.status_banner for {banner_expr}"
+        args = match.group(1)
+        assert "dismiss_expr=" in args
+        assert "dismiss_label=" in args
+        assert "dismiss_focus_targets=" in args
+
+    # Prompt profile rename uses $nextTick focus+select instead of HTML autofocus
+    profile_rename_block = re.search(
+        r'<template x-if="editingPromptProfileName && activePromptProfile === p\.name">.*?</template>',
+        CHAT,
+        re.DOTALL,
+    )
+    assert profile_rename_block is not None
+    assert "autofocus" not in profile_rename_block.group(0)
+    assert (
+        'x-init="$nextTick(() => { $el.focus(); $el.select(); })"'
+        in profile_rename_block.group(0)
+    )
+
+    # Required hooks and shared focus helper wrapper exist in chat.html
+    for marker in (
+        "_restoreChatFocus(candidates)",
+        ':data-message-edit-trigger="index"',
+        ":id=\"'chat-history-select-' + chat.id\"",
+        ':data-prompt-profile-name="p.name"',
+        'data-attachment-remove="image"',
+        'data-attachment-remove="document"',
+        'data-attachment-remove="audio"',
+        ':data-variant-tab="variant.id"',
+    ):
+        assert (
+            marker in CHAT
+        ), f"Missing focus restoration marker in chat.html: {marker}"
+
+
+def test_dynamic_row_removal_restores_focus_and_binds_native_disabled():
+    settings = (ROOT / "omlx_web/templates/dashboard/_settings.html").read_text(
+        encoding="utf-8"
+    )
+    modal_ms = (
+        ROOT / "omlx_web/templates/dashboard/_modal_model_settings.html"
+    ).read_text(encoding="utf-8")
+    dashboard_js = (ROOT / "omlx_web/static/js/dashboard.js").read_text(
+        encoding="utf-8"
+    )
+
+    # 1. Global Settings Model Directories: native disabled + focus handoff markers
+    assert 'type="button" data-model-dir-add' in settings
+    assert "data-model-dir-list" in settings
+    assert "data-model-dir-row" in settings
+    assert 'data-model-dir-remove @click="removeModelDir(index, $el)"' in settings
+    assert ':disabled="globalSettings.model.model_dirs.length <= 1"' in settings
+    assert "globalSettings.model.model_dirs.splice(" not in settings
+
+    # 2. Model Settings modal Chat Template Kwargs: focus handoff markers + dialog fallback
+    assert 'id="mms-add-kwarg-trigger"' in modal_ms
+    assert "data-ct-kwarg-row" in modal_ms
+    assert 'data-ct-kwarg-remove @click="removeCtKwargEntry(idx, $el)"' in modal_ms
+    assert "modelSettings.ctKwargEntries.splice(" not in modal_ms
+
+    # 3. Dashboard JS helpers wire both removals through window.omlxRestoreFocus
+    remove_dir_match = re.search(
+        r"\n([ \t]*)removeModelDir\(index,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
+        dashboard_js,
+        re.DOTALL,
+    )
+    assert remove_dir_match is not None
+    remove_dir_body = remove_dir_match.group(0)
+    assert "window.omlxRestoreFocus?." in remove_dir_body
+    assert "[data-model-dir-remove]" in remove_dir_body
+    assert "[data-model-dir-add]" in remove_dir_body
+    assert "#main-content" in remove_dir_body
+    assert "loadGlobalSettings" not in remove_dir_body
+
+    remove_kwarg_match = re.search(
+        r"\n([ \t]*)removeCtKwargEntry\(idx,\s*sourceEl\s*=\s*null\)\s*\{.*?\n\1\},",
+        dashboard_js,
+        re.DOTALL,
+    )
+    assert remove_kwarg_match is not None
+    remove_kwarg_body = remove_kwarg_match.group(0)
+    assert "window.omlxRestoreFocus?." in remove_kwarg_body
+    assert "[data-ct-kwarg-remove]" in remove_kwarg_body
+    assert "#mms-add-kwarg-trigger" in remove_kwarg_body
+    assert "#main-content" not in remove_kwarg_body
+    assert "buildModelSettingsState" not in remove_kwarg_body
+
+def test_shared_inline_markdown_link_styles_contract():
+    # Shared base rule for inline Markdown links across chat and model cards (WCAG 1.4.1 / G182)
+    base_rule = re.search(
+        r"\.markdown-content a,\s*\.model-card-content a\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert base_rule is not None
+    base_body = base_rule.group(1)
+    assert "color: var(--link-color);" in base_body
+    assert "text-decoration: underline;" in base_body
+    assert "text-underline-offset: 0.15em;" in base_body
+    assert "text-decoration-thickness: 1px;" in base_body
+
+    # Interactive hover/focus-visible feedback thickens underline while keeping global focus ring
+    interactive_rule = re.search(
+        r"\.markdown-content a:hover,\s*\.markdown-content a:focus-visible,\s*"
+        r"\.model-card-content a:hover,\s*\.model-card-content a:focus-visible\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert interactive_rule is not None
+    assert "text-decoration-thickness: 2px;" in interactive_rule.group(1)
+    assert "outline: none" not in interactive_rule.group(1)
+
+    # Linked inline code inherits link color and underline decoration
+    code_rule = re.search(
+        r"\.markdown-content a code,\s*\.model-card-content a code\s*\{([^}]*)\}",
+        THEME,
+        re.DOTALL,
+    )
+    assert code_rule is not None
+    assert "color: inherit;" in code_rule.group(1)
+    assert "text-decoration: inherit;" in code_rule.group(1)
+
+    dark_code_rule = re.search(
+        r'\[data-theme="dark"\] \.markdown-content a code,\s*'
+        r'\[data-theme="dark"\] \.model-card-content a code\s*\{([^}]*)\}',
+        THEME,
+        re.DOTALL,
+    )
+    assert dark_code_rule is not None
+    assert "color: inherit !important;" in dark_code_rule.group(1)
+
+    # dashboard.css must not duplicate or strip underlines from .model-card-content links
+    assert not re.search(r"\.model-card-content\s+a\b", DASHBOARD)
+
+    # forced-colors block must not disable native system link styling
+    forced_colors_idx = THEME.find("@media (forced-colors: active)")
+    assert forced_colors_idx != -1
+    forced_colors_section = THEME[forced_colors_idx:]
+    assert ".markdown-content a" not in forced_colors_section
+    assert ".model-card-content a" not in forced_colors_section

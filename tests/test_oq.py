@@ -1894,6 +1894,31 @@ class TestLevelBudgetPlan:
         )
         assert all(b.get("group_size") != 128 for b in plan.boost_map.values())
 
+    @pytest.mark.parametrize(
+        "projection,target,cap,expected",
+        [
+            ("self_attn.q_proj", 4.5, 4.53, {7: 5}),
+            ("mlp.down_proj", 4.6, 4.7, {7: 6, 6: 6}),
+        ],
+    )
+    def test_capped_dense_boosts_go_to_the_most_sensitive_layers(
+        self, projection, target, cap, expected
+    ):
+        config = {
+            "num_hidden_layers": 8,
+            "layer_types": (["sliding_attention"] * 3 + ["full_attention"]) * 2,
+            "_oq_use_budget_plan": True,
+            "_oq_sensitivity_map": {str(i): float(i + 1) for i in range(8)},
+        }
+        plan = _build_quant_plan(
+            self._dense_shapes(), config, 4, target_bpw=target, hard_cap_bpw=cap
+        )
+        assert {
+            path: boost["bits"]
+            for path, boost in plan.boost_map.items()
+            if path.endswith(projection)
+        } == {f"model.layers.{i}.{projection}": bits for i, bits in expected.items()}
+
     def test_moe_always_on_tensors_climb_together(self):
         shapes = {"lm_head": (2000, 2048)}
         for i in range(8):
@@ -3335,6 +3360,125 @@ class TestQuantizeChunked:
         assert mx.array_equal(out[0], ref[0])
         assert mx.array_equal(out[1], ref[1])
 
+    def test_lsq_refit_clamps_float16_scale_and_bias_overflow(self):
+        from omlx.oq import _weighted_affine_quantize
+
+        gs = 32
+        imp_1d = mx.array([0.1 + 0.3 * i for i in range(gs)], dtype=mx.float32)
+        imp = imp_1d.reshape(1, 1, gs)
+
+        # (1) Large-span float32 group [-200000.0, 200000.0] quantized to float16 at 2 bits
+        big_vals = [-200000.0] * (gs // 2) + [200000.0] * (gs // 2)
+        big_grouped = mx.array([[big_vals]], dtype=mx.float32)
+        s0, b0 = _affine_minmax_params(big_grouped, 2)
+        ref_s, ref_b = _weighted_lsq_refit(big_grouped, imp, s0, b0, 2, mx.float16)
+        n_bins = mx.array(3.0, mx.float32)
+        s0_clamped = (
+            mx.clip(s0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        b0_clamped = (
+            mx.clip(b0, -65504.0, 65504.0).astype(mx.float16).astype(mx.float32)
+        )
+        c0 = mx.clip(mx.round((big_grouped - b0_clamped) / s0_clamped), 0, n_bins)
+        err0 = mx.sum(
+            imp * (big_grouped - (c0 * s0_clamped + b0_clamped)) ** 2, axis=-1
+        )
+        c1 = mx.clip(mx.round((big_grouped - ref_b) / ref_s), 0, n_bins)
+        res1 = big_grouped - (c1 * ref_s + ref_b)
+        err1 = mx.sum(imp * res1**2, axis=-1)
+        mx.eval(ref_s, ref_b, res1, err0, err1)
+
+        assert bool(mx.all(mx.isfinite(ref_s)).item())
+        assert bool(mx.all(mx.isfinite(ref_b)).item())
+        assert bool(mx.all(mx.isfinite(res1)).item())
+        assert bool(mx.all(mx.isfinite(err1)).item())
+        assert float(mx.min(mx.abs(ref_s)).item()) > 0.0
+        assert float(mx.max(mx.abs(ref_s)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(ref_b)).item()) <= 65504.0
+        assert mx.array_equal(ref_s.astype(mx.float16).astype(mx.float32), ref_s)
+        assert mx.array_equal(ref_b.astype(mx.float16).astype(mx.float32), ref_b)
+        assert bool(mx.all(err1 <= err0).item())
+
+        # (2) Extreme finite float16 group [-65504.0, 65472.0] with negative overflowing scale
+        ext_vals = [-65504.0] * (gs // 2) + [65472.0] * (gs // 2)
+        ext_grouped = mx.array([[ext_vals]], dtype=mx.float16).astype(mx.float32)
+        neg_s0 = mx.full((1, 1, 1), -81840.0, dtype=mx.float32)
+        pos_b0 = mx.full((1, 1, 1), 65472.0, dtype=mx.float32)
+        ext_s, ext_b = _weighted_lsq_refit(
+            ext_grouped, imp, neg_s0, pos_b0, 2, mx.float16
+        )
+        c_ext = mx.clip(mx.round((ext_grouped - ext_b) / ext_s), 0, n_bins)
+        res_ext = ext_grouped - (c_ext * ext_s + ext_b)
+        err_ext = mx.sum(imp * res_ext**2, axis=-1)
+        mx.eval(ext_s, ext_b, res_ext, err_ext)
+
+        assert bool(mx.all(mx.isfinite(ext_s)).item())
+        assert bool(mx.all(mx.isfinite(ext_b)).item())
+        assert bool(mx.all(mx.isfinite(res_ext)).item())
+        assert bool(mx.all(mx.isfinite(err_ext)).item())
+        assert float(mx.min(mx.abs(ext_s)).item()) > 0.0
+        assert float(mx.max(mx.abs(ext_s)).item()) <= 65504.0
+        assert float(mx.max(mx.abs(ext_b)).item()) <= 65504.0
+
+        # Negative overflow sign preservation when negative scale is strictly optimal
+        neg_only_grouped = mx.array(
+            [[[65472.0] * (gs // 2) + [-65504.0] * (gs // 2)]], dtype=mx.float32
+        )
+        # Constant-bias negative-scale degenerate check: constant group keeps signed clamped s0
+        const_grouped = mx.full((1, 1, gs), 65472.0, dtype=mx.float32)
+        sign_s, sign_b = _weighted_lsq_refit(
+            const_grouped, imp, neg_s0, pos_b0, 2, mx.float16
+        )
+        mx.eval(sign_s, sign_b)
+        assert float(sign_s.item()) == -65504.0
+        assert float(sign_b.item()) == 65472.0
+
+        # (3) End-to-end _weighted_affine_quantize on [-65504.0, 65472.0] for all bit widths
+        w_ext = neg_only_grouped.reshape(1, gs).astype(mx.float16)
+        for bits in (2, 3, 4, 5, 6, 8):
+            packed, q_scales, q_biases = _weighted_affine_quantize(
+                w_ext, gs, bits, imp_1d
+            )
+            mx.eval(packed, q_scales, q_biases)
+            assert bool(mx.all(mx.isfinite(q_scales)).item())
+            assert bool(mx.all(mx.isfinite(q_biases)).item())
+            assert float(mx.min(mx.abs(q_scales)).item()) > 0.0
+            assert float(mx.max(mx.abs(q_scales)).item()) <= 65504.0
+            assert float(mx.max(mx.abs(q_biases)).item()) <= 65504.0
+
+        # (4) bfloat16 and float32 refit must not clamp at 65504.0
+        for high_dtype in (mx.bfloat16, mx.float32):
+            hi_s, hi_b = _weighted_lsq_refit(big_grouped, imp, s0, b0, 2, high_dtype)
+            mx.eval(hi_s, hi_b)
+            assert bool(mx.all(mx.isfinite(hi_s)).item())
+            assert bool(mx.all(mx.isfinite(hi_b)).item())
+            assert float(mx.max(mx.abs(hi_s)).item()) > 65504.0
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_metal_lsq_refit_overflow_fp16_matches_reference(self):
+        gs = 32
+        imp = mx.array([[[0.1 + 0.3 * i for i in range(gs)]]], dtype=mx.float32)
+        imp_2 = mx.broadcast_to(imp, (2, 1, gs))
+        big_vals = [-200000.0] * (gs // 2) + [200000.0] * (gs // 2)
+        ext_vals = [-65504.0] * (gs // 2) + [65472.0] * (gs // 2)
+        grouped = mx.array([[big_vals], [ext_vals]], dtype=mx.float32)
+        scales = mx.array([[[-133333.33]], [[-81840.0]]], dtype=mx.float32)
+        biases = mx.array([[[200000.0]], [[65472.0]]], dtype=mx.float32)
+
+        ref = _weighted_lsq_refit(grouped, imp_2, scales, biases, 2, mx.float16)
+        out = _weighted_lsq_refit_metal(grouped, imp_2, scales, biases, 2, mx.float16)
+        mx.eval(*ref, *out)
+        for value in out:
+            assert bool(mx.all(mx.isfinite(value)).item())
+            assert mx.array_equal(value.astype(mx.float16).astype(mx.float32), value)
+        assert float(mx.min(mx.abs(out[0])).item()) > 0.0
+        assert float(mx.max(mx.abs(out[0])).item()) <= 65504.0
+        assert float(mx.max(mx.abs(out[1])).item()) <= 65504.0
+        assert mx.array_equal(out[0], ref[0])
+        assert mx.array_equal(out[1], ref[1])
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
@@ -3392,6 +3536,27 @@ class TestQuantizeChunked:
         )
         # Weight copies of wide outputs count too: down projections split finer.
         assert len(list(collector.expert_ranges("experts", 6, 16, 8))) > len(ranges)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_gram_collector_merged_rows_releases_cached_parts(self):
+        module = nn.Module()
+        module.weight = mx.zeros((4, 8, 1024))
+        routes = mx.zeros((2, 512, 1), mx.int32)
+        collector = _OQGramCollector()
+        for _ in range(4):
+            x = mx.random.normal((2, 512, 1, 1, 1024))
+            collector.begin_forward()
+            collector.collect_switch("experts", module, x, routes)
+        del x
+        mx.synchronize()
+        mx.clear_cache()
+
+        collector._merged_rows("experts")
+        mx.synchronize()
+
+        assert mx.get_cache_memory() == 0
 
     def test_refine_writer_rewrites_a_shard_after_its_last_layer(self, tmp_path):
         w = mx.random.normal((8, 64))
@@ -8978,7 +9143,7 @@ class TestGlm5NextLayerWalk:
             collector.restore(model)
         assert linear_attention.fuse_in
 
-    def test_mtp_head_imatrix_hooks_execute(self):
+    def test_mtp_head_imatrix_hooks_execute(self, monkeypatch):
         from omlx.oq import _collect_mtp_head_imatrix, _run_glm5_next_mtp_blocks
         from omlx.patches import mlx_vlm_glm5_next_compat
         from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
@@ -8991,6 +9156,7 @@ class TestGlm5NextLayerWalk:
         config = _tiny_config()
         config.text_config.index_topk = 2048
         config.text_config.num_nextn_predict_layers = 1
+        monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
         model = Model(config)
         language_model = model.language_model
         # Past 8 rows, attention reads embed_q only through q_b_proj's hook.
@@ -9154,6 +9320,23 @@ class TestQwen35TextCheckpoint:
 
         loaded, _ = load_model(output, strict=True)
         assert mx.isfinite(loaded(mx.array([[1, 2, 3]]))).all().item()
+
+    def test_sensitivity_survives_mtp_patch_reapplied_in_flight(self, checkpoint):
+        from omlx import oq_sensitivity
+        from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+
+        _, model, config = checkpoint
+        tokens = (mx.arange(32).reshape(2, 16) % 63 + 1).astype(mx.int32)
+
+        def forward(ids):
+            out = model(ids)
+            apply_mlx_lm_mtp_patch()
+            return out
+
+        targets = oq._sensitivity_targets(model, config, 4, routed=False)
+        scores = oq_sensitivity.layer_fisher(model, forward, tokens, targets)
+
+        assert min(scores["other"].values()) > 0
 
 
 def _flint_config(window=513):
@@ -9572,6 +9755,7 @@ def _qwen3_5_stream_source(path, model_type, *, vlm, mtp):
             maybe_apply_pre_load_patches(str(path), for_vlm=True)
             apply_mlx_vlm_mtp_runtime_patch(model_type)
             set_mtp_attach_enabled(True)
+            set_mtp_active(mtp)
             cfg = json.loads(json.dumps(config))
             model_class, _ = get_model_and_args(config=cfg, model_path=path)
             model_config = update_module_configs(
@@ -10037,9 +10221,7 @@ class TestStreamedCalibration:
         streamed = build("streamed", True)
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
-            # The streamed walk does not refine an untied lm_head.
-            if not key.startswith("language_model.lm_head."):
-                assert mx.array_equal(streamed[key], want), key
+            assert mx.array_equal(streamed[key], want), key
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
@@ -11199,3 +11381,128 @@ class TestNativeDispatchBypass:
             assert qmm_fast.has_symbol("sym_a8_stage_a") is False
         assert qmm_fast.has_symbol("sym_a8_stage_a") is True
         assert other_thread_results == [True]
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestSensitivityM5KernelBypass:
+    def test_inkling2_experts_have_a_gradient_on_m5(self, monkeypatch):
+        from omlx import oq_sensitivity
+        from omlx.patches import m5_gather_qmm, m5_gather_qmm_nax
+        from omlx.patches.inkling2.model import ExpertProj
+
+        m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        monkeypatch.setattr(m5_gather_qmm, "_nax_host", True)
+        monkeypatch.setattr(m5_gather_qmm_nax, "_checked", lambda *args: True)
+        spec = {"mode": "mxfp8", "group_size": 32, "bits": 8}
+        experts = ExpertProj(4, 64, 128, spec)
+        weight = mx.random.normal((4, 64, 128))
+        experts.weight, experts.scales = mx.quantize(weight, **spec)
+        x = mx.random.normal((64, 1, 128)).astype(mx.bfloat16)
+        rows = mx.arange(64, dtype=mx.uint32)
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            grad = mx.grad(lambda x: experts(x, rows // 16, True, (x, rows)).sum())(x)
+        assert mx.abs(grad).max().item() > 0
+
+    @pytest.mark.parametrize("family", ["inkling2", "mimo_v2"])
+    def test_m5_attention_has_a_gradient(self, monkeypatch, family):
+        from omlx import oq_sensitivity
+        from omlx.patches.inkling2 import kernels as inkling2_kernels
+        from omlx.utils import fast_attention, nax_attention
+
+        for name in ("_nax_available", "_self_check_passed", "banded_check_passed"):
+            monkeypatch.setattr(nax_attention, name, lambda *args: True)
+        monkeypatch.setattr(
+            fast_attention, "_native_mixed_dims_supported", lambda *dims: False
+        )
+        q = mx.random.normal((1, 2, 16, 192)).astype(mx.bfloat16)
+        rel, sink = mx.zeros((1, 16, 2, 4), q.dtype), mx.zeros((1, 16, 2), q.dtype)
+
+        def attend(q):
+            v = q[..., :128]
+            if family == "inkling2":
+                return inkling2_kernels.banded_sink_attention(
+                    v, v, v, rel, sink, scale=0.1
+                )
+            return fast_attention._block_sdpa(
+                q, q, v, scale=0.1, mask="causal", sinks=None
+            )
+
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            grad = mx.grad(lambda q: attend(q).sum())(q)
+        assert mx.abs(grad).max().item() > 0
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestWaveCOQRefine:
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
+        self, tmp_path
+    ):
+        w = mx.random.normal((8, 64))
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        refined = packed + 1
+        parts = {"weight": packed, "scales": scales, "biases": biases}
+        tensors = {}
+        for base in (
+            "model.embed_tokens",
+            "model.layers.0.mlp.down_proj",
+            "lm_head",
+            "mtp.fc_embedding",
+            "mtp.hyper_connection_mixer.input_mix_weight_down",
+        ):
+            for part, value in parts.items():
+                tensors[f"{base}.{part}"] = value
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = oq._OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        assert writer.last_layer == {path.name: 0}
+
+        writer.write("model.layers.0.mlp.down_proj", refined)
+        writer.layer_done(0)
+        out = mx.load(str(path))
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
+        assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+        writer.write("lm_head", refined)
+        writer.finish()
+        out = mx.load(str(path))
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
+
+    def test_refine_writer_does_not_cache_read_tensors(self, tmp_path):
+        tensors = {}
+        for part in ("weight", "scales", "biases"):
+            tensors[f"model.layers.0.mlp.down_proj.{part}"] = mx.ones((8, 64))
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = oq._OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        assert not hasattr(writer, "_read_tensors")
+        parts = writer.read("model.layers.0.mlp.down_proj")
+        assert len(parts) == 3
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_code_refinement_panels_match_group_by_group_updates(self, monkeypatch):
+        mx.random.seed(3)
+        w = mx.random.normal((2, 32, 640)).astype(mx.bfloat16)
+        x = mx.random.normal((2, 512, 160)) @ mx.random.normal((2, 160, 640))
+        hessian = oq._shrunk_gram(x.swapaxes(-1, -2) @ x)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+
+        def refine(columns):
+            monkeypatch.setattr(oq, "_OQE_REFINE_PANEL_COLS", columns)
+            refined, _, after = oq._refine_affine_codes(
+                w, packed, scales, biases, hessian, 4, 64
+            )
+            return oq._unpack_affine_codes(refined, 4, 64, 640), after
+
+        codes, after = refine(256)
+        reference, reference_after = refine(64)
+        assert mx.mean((codes == reference).astype(mx.float32)).item() > 0.999
+        assert after == pytest.approx(reference_after, rel=1e-4)

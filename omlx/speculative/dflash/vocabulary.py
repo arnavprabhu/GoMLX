@@ -31,6 +31,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.custom_kernels import matrix_rows_qmm
+
 logger = logging.getLogger(__name__)
 
 RECENT_TOKENS = 64
@@ -365,12 +367,11 @@ class DraftVocabulary:
         """Head logits of the selection's rows, in the order of ``selection.ids``."""
         head = self.head
         parts = [
-            mx.quantized_matmul(
+            matrix_rows_qmm.quantized_matmul(
                 hidden,
                 weight,
-                scales=scales,
-                biases=biases,
-                transpose=True,
+                scales,
+                biases,
                 group_size=head.group_size,
                 bits=head.bits,
                 mode=head.mode,

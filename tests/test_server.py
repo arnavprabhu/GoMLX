@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,7 +15,9 @@ from fastapi.testclient import TestClient
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
+from omlx.api.anthropic_models import MessagesRequest
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.markitdown import MARKITDOWN_MODEL_ID
 from omlx.api.thinking import extract_thinking
 from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
@@ -27,7 +30,10 @@ from omlx.exceptions import (
     ModelNotFoundError,
     ModelUnavailableError,
 )
+from omlx.mcp.tools import merge_tools
+from omlx.mcp.types import MCPTool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
+from omlx.patches.specprefill import DEFAULT_KEEP_RATE
 from omlx.request import TokenLogprob
 from omlx.server import (
     EngineType,
@@ -140,6 +146,35 @@ async def test_text_completion_stream_forwards_transport_request_id():
 
     assert chunks == ["data: [DONE]\n\n"]
     assert engine.kwargs["_request_id"] == "transport-completion-1"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_completes_when_engine_yields_nothing():
+    class Engine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            if False:
+                yield None
+
+    request = MessagesRequest(
+        model="model",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=8,
+    )
+    frames = [
+        frame async for frame in srv.stream_anthropic_messages(Engine(), [], request)
+    ]
+    events = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert events[3]["delta"] == {"stop_reason": "end_turn", "stop_sequence": None}
 
 
 class _PrefillingChatEngine:
@@ -1247,6 +1282,21 @@ class TestGetMaxContextWindow:
         self._mount_settings({"llama-3": ModelSettings(max_context_window=8192)})
         assert get_max_context_window("llama-3") == 8192
 
+    def test_unknown_name_uses_fallback_model_window(self):
+        self._mount_pool(
+            {
+                "default-model": self._entry("default-model", 1048576),
+                "other-model": self._entry("other-model", 4096),
+            }
+        )
+        self._state.default_model = "default-model"
+        self._state.global_settings = GlobalSettings()
+        self._state.global_settings.model.model_fallback = True
+        assert get_max_context_window("unknown-model") == 1048576
+        assert get_max_context_window("other-model") == 4096
+        self._state.global_settings.model.model_fallback = False
+        assert get_max_context_window("unknown-model") == 32768
+
     def test_no_model_id_returns_global_default(self):
         """A bare /v1/messages-style call with no model id falls to the default."""
         assert get_max_context_window(None) == 32768
@@ -1374,6 +1424,7 @@ class TestExposedProfileModels:
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
                         {"id": "mistral5", "config_model_type": "mistral_large5"},
+                        {"id": "nano", "config_model_type": "nemochonk"},
                     ]
                 }
 
@@ -1387,6 +1438,7 @@ class TestExposedProfileModels:
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
             "mistral5": ["low", "high", "max"],
+            "nano": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -2077,6 +2129,341 @@ def test_responses_request_sampling_params_reach_the_engine(
     assert {key: sent[key] for key in sampling} == sampling
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("path", "field", "value"),
+    [
+        ("/v1/chat/completions", "min_p", 99),
+        ("/v1/completions", "min_p", 99),
+        ("/v1/completions", "repetition_penalty", -1),
+        ("/v1/responses", "min_p", 99),
+        ("/v1/responses", "xtc_probability", 1.5),
+        ("/v1/responses", "presence_penalty", "abc"),
+    ],
+)
+def test_invalid_sampling_value_rejected_before_scheduling(
+    monkeypatch, prepared_chat_engine, path, field, value, stream
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "/v1/responses": {"input": "Hi", "store": False},
+        "/v1/completions": {"prompt": "Hi"},
+    }.get(path, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16})
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        path, json={"model": "test-model", "stream": stream, **body, field: value}
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == field
+    engine.chat.assert_not_awaited()
+    engine.generate.assert_not_awaited()
+
+
+def test_xtc_threshold_accepted_when_xtc_is_disabled(monkeypatch, prepared_chat_engine):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 16,
+            "xtc_threshold": 0.6,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert engine.chat.call_args.kwargs["xtc_threshold"] == 0.6
+
+
+def _lookup_tool(name, zip_type="string"):
+    return {
+        "type": "function",
+        "name": name,
+        "description": f"Look up {name}.",
+        "parameters": {
+            "type": "object",
+            "properties": {"zip": {"type": zip_type}},
+            "required": ["zip"],
+        },
+    }
+
+
+def _additional_tools(*tools):
+    return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
+
+
+_ADDITIONAL_TOOLS_TURN = [
+    {"role": "user", "content": "Load the lookup tool"},
+    {"type": "function_call", "call_id": "c1", "name": "load", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "c1", "output": "loaded"},
+]
+
+
+class _ToolListTokenizer:
+    has_tool_calling = False
+
+    def __init__(self, rejects_mid_system):
+        self.chat_template = f"tool list, rejects_mid_system={rejects_mid_system}"
+        self._rejects_mid_system = rejects_mid_system
+
+    def apply_chat_template(
+        self, messages, tools=None, add_generation_prompt=True, **kwargs
+    ):
+        if self._rejects_mid_system and any(
+            message["role"] == "system" for message in messages[1:]
+        ):
+            raise ValueError("System message must be at the beginning.")
+        parts = [f"tools={json.dumps(tools)}\n"] if tools else []
+        for message in messages:
+            calls = message.get("tool_calls") or ""
+            parts.append(f"<{message['role']}>{message.get('content') or calls}\n")
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "".join(parts)
+
+    def encode(self, text, **kwargs):
+        return [ord(char) for char in text]
+
+
+@pytest.fixture
+def responses_prompt(monkeypatch):
+    def send(
+        items,
+        *,
+        rejects_mid_system=False,
+        stream=False,
+        text="Done.",
+        mcp_manager=None,
+        model_type="qwen3_5",
+        text_format=None,
+        **body,
+    ):
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._model = SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+        engine._tokenizer = _ToolListTokenizer(rejects_mid_system)
+        engine.start = AsyncMock()
+        engine.preflight_chat = AsyncMock()
+        output = GenerationOutput(text=text, new_text=text, finish_reason="stop")
+        generated = []
+
+        async def generate(**kwargs):
+            generated.append(kwargs)
+            return output
+
+        async def stream_generate(**kwargs):
+            generated.append(kwargs)
+            yield output
+
+        engine.generate = generate
+        engine.stream_generate = stream_generate
+        state = ServerState()
+        state.engine_pool = _mock_pool()
+        state.mcp_manager = mcp_manager
+        monkeypatch.setattr(srv, "_server_state", state)
+        monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+        monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+        monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+        monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+        monkeypatch.setitem(
+            srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+        )
+        response = TestClient(srv.app).post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": items,
+                "stream": stream,
+                "store": False,
+                "text": {"format": text_format or {"type": "text"}},
+                **body,
+            },
+        )
+        assert response.status_code == 200, response.text
+        prompt = "".join(map(chr, generated[0]["prompt"]))
+        return prompt, generated[0]["tools"], response
+
+    return send
+
+
+def test_leading_additional_tools_render_like_top_level_tools(responses_prompt):
+    user = {"role": "user", "content": "Hi"}
+    first, second = _lookup_tool("first"), _lookup_tool("second")
+
+    top_level = responses_prompt([user], tools=[first, second])
+    leading = responses_prompt(
+        [_additional_tools(first), _additional_tools(second), user]
+    )
+
+    assert leading[:2] == top_level[:2]
+
+
+def test_gemma4_history_drops_whitespace_beside_tool_calls(responses_prompt):
+    user, call, output = _ADDITIONAL_TOOLS_TURN
+    newline = {"role": "assistant", "content": "\n"}
+
+    replayed, _, _ = responses_prompt(
+        [user, newline, call, output], model_type="gemma4"
+    )
+    clean, _, _ = responses_prompt([user, call, output], model_type="gemma4")
+
+    assert replayed == clean
+
+
+@pytest.mark.parametrize("rejects_mid_system", [False, True])
+def test_later_additional_tools_keep_the_rendered_prefix(
+    responses_prompt, rejects_mid_system
+):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    before, _, _ = responses_prompt(history, rejects_mid_system=rejects_mid_system)
+    loaded = [*history, _additional_tools(_lookup_tool("weather"))]
+    after, tools, _ = responses_prompt(loaded, rejects_mid_system=rejects_mid_system)
+    next_turn, _, _ = responses_prompt(
+        [
+            *loaded,
+            {"role": "assistant", "content": "Ready"},
+            {"role": "user", "content": "Go"},
+        ],
+        rejects_mid_system=rejects_mid_system,
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert next_turn.startswith(after.removesuffix("<assistant>"))
+    assert "Look up weather." in after
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+
+
+@pytest.mark.parametrize(
+    ("turn", "names"),
+    [
+        ([], ["load"]),
+        ([_additional_tools(_lookup_tool("weather"))], ["load", "weather"]),
+    ],
+)
+def test_answer_grammar_knows_the_tools_added_later(
+    responses_prompt, monkeypatch, turn, names
+):
+    compile_grammar = MagicMock(return_value=None)
+    monkeypatch.setattr(srv, "_compile_grammar_for_request", compile_grammar)
+
+    responses_prompt(
+        [*_ADDITIONAL_TOOLS_TURN, *turn],
+        tools=[_lookup_tool("load")],
+        text_format={"type": "json_object"},
+    )
+
+    tools = compile_grammar.call_args.kwargs["tools"]
+    assert [tool["function"]["name"] for tool in tools] == names
+
+
+def test_first_tools_arriving_late_join_the_tool_list(responses_prompt):
+    prompt, _, _ = responses_prompt(
+        [
+            {"role": "user", "content": "Hi"},
+            _additional_tools(_lookup_tool("weather")),
+        ]
+    )
+
+    assert prompt.startswith("tools=")
+    assert "<system>" not in prompt
+
+
+def test_first_additional_tool_keeps_the_exposed_mcp_tool_list(responses_prompt):
+    mcp_tool = MCPTool(server_name="files", name="read", description="Read.")
+    manager = SimpleNamespace(
+        get_merged_tools=lambda tools: merge_tools([mcp_tool], tools)
+    )
+    history = [{"role": "user", "content": "Hi"}]
+
+    before, _, _ = responses_prompt(history, mcp_manager=manager)
+    after, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], mcp_manager=manager
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["files__read", "weather"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_replaced_additional_tool_types_the_call(responses_prompt, stream):
+    history = [
+        _additional_tools(_lookup_tool("load"), _lookup_tool("weather", "integer")),
+        *_ADDITIONAL_TOOLS_TURN,
+    ]
+    before, _, _ = responses_prompt(history)
+    after, tools, response = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather", "string"))],
+        stream=stream,
+        text=(
+            "<tool_call>\n<function=weather>\n<parameter=zip>\n10115\n</parameter>\n"
+            "</function>\n</tool_call>"
+        ),
+    )
+    if stream:
+        completed = response.text.split("event: response.completed\ndata: ")[1]
+        output = json.loads(completed.splitlines()[0])["response"]["output"]
+    else:
+        output = response.json()["output"]
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+    calls = [item for item in output if item["type"] == "function_call"]
+    assert [(call["name"], json.loads(call["arguments"])) for call in calls] == [
+        ("weather", {"zip": "10115"})
+    ]
+
+
+def test_additional_tools_do_not_replace_top_level_tools(responses_prompt):
+    items = [{"role": "user", "content": "Hi"}]
+    weather = _lookup_tool("weather")
+
+    plain = responses_prompt(items, tools=[weather])
+    redefined = responses_prompt(
+        [*items, _additional_tools(_lookup_tool("weather", "integer"))],
+        tools=[weather],
+    )
+
+    assert redefined[:2] == plain[:2]
+
+
+def test_tool_choice_none_hides_additional_tools(responses_prompt):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    prompt, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], tool_choice="none"
+    )
+
+    assert "Look up" not in prompt
+    assert tools is None
+
+
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
     class OtherBatchedEngine(BatchedEngine):
@@ -2195,6 +2582,311 @@ async def test_text_engine_prepares_prompt_off_the_event_loop():
     )
 
     assert prepare_thread != threading.get_ident()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_kind", ["distributed", "transformers", "splash"])
+async def test_prepare_prompt_off_loop_offloads_all_base_engine_subclasses(engine_kind):
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    cls_map = {
+        "distributed": DistributedBatchedEngine,
+        "transformers": TransformersLLMEngine,
+        "splash": SplashEngine,
+    }
+    engine = object.__new__(cls_map[engine_kind])
+
+    prepare_thread = await srv._prepare_prompt_off_loop(
+        engine, lambda _engine: threading.get_ident()
+    )
+
+    assert prepare_thread != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_prepare_prompt_off_loop_keeps_plain_mock_inline():
+    engine = MagicMock()
+
+    prepare_thread = await srv._prepare_prompt_off_loop(
+        engine, lambda _engine: threading.get_ident()
+    )
+
+    assert prepare_thread == threading.get_ident()
+
+
+def test_prepare_chat_prompt_for_request_engine_dispatch():
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    messages = [{"role": "user", "content": "Hello"}]
+
+    tf_engine = object.__new__(TransformersLLMEngine)
+    tf_engine.prepare_chat_prompt = MagicMock(return_value=("prompt", [1, 2, 3]))
+    assert srv._prepare_chat_prompt_for_request(tf_engine, messages) == (
+        3,
+        ("prompt", [1, 2, 3]),
+    )
+    tf_engine.prepare_chat_prompt.assert_called_once_with(messages, None, None, None)
+
+    for cls in (DistributedBatchedEngine, SplashEngine):
+        eng = object.__new__(cls)
+        eng.count_chat_tokens = MagicMock(return_value=9)
+        assert srv._prepare_chat_prompt_for_request(eng, messages) == (9, None)
+        eng.count_chat_tokens.assert_called_once_with(
+            messages, None, chat_template_kwargs=None, is_partial=None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_kind", ["batched", "splash"])
+async def test_prepare_readout_offloads_prompt_preparation(monkeypatch, engine_kind):
+    from omlx.api.decisions_models import DecisionRequest
+    from omlx.engine.splash import SplashEngine
+
+    prepare_threads: list[int] = []
+    loop_thread = threading.get_ident()
+
+    if engine_kind == "batched":
+        engine = object.__new__(BatchedEngine)
+        engine.prepare_chat_prompt = (
+            lambda messages, tools=None, ct=None, is_partial=None: (
+                prepare_threads.append(threading.get_ident())
+                or ("prompt", [1, 2, 3, 4])
+            )
+        )
+    else:
+        engine = object.__new__(SplashEngine)
+        engine.count_chat_tokens = lambda messages, tools=None, **kw: (
+            prepare_threads.append(threading.get_ident()) or 4
+        )
+
+    captured_kwargs: list[dict] = []
+
+    async def fake_decide(eng, req, multimodal, *, prepare=None, require_answer=True):
+        extra = await prepare([{"role": "user", "content": "Q"}])
+        captured_kwargs.append(extra)
+        return {"answers": [], "input_tokens": 4, "cached_tokens": 0}
+
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setattr(srv, "_specprefill_kwargs", lambda *a, **kw: {})
+    monkeypatch.setattr(srv, "_serving_model_id", lambda lease, model: model)
+    monkeypatch.setattr(srv, "_resolve_gpu_power_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(srv, "_raise_if_llm_lease_abort_requested", AsyncMock())
+    orig_lazy = srv._lazy_import
+
+    def _patched_lazy(name):
+        if name == "decide":
+            return fake_decide
+        return orig_lazy(name)
+
+    monkeypatch.setattr(srv, "_lazy_import", _patched_lazy)
+
+    lease = MagicMock()
+    lease.limit_gpu_power = MagicMock()
+    request = DecisionRequest.model_validate(
+        {
+            "model": "test-model",
+            "input": "Hello",
+            "questions": [
+                {"type": "predicate", "name": "ok", "instructions": "Is it ok?"}
+            ],
+        }
+    )
+
+    runner = await srv._chat_model_decisions(request, lease)
+    await runner()
+
+    assert len(prepare_threads) == 1
+    assert prepare_threads[0] != loop_thread
+    if engine_kind == "batched":
+        assert captured_kwargs[0]["_prepared_prompt"] == ("prompt", [1, 2, 3, 4])
+    else:
+        assert "_prepared_prompt" not in captured_kwargs[0]
+
+
+@pytest.mark.parametrize("engine_kind", ["distributed", "transformers", "splash"])
+def test_anthropic_stream_tokenizes_once_off_loop_for_all_engines(
+    monkeypatch, engine_kind
+):
+    from omlx.engine.distributed import DistributedBatchedEngine
+    from omlx.engine.splash import SplashEngine
+    from omlx.engine.transformers_llm import TransformersLLMEngine
+
+    encode_threads: list[int] = []
+    loop_threads: list[int] = []
+
+    class _TrackingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            rendered = "canonical prompt"
+            if tokenize:
+                return self.encode(rendered)
+            return rendered
+
+        def encode(self, text, **kwargs):
+            encode_threads.append(threading.get_ident())
+            return [101, 102, 103, 104, 105]
+
+    cls_map = {
+        "distributed": DistributedBatchedEngine,
+        "transformers": TransformersLLMEngine,
+        "splash": SplashEngine,
+    }
+    cls = cls_map[engine_kind]
+    engine = object.__new__(cls)
+    engine._loaded = True
+    engine._tokenizer = _TrackingTokenizer()
+    engine._model_type = None
+    engine._processor = None
+    engine._model_name = "test-model"
+    engine._path = "test-model"
+    engine._enable_thinking = None
+    engine._model_settings = None
+    engine._engine = None
+    engine.start = AsyncMock()
+    engine.preflight_chat = AsyncMock()
+    if cls is not SplashEngine:
+        engine._apply_chat_template = lambda messages, tools=None, **kw: (
+            "canonical prompt"
+        )
+
+    output = GenerationOutput(
+        text="Done.", new_text="Done.", prompt_tokens=5, completion_tokens=1
+    )
+
+    async def stream_chat(**kwargs):
+        yield output
+
+    engine.stream_chat = stream_chat
+
+    async def get_engine(*args, **kwargs):
+        loop_threads.append(threading.get_ident())
+        return engine
+
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", get_engine)
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(encode_threads) == 1
+    assert encode_threads[0] not in loop_threads
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    start = next(event for event in events if event["type"] == "message_start")
+    assert start["message"]["usage"]["input_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_messages_cache_control_and_fallback_offload():
+    encode_threads: list[int] = []
+    loop_thread = threading.get_ident()
+
+    class _TrackingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            return "rendered"
+
+        def encode(self, text, **kwargs):
+            encode_threads.append(threading.get_ident())
+            return [1, 2, 3, 4]
+
+    engine = MagicMock()
+    engine.tokenizer = _TrackingTokenizer()
+    engine.model_type = None
+    output = GenerationOutput(
+        text="Hi", new_text="Hi", prompt_tokens=4, completion_tokens=1, finished=True
+    )
+
+    async def stream_chat(**kwargs):
+        yield output
+
+    engine.stream_chat = stream_chat
+
+    # 1. With cache_control, fallback tokenization is skipped completely.
+    cached_req = srv.AnthropicMessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "stream": True,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "You are helpful.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine, [{"role": "user", "content": "Hello"}], cached_req
+        )
+    ]
+    assert encode_threads == []
+    start_cached = next(
+        json.loads(line.removeprefix("data: "))
+        for chunk in chunks
+        for line in chunk.splitlines()
+        if line.startswith("data: ")
+        and json.loads(line.removeprefix("data: "))["type"] == "message_start"
+    )
+    assert start_cached["message"]["usage"]["input_tokens"] == 0
+
+    # 2. Direct caller without estimated_input_tokens or _prepared_prompt offloads fallback.
+    plain_req = srv.AnthropicMessagesRequest.model_validate(
+        {
+            "model": "test-model",
+            "max_tokens": 16,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    chunks = [
+        chunk
+        async for chunk in srv.stream_anthropic_messages(
+            engine, [{"role": "user", "content": "Hello"}], plain_req
+        )
+    ]
+    assert len(encode_threads) == 1
+    assert encode_threads[0] != loop_thread
+    start_plain = next(
+        json.loads(line.removeprefix("data: "))
+        for chunk in chunks
+        for line in chunk.splitlines()
+        if line.startswith("data: ")
+        and json.loads(line.removeprefix("data: "))["type"] == "message_start"
+    )
+    assert start_plain["message"]["usage"]["input_tokens"] == 4
 
 
 @pytest.fixture
@@ -3065,9 +3757,7 @@ async def test_stream_anthropic_messages_prompt_opened_thinking_finalization():
     )
     assert trunc_thinking == truncated
     assert trunc_text == ""
-    message_delta = next(
-        ev for ev in trunc_events if ev.get("type") == "message_delta"
-    )
+    message_delta = next(ev for ev in trunc_events if ev.get("type") == "message_delta")
     assert message_delta["delta"]["stop_reason"] == "max_tokens"
 
 
@@ -3856,6 +4546,7 @@ async def test_stream_anthropic_messages_routes_exceptions_through_log_stream_ex
     assert logged[0][1] == "Anthropic streaming"
     assert any("event: error" in ev and "boom-anthropic" in ev for ev in events)
 
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
@@ -4074,6 +4765,7 @@ def test_inference_endpoints_apply_residency_and_unload_on_zero(monkeypatch):
         assert pool._entries["test-llm"].engine is None
         assert pool._entries["test-llm"].in_use == 0
 
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prompt_payload", ["hello world", ["first", "second"]])
 def test_completions_batched_engine_offloads_tokenization_and_threads_token_ids(
@@ -4263,4 +4955,535 @@ def test_completions_proxy_and_stub_engines_receive_str_prompts(
     assert response.status_code == 200, response.text
     assert submitted_prompts == ["raw string prompt"]
     assert all(isinstance(p, str) for p in submitted_prompts)
-    assert encode_threads == loop_thread_ids
+    if engine_kind == "distributed":
+        assert len(encode_threads) == 1
+        assert encode_threads != loop_thread_ids
+    else:
+        assert encode_threads == loop_thread_ids
+
+
+class TestModelsStatusSettings:
+    @pytest.fixture(autouse=True)
+    def setup_server_state(self):
+        state = ServerState()
+        with patch("omlx.server._server_state", state):
+            self._state = state
+            yield
+
+    @staticmethod
+    def _make_pool(tmp_path, entries: list[EngineEntry]):
+        pool = srv.EnginePool()
+        for entry in entries:
+            pool._entries[entry.model_id] = entry
+        return pool
+
+    @staticmethod
+    def _entry(
+        tmp_path,
+        model_id: str,
+        *,
+        model_type: Any = "llm",
+        engine_type: Any = "batched",
+        config_model_type: str = "qwen3",
+    ) -> EngineEntry:
+        return EngineEntry(
+            model_id=model_id,
+            model_path=str(tmp_path / model_id),
+            model_type=model_type,
+            engine_type=engine_type,
+            estimated_size=0,
+            config_model_type=config_model_type,
+        )
+
+    @staticmethod
+    def _status_by_id() -> dict[str, dict[str, object]]:
+        response = TestClient(app).get("/v1/models/status")
+        assert response.status_code == 200
+        return {model["id"]: model for model in response.json()["models"]}
+
+    def test_reports_global_and_default_settings_with_sampling_parity(self, tmp_path):
+        self._state.sampling = SamplingDefaults(
+            temperature=0.7,
+            top_p=0.9,
+            top_k=40,
+            repetition_penalty=1.05,
+            force_sampling=False,
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "base-llm")]
+        )
+        self._state.settings_manager = ModelSettingsManager(tmp_path)
+
+        model = self._status_by_id()["base-llm"]
+
+        assert model["settings"] == {
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 40,
+            "min_p": 0.0,
+            "repetition_penalty": 1.05,
+            "presence_penalty": 0.0,
+            "force_sampling": False,
+            "max_tool_result_tokens": None,
+            "specprefill_enabled": False,
+            "specprefill_keep_pct": None,
+            "chat_template_kwargs": None,
+            "forced_ct_kwargs": None,
+            "enable_thinking": None,
+            "turboquant_kv_enabled": False,
+            "turboquant_kv_bits": None,
+            "mtp_enabled": False,
+            "dflash_enabled": False,
+        }
+        assert model["settings_sources"] == {
+            "temperature": "global",
+            "top_p": "global",
+            "top_k": "global",
+            "min_p": "default",
+            "repetition_penalty": "global",
+            "presence_penalty": "default",
+            "force_sampling": "default",
+            "max_tool_result_tokens": "default",
+            "specprefill_enabled": "default",
+            "specprefill_keep_pct": "default",
+            "chat_template_kwargs": "default",
+            "forced_ct_kwargs": "default",
+            "enable_thinking": "default",
+            "turboquant_kv_enabled": "default",
+            "turboquant_kv_bits": "default",
+            "mtp_enabled": "default",
+            "dflash_enabled": "default",
+        }
+
+        temp, top_p, top_k, rep_pen, min_p, pres_pen, *_ = get_sampling_params(
+            None, None, model_id="base-llm"
+        )
+        assert (temp, top_p, top_k, rep_pen, min_p, pres_pen) == (
+            model["settings"]["temperature"],
+            model["settings"]["top_p"],
+            model["settings"]["top_k"],
+            model["settings"]["repetition_penalty"],
+            model["settings"]["min_p"],
+            model["settings"]["presence_penalty"],
+        )
+
+    def test_reports_per_model_overrides_and_exposed_profile_overlay(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                temperature=0.6,
+                top_p=0.85,
+                top_k=20,
+                min_p=0.05,
+                repetition_penalty=1.1,
+                presence_penalty=0.2,
+                force_sampling=True,
+                max_tool_result_tokens=4096,
+                specprefill_enabled=True,
+                specprefill_draft_model="draft",
+                specprefill_keep_pct=0.35,
+                chat_template_kwargs={"reasoning_effort": "medium"},
+                forced_ct_kwargs=["reasoning_effort"],
+                enable_thinking=False,
+                turboquant_kv_enabled=True,
+                turboquant_kv_bits=3.5,
+                mtp_enabled=True,
+            ),
+        )
+        manager.save_profile(
+            model_id="qwen-base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={
+                "temperature": 0.2,
+                "enable_thinking": True,
+                "specprefill_keep_pct": 0.25,
+                "turboquant_kv_bits": 4,
+                "mtp_enabled": False,
+                "dflash_enabled": True,
+                "dflash_draft_model": "draft",
+            },
+            expose_as_model=True,
+        )
+        pool = self._make_pool(tmp_path, [self._entry(tmp_path, "qwen-base")])
+        pool.apply_settings_overrides(manager)
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+        base = models["qwen-base"]
+        profile = models["qwen-base:fast"]
+
+        assert base["settings"] == {
+            "temperature": 0.6,
+            "top_p": 0.85,
+            "top_k": 20,
+            "min_p": 0.05,
+            "repetition_penalty": 1.1,
+            "presence_penalty": 0.2,
+            "force_sampling": True,
+            "max_tool_result_tokens": 4096,
+            "specprefill_enabled": True,
+            "specprefill_keep_pct": 0.35,
+            "chat_template_kwargs": {"reasoning_effort": "medium"},
+            "forced_ct_kwargs": ["reasoning_effort"],
+            "enable_thinking": False,
+            "turboquant_kv_enabled": True,
+            "turboquant_kv_bits": 3.5,
+            "mtp_enabled": True,
+            "dflash_enabled": False,
+        }
+        assert all(
+            base["settings_sources"][k] == "model"
+            for k in base["settings"]
+            if k != "dflash_enabled"
+        )
+        assert base["settings_sources"]["dflash_enabled"] == "default"
+
+        assert profile["settings"]["temperature"] == 0.2
+        assert profile["settings"]["top_p"] == 0.85
+        assert profile["settings"]["enable_thinking"] is True
+        assert profile["settings"]["specprefill_keep_pct"] == 0.25
+        assert profile["settings"]["turboquant_kv_bits"] == 4.0
+        assert profile["settings"]["mtp_enabled"] is False
+        assert profile["settings"]["dflash_enabled"] is True
+        assert profile["settings_sources"]["mtp_enabled"] == "default"
+        assert profile["settings_sources"]["dflash_enabled"] == "model"
+
+    def test_exposed_profile_on_aliased_base_model(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                model_alias="gpt-4",
+                temperature=0.8,
+                turboquant_kv_enabled=False,
+            ),
+        )
+        manager.save_profile(
+            model_id="qwen-base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={
+                "temperature": 0.25,
+                "turboquant_kv_enabled": True,
+                "turboquant_kv_bits": 3.0,
+            },
+            expose_as_model=True,
+        )
+        pool = self._make_pool(tmp_path, [self._entry(tmp_path, "qwen-base")])
+        pool.apply_settings_overrides(manager)
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        profile = self._status_by_id()["gpt-4:fast"]
+        assert profile["source_model_id"] == "qwen-base"
+        assert profile["settings"]["temperature"] == 0.25
+        assert profile["settings_sources"]["temperature"] == "model"
+        assert profile["settings"]["turboquant_kv_enabled"] is True
+        assert profile["settings"]["turboquant_kv_bits"] == 3.0
+        assert profile["settings_sources"]["turboquant_kv_bits"] == "model"
+
+    def test_force_sampling_and_ocr_top_k_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "forced-model", ModelSettings(force_sampling=True, temperature=0.0)
+        )
+        manager.set_settings("normal-model", ModelSettings(force_sampling=False))
+        self._state.sampling = SamplingDefaults(top_k=50, force_sampling=True)
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "forced-model"),
+                self._entry(tmp_path, "normal-model"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        with patch("omlx.server._get_ocr_defaults", return_value={"top_k": 15}):
+            forced_models = self._status_by_id()
+            assert forced_models["forced-model"]["settings"]["force_sampling"] is True
+            assert (
+                forced_models["forced-model"]["settings_sources"]["force_sampling"]
+                == "model"
+            )
+            assert forced_models["forced-model"]["settings"]["temperature"] == 0.0
+            assert (
+                forced_models["forced-model"]["settings_sources"]["temperature"]
+                == "model"
+            )
+            assert forced_models["normal-model"]["settings"]["force_sampling"] is True
+            assert (
+                forced_models["normal-model"]["settings_sources"]["force_sampling"]
+                == "global"
+            )
+            assert forced_models["normal-model"]["settings"]["top_k"] == 50
+            assert (
+                forced_models["normal-model"]["settings_sources"]["top_k"] == "global"
+            )
+
+            self._state.sampling = SamplingDefaults(top_k=50, force_sampling=False)
+            unforced_models = self._status_by_id()
+            assert unforced_models["normal-model"]["settings"]["top_k"] == 15
+            assert (
+                unforced_models["normal-model"]["settings_sources"]["top_k"]
+                == "ocr_default"
+            )
+            assert unforced_models["forced-model"]["settings"]["top_k"] == 50
+            assert (
+                unforced_models["forced-model"]["settings_sources"]["top_k"] == "global"
+            )
+
+    def test_ocr_defaults_and_override_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("glm-ocr-custom", ModelSettings(temperature=0.3))
+        self._state.sampling = SamplingDefaults(temperature=0.8, repetition_penalty=1.0)
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(
+                    tmp_path,
+                    "glm-ocr",
+                    model_type="vlm",
+                    engine_type="vlm",
+                    config_model_type="glm_ocr",
+                ),
+                self._entry(
+                    tmp_path,
+                    "glm-ocr-custom",
+                    model_type="vlm",
+                    engine_type="vlm",
+                    config_model_type="glm_ocr",
+                ),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        default_ocr = models["glm-ocr"]
+        assert default_ocr["settings"]["temperature"] == 0.0
+        assert default_ocr["settings_sources"]["temperature"] == "ocr_default"
+        assert default_ocr["settings"]["repetition_penalty"] == 1.1
+        assert default_ocr["settings_sources"]["repetition_penalty"] == "ocr_default"
+        assert default_ocr["settings"]["top_p"] == 0.95
+        assert default_ocr["settings_sources"]["top_p"] == "global"
+
+        custom_ocr = models["glm-ocr-custom"]
+        assert custom_ocr["settings"]["temperature"] == 0.3
+        assert custom_ocr["settings_sources"]["temperature"] == "model"
+        assert custom_ocr["settings"]["repetition_penalty"] == 1.1
+        assert custom_ocr["settings_sources"]["repetition_penalty"] == "ocr_default"
+
+        temp, top_p, top_k, rep_pen, min_p, pres_pen, *_ = get_sampling_params(
+            None, None, model_id="glm-ocr"
+        )
+        assert (temp, top_p, top_k, rep_pen, min_p, pres_pen) == (
+            default_ocr["settings"]["temperature"],
+            default_ocr["settings"]["top_p"],
+            default_ocr["settings"]["top_k"],
+            default_ocr["settings"]["repetition_penalty"],
+            default_ocr["settings"]["min_p"],
+            default_ocr["settings"]["presence_penalty"],
+        )
+
+    def test_chat_template_kwargs_and_thinking_precedence(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "toggle-wins",
+            ModelSettings(
+                chat_template_kwargs={
+                    "enable_thinking": False,
+                    "preserve_thinking": False,
+                    "foo": 1,
+                },
+                enable_thinking=True,
+                preserve_thinking=True,
+            ),
+        )
+        manager.set_settings(
+            "ct-only",
+            ModelSettings(
+                chat_template_kwargs={"enable_thinking": False},
+                forced_ct_kwargs=["enable_thinking"],
+            ),
+        )
+        manager.set_settings(
+            "budget-auto",
+            ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=2048),
+        )
+        manager.set_settings(
+            "budget-suppressed",
+            ModelSettings(
+                thinking_budget_enabled=True,
+                thinking_budget_tokens=2048,
+                enable_thinking=False,
+            ),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "toggle-wins"),
+                self._entry(tmp_path, "ct-only"),
+                self._entry(tmp_path, "budget-auto"),
+                self._entry(tmp_path, "budget-suppressed"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        toggle_wins = models["toggle-wins"]
+        assert toggle_wins["settings"]["enable_thinking"] is True
+        assert toggle_wins["settings_sources"]["enable_thinking"] == "model"
+        assert toggle_wins["settings"]["chat_template_kwargs"] == {
+            "enable_thinking": True,
+            "preserve_thinking": True,
+            "foo": 1,
+        }
+
+        ct_only = models["ct-only"]
+        assert ct_only["settings"]["enable_thinking"] is False
+        assert ct_only["settings_sources"]["enable_thinking"] == "model"
+        assert ct_only["settings"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert ct_only["settings"]["forced_ct_kwargs"] == ["enable_thinking"]
+
+        budget_auto = models["budget-auto"]
+        assert budget_auto["settings"]["enable_thinking"] is True
+        assert budget_auto["settings_sources"]["enable_thinking"] == "model"
+        assert budget_auto["settings"]["chat_template_kwargs"] is None
+        assert budget_auto["settings_sources"]["chat_template_kwargs"] == "default"
+
+        budget_suppressed = models["budget-suppressed"]
+        assert budget_suppressed["settings"]["enable_thinking"] is False
+        assert budget_suppressed["settings_sources"]["enable_thinking"] == "model"
+
+    def test_disabled_subfields_nonpositive_tool_limit_and_specprefill_default(
+        self, tmp_path
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "stale-disabled",
+            ModelSettings(
+                max_tool_result_tokens=0,
+                specprefill_enabled=False,
+                specprefill_keep_pct=0.4,
+                turboquant_kv_enabled=False,
+                turboquant_kv_bits=2.5,
+                chat_template_kwargs={},
+                forced_ct_kwargs=[],
+            ),
+        )
+        manager.set_settings(
+            "specprefill-default",
+            ModelSettings(
+                specprefill_enabled=True,
+                specprefill_draft_model="draft",
+                specprefill_keep_pct=None,
+            ),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "stale-disabled"),
+                self._entry(tmp_path, "specprefill-default"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        disabled = models["stale-disabled"]
+        assert disabled["settings"]["max_tool_result_tokens"] is None
+        assert disabled["settings_sources"]["max_tool_result_tokens"] == "default"
+        assert disabled["settings"]["specprefill_enabled"] is False
+        assert disabled["settings"]["specprefill_keep_pct"] is None
+        assert disabled["settings_sources"]["specprefill_keep_pct"] == "default"
+        assert disabled["settings"]["turboquant_kv_enabled"] is False
+        assert disabled["settings"]["turboquant_kv_bits"] is None
+        assert disabled["settings_sources"]["turboquant_kv_bits"] == "default"
+        assert disabled["settings"]["chat_template_kwargs"] is None
+        assert disabled["settings"]["forced_ct_kwargs"] is None
+
+        sp_default = models["specprefill-default"]
+        assert sp_default["settings"]["specprefill_enabled"] is True
+        assert sp_default["settings_sources"]["specprefill_enabled"] == "model"
+        assert sp_default["settings"]["specprefill_keep_pct"] == DEFAULT_KEEP_RATE
+        assert sp_default["settings_sources"]["specprefill_keep_pct"] == "default"
+
+    def test_features_without_a_draft_are_reported_off(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "no-draft", ModelSettings(dflash_enabled=True, specprefill_enabled=True)
+        )
+        manager.set_settings(
+            "unsupported",
+            ModelSettings(dflash_enabled=True, dflash_draft_model="draft"),
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path,
+            [
+                self._entry(tmp_path, "no-draft"),
+                self._entry(tmp_path, "unsupported", config_model_type="llama"),
+            ],
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        assert models["no-draft"]["settings"]["dflash_enabled"] is False
+        assert models["no-draft"]["settings"]["specprefill_enabled"] is False
+        assert models["no-draft"]["settings"]["specprefill_keep_pct"] is None
+        assert models["unsupported"]["settings"]["dflash_enabled"] is False
+
+    def test_conflicting_profile_keeps_other_models_available(self, tmp_path):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("base", ModelSettings(mtp_enabled=True, max_tokens=512))
+        manager.save_profile(
+            model_id="base",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={"dflash_enabled": True},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "base")]
+        )
+        self._state.settings_manager = manager
+
+        models = self._status_by_id()
+
+        assert models["base:fast"]["settings"] is None
+        assert models["base:fast"]["settings_sources"] is None
+        assert models["base:fast"]["max_tokens"] == 512
+        assert models["base"]["settings"]["mtp_enabled"] is True
+
+    def test_markitdown_and_missing_settings_manager(self, tmp_path):
+        gs = GlobalSettings()
+        gs.integrations.markitdown_enabled = True
+        gs.integrations.markitdown_expose_model = True
+        self._state.global_settings = gs
+        self._state.settings_manager = None
+        self._state.engine_pool = self._make_pool(
+            tmp_path, [self._entry(tmp_path, "no-sm-model")]
+        )
+
+        models = self._status_by_id()
+
+        mkd = models[MARKITDOWN_MODEL_ID]
+        assert mkd["max_context_window"] is None
+        assert mkd["max_tokens"] is None
+        assert mkd["is_favorite"] is False
+        assert mkd["is_hidden"] is False
+        assert mkd["settings"] is None
+        assert mkd["settings_sources"] is None
+
+        no_sm = models["no-sm-model"]
+        assert no_sm["settings"]["temperature"] == 1.0
+        assert no_sm["settings_sources"]["temperature"] == "global"
+        assert no_sm["settings"]["min_p"] == 0.0
+        assert no_sm["settings_sources"]["min_p"] == "default"

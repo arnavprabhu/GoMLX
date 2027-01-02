@@ -10,26 +10,29 @@ Provides:
 
 import base64
 import math
-import struct
 from typing import Any, Dict, List, Optional, Sequence, Union
+
+import numpy as np
 
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
 
 
-def encode_embedding_base64(embedding: List[float]) -> str:
+def encode_embedding_base64(embedding: Sequence[float]) -> str:
     """
     Encode embedding vector as base64 string.
 
     OpenAI uses little-endian single-precision floats (float32).
 
     Args:
-        embedding: List of float values
+        embedding: Sequence of float values
 
     Returns:
         Base64-encoded string of little-endian floats
     """
-    packed = struct.pack(f"<{len(embedding)}f", *embedding)
+    if len(embedding) == 0:
+        return ""
+    packed = np.asarray(embedding, dtype="<f4").tobytes()
     return base64.b64encode(packed).decode("ascii")
 
 
@@ -48,8 +51,26 @@ def find_non_finite_embeddings(embeddings: Sequence[Sequence[float]]) -> List[in
     Returns:
         Indices of the items whose vector is not entirely finite.
     """
+    if isinstance(embeddings, np.ndarray):
+        if embeddings.size == 0:
+            return []
+        if embeddings.ndim == 2 and np.issubdtype(embeddings.dtype, np.number):
+            finite = np.isfinite(embeddings)
+            if finite.all():
+                return []
+            return [int(i) for i in np.flatnonzero(~finite.all(axis=1))]
+
     bad: List[int] = []
     for index, embedding in enumerate(embeddings):
+        try:
+            arr = np.asarray(embedding, dtype=np.float64)
+            if arr.ndim == 1:
+                if not np.isfinite(arr).all():
+                    bad.append(index)
+                continue
+        except (TypeError, ValueError):
+            pass
+
         try:
             if not all(math.isfinite(float(value)) for value in embedding):
                 bad.append(index)
@@ -76,13 +97,15 @@ def truncate_embedding(embedding: List[float], dimensions: int) -> List[float]:
         return embedding
 
     truncated = embedding[:dimensions]
+    arr = np.asarray(truncated, dtype=np.float64)
 
     # Calculate L2 norm
-    norm = math.sqrt(sum(x * x for x in truncated))
+    norm = float(np.linalg.norm(arr))
 
     # Renormalize to unit length
-    if norm > 0:
-        return [x / norm for x in truncated]
+    if norm > 0.0:
+        normalized: list[float] = (arr / norm).tolist()
+        return normalized
     return truncated
 
 
@@ -139,17 +162,15 @@ def normalize_input(
     - OpenAI-style multimodal content parts, e.g.
       ``[{"type": "text", "text": "..."},
         {"type": "image_url", "image_url": {"url": "data:..."}}]``
-      Any dict inside the list marks the whole list as the content parts of
-      a *single* embedding input, so plain strings cannot be mixed in.
-      Parts collapse into one structured item of the same shape ``items``
-      produces, so content-part clients and ``items`` clients reach the
-      engine through one path.
+      A flat list of parts describes one input.
+    - An OpenRouter-style batch of objects with a ``content`` array each
+      produces one structured input per object, in order.
 
     Args:
         input_data: Single string, list of strings, or list of content parts
 
     Returns:
-        List of strings (text batch) or a single structured item dict
+        List of strings or structured embedding items.
 
     Raises:
         InvalidRequestError: When content parts are malformed or use
@@ -160,18 +181,22 @@ def normalize_input(
     items = list(input_data)
     if all(isinstance(item, str) for item in items):
         return items
-    if not items:
-        return items
+    if all(
+        isinstance(item, dict) and isinstance(item.get("content"), list)
+        for item in items
+    ):
+        return [_item_from_content_parts(item["content"]) for item in items]
     return [_item_from_content_parts(items)]
 
 
 def _content_part_url(part: Dict[str, Any], field: str) -> str:
-    """Extract a media reference from a part whose value is a str or {"url": str}."""
     payload = part.get(field)
     if isinstance(payload, str) and payload:
         return payload
     if isinstance(payload, dict):
         url = payload.get("url")
+        if field == "input_video" and not url:
+            url = payload.get("data")
         if isinstance(url, str) and url:
             return url
     raise InvalidRequestError(f"Embedding content part '{field}' requires a non-empty url")

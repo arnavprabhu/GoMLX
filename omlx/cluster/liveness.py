@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .ssh_policy import run_ssh_command
+from .ssh_policy import cluster_ssh_options, run_ssh_command, run_ssh_retrying
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +130,36 @@ class PeerLostError(RuntimeError):
     """A rank this deployment depends on is no longer answering."""
 
 
+def _run_liveness_ssh(
+    ssh_target: str,
+    remote_cmd: str,
+    *,
+    connect_timeout: float,
+    timeout: float,
+    runner: Callable[..., Any] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    def _invoke(_argv: list[str], *, timeout: float, **_kwargs: Any) -> Any:
+        return run_ssh_command(
+            ssh_target,
+            remote_cmd,
+            connect_timeout=connect_timeout,
+            timeout=timeout,
+            text=False,
+            runner=runner,
+        )
+
+    return run_ssh_retrying(
+        [
+            "ssh",
+            *cluster_ssh_options(connect_timeout=connect_timeout),
+            ssh_target,
+            remote_cmd,
+        ],
+        timeout=timeout,
+        runner=_invoke,
+    )
+
+
 def probe_peer(
     ssh_target: str,
     *,
@@ -140,17 +170,13 @@ def probe_peer(
 
     if ssh_target in _LOOPBACK_TARGETS:
         return True
-    try:
-        result = run_ssh_command(
-            ssh_target,
-            "true",
-            connect_timeout=timeout,
-            timeout=timeout + 2,
-            text=False,
-            runner=runner,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
+    result = _run_liveness_ssh(
+        ssh_target,
+        "true",
+        connect_timeout=timeout,
+        timeout=timeout + 2,
+        runner=runner,
+    )
     return getattr(result, "returncode", 1) == 0
 
 
@@ -204,17 +230,13 @@ def _read_remote_marker_with_reachability(
             shlex.quote(path),
         )
     )
-    try:
-        result = run_ssh_command(
-            ssh_target,
-            command,
-            connect_timeout=timeout,
-            timeout=timeout + 2,
-            text=False,
-            runner=runner,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, None, None, None, str(exc)
+    result = _run_liveness_ssh(
+        ssh_target,
+        command,
+        connect_timeout=timeout,
+        timeout=timeout + 2,
+        runner=runner,
+    )
     returncode = getattr(result, "returncode", 1)
     if returncode != 0:
         error = getattr(result, "stderr", b"")

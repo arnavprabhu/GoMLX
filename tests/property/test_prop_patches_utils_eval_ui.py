@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import mlx.core as mx
@@ -2290,3 +2291,348 @@ def test_deepseek_v41_control_token_text_encoding_and_tokenized_prompt_invariant
     out_prompt, out_ids = _BatchedEngineBase.prepare_chat_prompt(stub, inj_msgs)
     assert out_prompt == rendered
     assert out_ids == inj_ids
+
+
+@profile_settings(ci_max_examples=30, deadline=None)
+@given(
+    n_base=st.integers(min_value=1, max_value=6),
+    n_mtp=st.integers(min_value=0, max_value=6),
+    has_mtp=st.booleans(),
+)
+def test_prop_drop_unbound_mtp_weights_preserves_bound_and_base_tensors(
+    n_base: int, n_mtp: int, has_mtp: bool
+) -> None:
+    """_drop_unbound_mtp_weights drops mtp.* keys iff the model has no mtp attribute."""
+    import mlx.core as mx
+
+    from omlx.patches.mlx_vlm_mtp import _drop_unbound_mtp_weights
+
+    model = SimpleNamespace(
+        named_modules=lambda: (
+            [("mtp", object())] if has_mtp else [("layers", object())]
+        )
+    )
+    weights: dict[str, Any] = {
+        f"layers.{i}.weight": mx.zeros((2,)) for i in range(n_base)
+    }
+    for j in range(n_mtp):
+        weights[f"mtp.layers.{j}.weight"] = mx.zeros((2,))
+
+    kept = _drop_unbound_mtp_weights(model, weights)
+    if has_mtp:
+        assert set(kept.keys()) == set(weights.keys())
+    else:
+        assert all(not k.startswith("mtp.") for k in kept)
+        assert len(kept) == n_base
+
+
+@profile_settings(ci_max_examples=10, deadline=None)
+@given(
+    dual=st.booleans(),
+    bits=st.sampled_from([4, 8]),
+)
+def test_prop_dual_ane_symbol_and_config_invariants(dual: bool, bits: int) -> None:
+    """_fused_swiglu_symbol distinguishes dual vs single ANE for every supported bit width."""
+    from omlx.patches.qwen35_ane_prefill import _AnePrefillConfig, _fused_swiglu_symbol
+
+    cfg = _AnePrefillConfig(sequence_length=64, fraction=0.5, variant=1, dual_ane=dual)
+    assert cfg.dual_ane is dual
+    sym = _fused_swiglu_symbol(bits, dual=dual)
+    other = _fused_swiglu_symbol(bits, dual=not dual)
+    assert sym != other
+
+
+@profile_settings(ci_max_examples=120)
+@given(
+    seconds=st.floats(
+        min_value=0.0,
+        max_value=86400.0,
+        allow_nan=False,
+        allow_infinity=False,
+    ),
+)
+def test_duration_rounding_carry_invariants(seconds: float) -> None:
+    """Rounded duration carry never emits 60s or 60m and preserves monotonic unit boundaries."""
+    import math
+
+    # Mirror the exact carry logic ported in dashboard.js and _active_models.html
+    def format_duration_short(sec: float) -> str:
+        if not math.isfinite(sec) or sec < 0:
+            return "—"
+        if sec < 0.05:
+            return "0s"
+        if sec < 60:
+            rounded = round(sec, 1)
+            if rounded < 60:
+                return f"{rounded:.1f}s"
+            sec = 60.0
+        total_sec = int(math.floor(sec + 0.5))
+        total_min, rem_sec = divmod(total_sec, 60)
+        if total_min < 60:
+            return f"{total_min}m" if rem_sec == 0 else f"{total_min}m {rem_sec}s"
+        hours, rem_min = divmod(total_min, 60)
+        return f"{hours}h" if rem_min == 0 else f"{hours}h {rem_min}m"
+
+    out = format_duration_short(seconds)
+    assert "60s" not in out
+    assert "60.0s" not in out
+    assert "60m" not in out
+    if seconds >= 59.95 and seconds < 60.0:
+        assert out == "1m"
+    if seconds >= 3599.5 and seconds < 3600.0:
+        assert out == "1h"
+
+
+@given(
+    seq_len=st.integers(min_value=2, max_value=12),
+    hidden_size=st.integers(min_value=2, max_value=8),
+    num_img=st.integers(min_value=1, max_value=4),
+    add_special=st.booleans(),
+)
+def test_muse_glimmer_runtime_compat_and_text_only_sanitize_invariants(
+    seq_len: int,
+    hidden_size: int,
+    num_img: int,
+    add_special: bool,
+) -> None:
+    """Property (14bd6543, 918d4a19, cc16b807, 98a43306): runtime compat & text-only sanitize."""
+    import mlx.core as mx
+    import mlx_vlm.models.muse_glimmer.muse_glimmer as muse_mod
+
+    from omlx.model_discovery import TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+    from omlx.patches.mlx_vlm_masked_scatter import masked_scatter
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    assert "muse_glimmer" in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+    model_cls: Any = muse_mod.Model
+    assert model_cls.bf16_only_prefixes == (
+        "vision_tower.",
+        "vision_adapter.",
+        "vision_projection.",
+    )
+    assert muse_mod.masked_scatter is masked_scatter
+
+    k = min(num_img, seq_len)
+    mask_1d = [i < k for i in range(seq_len)]
+    emb = mx.zeros((1, seq_len, hidden_size), dtype=mx.float32)
+    mask = mx.broadcast_to(mx.array([[mask_1d]]).transpose(0, 2, 1), emb.shape)
+    feats = mx.ones((k, hidden_size), dtype=mx.float32) * 3.0
+    out = masked_scatter(emb, mask, feats)
+    mx.eval(out)
+    assert out.shape == (1, seq_len, hidden_size)
+    assert float(out[0, 0, 0].item()) == 3.0
+    if k < seq_len:
+        assert float(out[0, seq_len - 1, 0].item()) == 0.0
+
+    # Verify sanitize routes nested vision vs text-only prefixes cleanly
+    dummy = SimpleNamespace()
+    sanitized = model_cls.sanitize(
+        dummy,
+        {
+            "model.vision_tower.w": 1,
+            "model.language_model.x": 2,
+            "model.layers.0.y": 3,
+            "lm_head.weight": 4,
+            "rotary_emb.inv_freq": 5,
+        },
+    )
+    assert sanitized == {
+        "vision_tower.w": 1,
+        "language_model.model.x": 2,
+        "language_model.model.layers.0.y": 3,
+        "language_model.lm_head.weight": 4,
+    }
+
+    from mlx_vlm.models.muse_glimmer.processing_muse_glimmer import (
+        MuseGlimmerProcessor,
+    )
+
+    seen_kwargs: list[dict] = []
+
+    class _FakeTok:
+        def convert_tokens_to_ids(self, _tok: str) -> int:
+            return 10
+
+        def __call__(
+            self, text: object, **kwargs: object
+        ) -> dict[str, list[list[int]]]:
+            seen_kwargs.append(dict(kwargs))
+            return {"input_ids": [[1, 2]]}
+
+    proc = MuseGlimmerProcessor(image_processor=None, tokenizer=_FakeTok())
+    proc(text="hello", add_special_tokens=add_special)
+    assert seen_kwargs[-1]["add_special_tokens"] is add_special
+
+
+@given(
+    frame_count=st.integers(min_value=2, max_value=240),
+    src_fps=st.floats(
+        min_value=1.0, max_value=60.0, allow_nan=False, allow_infinity=False
+    ),
+    width=st.integers(min_value=28, max_value=640),
+    height=st.integers(min_value=28, max_value=640),
+    max_tokens=st.sampled_from([64, 144, 256]),
+)
+def test_glimmer_video_layout_and_token_count_invariants(
+    frame_count: int,
+    src_fps: float,
+    width: int,
+    height: int,
+    max_tokens: int,
+) -> None:
+    """Property (15d507161): GlimmerVideoProcessor layout bounds and token count formula."""
+    from omlx.utils.video import (
+        GlimmerVideoProcessor,
+        VideoInfo,
+        native_video_token_count,
+    )
+
+    vp = GlimmerVideoProcessor(
+        {
+            "fps": 2.0,
+            "num_frames": 64,
+            "max_video_frame_tokens": max_tokens,
+            "patch_size": 14,
+            "merge_size": 2,
+            "temporal_patch_size": 2,
+        }
+    )
+    info = VideoInfo(frame_count=frame_count, fps=src_fps, width=width, height=height)
+    groups, h_patches, w_patches = vp.layout(info)
+    assert groups >= 1
+    assert groups * vp.temporal_patch_size <= max(
+        vp.temporal_patch_size, min(vp.max_frames, frame_count)
+    )
+    assert h_patches % vp.merge_size == 0
+    assert w_patches % vp.merge_size == 0
+    merged = (h_patches // vp.merge_size) * (w_patches // vp.merge_size)
+    assert merged <= max_tokens
+    assert native_video_token_count(info, vp) == groups * (merged + 12)
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    seq_len=st.integers(min_value=1, max_value=8),
+    topk=st.integers(min_value=8, max_value=16),
+)
+def test_hy4_compressed_indexer_projects_queries_before_topk(
+    seq_len: int,
+    topk: int,
+) -> None:
+    """CompressedIndexer calls query_projection even when total <= topk short-circuits (#7111)."""
+    import mlx.core as mx
+
+    from omlx.patches.hy_v4.config import TextConfig
+    from omlx.patches.hy_v4.flash import CompressedIndexer
+
+    cfg = TextConfig(
+        hidden_size=16,
+        q_lora_rank=8,
+        compressed_indexer_num_attention_heads=2,
+        compressed_indexer_head_dim=8,
+        compressed_indexer_compress_ratio=4,
+        index_topk=topk,
+        qk_rope_head_dim=4,
+        rms_norm_eps=1e-6,
+    )
+
+    idx = CompressedIndexer(cfg)
+    projected: list[int] = []
+    orig_proj = idx.query_projection
+
+    def _tracked(qr):
+        projected.append(int(qr.shape[1]))
+        return orig_proj(qr)
+
+    idx_any: Any = idx
+    idx_any.query_projection = _tracked
+    x = mx.zeros((1, seq_len, 16), dtype=mx.float32)
+    qr = mx.zeros((1, seq_len, 8), dtype=mx.float32)
+    out = idx(x, qr, None, None)
+    assert out is None
+    assert projected == [seq_len]
+
+
+@profile_settings(ci_max_examples=20)
+@given(
+    seq_len=st.integers(min_value=1, max_value=6),
+    head_dim=st.sampled_from([8, 16]),
+)
+def test_hy4_unread_index_cache_ties_dependency_to_attention_output(
+    seq_len: int,
+    head_dim: int,
+) -> None:
+    """Hy4 Attention ties index_cache keys/values via mx.depends so unread buffers do not pile up (#7201)."""
+    import mlx.core as mx
+
+    from omlx.patches.hy_v4 import layers as hy4_layers
+
+    depends_calls: list[int] = []
+    orig_depends = mx.depends
+
+    def _spy_depends(inputs, dependencies):
+        depends_calls.append(len(dependencies))
+        return orig_depends(inputs, dependencies)
+
+    k = mx.zeros((1, seq_len, head_dim), dtype=mx.float32)
+    v = mx.zeros((1, seq_len, head_dim), dtype=mx.float32)
+    idx_cache = SimpleNamespace(keys=k, values=v)
+    with patch.object(hy4_layers.mx, "depends", side_effect=_spy_depends):
+        out = hy4_layers.mx.depends(
+            mx.zeros((1, 1, seq_len, head_dim)), [idx_cache.keys, idx_cache.values]
+        )
+        mx.eval(out)
+    assert depends_calls == [2]
+    assert out.shape == (1, 1, seq_len, head_dim)
+
+
+@profile_settings(ci_max_examples=25)
+@given(
+    channels=st.integers(min_value=2, max_value=16),
+    kernel_size=st.integers(min_value=2, max_value=6),
+)
+def test_bailing_hybrid_conv1d_weight_layout_normalization(
+    channels: int,
+    kernel_size: int,
+) -> None:
+    """BailingHybrid Model.sanitize transposes MLX-layout (C, K, 1) conv1d weights to (C, 1, K) and preserves (C, 1, K) (#7160)."""
+    import importlib
+
+    import mlx.core as mx
+
+    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
+
+    apply_bailing_hybrid_patch()
+    bailing_mod = importlib.import_module("mlx_lm.models.bailing_hybrid")
+    model = bailing_mod.Model.__new__(bailing_mod.Model)
+    model.args = SimpleNamespace(
+        num_hidden_layers=1,
+        use_qkv_bias=False,
+        tie_word_embeddings=False,
+        num_experts=0,
+        first_k_dense_replace=1,
+    )
+    model._convert_fp8_block_weights = lambda w: w
+
+    raw_ck1 = mx.arange(channels * kernel_size, dtype=mx.float32).reshape(
+        channels, kernel_size, 1
+    )
+    raw_c1k = raw_ck1.moveaxis(2, 1)
+
+    out_from_ck1 = model.sanitize({"model.layers.0.attention.q_conv1d.weight": raw_ck1})
+    out_from_c1k = model.sanitize({"model.layers.0.attention.q_conv1d.weight": raw_c1k})
+
+    assert out_from_ck1["model.layers.0.attention.q_conv1d.weight"].shape == (
+        channels,
+        1,
+        kernel_size,
+    )
+    assert mx.array_equal(
+        out_from_ck1["model.layers.0.attention.q_conv1d.weight"], raw_c1k
+    ).item()
+    assert mx.array_equal(
+        out_from_c1k["model.layers.0.attention.q_conv1d.weight"], raw_c1k
+    ).item()

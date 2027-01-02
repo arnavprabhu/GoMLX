@@ -951,7 +951,9 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
     cache.update_and_fetch(*first)
     ref.update_and_fetch(*first)
+    previous = cache.state
     assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 16384) == 1
+    assert cache.state is not previous
     keys = cache.keys
     for i, start in enumerate([*range(3, 16384, 2048), 16384]):
         n = 1 if start == 16384 else min(2048, 16384 - start)
@@ -962,6 +964,48 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     for got, want in zip(cache.state, ref.state):
         for a, b in zip(got, want):
             assert mx.array_equal(a, b)
+
+
+def test_affine8_simd_falls_back_on_unknown_lane_layout(monkeypatch):
+    cache = Affine8KVCache()
+    cache.update_and_fetch(random((1, 2, 513, 128)), random((1, 2, 513, 128), seed=1))
+    q = random((1, 32, 1, 128), seed=2)
+    k, v = cache.dequantize()
+    ref = mx.fast.scaled_dot_product_attention(q.astype(mx.float32), k, v, scale=0.1)
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_simd_lanes_as_assumed", lambda: False)
+    close(cache.attention(q, scale=0.1), ref)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("rows", [5, 48])
+def test_affine8_simd_strided_codes_mask_and_sinks(dtype, rows):
+    if not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
+        pytest.skip("Requires the 8x8 simdgroup matrix layout")
+    cache = Affine8KVCache()
+    q = random((1, 32, rows, 128), dtype, 9)
+    cache.update_and_fetch(
+        random((1, 2, 2049, 128), dtype),
+        random((1, 2, 2049, 128), dtype, 1),
+    )
+    keys, values = map(cache._unwrap, cache.state)
+    mask = mx.broadcast_to(mx.arange(2049) % 3 != 1, (rows, 2049))
+    sinks = mx.linspace(4, 9, 32)
+    k, v = cache.dequantize()
+    expected = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.float32), k, v, scale=128**-0.5, mask=mask, sinks=sinks
+    )
+
+    def strided(state):
+        codes = mx.stack([state.indices, mx.zeros_like(state.indices)], axis=-1)
+        codes = codes.reshape(*state.indices.shape[:-1], -1)[..., ::2]
+        return TurboQuantMSEState(norms=state.norms, indices=codes)
+
+    out = affine4._native_attention(
+        cache, q, strided(keys), strided(values), 128**-0.5, mask, sinks, simd=True
+    )
+    assert out is not None
+    close(out, expected, 4e-3, 4e-3)
 
 
 def test_get_or_compile_kernel_forwards_compile_options(monkeypatch):

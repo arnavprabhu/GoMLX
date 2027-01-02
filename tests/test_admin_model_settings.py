@@ -681,6 +681,9 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("minimax_m2", False),
         ("muse_glimmer", True),
         ("muse_spark", False),
+        ("mistral_large5", True),
+        ("Mistral-Large5", True),
+        ("mistral", False),
         ("llama", False),
         (None, False),
     ],
@@ -978,6 +981,26 @@ async def test_qwen_ane_prefill_allows_fused_down_at_half_fraction():
 
 
 @pytest.mark.asyncio
+async def test_qwen_ane_prefill_ignores_fused_down_limits_on_single_ane():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen3_5"
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            qwen35_ane_prefill_fused_down=True,
+            qwen35_ane_prefill_dual_ane=False,
+            qwen35_ane_prefill_cpu_enabled=True,
+        ),
+    )
+
+    assert settings.qwen35_ane_prefill_fused_down is True
+    assert settings.qwen35_ane_prefill_dual_ane is False
+
+
+@pytest.mark.asyncio
 async def test_qwen_ane_prefill_rejects_other_model_families():
     pool, entry = _failed_pool()
     entry.config_model_type = "gemma4"
@@ -1073,6 +1096,19 @@ def test_output_token_caps_below_one_are_rejected(value):
         admin_routes.ModelSettingsRequest(max_tokens=value)
     with pytest.raises(pydantic.ValidationError, match="sampling_max_tokens"):
         admin_routes.GlobalSettingsRequest(sampling_max_tokens=value)
+
+
+@pytest.mark.parametrize(
+    ("request_type", "field", "value"),
+    [
+        ("ModelSettingsRequest", "min_p", 99),
+        ("ModelSettingsRequest", "repetition_penalty", -1),
+        ("GlobalSettingsRequest", "sampling_repetition_penalty", -1),
+    ],
+)
+def test_invalid_sampling_defaults_are_rejected(request_type, field, value):
+    with pytest.raises(pydantic.ValidationError, match=field):
+        getattr(admin_routes, request_type)(**{field: value})
 
 
 def test_unknown_settings_fields_are_rejected_loudly():

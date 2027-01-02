@@ -11,7 +11,6 @@ when mlx-audio is not installed.
 """
 
 import asyncio
-import gc
 import logging
 import re
 import shutil
@@ -31,7 +30,7 @@ from ..utils.tokenizer import (
     _CompatNaiveStreamingDetokenizer,
     create_streaming_detokenizer,
 )
-from .base import BaseNonStreamingEngine
+from .base import _NonStreamingEngineBase
 
 logger = logging.getLogger(__name__)
 
@@ -841,7 +840,7 @@ class RealtimeTranscriptionSession:
         await self._engine._release_realtime_session(self._activity_id)
 
 
-class STTEngine(BaseNonStreamingEngine):
+class STTEngine(_NonStreamingEngineBase):
     """
     Engine for audio transcription (Speech-to-Text).
 
@@ -852,6 +851,8 @@ class STTEngine(BaseNonStreamingEngine):
     full result in one pass; transcribe_stream() yields incremental chunks
     for mlx-audio backends that expose ``generate(..., stream=True)``.
     """
+
+    _engine_label = "STT"
 
     def __init__(self, model_name: str, **kwargs):
         """
@@ -866,11 +867,6 @@ class STTEngine(BaseNonStreamingEngine):
         self._model = None
         self._kwargs = kwargs
         self._realtime_active = False
-
-    @property
-    def model_name(self) -> str:
-        """Get the model name."""
-        return self._model_name
 
     async def start(self) -> None:
         """Start the engine (load model if not loaded).
@@ -922,21 +918,6 @@ class STTEngine(BaseNonStreamingEngine):
 
         self._model = model
         logger.info(f"STT engine started: {self._model_name}")
-
-    async def stop(self) -> None:
-        """Stop the engine and cleanup resources."""
-        if self._model is None:
-            return
-
-        logger.info(f"Stopping STT engine: {self._model_name}")
-        self._model = None
-
-        gc.collect()
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
-        )
-        logger.info(f"STT engine stopped: {self._model_name}")
 
     async def transcribe(
         self,
@@ -1535,14 +1516,3 @@ class STTEngine(BaseNonStreamingEngine):
         self._realtime_active = False
         await self._finish_activity(activity_id)
         logger.info("STT realtime session ended: model=%s", self._model_name)
-
-    def get_stats(self) -> dict[str, Any]:
-        """Get engine statistics."""
-        return {
-            "model_name": self._model_name,
-            "loaded": self._model is not None,
-        }
-
-    def __repr__(self) -> str:
-        status = "running" if self._model is not None else "stopped"
-        return f"<STTEngine model={self._model_name} status={status}>"

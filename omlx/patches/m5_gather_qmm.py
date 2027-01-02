@@ -154,9 +154,13 @@ def _on_nax_host() -> bool:
     return _nax_host
 
 
-def _nax_rows_ok(rows: int, w) -> bool:
+def _nax_rows_ok(rows: int, w, min_rows_per_expert: int = 4) -> bool:
     """Gate sorted rhs gather onto NAX above the two-kernel launch crossover."""
-    return rows > 128 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
+    return (
+        rows > 128
+        and w.ndim == 3
+        and rows // max(int(w.shape[0]), 1) >= min_rows_per_expert
+    )
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):
@@ -261,7 +265,9 @@ def _swiglu_limit(activation):
     return _UNSUPPORTED
 
 
-def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
+def fused_gate_up_activation(
+    proj, x, indices, activation, token_rows=None, min_rows_per_expert: int = 4
+):
     """``activation(x_up, x_gate)`` of a fused ``[gate; up]`` projection in
     one kernel, or None.
 
@@ -300,7 +306,7 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not isinstance(x, mx.array) or not isinstance(indices, mx.array):
         return None
-    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
+    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w, min_rows_per_expert):
         return None
     kw = dict(
         group_size=int(proj.group_size),
@@ -318,6 +324,40 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
                 return out
     return _nax.sorted_gather_qmm_swiglu(
         x, w, scales, proj.get("biases"), indices, **kw
+    )
+
+
+def nax_sorted_switch(switch_mlp, x_tok, row_map, indices):
+    """Sorted expert rows of a gate+up fused ``SwitchGLU`` on the tensor units
+    from one row per expert, or None where those kernels do not apply."""
+    gate_up = switch_mlp.get("gate_up_proj")
+    down = switch_mlp.get("down_proj")
+    if (
+        gate_up is None
+        or "scales" not in down
+        or "bias" in down
+        or "global_scale" in down
+    ):
+        return None
+    x_act = fused_gate_up_activation(
+        gate_up,
+        x_tok[row_map],
+        indices,
+        switch_mlp.activation,
+        token_rows=(x_tok, row_map),
+        min_rows_per_expert=1,
+    )
+    if x_act is None:
+        return None
+    return _nax.sorted_gather_qmm(
+        x_act,
+        down["weight"],
+        down["scales"],
+        down.get("biases"),
+        indices,
+        group_size=down.group_size,
+        bits=down.bits,
+        mode=down.mode,
     )
 
 
@@ -396,6 +436,26 @@ def split_gate_up_swiglu_oai(
         row_map=row_map,
     )
     return None if hidden is None else (hidden, idx, inv_order)
+
+
+def split_gate_up_swiglu_rounded(gate, up, x, row_map, indices, route_weights, limit):
+    """``m5_gather_qmm_nax.sorted_gather_qmm_swiglu_rounded`` for two MXFP4
+    switch projections where the sorted gathers run on the tensor units."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return None
+    if any(p.mode != "mxfp4" or p.group_size != 32 for p in (gate, up)):
+        return None
+    if not _nax_rows_ok(int(row_map.shape[0]), gate["weight"]):
+        return None
+    return _nax.sorted_gather_qmm_swiglu_rounded(
+        x,
+        (gate["weight"], gate["scales"]),
+        (up["weight"], up["scales"]),
+        indices.astype(mx.uint32),
+        row_map.astype(mx.uint32),
+        route_weights,
+        limit=limit,
+    )
 
 
 def apply_m5_gather_qmm_workaround() -> bool:

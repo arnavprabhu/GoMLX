@@ -19,6 +19,7 @@ from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    oq_a8_model_supported,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -188,7 +189,7 @@ class BatchedEngine(_BatchedEngineBase):
 
         # Load model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
-        from ..engine_core import get_mlx_executor
+        from ..engine_core import get_mlx_executor, get_ssd_io_executor
 
         def _load_model_sync():
             custom_loaded = maybe_load_custom_quantization(
@@ -263,9 +264,15 @@ class BatchedEngine(_BatchedEngineBase):
 
         # oQ mixed-bit QxA8 prefill kernels.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
+        a8_on = a8_prefill_on(self._model_settings)
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+        elif a8_on and oqh:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
+        elif a8_on:
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 
@@ -347,10 +354,12 @@ class BatchedEngine(_BatchedEngineBase):
             scheduler_config=scheduler_config,
             stream_interval=self._stream_interval,
             prefill_eviction_callback=self._prefill_eviction_callback,
+            defer_ssd_cache_init=True,
         )
 
-        # Create async engine off the event loop so SSD cache startup scan does
-        # not stall active streams while preserving the MLX executor contract.
+        # Create async engine on the MLX executor without running SSD disk scans,
+        # then initialize the paged SSD cache on the dedicated I/O executor so
+        # get_mlx_executor() stays free for concurrent MLX workloads.
         engine_core = await loop.run_in_executor(
             get_mlx_executor(),
             lambda: AsyncEngineCore(
@@ -359,6 +368,13 @@ class BatchedEngine(_BatchedEngineBase):
                 config=engine_config,
             ),
         )
+        init_ssd_cache = getattr(
+            getattr(getattr(engine_core, "engine", None), "scheduler", None),
+            "init_ssd_cache",
+            None,
+        )
+        if callable(init_ssd_cache):
+            await loop.run_in_executor(get_ssd_io_executor(), init_ssd_cache)
         self._engine = engine_core
 
         await self._engine.engine.start()
@@ -634,6 +650,7 @@ class BatchedEngine(_BatchedEngineBase):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """Chat completion (non-streaming)."""
@@ -650,7 +667,7 @@ class BatchedEngine(_BatchedEngineBase):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -706,6 +723,7 @@ class BatchedEngine(_BatchedEngineBase):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream chat completion token by token."""
@@ -722,7 +740,7 @@ class BatchedEngine(_BatchedEngineBase):
             min_p=min_p,
             repetition_penalty=repetition_penalty,
             presence_penalty=presence_penalty,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output

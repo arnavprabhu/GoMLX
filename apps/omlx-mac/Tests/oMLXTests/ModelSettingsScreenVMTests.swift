@@ -420,11 +420,12 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
         for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
-                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl", "mistral_large5", "Mistral-Large5"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
-        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2"] {
+        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2",
+                     "mistral"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertFalse(vm.isA8PrefillModel, type)
         }
@@ -728,6 +729,30 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(vm.dflashEnabled)
         XCTAssertFalse(vm.profileDirty)
         XCTAssertTrue(vm.lastError?.contains("cannot both be enabled") == true)
+    }
+
+    func testCancelledLaterLoadKeepsTheEarlierLoad() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        let shown = Task { await vm.load(modelID: "m", client: client) }
+        await Task.yield()
+        let dismissed = Task { await vm.load(modelID: "m", client: client) }
+        dismissed.cancel()
+        await dismissed.value
+        await shown.value
+
+        XCTAssertEqual(vm.model?.id, "m")
+        XCTAssertNil(vm.lastError)
+
+        let late = Task { await vm.load(modelID: "m", client: client) }
+        late.cancel()
+        await late.value
+        XCTAssertNil(vm.lastError)
     }
 
     func testLightningMtpAndDflashLockEachOther() {
@@ -1194,9 +1219,9 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/clear/settings":
                 let stream = try XCTUnwrap(request.httpBodyStream)
                 stream.open()
@@ -1262,9 +1287,9 @@ private final class PerModelSettingsURLProtocol: URLProtocol, @unchecked Sendabl
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
             case "/admin/api/global-settings":
-                body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+                body = try Data(contentsOf: URL(filePath: #filePath, directoryHint: .notDirectory)
                     .deletingLastPathComponent()
-                    .appendingPathComponent("Fixtures/global-settings.json"))
+                    .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory))
             case "/admin/api/models/m/settings":
                 let patchBody = readBodyData(from: request)
                 Self.state.lock.withLock {

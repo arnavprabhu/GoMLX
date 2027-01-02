@@ -4339,6 +4339,7 @@ class TestXetHTTPFallback:
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
         hub_chunk = hub_constants.DOWNLOAD_CHUNK_SIZE
         monkeypatch.setattr(hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_chunk)
+        monkeypatch.setattr(hub_constants, "MAX_HTTP_DOWNLOAD_SIZE", 1)
         payload = b"x" * hub_chunk
         response = httpx.Response(
             200, content=payload, request=httpx.Request("GET", "https://hub.test/f")
@@ -5260,6 +5261,21 @@ class TestModelUpdates:
         files, update = self._describe(siblings, copied)
         assert [row["name"] for row in files if row["outdated"]] == ["config.json"]
         assert update == []
+
+    def test_left_out_weights_join_an_update_but_do_not_start_one(self, model_dir):
+        repo_dir = model_dir / "owner" / "model"
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("model.safetensors", 100, "w1", lfs=True),
+            _remote("consolidated.safetensors", 100, "w2", lfs=True),
+        ]
+        assert self._describe(siblings, repo_dir)[1] == []
+
+        siblings[0] = _remote("config.json", 100, "c2")
+        assert self._describe(siblings, repo_dir)[1] == [
+            "config.json",
+            "consolidated.safetensors",
+        ]
 
     @pytest.mark.asyncio
     async def test_check_updates_reports_changed_repos(self, model_dir):
@@ -6857,3 +6873,190 @@ class TestHFPauseResume:
         assert r_resume.status_code == 200
         assert r_resume.json()["task"]["task_id"] == "t-1"
         downloader.resume_download.assert_awaited_once_with("t-1", "hf_tok")
+
+
+class TestModelCapabilitiesAndFiltering:
+    """Tests for hub metadata capability extraction and search filtering."""
+
+    def test_extract_model_capabilities_from_pipeline_tag_tags_and_arch(self):
+        extract = hf_downloader_mod.extract_model_capabilities
+
+        assert extract() == []
+        assert extract(pipeline_tag=None, tags=[], architecture=None) == []
+        assert extract(pipeline_tag="text-generation", tags=["mlx", "qwen2"]) == []
+
+        assert extract(pipeline_tag="image-text-to-text") == ["vision"]
+        assert extract(pipeline_tag="feature-extraction") == ["embedding"]
+        assert extract(tags=["tool-use", "reasoning", "mlx-vlm"]) == [
+            "vision",
+            "tools",
+            "reasoning",
+        ]
+        assert extract(tags=["function_calling", "thinking"]) == [
+            "tools",
+            "reasoning",
+        ]
+        assert extract(architecture="qwen2vl") == ["vision"]
+        assert extract(architecture="nomic-bert") == ["embedding"]
+
+    def test_parse_capabilities_param_validation_and_empty_tokens(self):
+        parse = hf_downloader_mod.parse_capabilities_param
+
+        assert parse(None) == []
+        assert parse("") == []
+        assert parse(" , , ") == []
+        assert parse("reasoning, vision, , tools, vision") == [
+            "vision",
+            "tools",
+            "reasoning",
+        ]
+        assert parse(["EMBEDDING", " ", "vision"]) == ["vision", "embedding"]
+
+        with pytest.raises(ValueError, match="Unsupported capability"):
+            parse("vision,unknown_cap")
+
+    @pytest.mark.asyncio
+    async def test_get_recommended_models_expands_and_includes_capabilities(self):
+        vision_model = _make_mock_model(
+            "mlx-community/Qwen2.5-VL-7B-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=500,
+        )
+        vision_model.pipeline_tag = "image-text-to-text"
+        vision_model.tags = ["mlx", "tool-use"]
+
+        plain_model = _make_mock_model(
+            "mlx-community/Plain-7B-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=400,
+        )
+        plain_model.pipeline_tag = None
+        plain_model.tags = []
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = [vision_model, plain_model]
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.get_recommended_models(
+                max_memory_bytes=16 * 1024**3
+            )
+
+        assert mock_api.list_models.called
+        for call in mock_api.list_models.call_args_list:
+            expand = call.kwargs.get("expand", [])
+            assert "pipeline_tag" in expand
+            assert "tags" in expand
+
+        by_id = {m["repo_id"]: m for m in result["trending"]}
+        assert by_id["mlx-community/Qwen2.5-VL-7B-4bit"]["capabilities"] == [
+            "vision",
+            "tools",
+        ]
+        assert by_id["mlx-community/Plain-7B-4bit"]["capabilities"] == []
+
+    @pytest.mark.asyncio
+    async def test_search_models_single_pipeline_capability_and_multi_filter(self):
+        vision_model = _make_mock_model(
+            "mlx-community/Qwen2.5-VL-7B-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=1000,
+        )
+        vision_model.pipeline_tag = "image-text-to-text"
+        vision_model.tags = ["mlx"]
+
+        tools_reasoning = _make_mock_model(
+            "mlx-community/Qwen3-8B-Thinking-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=900,
+        )
+        tools_reasoning.pipeline_tag = "text-generation"
+        tools_reasoning.tags = ["mlx", "tool-use", "reasoning"]
+
+        tools_only = _make_mock_model(
+            "mlx-community/Qwen2.5-7B-Instruct-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=800,
+        )
+        tools_only.pipeline_tag = "text-generation"
+        tools_only.tags = ["mlx", "tool-use"]
+
+        plain = _make_mock_model(
+            "mlx-community/Qwen2.5-Base-4bit",
+            disk_size_bytes=4 * 1024**3,
+            downloads=700,
+        )
+        plain.pipeline_tag = None
+        plain.tags = None
+
+        all_models = [vision_model, tools_reasoning, tools_only, plain]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.side_effect = lambda **kw: list(all_models)
+            mock_api_cls.return_value = mock_api
+
+            # 1. Single pipeline-mapped capability forwards pipeline_tag upstream
+            res_vision = await HFDownloader.search_models(
+                query="qwen", capabilities=["vision"]
+            )
+            vision_kwargs = mock_api.list_models.call_args.kwargs
+            assert "pipeline_tag" in vision_kwargs["expand"]
+            assert "tags" in vision_kwargs["expand"]
+            assert vision_kwargs["pipeline_tag"] == "image-text-to-text"
+            assert [m["repo_id"] for m in res_vision["models"]] == [
+                "mlx-community/Qwen2.5-VL-7B-4bit"
+            ]
+
+            # 2. Multi-capability AND filtering does not restrict pipeline_tag
+            res_multi = await HFDownloader.search_models(
+                query="qwen", capabilities=["tools", "reasoning"]
+            )
+            multi_kwargs = mock_api.list_models.call_args.kwargs
+            assert "pipeline_tag" not in multi_kwargs
+            assert [m["repo_id"] for m in res_multi["models"]] == [
+                "mlx-community/Qwen3-8B-Thinking-4bit"
+            ]
+
+            # 3. Omitting capabilities keeps untagged models with []
+            res_all = await HFDownloader.search_models(query="qwen")
+            assert len(res_all["models"]) == 4
+            plain_entry = next(
+                m
+                for m in res_all["models"]
+                if m["repo_id"] == "mlx-community/Qwen2.5-Base-4bit"
+            )
+            assert plain_entry["capabilities"] == []
+
+    def test_search_hf_route_capabilities_and_validation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from omlx.admin.auth import require_admin
+
+        app = FastAPI()
+        app.include_router(admin_routes.router)
+        app.dependency_overrides[require_admin] = lambda: True
+        client = TestClient(app)
+
+        mock_search = AsyncMock(
+            return_value={"models": [], "total": 0, "hf_token_invalid": False}
+        )
+        with patch.object(HFDownloader, "search_models", mock_search):
+            r_ok = client.get(
+                "/admin/api/hf/search?q=qwen&capabilities=tools,reasoning"
+            )
+            assert r_ok.status_code == 200
+            assert mock_search.call_args.kwargs["capabilities"] == [
+                "tools",
+                "reasoning",
+            ]
+
+            r_empty_tokens = client.get(
+                "/admin/api/hf/search?q=qwen&capabilities=,vision,"
+            )
+            assert r_empty_tokens.status_code == 200
+            assert mock_search.call_args.kwargs["capabilities"] == ["vision"]
+
+            r_bad = client.get("/admin/api/hf/search?q=qwen&capabilities=unknown_cap")
+            assert r_bad.status_code == 400

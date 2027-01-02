@@ -19,11 +19,14 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import http.client
+import json
 import math
 import os
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 
 from ._distribution import PRODUCT_NAME
@@ -609,7 +612,12 @@ def launch_command(args, extra_args: list[str] | None = None):
     """
     from urllib.parse import urlparse
 
-    from .cli_models import CLIError, CLIModelClient, resolve_connection
+    from .cli_models import (
+        CLIError,
+        CLIModelClient,
+        print_empty_state,
+        resolve_connection,
+    )
     from .integrations import IntegrationContext, get_integration, list_integrations
     from .settings import GlobalSettings
 
@@ -718,7 +726,10 @@ def launch_command(args, extra_args: list[str] | None = None):
         ]
 
         if not models:
-            print("No models available. Load a model first.")
+            print_empty_state(
+                "No models installed.",
+                hint="Browse models with `omlx recommended` or download one with `omlx pull <repo_id>`.",
+            )
             sys.exit(1)
 
         if len(models) == 1:
@@ -959,6 +970,81 @@ def _wait_app_control_state(
     return last
 
 
+def _connect_host(host: str, tls_enabled: bool) -> str:
+    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
+    if tls_enabled or first_bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return first_bind
+
+
+def _probe_omlx_health(host: str, port: int, timeout: float):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        body = response.read()
+    except ConnectionRefusedError:
+        return "stopped", None
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        conn.close()
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
+        return "running", payload
+    return (
+        "unknown",
+        f"HTTP {response.status} from a service that is not {PRODUCT_NAME}",
+    )
+
+
+def _stop_app_server(timeout: float) -> int:
+    from .settings import GlobalSettings
+
+    settings = GlobalSettings.load()
+    host = _connect_host(settings.server.host, settings.tls.enabled)
+    port = settings.server.port
+    deadline = time.monotonic() + timeout
+
+    control_error: Exception | None = None
+    try:
+        response = _send_app_control("stop", timeout=timeout)
+    except (OSError, ValueError) as exc:
+        response = None
+        if not isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            control_error = exc
+    if response is not None and not response.get("ok"):
+        print(response.get("message") or f"{PRODUCT_NAME} stop failed")
+        return 1
+
+    while True:
+        state, detail = _probe_omlx_health(
+            host, port, max(0.05, min(1.0, deadline - time.monotonic()))
+        )
+        if state == "stopped":
+            if control_error is not None:
+                raise control_error
+            print(f"{PRODUCT_NAME} stopped")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if state == "running":
+        print(
+            f"{PRODUCT_NAME} server is still running on port {port} (PID {detail['pid']})."
+        )
+    else:
+        print(f"Could not verify that {PRODUCT_NAME} stopped on port {port}: {detail}")
+    if response is not None:
+        print(f"oMLX.app reported state: {response.get('state', 'unknown')}.")
+    return 1
+
+
 def _run_brew_services(command: str) -> int:
     import shutil
     import subprocess
@@ -985,22 +1071,17 @@ def lifecycle_command(args) -> int:
         try:
             deadline = time.monotonic() + timeout
             if command == "stop":
-                try:
-                    response = _send_app_control(command, timeout=timeout)
-                except (FileNotFoundError, ConnectionRefusedError):
-                    print(f"{PRODUCT_NAME} stopped")
-                    return 0
-            else:
-                response = _send_app_control_with_launch(
-                    command,
-                    timeout=timeout,
-                    deadline=deadline,
-                )
+                return _stop_app_server(timeout)
+            response = _send_app_control_with_launch(
+                command,
+                timeout=timeout,
+                deadline=deadline,
+            )
             if not response.get("ok"):
                 print(response.get("message") or f"{PRODUCT_NAME} {command} failed")
                 return 1
 
-            if command in {"start", "restart"} and not no_wait:
+            if not no_wait:
                 response = _wait_app_control_state(
                     {"running"},
                     timeout,
@@ -1025,13 +1106,11 @@ def lifecycle_command(args) -> int:
                         )
                     return 1
 
-            if command == "stop":
-                print(f"{PRODUCT_NAME} stopped")
-            elif command == "start":
+            if command == "start":
                 print(
                     f"{PRODUCT_NAME} server {response.get('state')} on port {response.get('port')}"
                 )
-            elif command == "restart":
+            else:
                 print(f"{PRODUCT_NAME} server restarted on port {response.get('port')}")
             return 0
         except Exception as exc:
@@ -1671,6 +1750,348 @@ def quantize_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
+    )
+    subparser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
+    )
+    subparser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
+    )
+
+
+def _add_json_and_connection(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(subparser)
+
+
+def _add_settings_input_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--set",
+        action="append",
+        dest="set_values",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Set a profile/template parameter (repeatable)",
+    )
+    subparser.add_argument(
+        "--from-file",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Load settings from a JSON file (--set overrides keys in the file)",
+    )
+    subparser.add_argument(
+        "--display-name",
+        type=str,
+        default=None,
+        help="Human-readable display name",
+    )
+    subparser.add_argument(
+        "--description",
+        type=str,
+        default=None,
+        help="Optional description",
+    )
+
+
+def _register_load_parser(
+    subparsers: argparse._SubParsersAction,
+) -> argparse.ArgumentParser:
+    load_parser: argparse.ArgumentParser = subparsers.add_parser(
+        "load",
+        help="Load a model into server memory",
+        description=(
+            "Manually load a discovered model into memory on the running server. "
+            "--profile, --template, and --alias update the saved model settings "
+            "before loading, while --context-length, --ttl, --kv-bits, and "
+            "--pin/--no-pin remain ephemeral overrides for this load only."
+        ),
+    )
+    load_parser.add_argument(
+        "model_id",
+        type=str,
+        help="Model ID to load",
+    )
+    load_preset_group = load_parser.add_mutually_exclusive_group()
+    load_preset_group.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Apply a saved per-model profile (updates saved model settings before loading)",
+    )
+    load_preset_group.add_argument(
+        "--template",
+        type=str,
+        default=None,
+        help="Apply a global profile template (updates saved model settings before loading)",
+    )
+    load_parser.add_argument(
+        "--alias",
+        type=str,
+        default=None,
+        help="Assign a unique API alias (updates saved model_alias before loading)",
+    )
+    load_parser.add_argument(
+        "--context-length",
+        type=int,
+        default=None,
+        help="Ephemeral max context window override for this load",
+    )
+    load_parser.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        help="Ephemeral idle TTL override in seconds for this load",
+    )
+    load_parser.add_argument(
+        "--kv-bits",
+        type=float,
+        default=None,
+        help="Ephemeral KV cache quantization bits (2, 2.5, 3, 3.5, 4, 6, 8)",
+    )
+    pin_group = load_parser.add_mutually_exclusive_group()
+    pin_group.add_argument(
+        "--pin",
+        action="store_true",
+        default=None,
+        dest="pin",
+        help="Ephemerally pin the model in memory until unloaded",
+    )
+    pin_group.add_argument(
+        "--no-pin",
+        action="store_false",
+        default=None,
+        dest="pin",
+        help="Ephemerally unpin the model for this load",
+    )
+    _add_json_and_connection(load_parser)
+    return load_parser
+
+
+def _register_profile_template_alias_parsers(
+    subparsers: argparse._SubParsersAction,
+) -> None:
+    profile_parser = subparsers.add_parser(
+        "profile",
+        help="Manage per-model profiles on the running server",
+        description="Create, inspect, update, apply, and delete per-model profiles.",
+    )
+    profile_subparsers = profile_parser.add_subparsers(
+        dest="profile_action",
+        required=True,
+        help="Profile command",
+    )
+
+    profile_list_parser = profile_subparsers.add_parser(
+        "list",
+        help="List saved profiles for a model",
+    )
+    profile_list_parser.add_argument("model_id", type=str, help="Model ID")
+    _add_json_and_connection(profile_list_parser)
+
+    profile_show_parser = profile_subparsers.add_parser(
+        "show",
+        help="Show details for a saved model profile",
+    )
+    profile_show_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_show_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_show_parser)
+
+    profile_create_parser = profile_subparsers.add_parser(
+        "create",
+        help="Create a new per-model profile",
+    )
+    profile_create_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_create_parser.add_argument("name", type=str, help="Profile slug name")
+    _add_settings_input_args(profile_create_parser)
+    profile_create_parser.add_argument(
+        "--expose-as-model",
+        action="store_true",
+        default=False,
+        help="Expose this profile as a selectable model variant in /v1/models",
+    )
+    profile_create_parser.add_argument(
+        "--api-name",
+        type=str,
+        default=None,
+        help="Custom API suffix for the exposed profile identifier",
+    )
+    profile_create_parser.add_argument(
+        "--save-as-template",
+        action="store_true",
+        default=False,
+        help="Also save the universal fields as a global template",
+    )
+    _add_json_and_connection(profile_create_parser)
+
+    profile_update_parser = profile_subparsers.add_parser(
+        "update",
+        help="Update an existing per-model profile",
+    )
+    profile_update_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_update_parser.add_argument("name", type=str, help="Existing profile name")
+    profile_update_parser.add_argument(
+        "--new-name",
+        type=str,
+        default=None,
+        help="Rename the profile to a new slug",
+    )
+    _add_settings_input_args(profile_update_parser)
+    profile_expose_group = profile_update_parser.add_mutually_exclusive_group()
+    profile_expose_group.add_argument(
+        "--expose-as-model",
+        action="store_true",
+        default=None,
+        dest="expose_as_model",
+        help="Expose this profile as a selectable model variant",
+    )
+    profile_expose_group.add_argument(
+        "--no-expose-as-model",
+        action="store_false",
+        default=None,
+        dest="expose_as_model",
+        help="Stop exposing this profile as a selectable model variant",
+    )
+    profile_update_parser.add_argument(
+        "--api-name",
+        type=str,
+        default=None,
+        help="Custom API suffix for the exposed profile identifier",
+    )
+    profile_update_parser.add_argument(
+        "--save-as-template",
+        action="store_true",
+        default=False,
+        help="Also save the updated universal fields as a global template",
+    )
+    _add_json_and_connection(profile_update_parser)
+
+    profile_delete_parser = profile_subparsers.add_parser(
+        "delete",
+        help="Delete a per-model profile",
+    )
+    profile_delete_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_delete_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_delete_parser)
+
+    profile_apply_parser = profile_subparsers.add_parser(
+        "apply",
+        help="Apply a saved profile to a model's settings",
+    )
+    profile_apply_parser.add_argument("model_id", type=str, help="Model ID")
+    profile_apply_parser.add_argument("name", type=str, help="Profile name")
+    _add_json_and_connection(profile_apply_parser)
+
+    template_parser = subparsers.add_parser(
+        "template",
+        help="Manage global profile templates on the running server",
+        description="Create, inspect, update, apply, and delete global profile templates.",
+    )
+    template_subparsers = template_parser.add_subparsers(
+        dest="template_action",
+        required=True,
+        help="Template command",
+    )
+
+    template_list_parser = template_subparsers.add_parser(
+        "list",
+        help="List global profile templates",
+    )
+    _add_json_and_connection(template_list_parser)
+
+    template_show_parser = template_subparsers.add_parser(
+        "show",
+        help="Show details for a global profile template",
+    )
+    template_show_parser.add_argument("name", type=str, help="Template name")
+    _add_json_and_connection(template_show_parser)
+
+    template_create_parser = template_subparsers.add_parser(
+        "create",
+        help="Create a new global profile template",
+    )
+    template_create_parser.add_argument("name", type=str, help="Template slug name")
+    _add_settings_input_args(template_create_parser)
+    _add_json_and_connection(template_create_parser)
+
+    template_update_parser = template_subparsers.add_parser(
+        "update",
+        help="Update an existing global profile template",
+    )
+    template_update_parser.add_argument("name", type=str, help="Existing template name")
+    template_update_parser.add_argument(
+        "--new-name",
+        type=str,
+        default=None,
+        help="Rename the template to a new slug",
+    )
+    _add_settings_input_args(template_update_parser)
+    _add_json_and_connection(template_update_parser)
+
+    template_delete_parser = template_subparsers.add_parser(
+        "delete",
+        help="Delete a global profile template",
+    )
+    template_delete_parser.add_argument("name", type=str, help="Template name")
+    _add_json_and_connection(template_delete_parser)
+
+    template_apply_parser = template_subparsers.add_parser(
+        "apply",
+        help="Apply a global template to a model's settings",
+    )
+    template_apply_parser.add_argument("name", type=str, help="Template name to apply")
+    template_apply_parser.add_argument("model_id", type=str, help="Target model ID")
+    _add_json_and_connection(template_apply_parser)
+
+    alias_parser = subparsers.add_parser(
+        "alias",
+        help="Manage unique API aliases for models on the running server",
+        description="List, set, and unset model API aliases.",
+    )
+    alias_subparsers = alias_parser.add_subparsers(
+        dest="alias_action",
+        required=True,
+        help="Alias command",
+    )
+
+    alias_list_parser = alias_subparsers.add_parser(
+        "list",
+        help="List all configured model aliases",
+    )
+    _add_json_and_connection(alias_list_parser)
+
+    alias_set_parser = alias_subparsers.add_parser(
+        "set",
+        help="Assign a unique API alias to a model",
+    )
+    alias_set_parser.add_argument("model_id", type=str, help="Model ID")
+    alias_set_parser.add_argument("alias", type=str, help="Alias name to assign")
+    _add_json_and_connection(alias_set_parser)
+
+    alias_unset_parser = alias_subparsers.add_parser(
+        "unset",
+        help="Clear the API alias for a model",
+    )
+    alias_unset_parser.add_argument("model_id", type=str, help="Model ID")
+    _add_json_and_connection(alias_unset_parser)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="omlx: Production-ready LLM server for Apple Silicon",
@@ -2001,26 +2422,6 @@ Example directory structure:
             "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
         ),
     )
-    def _add_connection_args(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument(
-            "--host",
-            type=str,
-            default=None,
-            help=f"{PRODUCT_NAME} server host (default: OMLX_HOST, settings, or 127.0.0.1)",
-        )
-        subparser.add_argument(
-            "--port",
-            type=int,
-            default=None,
-            help=f"{PRODUCT_NAME} server port (default: OMLX_PORT, settings, or 8000)",
-        )
-        subparser.add_argument(
-            "--api-key",
-            type=str,
-            default=None,
-            help=f"API key for {PRODUCT_NAME} server authentication (default: OMLX_API_KEY or settings)",
-        )
-
     launch_parser.add_argument(
         "--model",
         type=str,
@@ -2388,50 +2789,70 @@ Example directory structure:
     )
     _add_connection_args(pull_parser)
 
-    load_parser = subparsers.add_parser(
-        "load",
-        help="Load a model into server memory",
-        description="Manually load a discovered model into memory on the running server.",
+    import_parser = subparsers.add_parser(
+        "import",
+        help="Import a local GGUF file or MLX model directory via the server",
+        description=(
+            "Import local GGUF weights (single or sharded, with optional mmproj) "
+            "or a local MLX model directory into the server's primary model directory."
+        ),
     )
-    load_parser.add_argument(
-        "model_id",
+    import_parser.add_argument(
+        "path",
         type=str,
-        help="Model ID to load",
+        help="Local path to a .gguf file, GGUF folder, or MLX model directory",
     )
-    load_parser.add_argument(
-        "--context-length",
-        type=int,
+    import_mode_group = import_parser.add_mutually_exclusive_group()
+    import_mode_group.add_argument(
+        "--symbolic-link",
+        action="store_const",
+        const="symbolic-link",
+        dest="mode",
+        help="Create symbolic links without duplicating disk space (default)",
+    )
+    import_mode_group.add_argument(
+        "--hard-link",
+        action="store_const",
+        const="hard-link",
+        dest="mode",
+        help="Create hard links to model files on the same filesystem",
+    )
+    import_mode_group.add_argument(
+        "--copy",
+        action="store_const",
+        const="copy",
+        dest="mode",
+        help="Copy model files into the primary model directory",
+    )
+    import_parser.set_defaults(mode="symbolic-link")
+    import_parser.add_argument(
+        "--user-repo",
+        type=str,
         default=None,
-        help="Temporary max context window override for this load",
+        metavar="OWNER/NAME",
+        help="Target model name or owner/model path under the primary model directory",
     )
-    load_parser.add_argument(
-        "--ttl",
-        type=int,
-        default=None,
-        help="Temporary idle TTL override in seconds for this load",
-    )
-    load_parser.add_argument(
-        "--kv-bits",
-        type=float,
-        default=None,
-        help="Temporary KV cache quantization bits (2, 2.5, 3, 3.5, 4, 6, 8)",
-    )
-    pin_group = load_parser.add_mutually_exclusive_group()
-    pin_group.add_argument(
-        "--pin",
+    import_parser.add_argument(
+        "--dry-run",
         action="store_true",
-        default=None,
-        dest="pin",
-        help="Temporarily pin the model in memory until unloaded",
+        default=False,
+        help="Preview the resolved format, source files, destination path, and mode without writing to disk",
     )
-    pin_group.add_argument(
-        "--no-pin",
-        action="store_false",
-        default=None,
-        dest="pin",
-        help="Temporarily unpin the model for this load",
+    import_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Overwrite an existing model at the destination path",
     )
-    _add_connection_args(load_parser)
+    import_parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON",
+    )
+    _add_connection_args(import_parser)
+
+    _register_load_parser(subparsers)
 
     unload_parser = subparsers.add_parser(
         "unload",
@@ -2479,14 +2900,23 @@ Example directory structure:
     )
     run_parser.add_argument(
         "model_id",
+        nargs="?",
+        default=None,
         type=str,
-        help="Model ID or repository ID to run (e.g. Qwen3-8B-4bit or owner/model[:QUANT])",
+        help="Model ID or repository ID to run (omit in a TTY to select interactively)",
     )
     run_parser.add_argument(
         "prompt",
         nargs="?",
         default=None,
         help="Optional prompt for one-shot mode (omit for interactive chat)",
+    )
+    run_parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        metavar="NAME_OR_PATH",
+        help="Resume a saved chat session by name (under ~/.omlx/sessions/) or JSON file path",
     )
     run_parser.add_argument(
         "--system",
@@ -2511,6 +2941,55 @@ Example directory structure:
         type=int,
         default=None,
         help="Maximum number of tokens to generate",
+    )
+    run_parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Nucleus sampling probability (0 < top_p <= 1)",
+    )
+    run_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Top-k sampling limit (non-negative integer)",
+    )
+    run_parser.add_argument(
+        "--min-p",
+        type=float,
+        default=None,
+        help="Minimum token probability threshold (0 <= min_p <= 1)",
+    )
+    run_parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=None,
+        help="Repetition penalty (> 0)",
+    )
+    run_parser.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=None,
+        help="Presence penalty (-2 to 2)",
+    )
+    run_parser.add_argument(
+        "--frequency-penalty",
+        type=float,
+        default=None,
+        help="Frequency penalty (-2 to 2)",
+    )
+    run_parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed for reproducible generation",
+    )
+    run_parser.add_argument(
+        "--stop",
+        action="append",
+        default=None,
+        metavar="SEQUENCE",
+        help="Stop sequence (repeatable)",
     )
     run_parser.add_argument(
         "--image",
@@ -2764,6 +3243,8 @@ Example directory structure:
     )
     _add_connection_args(logs_parser)
 
+    _register_profile_template_alias_parsers(subparsers)
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -2805,6 +3286,7 @@ Example directory structure:
             "ls",
             "ps",
             "pull",
+            "import",
             "load",
             "unload",
             "rm",
@@ -2823,6 +3305,7 @@ Example directory structure:
                         "--follow cannot be combined with --file on a rotated log file"
                     )
             from .cli_models import (
+                import_command,
                 load_command,
                 logs_command,
                 ls_command,
@@ -2841,6 +3324,7 @@ Example directory structure:
                 "ls": ls_command,
                 "ps": ps_command,
                 "pull": pull_command,
+                "import": import_command,
                 "load": load_command,
                 "unload": unload_command,
                 "rm": rm_command,
@@ -2852,6 +3336,19 @@ Example directory structure:
                 "logs": logs_command,
             }
             sys.exit(handlers[args.command](args))
+        elif args.command in {"profile", "template", "alias"}:
+            from .cli_profiles import (
+                alias_command,
+                profile_command,
+                template_command,
+            )
+
+            profile_handlers = {
+                "profile": profile_command,
+                "template": template_command,
+                "alias": alias_command,
+            }
+            sys.exit(profile_handlers[args.command](args))
         elif args.command == "quantize":
             sys.exit(quantize_command(args))
         else:

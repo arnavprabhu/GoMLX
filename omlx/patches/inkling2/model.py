@@ -1103,6 +1103,9 @@ class Inkling2Layer(nn.Module):
         self._conv_k = args.sconv_kernel_size
         # A weak proxy: compiled bound methods would make each layer a
         # reference cycle, so a released model would wait for the cyclic GC.
+        self._build_compiled_stages()
+
+    def _build_compiled_stages(self) -> None:
         layer = weakref.proxy(self)
         self._pre_compiled = mx.compile(lambda *a: Inkling2Layer._pre(layer, *a))
         self._post_compiled = mx.compile(lambda *a: Inkling2Layer._post(layer, *a))
@@ -1110,6 +1113,11 @@ class Inkling2Layer(nn.Module):
         # traces instead of reusing those of an unflagged forward of that width.
         self._pre_exact = mx.compile(lambda *a: Inkling2Layer._pre(layer, *a))
         self._post_exact = mx.compile(lambda *a: Inkling2Layer._post(layer, *a))
+
+    def reset_projection_state(self) -> None:
+        self.__dict__.pop("_omlx_loop_bf16", None)
+        self.__dict__.pop("_omlx_norm_w", None)
+        self._build_compiled_stages()
 
     def _pre(self, h, blocks, ks, vs, tau=None, messages=None):
         dtype = h.dtype

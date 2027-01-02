@@ -25,6 +25,7 @@ Reference: vLLM v1 - vllm/v1/core/block_pool.py, vllm/v1/core/kv_cache_utils.py
 from __future__ import annotations
 
 import hashlib
+import heapq
 import logging
 import threading
 import time
@@ -86,6 +87,7 @@ def compute_block_hash(
     token_ids: List[int],
     extra_keys: Optional[Tuple[Any, ...]] = None,
     model_name: Optional[str] = None,
+    cache_revision: str | None = None,
 ) -> BlockHash:
     """
     Compute hash for a block based on its content and parent block.
@@ -98,6 +100,7 @@ def compute_block_hash(
         token_ids: Token IDs in this block
         extra_keys: Additional keys (e.g., LoRA, multimodal)
         model_name: Model name for cache isolation between different models
+        cache_revision: Numerics revision of the KV state.
 
     Returns:
         Content-based hash for this block
@@ -107,6 +110,10 @@ def compute_block_hash(
     # Include model name first to isolate caches between different models
     if model_name:
         hasher.update(model_name.encode("utf-8"))
+
+    if cache_revision:
+        hasher.update(b"\0cache-revision\0")
+        hasher.update(cache_revision.encode("utf-8"))
 
     # Include parent hash for chain
     if parent_hash:
@@ -135,6 +142,7 @@ def compute_block_hash(
 # =============================================================================
 # KVCacheBlock - Following vLLM's design
 # =============================================================================
+
 
 @dataclass
 class CacheBlock:
@@ -195,6 +203,7 @@ class CacheBlock:
 # =============================================================================
 # FreeKVCacheBlockQueue - O(1) Doubly Linked List (vLLM style)
 # =============================================================================
+
 
 class FreeKVCacheBlockQueue:
     """
@@ -333,6 +342,7 @@ class FreeKVCacheBlockQueue:
 # BlockHashToBlockMap - Hash-based prefix cache (vLLM style)
 # =============================================================================
 
+
 class BlockHashToBlockMap:
     """
     Cache mapping block hashes to blocks for prefix caching.
@@ -399,6 +409,7 @@ class BlockHashToBlockMap:
 # =============================================================================
 # BlockTable - Per-request block mapping
 # =============================================================================
+
 
 @dataclass
 class BlockTable:
@@ -468,6 +479,7 @@ class PagedCacheManager:
         self.max_blocks = max_blocks
         self.enable_caching = enable_caching
         self.model_name = model_name
+        self.cache_revision: str | None = None
         self.initial_blocks = initial_blocks
 
         # Warn if model_name is not set (cache isolation may not work)
@@ -499,6 +511,11 @@ class PagedCacheManager:
         # Allocated blocks (for fast lookup)
         self.allocated_blocks: Dict[int, CacheBlock] = {}
 
+        # Lazy min-heap of (last_access, block_id) for idle (ref_count == 0)
+        # blocks remaining in allocated_blocks, enabling O(log N) LRU victim
+        # selection at capacity without scanning allocated_blocks.
+        self._evictable_heap: list[tuple[float, int]] = []
+
         # Reserve null block (block 0) - never freed
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
@@ -528,7 +545,9 @@ class PagedCacheManager:
 
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
-        self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
+        self._tail_index: OrderedDict[BlockHash | None, OrderedDict[BlockHash, int]] = (
+            OrderedDict()
+        )
         # Tails shared across conversations, capped apart from ordinary tails.
         self._shared_tails: set[BlockHash] = set()
 
@@ -577,8 +596,7 @@ class PagedCacheManager:
 
             start_id = self._current_allocated_count
             new_blocks = [
-                CacheBlock(block_id=i)
-                for i in range(start_id, start_id + to_create)
+                CacheBlock(block_id=i) for i in range(start_id, start_id + to_create)
             ]
 
             self.blocks.extend(new_blocks)
@@ -598,6 +616,45 @@ class PagedCacheManager:
     # Block Allocation (vLLM style)
     # =========================================================================
 
+    def _enqueue_evictable(self, block: CacheBlock) -> None:
+        """Record an idle allocated block in the lazy LRU eviction heap.
+
+        Called with ``self._lock`` held.
+        """
+        if (
+            block.is_null
+            or block.ref_count != 0
+            or self.allocated_blocks.get(block.block_id) is not block
+        ):
+            return
+        heapq.heappush(self._evictable_heap, (block.last_access, block.block_id))
+        if len(self._evictable_heap) > max(2 * self.max_blocks, 1024):
+            self._evictable_heap = [
+                (b.last_access, b.block_id)
+                for b in self.allocated_blocks.values()
+                if not b.is_null and b.ref_count == 0
+            ]
+            heapq.heapify(self._evictable_heap)
+
+    def _pop_evictable_victim(self) -> CacheBlock | None:
+        """Pop the least-recently-used idle block from the lazy min-heap.
+
+        Skips stale entries (freed, null, or re-acquired blocks) and re-pushes
+        entries whose ``last_access`` advanced while idle so exact
+        ``(last_access, block_id)`` LRU ordering is preserved.
+        Called with ``self._lock`` held.
+        """
+        while self._evictable_heap:
+            ts, block_id = heapq.heappop(self._evictable_heap)
+            block = self.allocated_blocks.get(block_id)
+            if block is None or block.is_null or block.ref_count != 0:
+                continue
+            if block.last_access != ts:
+                heapq.heappush(self._evictable_heap, (block.last_access, block_id))
+                continue
+            return block
+        return None
+
     def allocate_block(self) -> Optional[CacheBlock]:
         """
         Allocate a new cache block.
@@ -612,15 +669,7 @@ class PagedCacheManager:
                     min(256, self.max_blocks - self._current_allocated_count)
                 )
                 if grown == 0:
-                    victim = min(
-                        (
-                            b
-                            for b in self.allocated_blocks.values()
-                            if not b.is_null and b.ref_count == 0
-                        ),
-                        key=lambda b: (b.last_access, b.block_id),
-                        default=None,
-                    )
+                    victim = self._pop_evictable_victim()
                     if victim is None or not self.evict_block_permanently(
                         victim.block_id
                     ):
@@ -728,7 +777,9 @@ class PagedCacheManager:
             if block.ref_count == 0:
                 # Remove from hash cache
                 if block.block_hash is not None:
-                    self.cached_block_hash_to_block.pop(block.block_hash, block.block_id)
+                    self.cached_block_hash_to_block.pop(
+                        block.block_hash, block.block_id
+                    )
                     self._notify_hash_dropped(block.block_hash)
 
                 # Free-queue blocks carry no hash or token count.
@@ -806,11 +857,7 @@ class PagedCacheManager:
         """
         with self._lock:
             block = self.allocated_blocks.get(block_id)
-            if (
-                block is None
-                or block.is_null
-                or block.block_hash != expected_hash
-            ):
+            if block is None or block.is_null or block.block_hash != expected_hash:
                 return None
             block.ref_count += 1
             block.touch()
@@ -844,6 +891,8 @@ class PagedCacheManager:
 
                     if block.ref_count == 1:
                         self.stats.shared_blocks = max(0, self.stats.shared_blocks - 1)
+                    elif block.ref_count == 0:
+                        self._enqueue_evictable(block)
 
         return released
 
@@ -906,6 +955,7 @@ class PagedCacheManager:
                         block_tokens,
                         extra_keys=block_extra_keys,
                         model_name=self.model_name,
+                        cache_revision=self.cache_revision,
                     )
 
                     # Look up in cache
@@ -965,6 +1015,8 @@ class PagedCacheManager:
             finally:
                 for block in pinned_blocks:
                     block.ref_count = max(0, block.ref_count - 1)
+                    if block.ref_count == 0:
+                        self._enqueue_evictable(block)
 
     # =========================================================================
     # Legacy hash methods (for backwards compatibility)
@@ -998,6 +1050,7 @@ class PagedCacheManager:
                 tokens,
                 extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
 
         with self._lock:
@@ -1037,6 +1090,7 @@ class PagedCacheManager:
                 tokens,
                 extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
 
         with self._lock:
@@ -1062,9 +1116,10 @@ class PagedCacheManager:
                 parent_hash not in self._tail_index
                 and len(self._tail_index) >= _TAIL_INDEX_MAX_PARENTS
             ):
-                self._tail_index.clear()
-                self._shared_tails.clear()
+                _, evicted = self._tail_index.popitem(last=False)
+                self._shared_tails.difference_update(evicted)
             tails = self._tail_index.setdefault(parent_hash, OrderedDict())
+            self._tail_index.move_to_end(parent_hash)
             tails.pop(tail_hash, None)
             tails[tail_hash] = token_count
             if shared:
@@ -1124,6 +1179,7 @@ class PagedCacheManager:
                     extra_key_ranges=extra_key_ranges,
                 ),
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             if tails.get(expected) != length:
                 continue
@@ -1142,8 +1198,10 @@ class PagedCacheManager:
                 block.block_hash = expected
                 self.set_block_token_count(block, length)
                 block.ref_count = 0
+                self._enqueue_evictable(block)
                 self.cached_block_hash_to_block.insert(expected, block)
             tails.move_to_end(expected)
+            self._tail_index.move_to_end(parent_hash)
             return block
         return None
 
@@ -1258,7 +1316,8 @@ class PagedCacheManager:
                 "utilization": stats.allocated_blocks / self.max_blocks,
                 "cache_hit_rate": (
                     stats.hits / (stats.hits + stats.misses)
-                    if (stats.hits + stats.misses) > 0 else 0
+                    if (stats.hits + stats.misses) > 0
+                    else 0
                 ),
             }
 
@@ -1285,9 +1344,7 @@ class PagedCacheManager:
             self._current_allocated_count = initial_count
 
             # Recreate blocks and queue with only initial blocks
-            self.blocks = [
-                CacheBlock(block_id=i) for i in range(initial_count)
-            ]
+            self.blocks = [CacheBlock(block_id=i) for i in range(initial_count)]
             self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
             self.cached_block_hash_to_block.clear()
@@ -1297,6 +1354,7 @@ class PagedCacheManager:
                 self.on_hash_map_cleared()
             self.request_tables.clear()
             self.allocated_blocks.clear()
+            self._evictable_heap.clear()
 
             # Reserve null block
             self.null_block = self.free_block_queue.popleft()
@@ -1386,4 +1444,6 @@ class PagedCacheManager:
     def cold_block_count(self) -> int:
         """Number of blocks with data on paged SSD."""
         with self._lock:
-            return sum(1 for b in self.blocks if b.block_hash is not None and not b.is_null)
+            return sum(
+                1 for b in self.blocks if b.block_hash is not None and not b.is_null
+            )

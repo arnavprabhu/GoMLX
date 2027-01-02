@@ -21,7 +21,6 @@
     [data-theme="dark"] .text-neutral-400 { color: var(--text-muted) !important; }
     [data-theme="dark"] .text-neutral-700 { color: var(--text-secondary) !important; }
     [data-theme="dark"] h2.text-neutral-900 { color: var(--text-primary) !important; }
-    [data-theme="dark"] .placeholder-neutral-400::placeholder { color: var(--text-muted) !important; }
     [data-theme="dark"] button.bg-neutral-900 { background-color: var(--btn-primary) !important; color: var(--btn-primary-text) !important; }
     [data-theme="dark"] button.hover\:bg-neutral-800:hover { background-color: var(--btn-primary-hover) !important; }
     [data-theme="dark"] button.bg-neutral-900 span { color: var(--btn-primary-text) !important; }
@@ -52,7 +51,7 @@
 
         <!-- Setup Card (when no API key configured) -->
         <template x-if="!apiKeyConfigured">
-            <div class="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8 card-hover animate-fade-in-up" style="animation-delay: 0.1s;">
+            <div class="bg-white rounded-2xl shadow-xl border border-neutral-200 p-5 sm:p-8 card-hover animate-fade-in-up" style="animation-delay: 0.1s;">
                 <div class="mb-6 text-center">
                     <h2 class="text-lg font-bold text-neutral-900 mb-1">{{ t('login.setup.heading') }}</h2>
                     <p class="text-xs text-neutral-500">{{ t('login.setup.description') }}</p>
@@ -69,14 +68,14 @@
                         <label for="setup_api_key" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-3">
                             {{ t('login.setup.label_api_key') }}
                         </label>
-                        <div class="flex gap-1.5">
+                        <div class="flex flex-wrap sm:flex-nowrap gap-1.5">
                             {{ ui.credential_input(
                                 id='setup_api_key',
                                 model_expr='apiKey',
                                 autocomplete='off',
                                 type_expr="showSetupKey ? 'text' : 'password'",
                                 placeholder=t('login.setup.placeholder_new'),
-                                cls='flex-1 px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                                cls='flex-1 basis-full sm:basis-0 px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                                 disabled_expr='loading',
                                 required=True,
                                 invalid_expr="error && errorField === 'setup_api_key'",
@@ -88,7 +87,7 @@
                             ) }}
                             <button type="button" @click="showSetupKey = !showSetupKey"
                                     :aria-pressed="showSetupKey ? 'true' : 'false'"
-                                    class="px-2.5 py-3 text-neutral-400 bg-neutral-50
+                                    class="shrink-0 px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
                                            hover:text-neutral-600 transition-colors"
                                     :disabled="loading"
@@ -103,7 +102,7 @@
                             </button>
                             <div class="relative shrink-0">
                                 <button type="button" id="setup_copy_api_key" @click="copySetupKey()"
-                                        class="px-2.5 py-3 text-neutral-400 bg-neutral-50
+                                        class="shrink-0 px-2.5 py-3 text-neutral-400 bg-neutral-50
                                                border border-neutral-200 rounded-lg hover:bg-neutral-100
                                                hover:text-neutral-600 transition-colors
                                                disabled:opacity-50 disabled:cursor-not-allowed"
@@ -126,13 +125,13 @@
                                 >{{ t('login.setup.copied') }}</span>
                             </div>
                             <button type="button" @click="generateRandomKey()"
-                                    class="px-2.5 py-3 text-neutral-400 bg-neutral-50
+                                    class="shrink-0 px-2.5 py-3 text-neutral-400 bg-neutral-50
                                            border border-neutral-200 rounded-lg hover:bg-neutral-100
                                            hover:text-neutral-600 transition-colors"
                                     :disabled="loading"
                                     title="{{ t('login.setup.generate_tooltip') }}"
                                     aria-label="{{ t('login.setup.generate_tooltip') }}">
-                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
+                                <svg aria-hidden="true" focusable="false" class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.21 1.21 0 0 0 1.72 0L21.64 5.36a1.21 1.21 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
                             </button>
                         </div>
                     </div>
@@ -148,7 +147,7 @@
                             autocomplete='off',
                             type_expr="showSetupKey ? 'text' : 'password'",
                             placeholder=t('login.setup.placeholder_confirm'),
-                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                             disabled_expr='loading',
                             required=True,
                             invalid_expr="error && errorField === 'setup_api_key_confirm'",
@@ -235,7 +234,7 @@
                             model_expr='apiKey',
                             autocomplete='current-password',
                             placeholder=t('login.login.placeholder'),
-                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm placeholder-neutral-400 focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
+                            cls='w-full px-4 py-3 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all duration-200',
                             disabled_expr='loading',
                             required=True,
                             invalid_expr='error',

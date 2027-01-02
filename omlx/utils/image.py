@@ -16,7 +16,7 @@ import struct
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from PIL import Image, ImageOps
 
@@ -238,6 +238,17 @@ def load_image(url_or_base64: str, *, field: str = "image_url") -> Image.Image:
     return _load_image_bytes(img_bytes, field=field)
 
 
+def flatten_transparency(image: Image.Image) -> Image.Image:
+    """Composite a transparent image onto white; return any other unchanged."""
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return image
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    flat = Image.new("RGB", rgba.size, "white")
+    flat.paste(rgba, mask=rgba)
+    flat.info = rgba.info
+    return flat
+
+
 def _decode_downscaled(image: Image.Image) -> Image.Image:
     """Decode an opened image to RGB, downscaled to the max side length.
 
@@ -257,6 +268,7 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
                 max(1, math.floor(image.height * scale)),
             ),
         )
+        image = flatten_transparency(image)
         # Resize only in modes where it filters the way RGB conversion
         # followed by resizing would. Pillow resizes "1" and "P" with
         # NEAREST, premultiplies alpha, and does not resize every mode.
@@ -270,7 +282,7 @@ def _decode_downscaled(image: Image.Image) -> Image.Image:
     # Matches mlx-vlm's load_image which calls ImageOps.exif_transpose().
     oriented = ImageOps.exif_transpose(image)
     # Ensure RGB format (RGBA/P/L etc. cause broadcast errors in vision processors)
-    return oriented.convert("RGB")
+    return flatten_transparency(oriented).convert("RGB")
 
 
 def get_image_source_digest(img: Image.Image) -> str | None:
@@ -348,8 +360,8 @@ def _load_image_bytes(
 
 
 def extract_images_from_messages(
-    messages: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Image.Image], List]:
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[Image.Image], list]:
     """Extract images and audio; video parts are rejected.
 
     See :func:`extract_media_from_messages` for models with native video input.

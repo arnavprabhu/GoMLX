@@ -10,23 +10,22 @@ from __future__ import annotations
 import functools
 import logging
 import math
+from collections.abc import Iterator
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
 from ... import checkpoint
-from ...tensors import Linear, from_host, load, to_host
-from ...wire import HostArray
+from ...streaming import Arrays, LayerwiseStage
+from ...tensors import Embedding, Linear, from_host, load, to_host
 from .._kernel_base import rel_l2_error
 from .._stage_base import (
-    BaseStage,
     capture_window,
     device_name,
-    load_embedding,
-    materialize_layer,
     two_pass_warm,
 )
+from ..qwen4_exp.kernels import gather_experts
 from . import ROOT, Config, kernels, read_config, sparse
 
 logger = logging.getLogger("omlx_cuda_helper.minimax_m3_vl")
@@ -36,7 +35,6 @@ _NVFP4_GLOBAL_SCALE = 6.0 * 448.0
 # Largest relative error of a kernel path against its portable twin; a wrong
 # kernel is off by orders of magnitude more.
 _KERNEL_TOLERANCE = 1e-2
-Arrays = dict[str, HostArray]
 
 
 def _dequantize(weight, scales, biases, quant: dict) -> mx.array:
@@ -188,18 +186,8 @@ class _Bank:
                 rhs_indices=experts,
                 sorted_indices=True,
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        bank = self.weight, self.scales, self.biases, self.quant
+        return gather_experts(x, bank, experts)
 
 
 class _MoE:
@@ -489,7 +477,7 @@ class _Layer:
         return h, rows
 
 
-class Stage(BaseStage):
+class Stage(LayerwiseStage):
     def __init__(self, model_dir: str, first: int, last: int):
         self.first, self.last = first, last
         self.device = device_name()
@@ -498,32 +486,32 @@ class Stage(BaseStage):
         names = checkpoint.tensors(model_dir)
         if f"{ROOT}layers.{first}.input_layernorm.weight" not in names:
             raise ValueError(f"{model_dir} is not an MLX-layout MiniMax M3 checkpoint")
-        embed_prefix = f"{ROOT}embed_tokens"
-        embed_names = [n for n in names if n.startswith(embed_prefix + ".")]
-        self.embedding, self.embedding_quant = load_embedding(
-            model_dir, embed_names, config, embed_prefix, first=first
-        )
+        self.embedding = None
+        if first == 0:
+            name = f"{ROOT}embed_tokens"
+            quant = checkpoint.quantization(config, name)
+            self.embedding = Embedding(model_dir, name, quant)
         self.vocab = names[f"{ROOT}embed_tokens.weight"].shape[0] if first == 0 else 0
 
         def load_layer(index: int) -> _Layer:
             prefix = f"{ROOT}layers.{index}."
             wanted = [n for n in names if n.startswith(prefix)]
-            return materialize_layer(
-                lambda: _Layer(load(model_dir, wanted), index, config, cfg)
-            )
+            return _Layer(load(model_dir, wanted), index, config, cfg)
 
-        self._load_layer, self._cfg = load_layer, cfg
-        self.layers = [load_layer(index) for index in range(first, last)]
+        self._cfg = cfg
+        self.load_layers(load_layer)
         self.dtype = self.layers[0].dtype
         self.hidden = self.layers[0].norm.shape[0]
         # Kernels the self-check turned off for every layer of the stage.
         self._off: set[str] = set()
         if kernels.available():
             for layer in self.layers:
-                self._take_kernels(layer)
+                self.take_kernels(layer)
             self._verify_kernels(cfg)
 
-    def _take_kernels(self, layer: _Layer) -> None:
+    def take_kernels(self, layer: _Layer) -> None:
+        if not kernels.available():
+            return
         attention = layer.attention
         attention.kernel = "attention" not in self._off and kernels.covers_attention(
             self._cfg, self.dtype, attention.index
@@ -548,14 +536,15 @@ class Stage(BaseStage):
         key = mx.random.key(0)
         h = mx.random.normal((1, rows, self.hidden), key=key).astype(self.dtype)
         attentions = [layer.attention for layer in self.layers]
-        experts = [layer.mlp for layer in self.layers if layer.moe]
+        experts = [layer.mlp if layer.moe else None for layer in self.layers]
         checks = (
             ("attention", "kernel", attentions, lambda m: m(h, _Cache())[0]),
             ("routed experts", "kernel", experts, lambda m: m(h)),
             ("router", "router_kernel", experts, lambda m: m.gates(h[0])),
         )
         for name, switch, modules, run in checks:
-            module = next((m for m in modules if getattr(m, switch)), None)
+            turns = zip(modules, self.in_turn(len(modules)))
+            module = next((m for m, _ in turns if getattr(m, switch, False)), None)
             if module is None:
                 continue
             try:
@@ -575,7 +564,7 @@ class Stage(BaseStage):
                     name,
                     error,
                 )
-                for other in modules:
+                for other in filter(None, modules):
                     setattr(other, switch, False)
                 self._off.add(name)
         mx.clear_cache()
@@ -599,10 +588,6 @@ class Stage(BaseStage):
 
         return two_pass_warm(_step, synchronize=False)
 
-    def _after_add_layer(self, layer: _Layer) -> None:
-        if kernels.available():
-            self._take_kernels(layer)
-
     def new_job(self, layers: int) -> list[_Cache]:
         return [_Cache() for _ in range(layers)]
 
@@ -619,7 +604,7 @@ class Stage(BaseStage):
             )
         mx.eval([a for c in job for a in (c.keys, c.values, c.index) if a is not None])
 
-    def run(
+    def steps(
         self,
         job: list[_Cache],
         *,
@@ -629,9 +614,10 @@ class Stage(BaseStage):
         inputs: Arrays,
         following: int,
         capture: dict[str, Any] | None,
-    ) -> tuple[Arrays, Arrays]:
+    ) -> Iterator[tuple[Arrays, Arrays] | None]:
         if boundary is None:
-            h = self._embed(mx.array(tokens))[None]
+            assert self.embedding is not None
+            h = self.embedding(tokens)[None]
         else:
             h = from_host(boundary["h"])
         keep = capture_window(capture, start, h.shape[1])
@@ -647,5 +633,6 @@ class Stage(BaseStage):
                 state[f"{i}.ik"] = to_host(index)
             if keep and i in keep:
                 out[f"cap.{i}"] = to_host(h[:, keep[i] :])
+            yield None
         out["h"] = to_host(h)
-        return out, state
+        yield out, state

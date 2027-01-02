@@ -649,6 +649,12 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
     block = engram(block_h, block_ids, verify=True)
     assert mx.array_equal(block.reshape(single.shape), single).item()
+    h = h.astype(mx.bfloat16)
+    fused, by_ops = engram(h, ids), engram(h, ids, mx.zeros((batch, 1), mx.bool_))
+    np.testing.assert_allclose(
+        fused.astype(mx.float32), by_ops.astype(mx.float32), rtol=2**-7, atol=1e-6
+    )
+    assert mx.array_equal(fused[1:2], engram(h[1:2], ids[1:2])).item()
 
 
 @pytest.mark.parametrize(
@@ -681,8 +687,8 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     prompt = rng.integers(3, 60, prompt_length).tolist()
     tokens = rng.integers(3, 60, rows + 1).tolist()   # confirmed token, drafts, next step
     sequential, verified, accepted_only = (model.make_cache() for _ in range(3))
-    for cache in (sequential, verified, accepted_only):
-        mx.eval(model(mx.array([prompt]), cache=cache))
+    for mtp_cache in (sequential, verified, accepted_only):
+        mx.eval(model(mx.array([prompt]), cache=mtp_cache))
     expected = [model(mx.array([[t]]), cache=sequential)[0, -1] for t in tokens[:rows]]
     got = model(mx.array([tokens[:rows]]), cache=verified, n_confirmed=1)
     for j in range(rows):
@@ -732,8 +738,8 @@ def test_requests_verified_together_match_their_batched_decode():
     assert hidden.shape == (2, 3, 3 * model._config.dim)
     for j, want in enumerate(expected):
         assert mx.array_equal(logits[:, j], want).item(), f"row {j}"
-    for cache in together:
-        assert model.mtp_partial_rollback(cache, 1, 2)
+    for mtp_cache in together:
+        assert model.mtp_partial_rollback(mtp_cache, 1, 2)
     for j in range(2):
         decode(accepted_only, j)
     together = batch(together)
@@ -929,7 +935,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
-def _dspark_build(fmt="affine"):
+def _dspark_build(fmt="affine", **overrides):
     return build(
         fmt=fmt,
         vocab_size=4096,
@@ -939,6 +945,7 @@ def _dspark_build(fmt="affine"):
         dspark_noise_token_id=2,
         dspark_target_layer_ids=(2, 3, 4),
         dspark_markov_rank=32,
+        **overrides,
     )
 
 
@@ -982,9 +989,8 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
-    model = _dspark_build("mxfp")
-    c = model._config
+def _release_drafter(**overrides):
+    model = _dspark_build("mxfp", **overrides)
     for stage in model.mtp:
         att, ffn = stage.attn, stage.ffn
         packed, scales = mx.quantize(
@@ -1010,6 +1016,12 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
                 )[:2]
                 setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
     mx.eval(model.parameters())
+    return model
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _release_drafter()
+    c = model._config
     rng = np.random.default_rng(11)
     taps = len(c.dspark_target_layer_ids) * c.dim
     caches = []
@@ -1044,6 +1056,33 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
         got = np.asarray(got.astype(mx.float32))
         want = np.asarray(want.astype(mx.float32))
         assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 3])
+def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
+    model = _release_drafter(dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    c = model._config
+    rng = np.random.default_rng(12)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    rows = mx.array(
+        rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
+    for mtp_cache in (queued, plain):
+        model.dspark_append_context(rows[:, :-4], mtp_cache)
+    verified, anchor, count = rows[:, -4:], mx.array([7]), accepted + 1
+    build = model.dspark_prepare_block(
+        None, verified, mx.array([accepted]), anchor, 3, 3, queued
+    )
+    got = build()
+    model.dspark_commit_block(queued, count)
+    want, _ = model.dspark_forward(
+        verified[:, :count], anchor[None], plain, draft_length=3
+    )
+    assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
+    for ring, other in zip(queued, plain):
+        assert ring.offset == other.offset
+        assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
 
 
 def test_requests_activate_drafting_in_one_forward(monkeypatch):
@@ -1345,7 +1384,9 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
+    ref = mx.stack(
+        [decode_fused.gemv_fp8(x[r].astype(mx.float32), proj)[0] for r in range(16)]
+    )
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
@@ -1363,6 +1404,28 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant():
     for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_packed_head_keeps_every_bf16_value():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(5)
+    values = rng.normal(0, 0.05, (4096, 256)).astype(np.float32)
+    values[rng.random(values.shape) < 5e-4] *= 1e-6
+    values[17, 3], values[4095, 255] = 0.0, -1e-30
+    w = mx.array(values).astype(mx.bfloat16)
+    packed = head.PackedHead.pack(w)
+    x = mx.array(rng.normal(0, 1.0, (16, 256)).astype(np.float32)).astype(mx.bfloat16)
+    np.testing.assert_allclose(
+        packed(x), head.project_logits(x, w), rtol=1e-5, atol=1e-5
+    )
+    for rows in (1, 5):
+        assert mx.array_equal(packed(x)[:rows], packed(x[:rows])).item()
+    columns = mx.eye(256, dtype=mx.bfloat16)
+    assert mx.array_equal(packed(columns), w.astype(mx.float32).T).item()
+    assert mx.allclose(
+        packed(columns, draft=True), w.astype(mx.float32).T, rtol=1 / 16, atol=1e-4
+    ).item()
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
@@ -1562,8 +1625,9 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
 
 def test_compress_block_remainder_carryover_and_verify_state():
     rng = np.random.default_rng(123)
-    c = replace(config(), dim=64, head_dim=32, index_head_dim=32)
+    c = replace(config(), dim=64, head_dim=32, rope_head_dim=32, index_head_dim=32)
     comp = Compressor(c, ratio=4)
+    att = SimpleNamespace(_config=c, compressor=comp)
     x = mx.array(rng.normal(0, 0.5, (1, 8, 64)).astype(np.float32)).astype(mx.bfloat16)
 
     cache_fused = DeepseekV41Cache(compress_ratio=4)
@@ -1577,20 +1641,19 @@ def test_compress_block_remainder_carryover_and_verify_state():
         (5, 8, 1, 0),
     ):
         chunk = x[:, start:end]
-        got = decode_fused._compress_block(comp, chunk, cache_fused, start)
+        got_rows, got_keys = decode_fused._compress_block(
+            att, chunk, cache_fused, start
+        )
         ref = comp(chunk, cache_ref, start)
         if expected_len is None:
-            assert got is None and ref is None
+            assert got_rows is None and got_keys is None and ref is None
         else:
-            assert got is not None and ref is not None
-            assert got.shape == (1, expected_len, 32)
-            assert got.dtype == x.dtype
-            np.testing.assert_allclose(
-                np.asarray(got.astype(mx.float32)),
-                np.asarray(ref.astype(mx.float32)),
-                rtol=1e-5,
-                atol=1e-5,
-            )
+            assert got_rows is not None and got_keys is None and ref is not None
+            ref_rows, ref_keys = decode_fused._cached_rows(att, ref, start // 4)
+            assert ref_keys is None
+            assert got_rows.shape == ref_rows.shape
+            assert got_rows.shape[1] == expected_len
+            assert mx.array_equal(got_rows, ref_rows).item()
         assert cache_fused[4].shape == (1, expected_rem, 32)
         assert cache_fused[5].shape == (1, expected_rem, 32)
         for slot in (4, 5):
@@ -1610,16 +1673,14 @@ def test_compress_block_remainder_carryover_and_verify_state():
         )
 
     comp1 = Compressor(c, ratio=1)
+    att1 = SimpleNamespace(_config=c, compressor=comp1)
     cache1 = DeepseekV41Cache(compress_ratio=1)
     cache1._mtp_verify_state = {}
-    out1 = decode_fused._compress_block(comp1, x[:, :3], cache1, 0)
+    rows1, keys1 = decode_fused._compress_block(att1, x[:, :3], cache1, 0)
     ref1 = comp1(x[:, :3], cache1, 0)
-    np.testing.assert_allclose(
-        np.asarray(out1.astype(mx.float32)),
-        np.asarray(ref1.astype(mx.float32)),
-        rtol=1e-5,
-        atol=1e-5,
-    )
+    ref_rows1, ref_keys1 = decode_fused._cached_rows(att1, ref1, 0)
+    assert keys1 is None and ref_keys1 is None
+    assert mx.array_equal(rows1, ref_rows1).item()
     assert cache1[4] is None and cache1[5] is None
     assert "compressor" not in cache1._mtp_verify_state
 
@@ -1635,13 +1696,14 @@ def test_verify_prepare_assembles_compressor_rollback_state(
         config(),
         dim=64,
         head_dim=32,
+        rope_head_dim=32,
         index_head_dim=32,
         window_size=4,
         compress_ratios=(ratio, 0, 0, 0, 0),
         kv_source_layers=(0,),
     )
     comp = Compressor(c, ratio=ratio)
-    att = SimpleNamespace(_layer=0, compressor=comp)
+    att = SimpleNamespace(_layer=0, _config=c, compressor=comp)
 
     x = mx.array(rng.normal(0, 0.5, (r_n, 64)).astype(np.float32)).astype(mx.bfloat16)
     qr = mx.zeros((r_n, 16), mx.bfloat16)
@@ -1669,13 +1731,13 @@ def test_verify_prepare_assembles_compressor_rollback_state(
     comp(x[None], ref_cache, start)
 
     def fake_compress_index(a, x_tok, _qr_tok, cch, _tok, pos, _cfg):
-        decode_fused._compress_block(a.compressor, x_tok.reshape(1, 1, -1), cch, pos)
+        decode_fused._compress_block(a, x_tok.reshape(1, 1, -1), cch, pos)
         return ("part", pos)
 
     def fake_attention_core(
         a, x_tok, _qr_tok, _q_tok, _pk_tok, cch, _tok, pos, _cs, _sn, _cfg
     ):
-        decode_fused._compress_block(a.compressor, x_tok.reshape(1, 1, -1), cch, pos)
+        decode_fused._compress_block(a, x_tok.reshape(1, 1, -1), cch, pos)
         return mx.zeros((32,), mx.bfloat16)
 
     monkeypatch.setattr(decode_fused, "block_index_ok", lambda _cfg, _s: False)
@@ -1711,6 +1773,8 @@ def test_update_index_keys_delegates_wk_and_latent_start(monkeypatch):
         kv_source_layers=(0,),
     )
     idx = Indexer(c, 0)
+    comp = Compressor(c, ratio=1)
+    att = SimpleNamespace(_config=c, compressor=comp, indexer=idx)
 
     wk_calls = []
     orig_index_wk = decode_fused._index_wk
@@ -1732,13 +1796,13 @@ def test_update_index_keys_delegates_wk_and_latent_start(monkeypatch):
     cache_ref = DeepseekV41Cache(compress_ratio=1)
     shared_fused, shared_ref = {}, {}
 
+    _, init_keys = decode_fused._cached_rows(att, init_latent, 0)
     decode_fused._update_index_keys(
         idx,
-        init_latent,
+        init_keys,
         cache_fused,
         shared_fused,
         0,
-        4,
         1,
         mx.bfloat16,
         key_name="block_index_k",
@@ -1748,17 +1812,20 @@ def test_update_index_keys_delegates_wk_and_latent_start(monkeypatch):
     assert mx.array_equal(cache_fused[3], cache_ref[3]).item()
 
     # CED update: queries start at 6..8, while compressed keys start at latent_start=4.
-    decode_fused._update_index_keys(
-        idx,
+    cache_ced = DeepseekV41Cache(compress_ratio=1)
+    cache_ced[3] = cache_ref[3]
+    shared_ced = {}
+    idx.update_keys(
         ced_latent,
-        cache_fused,
-        shared_fused,
+        cache_ced,
+        shared_ced,
         start=6,
         end=8,
         ratio=1,
         dtype=mx.bfloat16,
         key_name="ced_index_k",
         latent_start=4,
+        wk_fn=lambda lat: decode_fused._index_wk(idx, lat),
     )
     idx.update_keys(
         ced_latent,
@@ -1771,6 +1838,6 @@ def test_update_index_keys_delegates_wk_and_latent_start(monkeypatch):
         latent_start=4,
     )
     assert wk_calls == [(1, 4, 32), (1, 4, 32)]
-    assert cache_fused[3].shape[1] == 8
-    assert mx.array_equal(shared_fused["ced_index_k"], shared_ref["index_k"]).item()
-    assert mx.array_equal(cache_fused[3], cache_ref[3]).item()
+    assert cache_ced[3].shape[1] == 8
+    assert mx.array_equal(shared_ced["ced_index_k"], shared_ref["index_k"]).item()
+    assert mx.array_equal(cache_ced[3], cache_ref[3]).item()

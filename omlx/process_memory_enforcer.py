@@ -1423,11 +1423,23 @@ class ProcessMemoryEnforcer:
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
         # cannot justify a clear; _pool_bytes treats it as an empty pool.
         pool_bytes = self._pool_bytes()
-        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR and not relieves:
+        schedulers = [
+            self._resolve_scheduler(entry)
+            for entry in self._engine_pool._entries.values()
+        ]
+        holds_kept_turn = any(
+            getattr(scheduler, "holds_kept_turn_cache", False) is True
+            for scheduler in schedulers
+        )
+        if (
+            freed_hot <= 0
+            and pool_bytes <= self._POOL_RECLAIM_FLOOR
+            and not relieves
+            and not holds_kept_turn
+        ):
             return 0
         requested = 0
-        for entry in self._engine_pool._entries.values():
-            scheduler = self._resolve_scheduler(entry)
+        for scheduler in schedulers:
             request = getattr(scheduler, "request_pressure_reclaim", None)
             if callable(request):
                 try:
@@ -1437,11 +1449,11 @@ class ProcessMemoryEnforcer:
                     continue
                 requested += 1
         if requested:
+            freed = f"freed_hot={_format_gb(freed_hot)}, " if freed_hot > 0 else ""
             logger.info(
-                "Requested pressure cache reclaim on %d scheduler(s) "
-                "(freed_hot=%s, pool=%s)",
+                "Requested pressure cache reclaim on %d scheduler(s) (%spool=%s)",
                 requested,
-                _format_gb(freed_hot),
+                freed,
                 _format_gb(pool_bytes),
             )
         return requested
@@ -2080,16 +2092,16 @@ class ProcessMemoryEnforcer:
                 finally:
                     if not unload_completed:
                         async with self._engine_pool._lock:
-                            entry = self._engine_pool._entries.get(victim_target)
-                            if (
-                                entry is not None
-                                and entry.engine is not None
-                                and entry.pending_unload_reason
-                                == "memory pressure eviction"
+                            self._engine_pool._clear_pending_unload_locked(
+                                victim_target,
+                                reason="memory pressure eviction",
+                            )
+                            if self._engine_pool._can_claim_pending_unload_locked(
+                                victim_target
                             ):
-                                entry.pending_unload_reason = None
-                                entry.pending_unload_allow_pinned = False
-                                entry.abort_requested = False
+                                self._engine_pool._schedule_pending_unload_locked(
+                                    victim_target
+                                )
                 continue
 
             if busy_target is not None:

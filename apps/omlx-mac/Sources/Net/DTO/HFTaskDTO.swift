@@ -94,6 +94,12 @@ struct HFTaskDTO: Codable, Equatable, Sendable, Identifiable {
     var isActive: Bool {
         statusEnum == .pending || statusEnum == .downloading || statusEnum == .paused
     }
+    /// Whether the task is still making server-side progress and requires
+    /// live polling. Paused tasks remain in `ActiveDownloadsSection` via
+    /// `isActive`, but do not need periodic refreshes while idle.
+    var requiresPolling: Bool {
+        statusEnum == .pending || statusEnum == .downloading
+    }
 
     var isHuggingFaceAuthError: Bool {
         let lower = error.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

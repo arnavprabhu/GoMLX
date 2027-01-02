@@ -9,6 +9,7 @@ Used by reasoning models like DeepSeek R1, Qwen3/3.5, MiniMax that wrap
 their chain-of-thought reasoning in <think>...</think> tags.
 """
 
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from ..utils.tokenizer import is_gemma4_model, is_qwen3_model
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
 _CLOSE_TAG = "</think>"
-_OPEN_LEN = len(_OPEN_TAG)   # 7
+_OPEN_LEN = len(_OPEN_TAG)  # 7
 _CLOSE_LEN = len(_CLOSE_TAG)  # 8
 _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
@@ -46,9 +47,9 @@ def normalize_think_tags(text: str) -> str:
 
 
 # Regex for non-streaming extraction (complete text)
-_THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
+_THINKING_PATTERN = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 # Handle case where <think> is missing but </think> is present
-_THINKING_TAIL_PATTERN = re.compile(r'^(.*?)</think>', re.DOTALL)
+_THINKING_TAIL_PATTERN = re.compile(r"^(.*?)</think>", re.DOTALL)
 
 
 def _safe_tokenizer_attr(tokenizer, attr: str, default=None):
@@ -118,6 +119,9 @@ _TURN_START_TAGS = (
     "<|start_header_id|>",
     "<start_of_turn>",
     "<｜Assistant｜>",
+    "[/INST]",
+    "[/TOOL_RESULTS]",
+    "[/SYSTEM_PROMPT]",
 )
 
 
@@ -169,15 +173,11 @@ def prompt_opens_thinking(
     in the visible tag. When the caller already has prompt ids from the same
     tokenizer path as the scheduler, those ids are authoritative.
     """
-    think_tag = (
-        _safe_tokenizer_attr(tokenizer, "think_start", _OPEN_TAG) or _OPEN_TAG
-    )
+    think_tag = _safe_tokenizer_attr(tokenizer, "think_start", _OPEN_TAG) or _OPEN_TAG
     if tokenizer is None:
         return prompt.rstrip().endswith(think_tag), think_tag
 
-    think_start_id = _single_token_id(
-        _safe_tokenizer_attr(tokenizer, "think_start_id")
-    )
+    think_start_id = _single_token_id(_safe_tokenizer_attr(tokenizer, "think_start_id"))
     if think_start_id is None:
         think_start_id = _convert_token_to_id(tokenizer, think_tag)
     if think_start_id is None:
@@ -279,7 +279,7 @@ def extract_thinking(
         if not match:
             break
         thinking_parts.append(match.group(1))
-        remaining = remaining[:match.start()] + remaining[match.end():]
+        remaining = remaining[: match.start()] + remaining[match.end() :]
 
     if (truncated or thinking_parts) and _OPEN_TAG in remaining:
         before, after = remaining.split(_OPEN_TAG, 1)
@@ -291,19 +291,19 @@ def extract_thinking(
         return (thinking, remaining.strip())
 
     # Handle partial: content before </think> without <think> tag
-    if '</think>' in text and '<think>' not in text:
+    if "</think>" in text and "<think>" not in text:
         match = _THINKING_TAIL_PATTERN.match(text)
         if match:
             thinking = match.group(1).strip()
-            remaining = text[match.end():].strip()
+            remaining = text[match.end() :].strip()
             return (thinking, remaining)
 
     # Malformed: <think> opened but never closed. Drop the open tag and
     # treat the remainder as content so the answer body is not empty.
-    if '<think>' in text and '</think>' not in text:
-        idx = text.index('<think>')
+    if "<think>" in text and "</think>" not in text:
+        idx = text.index("<think>")
         before = text[:idx]
-        after = text[idx + _OPEN_LEN:]
+        after = text[idx + _OPEN_LEN :]
         return ("", (before + after).strip())
 
     return ("", text)
@@ -410,7 +410,7 @@ class ThinkingParser:
             if self._tags_done:
                 content_out.append(text[i:])
                 break
-            if text[i] == '<':
+            if text[i] == "<":
                 # Check if this could be a tag start
                 remaining = text[i:]
 
@@ -418,7 +418,11 @@ class ThinkingParser:
                 # which also takes the scheduler's prefix of a prompt-opened block.
                 can_open = not self._leading_only or not self._text_seen
                 matched_open = next(
-                    (tag for tag in _OPEN_TAGS if can_open and remaining.startswith(tag)),
+                    (
+                        tag
+                        for tag in _OPEN_TAGS
+                        if can_open and remaining.startswith(tag)
+                    ),
                     None,
                 )
                 if matched_open is not None:
@@ -444,9 +448,9 @@ class ThinkingParser:
                 # Not a tag, emit the '<' as regular content
                 self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append('<')
+                    thinking_out.append("<")
                 else:
-                    content_out.append('<')
+                    content_out.append("<")
                     if self._leading_only:
                         self._tags_done = True
                 i += 1
@@ -548,6 +552,81 @@ class ThinkingParser:
         return False
 
 
+_BYTE_FALLBACK_PIECE = re.compile(r"(?:<0x[0-9A-Fa-f]{2}>)+")
+_BYTE_FALLBACK_BYTE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+
+
+def _decoder_is_byte_level(state: dict) -> bool:
+    return state["type"] == "ByteLevel" or any(
+        _decoder_is_byte_level(item) for item in state.get("decoders", ())
+    )
+
+
+def _tokenizer_byte_decoder(tokenizer) -> dict[str, int] | None:
+    from mlx_lm.tokenizer_utils import _byte_decoder
+
+    byte_decoder = _safe_tokenizer_attr(tokenizer, "byte_decoder")
+    if isinstance(byte_decoder, dict) and byte_decoder:
+        return byte_decoder
+    backend = _safe_tokenizer_attr(tokenizer, "backend_tokenizer")
+    decoder = _safe_tokenizer_attr(backend, "decoder")
+    getstate = _safe_tokenizer_attr(decoder, "__getstate__")
+    try:
+        state = json.loads(getstate())
+    except Exception:
+        return None
+    return _byte_decoder() if _decoder_is_byte_level(state) else None
+
+
+class BudgetTokenPieces:
+    """Token id -> piece lookup for the thinking budget's UTF-8 wait.
+
+    Returns raw ``bytes`` for SentencePiece ``<0xNN>`` pieces and byte-level
+    BPE pieces, and text for everything else, added tokens included.
+    """
+
+    def __init__(self, tokenizer):
+        self._tokenizer = tokenizer
+        self._byte_decoder = _tokenizer_byte_decoder(tokenizer)
+        added = _safe_tokenizer_attr(tokenizer, "added_tokens_decoder")
+        self._added_ids = frozenset(added) if isinstance(added, dict) else frozenset()
+
+    def _piece_to_bytes(self, token: str, token_id: int) -> bytes | None:
+        if _BYTE_FALLBACK_PIECE.fullmatch(token) is not None:
+            return bytes(
+                int(match.group(1), 16) for match in _BYTE_FALLBACK_BYTE.finditer(token)
+            )
+        if self._byte_decoder and token and token_id not in self._added_ids:
+            try:
+                return bytes(self._byte_decoder[char] for char in token)
+            except (KeyError, TypeError, ValueError):
+                pass
+        return None
+
+    def __call__(self, token_id: int) -> str | bytes | None:
+        try:
+            token = self._tokenizer.convert_ids_to_tokens(token_id)
+            if isinstance(token, bytes):
+                return token
+            if isinstance(token, str):
+                byte_piece = self._piece_to_bytes(token, token_id)
+                return byte_piece if byte_piece is not None else token
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+
+        try:
+            decoded = self._tokenizer.decode([token_id], skip_special_tokens=False)
+            return decoded if isinstance(decoded, (str, bytes)) else None
+        except TypeError:
+            try:
+                decoded = self._tokenizer.decode([token_id])
+                return decoded if isinstance(decoded, (str, bytes)) else None
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+
 class ThinkingBudgetProcessor:
     """Logits processor that enforces a thinking token budget.
 
@@ -621,6 +700,10 @@ class ThinkingBudgetProcessor:
 
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            self._accepted_up_to = len(tokens)
+            return logits
+
         import mlx.core as mx
 
         # In new mlx-lm API, tokens is the full history list.
@@ -831,6 +914,8 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            return True
         if self._done and not self._can_reenter_after_done():
             return True
         if self._done or not self._in_thinking:
@@ -839,7 +924,7 @@ class ThinkingBudgetProcessor:
         return self._thinking_tokens + positions < self._budget
 
 
-_THINKING_OFF_EFFORTS = frozenset({"none", "off"})
+_THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
 
 
 def is_thinking_off_effort(value: object) -> bool:
@@ -853,19 +938,10 @@ def merge_reasoning_effort_chat_template_kwargs(
 ) -> dict[str, object] | None:
     """Forward an API reasoning effort without overriding explicit template kwargs.
 
-    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
-    the template's off switch (``enable_thinking=False``). The effort is still
-    forwarded for templates that read it directly and ignore ``enable_thinking``.
-    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
-    kwargs still wins.
+    An explicit ``reasoning_effort`` in the template kwargs still wins.
     """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
-        if (
-            is_thinking_off_effort(reasoning_effort)
-            and "reasoning_effort" not in merged
-        ):
-            merged.setdefault("enable_thinking", False)
         merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 

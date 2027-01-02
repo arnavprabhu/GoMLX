@@ -156,6 +156,9 @@ def build_nax_sparse_mla_512(
     sink_init: str = "",
     pe_setup: str = "",
     pe_qk: str = "",
+    qk_q_setup: str = "",
+    q0_var: str = "qr0",
+    q1_var: str = "qr1",
 ) -> str:
     """Build 512-dim 128-slot NAX sparse attention source for DSV4 and GLM/Hy4."""
     return f"""
@@ -239,9 +242,9 @@ def build_nax_sparse_mla_512(
             }}
             _Pragma("clang loop unroll_count(4)")
             for (short kk = 0; kk < D; kk += 16) {{
-                for (short j = 0; j < 4; ++j) {{
-                    qa[j] = qr0[kk + j];
-                    qa[4 + j] = qr1[kk + j];
+{qk_q_setup}                for (short j = 0; j < 4; ++j) {{
+                    qa[j] = {q0_var}[kk + j];
+                    qa[4 + j] = {q1_var}[kk + j];
                 }}
                 for (short tn = 0; tn < 2; ++tn)
                     for (short i = 0; i < 2; ++i)
@@ -760,6 +763,9 @@ def build_sdpa_pass2_source(*, gated: bool = False, rows_indexed: bool = False) 
 
     for (int b = 0; b < BLOCKS / BN; ++b) {{
         U factor = fast::exp(mp[simd_gid] - max_score);
+        if constexpr (metal::is_same_v<T, half>) {{
+            factor *= sp[simd_gid];
+        }}
         for (int i = 0; i < elem_per_thread; i++) {{
             o[i] += factor * static_cast<U>(pp[i]);
         }}

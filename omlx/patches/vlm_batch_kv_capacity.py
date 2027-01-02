@@ -204,6 +204,8 @@ class _CapacityMethods:
                 base = width
             self._grow(keys, values, base, base + n_steps * self.step)
 
+        # mlx: an offset that no layer reads keeps one buffer per step until it is evaluated.
+        keys = mx.depends(keys, self.offset)
         self.offset += keys.shape[2]
         self._idx += keys.shape[2]
         # Index the whole bank: a slice assignment into a live-row view copies it.
@@ -525,13 +527,14 @@ class _CapacityMethods:
 
         return cache
 
-    def extract(self, idx):
-        padding = self.left_padding.tolist()[idx]
+    def extract(self, idx, start=0):
+        padding = self.left_padding.tolist()[idx] + start
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
-        if isinstance(self, LMBatchKVCache):
-            cache = LMKVCache()
+        lm_batch = isinstance(self, LMBatchKVCache)
+        if lm_batch or self._keys.shape[0] == 1:
+            cache = LMKVCache() if lm_batch else KVCache()
             cache.keys = row_keys
             cache.values = row_values
             views = self.__dict__.setdefault("_views", [])

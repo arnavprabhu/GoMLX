@@ -40,6 +40,10 @@ def _copy_packaging_fixture(tmp_path: Path) -> Path:
         tmp_path / ".github" / "workflows" / "build-dmg.yml",
     )
     shutil.copy2(
+        REPO_ROOT / ".github" / "workflows" / "ci.yml",
+        tmp_path / ".github" / "workflows" / "ci.yml",
+    )
+    shutil.copy2(
         REPO_ROOT / "packaging" / "venvstacks.toml",
         tmp_path / "packaging" / "venvstacks.toml",
     )
@@ -106,6 +110,65 @@ def test_fails_when_build_dmg_hardcodes_nanobind_or_mlx(tmp_path: Path) -> None:
     assert len(errors) == 1
     assert ".github/workflows/build-dmg.yml:" in errors[0]
     assert "hardcoded nanobind/mlx pin" in errors[0]
+
+
+def test_fails_when_ci_hardcodes_uv_pin(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    wf.write_text(
+        wf.read_text(encoding="utf-8") + '\n          pip install "uv==0.13.5"\n',
+        encoding="utf-8",
+    )
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert len(errors) == 1
+    assert ".github/workflows/ci.yml:" in errors[0]
+    assert "hardcoded uv pin" in errors[0]
+
+
+@pytest.mark.parametrize("token", ["pyproject.toml", "dependency-groups"])
+def test_fails_when_ci_omits_pyproject_or_dependency_groups(
+    tmp_path: Path, token: str
+) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    text = wf.read_text(encoding="utf-8")
+    updated = text.replace(token, "removed-reference")
+    assert updated != text
+    wf.write_text(updated, encoding="utf-8")
+
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert errors == [
+        ".github/workflows/ci.yml must read [dependency-groups] from pyproject.toml"
+    ]
+
+
+def test_fails_when_pyproject_dev_group_omits_uv(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    pyproject = repo / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    updated = text.replace('    "uv==0.14.0",\n', "", 1)
+    assert updated != text
+    pyproject.write_text(updated, encoding="utf-8")
+
+    errors = checker.check_ci_lint_no_hardcoded_pins(repo)
+    assert errors == [
+        "pyproject.toml [dependency-groups].dev must declare a uv requirement"
+    ]
+
+
+def test_ci_uv_pin_check_ignores_uvicorn_and_comments(tmp_path: Path) -> None:
+    checker = _load_checker()
+    repo = _copy_packaging_fixture(tmp_path)
+    wf = repo / ".github" / "workflows" / "ci.yml"
+    wf.write_text(
+        wf.read_text(encoding="utf-8")
+        + '\n          # "uv==0.13.5"\n          echo "uvicorn==0.23.0"\n',
+        encoding="utf-8",
+    )
+    assert checker.check_ci_lint_no_hardcoded_pins(repo) == []
 
 
 def test_fails_when_mlx_audio_commits_diverge(tmp_path: Path) -> None:
@@ -177,7 +240,7 @@ def test_exclude_newer_resolution_invokes_uv_without_git_urls(tmp_path: Path) ->
     assert cmd[6] == "aarch64-apple-darwin"
     assert cmd[7:9] == ["--python-version", "3.11"]
     assert cmd[9] == "--exclude-newer"
-    assert cmd[10] == "2026-12-14T00:00:00Z"
+    assert cmd[10] == "2026-12-19T00:00:00Z"
 
     env = captured["env"]
     assert isinstance(env, dict)
@@ -185,7 +248,7 @@ def test_exclude_newer_resolution_invokes_uv_without_git_urls(tmp_path: Path) ->
 
     reqs = captured["reqs"]
     assert isinstance(reqs, list)
-    assert "mlx==0.32.5" in reqs
+    assert "mlx==0.33.0" in reqs
     assert "ddgs==9.16.1" in reqs
     assert "wsproto==1.3.2" in reqs
     assert "zeroconf==0.154.1" in reqs
@@ -203,7 +266,7 @@ def test_fails_when_exclude_newer_cutoff_is_stale(
     stale_cutoff = "2026-04-23T00:00:00Z"
     template.write_text(
         template.read_text(encoding="utf-8").replace(
-            'exclude-newer = "2026-12-14T00:00:00Z"',
+            'exclude-newer = "2026-12-19T00:00:00Z"',
             f'exclude-newer = "{stale_cutoff}"',
         ),
         encoding="utf-8",
@@ -240,7 +303,7 @@ def test_fails_when_exclude_newer_is_invalid_even_offline(tmp_path: Path) -> Non
     template = repo / "packaging" / "venvstacks.toml"
     template.write_text(
         template.read_text(encoding="utf-8").replace(
-            'exclude-newer = "2026-12-14T00:00:00Z"',
+            'exclude-newer = "2026-12-19T00:00:00Z"',
             'exclude-newer = "not-a-date"',
         ),
         encoding="utf-8",

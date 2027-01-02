@@ -12,8 +12,10 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Optional
 
 import requests
 
@@ -25,10 +27,13 @@ from .hf_downloader import (
     DownloadStatus,
     DownloadTask,
     _BaseDownloader,
+    _describe_repo_files,
     _format_model_size,
     _format_param_count,
     _SpeedMeter,
     _WireSpeedMeter,
+    extract_model_capabilities,
+    parse_capabilities_param,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,7 +209,60 @@ def _estimate_params_from_config(config: Optional[dict]) -> int:
     return total
 
 
-async def _fetch_model_config(model_id: str) -> Optional[dict]:
+def _apply_ms_api_token(api: object, token: str | None) -> None:
+    """Attach a per-request Bearer token to a HubApi instance without mutating globals."""
+    if not token:
+        return
+    existing = getattr(api, "headers", None)
+    headers = dict(existing) if isinstance(existing, dict) else {}
+    headers["Authorization"] = f"Bearer {token}"
+    api_obj: Any = api
+    api_obj.headers = headers
+
+
+def _detect_ms_model_format(entry: dict, repo_id: str) -> str | None:
+    """Detect explicit model format ('gguf' or 'mlx') from metadata or repo naming."""
+    tokens: set[str] = set()
+    for field in ("Tags", "Libraries", "Frameworks"):
+        raw = entry.get(field)
+        if isinstance(raw, str):
+            tokens.update(t.strip().lower() for t in raw.split(",") if t.strip())
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    tokens.add(item.strip().lower())
+    repo_lower = repo_id.lower()
+    if "gguf" in tokens or "gguf" in repo_lower:
+        return "gguf"
+    if "mlx" in tokens or "mlx" in repo_lower:
+        return "mlx"
+    return None
+
+
+def _timestamp_sort_key(value: object) -> float | None:
+    """Parse a ModelScope timestamp (epoch s/ms or ISO string) into epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        return ts / 1000.0 if ts > 1e12 else ts
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            ts = float(raw)
+            return ts / 1000.0 if ts > 1e12 else ts
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+async def _fetch_model_config(model_id: str, token: str | None = None) -> dict | None:
     """Fetch and parse a model's config.json from ModelScope.
 
     Returns None on any error (network, non-200, non-JSON) so callers can
@@ -219,9 +277,12 @@ async def _fetch_model_config(model_id: str) -> Optional[dict]:
         f"{endpoint}/api/v1/models/{model_id}/repo"
         f"?FilePath=config.json&Revision=master"
     )
+    req_kwargs: dict[str, Any] = {"timeout": _MS_API_TIMEOUT}
+    if token:
+        req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
     try:
         resp = await asyncio.wait_for(
-            asyncio.to_thread(requests.get, url, timeout=_MS_API_TIMEOUT),
+            asyncio.to_thread(requests.get, url, **req_kwargs),
             timeout=_MS_API_TIMEOUT + 5,
         )
         if resp.status_code != 200:
@@ -309,6 +370,37 @@ async def _enrich_ms_entry(entry: dict, sem: asyncio.Semaphore) -> dict:
     return entry
 
 
+def _extract_ms_raw_metadata(entry: dict) -> tuple[str | None, list[str]]:
+    """Collect pipeline_tag and tag strings from a raw ModelScope entry."""
+    pipeline_tag = entry.get("PipelineTag") or entry.get("pipeline_tag")
+    if not isinstance(pipeline_tag, str):
+        pipeline_tag = None
+
+    raw_tags: list[str] = []
+    for field in ("Tags", "tags", "Tasks", "tasks"):
+        items = entry.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                raw_tags.append(item)
+            elif isinstance(item, dict):
+                name = item.get("Name") or item.get("name") or item.get("Task")
+                if isinstance(name, str) and name.strip():
+                    raw_tags.append(name)
+
+    for field in ("Task", "task", "Domain", "domain"):
+        val = entry.get(field)
+        if isinstance(val, str) and val.strip():
+            raw_tags.append(val)
+        elif isinstance(val, dict):
+            name = val.get("Name") or val.get("name")
+            if isinstance(name, str) and name.strip():
+                raw_tags.append(name)
+
+    return pipeline_tag, raw_tags
+
+
 def _parse_ms_model_entry(entry: dict) -> dict:
     """Parse a ModelScope API model entry into a normalized dict.
 
@@ -332,10 +424,29 @@ def _parse_ms_model_entry(entry: dict) -> dict:
     likes = entry.get("Likes") or entry.get("Stars") or 0
     # StorageSize is the total size in bytes
     size = entry.get("StorageSize") or 0
+    created_at = (
+        entry.get("CreatedTime")
+        or entry.get("GmtCreate")
+        or entry.get("created_at")
+        or ""
+    )
+    updated_at = (
+        entry.get("LastUpdatedTime")
+        or entry.get("GmtModified")
+        or entry.get("UpdatedTime")
+        or entry.get("updated_at")
+        or ""
+    )
+    pipeline_tag, raw_tags = _extract_ms_raw_metadata(entry)
+    capabilities = extract_model_capabilities(
+        pipeline_tag=pipeline_tag,
+        tags=raw_tags,
+    )
 
     return {
         "repo_id": model_id,
         "name": name or model_id.split("/")[-1],
+        "capabilities": capabilities,
         "downloads": downloads,
         "likes": likes,
         "trending_score": 0,
@@ -343,6 +454,9 @@ def _parse_ms_model_entry(entry: dict) -> dict:
         "size_formatted": _format_model_size(size) if size > 0 else "",
         "params": None,
         "params_formatted": None,
+        "model_format": _detect_ms_model_format(entry, model_id),
+        "created_at": created_at,
+        "updated_at": updated_at,
     }
 
 
@@ -527,44 +641,109 @@ class MSDownloader(_BaseDownloader):
         sort: str = "trending",
         limit: int = 100,
         mlx_only: bool = True,
+        model_format: str | None = None,
+        capabilities: list[str] | str | None = None,
     ) -> dict:
         """Search models on ModelScope.
 
-        When mlx_only is True, uses SDK to list models from mlx-community
-        and filters by query string. When False, uses REST API to search
-        across all organizations.
+        When resolved format is ``mlx``, uses SDK to list models from
+        mlx-community and filters by query string. When ``gguf`` or ``all``,
+        uses REST API to search across all organizations and filters GGUF
+        candidates when ``model_format == "gguf"``.
 
         Args:
             query: Search query string.
-            sort: Sort order (trending/downloads/created/updated).
+            sort: Sort order (trending/downloads/created/updated/most_params/
+                least_params/largest/smallest).
             limit: Maximum number of results to return.
-            mlx_only: If True, restrict to mlx-community organization.
+            mlx_only: Legacy flag; if model_format is None, True means 'mlx'
+                and False means 'all'.
+            model_format: Optional format filter ('mlx', 'gguf', 'all').
+            capabilities: Optional list or comma-separated capability filter
+                (vision, tools, reasoning, embedding). Models must match all.
 
         Returns:
             Dict with 'models' list and 'total' count.
         """
+        resolved_format = (
+            model_format if model_format is not None else ("mlx" if mlx_only else "all")
+        )
+        requested_caps = parse_capabilities_param(capabilities)
         models_data = await MSDownloader._list_raw_models(
-            mlx_only=mlx_only, page_size=200, query=query
+            mlx_only=(resolved_format == "mlx"), page_size=200, query=query
         )
         if models_data is None:
             return {"models": [], "total": 0}
 
-        # Filter by query string (case-insensitive)
+        # Filter by query string (case-insensitive) and requested model format
         query_lower = query.lower()
         filtered = []
         for entry in models_data:
             name = entry.get("Name", "")
-            if query_lower in name.lower():
-                m = _parse_ms_model_entry(entry)
-                filtered.append(m)
+            if query_lower not in name.lower():
+                continue
+            m = _parse_ms_model_entry(entry)
+            if resolved_format == "gguf" and m.get("model_format") != "gguf":
+                continue
+            if requested_caps and not all(
+                cap in m["capabilities"] for cap in requested_caps
+            ):
+                continue
+            filtered.append(m)
 
-        # Sort results
+        # Enrich size/params with bounded concurrency when sorting by them
+        if sort in ("most_params", "least_params", "largest", "smallest") and filtered:
+            sem = asyncio.Semaphore(_ENRICH_CONCURRENCY)
+            enriched = await asyncio.gather(
+                *(_enrich_ms_entry(m, sem) for m in filtered),
+                return_exceptions=True,
+            )
+            filtered = [m for m in enriched if isinstance(m, dict)]
+
+        # Sort results across all 8 CLI sort modes
         if sort == "downloads":
-            filtered.sort(key=lambda x: x.get("downloads", 0), reverse=True)
+            filtered.sort(key=lambda x: x.get("downloads") or 0, reverse=True)
         elif sort == "created":
-            pass  # Keep original order (newest first by default)
+            filtered.sort(
+                key=lambda x: (
+                    (1, ts)
+                    if (ts := _timestamp_sort_key(x.get("created_at"))) is not None
+                    else (0, 0.0)
+                ),
+                reverse=True,
+            )
         elif sort == "updated":
-            pass  # Keep original order
+            filtered.sort(
+                key=lambda x: (
+                    (1, ts)
+                    if (ts := _timestamp_sort_key(x.get("updated_at"))) is not None
+                    else (0, 0.0)
+                ),
+                reverse=True,
+            )
+        elif sort == "most_params":
+            filtered.sort(
+                key=lambda x: (
+                    (1, x["params"]) if (x.get("params") or 0) > 0 else (0, 0)
+                ),
+                reverse=True,
+            )
+        elif sort == "least_params":
+            filtered.sort(
+                key=lambda x: (
+                    (0, x["params"]) if (x.get("params") or 0) > 0 else (1, 0)
+                )
+            )
+        elif sort == "largest":
+            filtered.sort(
+                key=lambda x: ((1, x["size"]) if (x.get("size") or 0) > 0 else (0, 0)),
+                reverse=True,
+            )
+        elif sort == "smallest":
+            filtered.sort(
+                key=lambda x: ((0, x["size"]) if (x.get("size") or 0) > 0 else (1, 0))
+            )
+        # 'trending' preserves original API ordering
 
         # Limit results
         results = filtered[:limit]
@@ -575,11 +754,17 @@ class MSDownloader(_BaseDownloader):
         }
 
     @staticmethod
-    async def get_model_info(model_id: str) -> dict:
+    async def get_model_info(
+        model_id: str,
+        local_dir: Path | None = None,
+        token: str | None = None,
+    ) -> dict:
         """Fetch detailed model information from ModelScope.
 
         Args:
             model_id: ModelScope model ID (e.g., "qwen/Qwen2.5-7B-Instruct-MLX").
+            local_dir: Optional local folder to mark files already downloaded.
+            token: Optional per-request ModelScope token for private repos.
 
         Returns:
             Dict with model details including description, files, tags, etc.
@@ -587,6 +772,7 @@ class MSDownloader(_BaseDownloader):
         api = _get_ms_api()
         if api is None:
             raise RuntimeError("ModelScope SDK not available")
+        _apply_ms_api_token(api, token)
 
         # Get model metadata
         model_data = await asyncio.wait_for(
@@ -615,7 +801,7 @@ class MSDownloader(_BaseDownloader):
                 timeout=_MS_API_TIMEOUT,
             )
             for f in file_list or []:
-                fname = f.get("Name") or f.get("Path", "")
+                fname = f.get("Path") or f.get("Name", "")
                 fsize = f.get("Size") or 0
                 if isinstance(fsize, str):
                     try:
@@ -635,16 +821,27 @@ class MSDownloader(_BaseDownloader):
         except Exception as e:
             logger.warning(f"Could not fetch file list for {model_id}: {e}")
 
+        layout = await asyncio.to_thread(_describe_repo_files, files, local_dir)
+
+        # Estimate parameter count from config.json (without touching _ENRICH_CACHE)
+        config = await _fetch_model_config(model_id, token=token)
+        estimated_params = _estimate_params_from_config(config)
+        params = estimated_params if estimated_params > 0 else None
+        params_formatted = _format_param_count(params) if params else None
+
         # Fetch model card (README.md) content
         model_card = ""
         try:
             endpoint = _get_ms_endpoint()
             readme_url = f"{endpoint}/api/v1/models/{model_id}/repo?FilePath=README.md&Revision=master"
+            req_kwargs: dict[str, Any] = {"timeout": _MS_API_TIMEOUT}
+            if token:
+                req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
             resp = await asyncio.wait_for(
                 asyncio.to_thread(
                     requests.get,
                     readme_url,
-                    timeout=_MS_API_TIMEOUT,
+                    **req_kwargs,
                 ),
                 timeout=_MS_API_TIMEOUT + 5,
             )
@@ -667,10 +864,11 @@ class MSDownloader(_BaseDownloader):
             "model_card": model_card,
             "description": model_data.get("Description", ""),
             "files": files,
+            "layout": layout,
             "tags": tags,
             "pipeline_tag": model_data.get("Task", ""),
-            "params": None,
-            "params_formatted": None,
+            "params": params,
+            "params_formatted": params_formatted,
             "size": total_file_size,
             "size_formatted": (
                 _format_model_size(total_file_size) if total_file_size > 0 else ""

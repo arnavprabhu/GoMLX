@@ -120,6 +120,16 @@ def _rms_norm_sigmoid_gate(x, gate, *, eps):
     return (normed * mx.sigmoid(gate.astype(mx.float32))).astype(x.dtype)
 
 
+def _ngram_gate(layer, hidden, keys, values):
+    streams = (*hidden.shape[:-1], layer.hc_count, layer.hidden_size)
+    k = layer.norm_key(keys).reshape(streams)
+    q = layer.norm_query(hidden).reshape(streams)
+    gate = (k * q).sum(axis=-1, keepdims=True) / layer.hidden_size**0.5
+    gate = mx.sign(gate) * mx.sqrt(mx.maximum(mx.abs(gate), 1e-6))
+    gated = (mx.sigmoid(gate) * values[..., None, :]).reshape(hidden.shape)
+    return gated, layer.norm_conv(gated)
+
+
 _MUSE_SPARK_MODULES = ("mlx_lm.models.muse_spark", "mlx_vlm.models.muse_spark.language")
 _MUSE_SPARK_KERNELS = {
     "norm_add_norm": _norm_add_norm,
@@ -155,7 +165,7 @@ def _gpu_hidden(module):
 
 
 _V41 = "omlx.patches.deepseek_v41."
-_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection")
+_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection", "engram")
 _V41_ACTIVATION_MODULES = ("language", "quantization")
 _V41_ATTENTION_KV_FORMATS = frozenset({(8, 32, False), (4, 16, True)})
 
@@ -215,6 +225,16 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         },
     ),
     (
+        "mlx_vlm.models.qwen4_exp.language",
+        "_ngram_gate",
+        lambda m: _while_measuring(_ngram_gate, m._ngram_gate),
+    ),
+    (
+        "omlx.patches.prompt_tiles",
+        "narrow_product",
+        lambda m: _while_measuring(lambda *args, **layout: None, m.narrow_product),
+    ),
+    (
         "mlx_vlm.models.glm5_next.hc_prefill",
         "_DISABLED",
         lambda m: _Flag(True, m._DISABLED),
@@ -243,6 +263,24 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         )
     ),
     (
+        "omlx.patches.m5_gather_qmm",
+        "_on_nax_host",
+        lambda m: _while_measuring(lambda: False, m._on_nax_host),
+    ),
+    *(
+        (
+            module,
+            name,
+            lambda m, name=name: _while_measuring(
+                lambda *a, **k: None, getattr(m, name)
+            ),
+        )
+        for module, name in (
+            ("omlx.utils.nax_attention", "nax_banded_sink_attention"),
+            ("omlx.utils.fast_attention", "nax_mixed_head_dim_attention"),
+        )
+    ),
+    (
         "omlx.patches.hy_v4.kernels",
         "available",
         lambda m: _while_measuring(lambda: False, m.available),
@@ -252,6 +290,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         "omlx.patches.flint_decode",
         "_fused_rows",
         lambda m: _while_measuring(lambda x: False, m._fused_rows),
+    ),
+    (
+        "omlx.patches.mlx_vlm_muse_glimmer_compat.norm_kernels",
+        "fits",
+        lambda m: _while_measuring(lambda x: False, m.fits),
     ),
     (
         "mlx_lm.models.deepseek_v4",
@@ -506,6 +549,7 @@ def _recorded(targets, calls, eps) -> Iterator[dict]:
     for cls in {type(block) for block, _ in targets.values()}:
         originals[cls] = cls.__call__
 
+        @functools.wraps(originals[cls])
         def hooked(self, *args, _call=originals[cls], **kwargs):
             layer = blocks.get(id(self))
             if layer is None:
@@ -578,12 +622,16 @@ def _token_dot(cotangent: mx.array, delta: mx.array | None) -> mx.array:
 
 def _add_normalized(scores: dict, fisher: dict) -> None:
     for group, by_layer in fisher.items():
+        if not by_layer:
+            continue
         stacked = mx.stack(list(by_layer.values()))
+        stacked = mx.where(mx.isfinite(stacked), stacked, mx.zeros_like(stacked))
         total = mx.sqrt(mx.maximum(stacked.sum(axis=0), 1e-30))
         per_layer = (stacked / total).sum(axis=(1, 2)).tolist()
         assert isinstance(per_layer, list)
+        group_scores = scores.setdefault(group, {})
         for layer, value in zip(by_layer, per_layer):
-            scores[group][layer] = scores[group].get(layer, 0.0) + value
+            group_scores[layer] = group_scores.get(layer, 0.0) + value
 
 
 def layer_fisher(
@@ -739,6 +787,8 @@ def streamed_layer_fisher(
     """
     boundaries: dict[int, list[mx.array]] = {}
     hidden = list(inputs)
+    if not hidden:
+        return {}
     for layer, block, run in forward_layers:
         boundaries[layer] = hidden
         with _differentiable(block):
@@ -776,6 +826,8 @@ def streamed_layer_fisher(
                 for group, value in by_group.items():
                     fisher[row].setdefault(group, {})[layer] = value
         del block, run, groups
+    if not fisher:
+        return {}
     scores = {group: dict.fromkeys(layers, 0.0) for group in fisher[0]}
     for row_fisher in fisher:
         _add_normalized(scores, row_fisher)

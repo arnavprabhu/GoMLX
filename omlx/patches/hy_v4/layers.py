@@ -629,6 +629,8 @@ class Attention(nn.Module):
         indexer = self.index_module
         if indexer is not None:
             topk = indexer(x, qr, mask, index_cache, offset=offset, positions=positions)
+            if index_cache is not None:
+                q_nope = mx.depends(q_nope, [index_cache.keys, index_cache.values])
         elif self.kind == "sparse":
             topk = prev_topk
         if self._capture_topk:
@@ -789,6 +791,7 @@ class Attention(nn.Module):
                 and latent.shape == (1, 1, total, 512)
                 and q_latent.dtype == latent.dtype == scores.dtype == sinks.dtype
                 and latent.dtype == mx.bfloat16
+                and _nax_host()
                 and verify_dispatch.eligible(length)
             ):
                 return self.unembed_out(

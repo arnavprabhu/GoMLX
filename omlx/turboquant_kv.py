@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import weakref
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
+
+from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES
+from .utils.metal_sync import _sync_and_clear_cache
 
 if TYPE_CHECKING:
     from typing import List, Optional
@@ -379,6 +383,7 @@ def _join_state_token_axis(states, capacity: int):
         start += _state_length(state)
     return _place_states(states[0], placements, _state_rows(states[0]), capacity)
 
+
 def _write_state_rows(dst, src, starts):
     """Write row ``b`` of ``src`` at token column ``starts[b]`` of ``dst``."""
     length = _state_length(src)
@@ -390,8 +395,6 @@ def _write_state_rows(dst, src, starts):
                 ]
         else:
             _write_state_rows(dst_field, src_field, starts)
-
-
 
 
 def _shift_state_rows(state, moves, end: int):
@@ -433,12 +436,10 @@ def _roll_state(state, shifts, axis: int = 2):
             dynamic_roll(state.qjl_signs, shifts, axis=axis),
         )
     if isinstance(state, TurboQuantPolarState):
+        roll_fn = globals()["dynamic_roll"]
         return TurboQuantPolarState(
-            dynamic_roll(state.radii, shifts, axis=axis),
-            tuple(
-                dynamic_roll(level, shifts, axis=axis)
-                for level in state.level_indices
-            ),
+            roll_fn(state.radii, shifts, axis=axis),
+            tuple(roll_fn(level, shifts, axis=axis) for level in state.level_indices),
         )
     if isinstance(state, TurboQuantPolarProdState):
         return TurboQuantPolarProdState(
@@ -455,9 +456,22 @@ def _roll_state(state, shifts, axis: int = 2):
     raise TypeError(f"Unsupported TurboQuant state type: {type(state)!r}")
 
 
+def quantize_kv(cache, keys: mx.array, values: mx.array) -> tuple:
+    """The packed states of ``keys`` and ``values`` with the codecs of ``cache``."""
+    cache._ensure_codecs(keys, values)
+    new_keys, new_values = cache._try_fused_kv_quantize(keys, values)
+    if new_keys is None:
+        new_keys = cache.key_codec.quantize(keys)
+        new_values = cache.value_codec.quantize(values)
+    return new_keys, new_values
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache — inherits TurboQuantKVCache
 # ---------------------------------------------------------------------------
+
+
+_decode_mask = threading.local()
 
 
 def _build_batch_class(tq_base):
@@ -544,7 +558,8 @@ def _build_batch_class(tq_base):
 
         @property
         def cache_step(self):
-            return _growth_step(_state_length(self.keys) if self.keys is not None else 0)
+            state_len = globals()["_state_length"]
+            return _growth_step(state_len(self.keys) if self.keys is not None else 0)
 
         @tq_base.meta_state.getter
         def meta_state(self):
@@ -652,22 +667,25 @@ def _build_batch_class(tq_base):
             self._set_ends([end - n for end, n in zip(ends, counts)])
             return max(counts)
 
+        def _reserve_columns(self, needed: int) -> None:
+            """Ensure packed state banks have room for ``needed`` columns."""
+            keys = getattr(self, "keys", None)
+            values = getattr(self, "values", None)
+            if keys is None or values is None:
+                return
+            used = self._phys_end
+            reserve = globals()["_reserve_state_capacity"]
+            self.keys = reserve(keys, used, needed, self.cache_step)
+            self.values = reserve(values, used, needed, self.cache_step)
+
         def _update_rows(self, keys: mx.array, values: mx.array):
             """Append ``keys``/``values`` row by row at each row's own end."""
             self._head_dim = int(keys.shape[-1])
-            self._ensure_codecs(keys, values)
-            new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-            if new_keys is None:
-                new_keys = self.key_codec.quantize(keys)
-                new_values = self.value_codec.quantize(values)
+            new_keys, new_values = quantize_kv(self, keys, values)
             ends = self._ends()
             n_new = keys.shape[2]
-            used = self._phys_end
             needed = max(ends) + n_new
-            self.keys = _reserve_state_capacity(self.keys, used, needed, self.cache_step)
-            self.values = _reserve_state_capacity(
-                self.values, used, needed, self.cache_step
-            )
+            self._reserve_columns(needed)
             _write_state_rows(self.keys, new_keys, ends)
             _write_state_rows(self.values, new_values, ends)
             new_host = (
@@ -714,6 +732,22 @@ def _build_batch_class(tq_base):
             self._cached_state = None
             self._cached_state_offset = -1
 
+        def _reserve_columns(self, needed: int) -> None:
+            state_length = globals()["_state_length"]
+            keys = getattr(self, "keys", None)
+            if keys is None or state_length(keys) >= needed:
+                return
+            reserve = globals()["_reserve_state_capacity"]
+            used, step = self._phys_end, self.cache_step
+            self.keys = reserve(keys, used, needed, step)
+            self.values = reserve(getattr(self, "values", None), used, needed, step)
+            self._cached_state = None
+            self._cached_state_offset = -1
+            mx.eval(self.keys, self.values)
+            mx.synchronize()
+            if mx.get_cache_memory() >= _EARLY_GROWTH_MIN_BYTES:
+                _sync_and_clear_cache()
+
         # ---- update_and_fetch override for B>1 only ------------------------
 
         def update_and_fetch(self, keys: mx.array, values: mx.array):
@@ -722,6 +756,10 @@ def _build_batch_class(tq_base):
                 result = super().update_and_fetch(keys, values)
                 self._phys_end = self._offset
                 return result
+            # mlx: an offset that no layer reads keeps one buffer per step until it is evaluated.
+            if isinstance(self._offset, mx.array):
+                keys = mx.depends(keys, self._offset)
+            self._reserve_columns(self._phys_end + keys.shape[2])
             if self._row_ends is not None:
                 return self._update_rows(keys, values)
             T_new = keys.shape[2]
@@ -805,15 +843,24 @@ def _build_batch_class(tq_base):
             mask = globals()["create_causal_mask"](
                 N, offset=phys, window_size=window_size, left_padding=self._left_padding
             )
-            if (
-                N == 1
-                and window_size is None
-                and self._left_padding_host is not None
-                and isinstance(mask, mx.array)
-                and mask.dtype == mx.bool_
-            ):
-                _tag_left_padding_decode_mask(mask, self._left_padding_host)
+            if N == 1 and window_size is None:
+                _decode_mask.mask = weakref.ref(mask)
+                _decode_mask.padding = weakref.ref(self._left_padding)
+                if (
+                    self._left_padding_host is not None
+                    and isinstance(mask, mx.array)
+                    and mask.dtype == mx.bool_
+                ):
+                    _tag_left_padding_decode_mask(mask, self._left_padding_host)
             return mask
+
+        @staticmethod
+        def decode_padding(mask):
+            """Row starts of ``mask`` if this thread's last ``make_mask(1)`` built it."""
+            ref = getattr(_decode_mask, "mask", None)
+            if mask is not None and ref is not None and ref() is mask:
+                return _decode_mask.padding()
+            return None
 
         # ---- batch operations ----------------------------------------------
 
@@ -916,9 +963,6 @@ def _build_batch_class(tq_base):
             ends = None
             if self._row_ends is not None:
                 ends = [self._row_ends[i] for i in idx_list]
-            if self.keys is not None:
-                self.keys = _filter_state(self.keys, batch_indices)
-                self.values = _filter_state(self.values, batch_indices)
 
             new_off_host = (
                 [self._offset_host[i] for i in idx_list]
@@ -937,13 +981,17 @@ def _build_batch_class(tq_base):
                 min_left_pad = min(new_lp_host) if new_lp_host else 0
             else:
                 min_left_pad = int(new_lp_arr.min().item())
-            if min_left_pad > 0:
-                if self.keys is not None:
+            if self.keys is not None:
+                if min_left_pad > 0:
                     capacity = _state_length(self.keys)
                     self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
                     self.values = _slice_state_range(
                         self.values, min_left_pad, capacity
                     )
+                self.keys = _filter_state(self.keys, batch_indices)
+                self.values = _filter_state(self.values, batch_indices)
+            if min_left_pad > 0:
+                if self.keys is not None:
                     self._phys_end = max(0, self._phys_end - min_left_pad)
                 else:
                     adj_off_host = (
@@ -1151,7 +1199,9 @@ def _build_batch_class(tq_base):
                 batch.values = slice_state(source.values, state_length(source.values))
             elif rows:
                 capacity = _spare_capacity(max_length)
-                batch.keys = _place_states(reference_key_state, key_states, rows, capacity)
+                batch.keys = _place_states(
+                    reference_key_state, key_states, rows, capacity
+                )
                 batch.values = _place_states(
                     reference_value_state, value_states, rows, capacity
                 )
@@ -1160,9 +1210,11 @@ def _build_batch_class(tq_base):
             if isinstance(batch._offset, mx.array):
                 batch._set_offset(
                     batch._offset + max_length,
-                    [o + max_length for o in batch._offset_host]
-                    if batch._offset_host is not None
-                    else None,
+                    (
+                        [o + max_length for o in batch._offset_host]
+                        if batch._offset_host is not None
+                        else None
+                    ),
                 )
             else:
                 new_off = batch._offset + max_length

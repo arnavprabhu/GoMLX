@@ -17,7 +17,6 @@ also lifted to primary, no blanket disabled-text override, and the i18n key
 exists in every locale (English fallback, not translated here).
 """
 
-import json
 import re
 from pathlib import Path
 
@@ -142,8 +141,6 @@ def test_i18n_key_present_in_all_locales():
         assert "chat.enhanced_readability" in data, f"{loc} missing key"
         label = data["chat.enhanced_readability"]
         assert label.strip(), f"{loc} empty label"
-        # zh translates the label; every other locale falls back to English
-        # until its own translation lands.
-        if loc != "zh":
+        if loc not in ("zh", "ko"):
             assert label == "Enhanced Readability", f"{loc} not English fallback"
         assert "chat.enhanced_readability_desc" in data

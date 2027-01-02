@@ -93,6 +93,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
+    var modelAlias: String? = nil
     /// GoMLX symmetric block-integer quantization metadata when the model uses SymBlock.
     var symBlock: SymBlockMetadataDTO? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
@@ -173,6 +174,8 @@ struct SymBlockMetadataDTO: Codable, Equatable, Sendable {
 enum ModelActionKind: Equatable, Sendable {
     case load
     case unload
+    case setFavorite(Bool)
+    case remove
 }
 
 struct ModelActionError: Equatable, Sendable {
@@ -180,7 +183,8 @@ struct ModelActionError: Equatable, Sendable {
     let message: String
 
     /// Drops errors for models that disappeared or reached their target state
-    /// (`loaded` for load failures, unloaded for unload failures).
+    /// (`loaded` for load failures, unloaded for unload failures, matching
+    /// `isFavorite` for favorite toggles, or absent for remove failures).
     static func reconcile(
         _ errors: [String: ModelActionError],
         against models: [ModelDTO]
@@ -194,6 +198,10 @@ struct ModelActionError: Equatable, Sendable {
                 return !model.loaded
             case .unload:
                 return model.loaded || model.isLoading
+            case .setFavorite(let target):
+                return (model.isFavorite ?? false) != target
+            case .remove:
+                return true
             }
         }
     }
@@ -577,6 +585,7 @@ struct PrefillHelperCandidatesDTO: Codable, Equatable, Sendable {
         var link: String? = nil
         var version: String? = nil
         var versionOk: Bool? = nil
+        var updateTo: String? = nil
         var layersFit: Int? = nil
         var onBattery: Bool? = nil
         /// What the Mac helps now, when it is another model.

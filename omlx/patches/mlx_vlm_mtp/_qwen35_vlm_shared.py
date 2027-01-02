@@ -200,9 +200,8 @@ def patch_vlm_language_model(
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = lang_mod.MTPModule(args)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = lang_mod.MTPModule(args)
             from ..mlx_lm_mtp import get_mtp_depth, is_mtp_depth_fixed
 
             self._omlx_mtp_chain = True

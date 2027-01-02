@@ -169,6 +169,26 @@
                                    :placeholder="selectedModel?.id"
                                    class="{{ ms_field }}">
                         </label>
+                        <div class="{{ ms_row }}">
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.additional_aliases') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.additional_aliases_hint') }}</span>
+                            </span>
+                            <div class="w-full sm:w-64 flex-shrink-0 space-y-2">
+                                <template x-for="(_, index) in modelSettings.additional_aliases" :key="index">
+                                    <div class="flex items-center gap-2">
+                                        <input type="text" x-model="modelSettings.additional_aliases[index]"
+                                               :aria-label="window.t('modal.model_settings.additional_aliases') + ' ' + (index + 1)"
+                                               class="min-w-0 {{ ms_field_compact }}">
+                                        <button type="button" class="px-2 py-1 text-neutral-500 hover:text-neutral-900"
+                                                :aria-label="window.t('modal.model_settings.remove_alias') + ' ' + (index + 1)"
+                                                @click="modelSettings.additional_aliases.splice(index, 1)">×</button>
+                                    </div>
+                                </template>
+                                <button type="button" class="text-sm font-medium text-neutral-600 hover:text-neutral-900"
+                                        @click="modelSettings.additional_aliases.push('')">{{ t('modal.model_settings.add_alias') }}</button>
+                            </div>
+                        </div>
                         <label class="{{ ms_row }}" x-show="!isGgufModel()">
                             <span class="{{ ms_row_label }}">{{ t('modal.model_settings.model_type') }}</span>
                             <select x-model="modelSettings.model_type_override" class="{{ ms_field_short }}">
@@ -228,7 +248,7 @@
                                class="text-xs text-neutral-400" x-text="'{{ t('modal.model_settings.enable_thinking_default')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></p>
                             <button type="button"
                                     x-show="modelSettings.enable_thinking != null && modelSettings.thinking_default != null && modelSettings.enable_thinking !== modelSettings.thinking_default"
-                                    class="block text-left bg-transparent border-0 p-0 text-xs text-amber-500 cursor-pointer hover:text-amber-700 rounded"
+                                    class="min-h-6 inline-flex items-center text-left bg-transparent border-0 py-1 text-xs text-amber-500 cursor-pointer hover:text-amber-700 rounded"
                                     @click="modelSettings.enable_thinking = null"
                                     x-text="'{{ t('modal.model_settings.enable_thinking_reset')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></button>
                         </div>
@@ -313,6 +333,9 @@
                 <section id="ms-acceleration" class="model-settings-section" x-show="{{ ms_llm_non_diffusion }}" x-cloak>
                     <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-3">{{ t('modal.model_settings.acceleration_label') }}</h3>
                     <p x-show="effectiveExternalEngine()" x-cloak class="text-xs text-amber-700 mb-3">{{ t('modal.model_settings.external_engine_section_note') }}</p>
+                    <p x-show="modelSettings.drafter_error" x-cloak
+                       class="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-3"
+                       x-text="modelSettings.drafter_error"></p>
                     <div class="{{ ms_rows }}" :class="effectiveExternalEngine() ? 'opacity-40 pointer-events-none' : ''">
                         <!-- Lightning MTP (built-in MTP head speculative decoding) -->
                         <div class="px-4 py-3.5 space-y-3">
@@ -328,7 +351,7 @@
                                             @click="importMtplxSidecar()"
                                             :disabled="importingMtplx"
                                             :class="importingMtplx ? 'opacity-40 cursor-not-allowed' : ''"
-                                            class="mt-2 px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-700 transition-colors"
+                                            class="mt-2 px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors"
                                             x-text="importingMtplx ? '{{ t('modal.model_settings.mtplx_importing')|replace('\\', '\\\\')|replace("'", "\\'") }}' : '{{ t('modal.model_settings.mtplx_import')|replace('\\', '\\\\')|replace("'", "\\'") }}'"></button>
                                     <p x-show="modelSettings.mtp_compatible && modelSettings.dflash_enabled"
                                        class="text-xs text-amber-700 mt-1">{{ t('modal.model_settings.mtp_conflict_dflash') }}</p>
@@ -492,6 +515,8 @@
                                         <button type="button" class="underline hover:text-neutral-700"
                                                 @click="closeModelSettings().then((closed) => { if (closed) setMainTab('cluster'); })">{{ t('modal.model_settings.prefill_helper_open_cluster') }}</button>
                                     </p>
+                                    <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.update_to" class="text-xs text-red-600 mt-1"
+                                       x-text="prefillHelperUpdateText(prefillHelperCandidate(modelSettings.prefill_helper_node_id))"></p>
                                     <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.lending" class="text-xs text-amber-700 mt-1"
                                        x-text="prefillHelperTakeoverText(prefillHelperCandidate(modelSettings.prefill_helper_node_id))"></p>
                                     <p x-show="prefillHelperCandidate(modelSettings.prefill_helper_node_id)?.on_battery" class="text-xs text-amber-700 mt-1"
@@ -851,7 +876,7 @@
                                 <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.reasoning_parser_hint') }}</p>
                             </div>
                             <select id="mms-reasoning-parser" x-model="modelSettings.reasoning_parser" class="{{ ms_field }}">
-                                <option value="">{{ t('modal.model_settings.reasoning_parser_none') }}</option>
+                                <option value="">{{ t('modal.model_settings.reasoning_parser_auto') }}</option>
                                 <template x-for="p in reasoningParsers" :key="p.value">
                                     <option :value="p.value" x-text="p.label + ' (' + p.models.join(', ') + ')'"></option>
                                 </template>
@@ -904,7 +929,7 @@
 
                             <!-- Dynamic entries -->
                             <template x-for="(entry, idx) in modelSettings.ctKwargEntries" :key="idx">
-                                <div class="space-y-2">
+                                <div class="space-y-2" data-ct-kwarg-row>
                                     <!-- Row 1: Label + Remove -->
                                     <div class="flex items-center justify-between">
                                         <template x-if="entry.type === 'enable_thinking'">
@@ -916,7 +941,7 @@
                                         <template x-if="entry.type === 'custom'">
                                             <span class="text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.kwarg_custom') }}</span>
                                         </template>
-                                        <button type="button" @click="modelSettings.ctKwargEntries.splice(idx, 1)"
+                                        <button type="button" data-ct-kwarg-remove @click="removeCtKwargEntry(idx, $el)"
                                                 aria-label="{{ t('modal.model_settings.remove_kwarg') }}"
                                                 class="p-1 text-neutral-400 hover:text-red-500 transition-colors">
                                             <svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -1194,7 +1219,7 @@
                                                     x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.recommendation"
                                                     @click="applyANETuningRecommendation()"
                                                     :disabled="aneTuning.applying || aneTuning.applied"
-                                                    class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-700 transition-colors disabled:opacity-40"
+                                                    class="px-3 py-1.5 text-xs font-medium rounded-full bg-neutral-900 text-white hover:bg-neutral-800 transition-colors disabled:opacity-40"
                                                     x-text="aneTuning.applied
                                                         ? '{{ t('modal.model_settings.qwen_ane_tune_applied')|replace('\\', '\\\\')|replace("'", "\\'") }}'
                                                         : (aneTuning.applying
@@ -1207,14 +1232,9 @@
                                                 {{ t('modal.model_settings.qwen_ane_tune_again') }}
                                             </button>
                                     </div>
-                                    <p x-show="aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason"
-                                       x-cloak
-                                       :class="aneTuning.status?.status === 'error' ? 'text-red-600' : 'text-amber-700'"
-                                       class="text-xs"
-                                       x-text="aneTuning.status?.termination_reason"></p>
-
-                                    <p x-show="aneTuningForSelectedModel() && aneTuning.error"
-                                       x-cloak class="text-xs text-red-600" x-text="aneTuning.error"></p>
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status === 'error'", kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner("aneTuningForSelectedModel() && !aneTuning.running && aneTuning.status?.termination_reason && aneTuning.status?.status !== 'error'", kind='status', cls='text-xs text-amber-700', attrs='x-text="aneTuning.status?.termination_reason"') %}{% endcall %}
+                                    {% call ui.status_banner('aneTuningForSelectedModel() && aneTuning.error', kind='alert', cls='text-xs text-red-600', attrs='x-text="aneTuning.error"') %}{% endcall %}
                                 </div>
 {% endmacro %}
                                 {{ ane_tuning_controls() }}

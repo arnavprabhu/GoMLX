@@ -25,6 +25,9 @@ struct LogRecord: Sendable {
     /// Nil for the lines before the first header: the window cut that record.
     let level: LogLevel?
     var message: String
+    /// Original unparsed lines for this record (header + continuations), preserving
+    /// any optional `[request_id]` prefix so raw-mode filtering reuses parsed records.
+    var rawText: String = ""
     var lineCount = 1
 
     var firstLine: Substring { message.prefix { $0 != "\n" } }
@@ -54,20 +57,34 @@ enum LogParser {
         if lines.last?.isEmpty == true { lines.removeLast() }
         let first = max(0, totalLines - lines.count)
         var records: [LogRecord] = []
+        records.reserveCapacity(lines.count)
         var open: LogRecord?
         for (index, line) in lines.enumerated() {
             if let header = header(line) {
                 if let open { records.append(open) }
-                open = LogRecord(line: first + index, time: String(header.time),
-                                 module: String(header.module), level: header.level,
-                                 message: String(header.message))
+                open = LogRecord(
+                    line: first + index,
+                    time: String(header.time),
+                    module: String(header.module),
+                    level: header.level,
+                    message: String(header.message),
+                    rawText: String(line)
+                )
             } else if open != nil {
                 open?.message.append("\n")
                 open?.message.append(contentsOf: line)
+                open?.rawText.append("\n")
+                open?.rawText.append(contentsOf: line)
                 open?.lineCount += 1
             } else {
-                open = LogRecord(line: first + index, time: "", module: "", level: nil,
-                                 message: String(line))
+                open = LogRecord(
+                    line: first + index,
+                    time: "",
+                    module: "",
+                    level: nil,
+                    message: String(line),
+                    rawText: String(line)
+                )
             }
         }
         if let open { records.append(open) }
@@ -75,15 +92,15 @@ enum LogParser {
     }
 
     private static func normalizedQuery(_ query: String) -> String {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func matches(_ record: LogRecord, needle: String) -> Bool {
         guard !needle.isEmpty else { return true }
-        return record.message.lowercased().contains(needle)
-            || record.module.lowercased().contains(needle)
-            || (record.level?.rawValue.lowercased().contains(needle) ?? false)
-            || record.time.lowercased().contains(needle)
+        return record.message.range(of: needle, options: .caseInsensitive) != nil
+            || record.module.range(of: needle, options: .caseInsensitive) != nil
+            || (record.level?.rawValue.range(of: needle, options: .caseInsensitive) != nil)
+            || record.time.range(of: needle, options: .caseInsensitive) != nil
     }
 
     /// Consecutive identical records from WARNING up become one row. A hidden
@@ -91,6 +108,7 @@ enum LogParser {
     static func rows(_ records: [LogRecord], minLevel: LogLevel, query: String = "") -> [LogRow] {
         let needle = normalizedQuery(query)
         var rows: [LogRow] = []
+        rows.reserveCapacity(records.count)
         var runOpen = false
         for record in records {
             if let level = record.level, level < minLevel {
@@ -111,6 +129,44 @@ enum LogParser {
             runOpen = true
         }
         return rows
+    }
+
+    /// Projects filtered raw log text directly from already-parsed `records`,
+    /// avoiding re-splitting and re-parsing headers.
+    static func filter(
+        _ records: [LogRecord],
+        originalText: String? = nil,
+        minLevel: LogLevel,
+        query: String = ""
+    ) -> String {
+        let needle = normalizedQuery(query)
+        if minLevel == .trace && needle.isEmpty {
+            if let originalText {
+                return originalText
+            }
+            return records.map(\.rawText).joined(separator: "\n")
+        }
+
+        let hasTrailingNewline = originalText?.hasSuffix("\n") ?? false
+        var out: [String] = []
+        out.reserveCapacity(records.count)
+        var includedLast = false
+        let lastIndex = records.count - 1
+        for (index, record) in records.enumerated() {
+            if let level = record.level, level < minLevel { continue }
+            if !needle.isEmpty, record.rawText.range(of: needle, options: .caseInsensitive) == nil {
+                continue
+            }
+            out.append(record.rawText)
+            if index == lastIndex {
+                includedLast = true
+            }
+        }
+        var result = out.joined(separator: "\n")
+        if includedLast && hasTrailingNewline {
+            result.append("\n")
+        }
+        return result
     }
 
     /// The window without the records below `minLevel` or not matching `query`.
@@ -134,8 +190,8 @@ enum LogParser {
         for group in groups {
             if let level = group.level, level < minLevel { continue }
             if !needle.isEmpty {
-                let joined = group.lines.joined(separator: "\n").lowercased()
-                if !joined.contains(needle) { continue }
+                let joined = group.lines.joined(separator: "\n")
+                if joined.range(of: needle, options: .caseInsensitive) == nil { continue }
             }
             out.append(contentsOf: group.lines)
         }
@@ -207,7 +263,7 @@ enum LocalLogReader {
     static func validateFilename(_ filename: String, in directory: URL) -> Bool {
         guard isValidFilename(filename) else { return false }
         let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL
-        let candidate = directory.appendingPathComponent(filename).resolvingSymlinksInPath().standardizedFileURL
+        let candidate = directory.appending(path: filename, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL
         return candidate.deletingLastPathComponent().path == resolvedDir.path
     }
 
@@ -378,7 +434,7 @@ enum LocalLogReader {
             targetName = activeName
         }
 
-        let targetURL = logDir.appendingPathComponent(targetName)
+        let targetURL = logDir.appending(path: targetName, directoryHint: .notDirectory)
         let (content, totalLines) = try tail(fileURL: targetURL, lines: lines, countTotal: true)
         return LogsDTO(
             logs: content,

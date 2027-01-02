@@ -32,6 +32,13 @@ struct AppConfig: Sendable, Equatable, Codable {
     var host: String {
         Self.connectableHost(for: bindAddress, tlsEnabled: tlsEnabled)
     }
+    var listenHost: String {
+        let hosts = bindAddress.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { $0.contains(":") && !$0.hasPrefix("[") ? "[\($0)]" : $0 }
+        return tlsEnabled || hosts.isEmpty ? "127.0.0.1" : hosts.joined(separator: ", ")
+    }
     var tlsEnabled = false
     var port: Int
     /// Whether the macOS app should start the managed server automatically
@@ -117,8 +124,8 @@ struct AppConfig: Sendable, Equatable, Codable {
     /// `<basePath>/models` — the literal the server falls back to when the
     /// user hasn't pointed model storage somewhere else.
     static func defaultModelDir(forBasePath base: String) -> String {
-        URL(fileURLWithPath: base, isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
+        URL(filePath: base, directoryHint: .isDirectory)
+            .appending(path: "models", directoryHint: .isDirectory)
             .path
     }
 
@@ -210,7 +217,7 @@ struct AppConfig: Sendable, Equatable, Codable {
     /// has no `OMLX_BASE_PATH`. The single field it carries is the path
     /// itself; nothing else lives here.
     static func bootstrapFileURL() -> URL {
-        appSupportURL().appendingPathComponent("base-path")
+        appSupportURL().appending(path: "base-path", directoryHint: .notDirectory)
     }
 
     /// Returns the basePath stored in the bootstrap file, normalized.
@@ -262,7 +269,7 @@ struct AppConfig: Sendable, Equatable, Codable {
 
     static func defaultBasePath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".omlx", isDirectory: true).path
+        return home.appending(path: ".omlx", directoryHint: .isDirectory).path
     }
 
     static func defaultOllamaModelsDir() -> String {
@@ -271,16 +278,16 @@ struct AppConfig: Sendable, Equatable, Codable {
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home
-            .appendingPathComponent(".ollama", isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
+            .appending(path: ".ollama", directoryHint: .isDirectory)
+            .appending(path: "models", directoryHint: .isDirectory)
             .path
     }
 
     static func defaultLMStudioModelsDir() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home
-            .appendingPathComponent(".lmstudio", isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
+            .appending(path: ".lmstudio", directoryHint: .isDirectory)
+            .appending(path: "models", directoryHint: .isDirectory)
             .path
     }
 
@@ -288,13 +295,13 @@ struct AppConfig: Sendable, Equatable, Codable {
     /// if the store does not exist on disk.
     static func detectedOllamaModelCount(at path: String = defaultOllamaModelsDir()) -> Int? {
         let fm = FileManager.default
-        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let root = URL(filePath: path, directoryHint: .isDirectory)
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: root.appendingPathComponent("blobs").path, isDirectory: &isDir),
+        guard fm.fileExists(atPath: root.appending(path: "blobs", directoryHint: .isDirectory).path, isDirectory: &isDir),
               isDir.boolValue
         else { return nil }
         let manifestRoots = ["manifests", "manifests-v2"].compactMap { name -> URL? in
-            let url = root.appendingPathComponent(name, isDirectory: true)
+            let url = root.appending(path: name, directoryHint: .isDirectory)
             var dirFlag: ObjCBool = false
             return (fm.fileExists(atPath: url.path, isDirectory: &dirFlag) && dirFlag.boolValue) ? url : nil
         }
@@ -323,7 +330,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
             return nil
         }
-        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let root = URL(filePath: path, directoryHint: .isDirectory)
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey],
@@ -343,8 +350,8 @@ struct AppConfig: Sendable, Equatable, Codable {
     }
 
     static func settingsURL(basePath: String) -> URL {
-        URL(fileURLWithPath: basePath, isDirectory: true)
-            .appendingPathComponent("settings.json")
+        URL(filePath: basePath, directoryHint: .isDirectory)
+            .appending(path: "settings.json", directoryHint: .notDirectory)
     }
 
     static func settingsURL() -> URL {
@@ -358,7 +365,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("oMLX", isDirectory: true)
+        let dir = base.appending(path: "oMLX", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

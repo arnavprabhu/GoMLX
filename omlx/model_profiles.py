@@ -6,14 +6,12 @@ Defines the field allowlists used to split ModelSettings values into:
 - Model-specific fields (profiles only)
 - Excluded fields (identity/management, never in profiles or templates)
 
-Also defines the serializable ``ModelProfile`` and ``GlobalTemplate``
-dataclasses and helpers to filter incoming setting dicts to the
-allowed keys.
+Also defines helpers to filter incoming setting dicts to the allowed keys
+and validate or slugify profile/template names.
 """
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -106,6 +104,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        "additional_aliases",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",
@@ -157,6 +156,9 @@ def rename_legacy_fields(data: dict[str, Any]) -> dict[str, Any]:
     return renamed
 
 
+EXPLICIT_NULL_PROFILE_FIELDS: frozenset[str] = frozenset({"lora_adapter"})
+
+
 def _filter_and_sanitize(
     data: dict[str, Any], allowed: frozenset[str]
 ) -> dict[str, Any]:
@@ -165,11 +167,20 @@ def _filter_and_sanitize(
     None and "" are "unset" markers (older clients stored them for cleared
     inputs); under snapshot apply an unset field must be absent, so both are
     dropped on save and when overlaying stored (possibly legacy) records.
+    Fields in ``EXPLICIT_NULL_PROFILE_FIELDS`` (such as ``lora_adapter``)
+    retain an explicit ``None`` so a profile can clear a base model's value.
     """
     data = rename_legacy_fields(data)
-    return {
-        k: v for k, v in data.items() if k in allowed and v is not None and v != ""
-    }
+    filtered: dict[str, Any] = {}
+    for k, v in data.items():
+        if k not in allowed:
+            continue
+        if v is None or v == "":
+            if k in EXPLICIT_NULL_PROFILE_FIELDS:
+                filtered[k] = None
+            continue
+        filtered[k] = v
+    return filtered
 
 
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -195,78 +206,6 @@ def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
             filtered["turboquant_kv_bits"]
         )
     return filtered
-
-
-@dataclass
-class ModelProfile:
-    """A per-model saved bundle of ModelSettings values."""
-
-    name: str
-    display_name: str
-    created_at: datetime
-    updated_at: datetime
-    api_name: str | None = None
-    settings: dict[str, Any] = field(default_factory=dict)
-    description: str | None = None
-    source_template: str | None = None
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "display_name": self.display_name,
-            "api_name": self.api_name,
-            "description": self.description,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "settings": dict(self.settings),
-            "source_template": self.source_template,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ModelProfile":
-        return cls(
-            name=data["name"],
-            display_name=data["display_name"],
-            api_name=data.get("api_name"),
-            description=data.get("description"),
-            created_at=datetime.fromisoformat(data["created_at"]),
-            updated_at=datetime.fromisoformat(data["updated_at"]),
-            settings=dict(data.get("settings") or {}),
-            source_template=data.get("source_template"),
-        )
-
-
-@dataclass
-class GlobalTemplate:
-    """A globally-shared bundle of universal ModelSettings values."""
-
-    name: str
-    display_name: str
-    created_at: datetime
-    updated_at: datetime
-    settings: dict[str, Any] = field(default_factory=dict)
-    description: str | None = None
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "display_name": self.display_name,
-            "description": self.description,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "settings": dict(self.settings),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "GlobalTemplate":
-        return cls(
-            name=data["name"],
-            display_name=data["display_name"],
-            description=data.get("description"),
-            created_at=datetime.fromisoformat(data["created_at"]),
-            updated_at=datetime.fromisoformat(data["updated_at"]),
-            settings=dict(data.get("settings") or {}),
-        )
 
 
 def utcnow() -> datetime:

@@ -82,7 +82,6 @@ from ..scheduler import (
     system_prefix_end,
 )
 from ..utils.image import extract_images_from_messages, image_hash_prefixes
-from ..utils.metal_sync import _mx_buffer_access_lock
 from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
@@ -135,6 +134,7 @@ def _sample(
     logits: torch.Tensor,
     params: SamplingParams,
     recent: list[int],
+    output: list[int],
     generator: torch.Generator | None,
 ) -> int:
     logits = logits.float()
@@ -148,10 +148,8 @@ def _sample(
             selected * params.repetition_penalty,
             selected / params.repetition_penalty,
         )
-    if params.presence_penalty != 0.0:
-        logits[
-            torch.tensor(recent[-20:], device=logits.device)
-        ] -= params.presence_penalty
+    if output and params.presence_penalty != 0.0:
+        logits[torch.tensor(output, device=logits.device)] -= params.presence_penalty
     if params.frequency_penalty != 0.0:
         ids = torch.tensor(recent[-20:], device=logits.device)
         logits.index_add_(
@@ -252,8 +250,9 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
+        numerics = numerics_revision(model)
         self.ssd.set_expected_layer_signature(
-            layout.layer_cache_types, numerics=numerics_revision(model)
+            layout.layer_cache_types, numerics=numerics
         )
         self.ssd.invalidate_stale_layer_signature()
         self.paged = PagedCacheManager(
@@ -262,6 +261,7 @@ class _PrefixCache:
             model_name=model_name,
             initial_blocks=config.initial_cache_blocks,
         )
+        self.paged.cache_revision = numerics
         self.paged.set_paged_ssd_cache_manager(self.ssd)
         self.blocks = BlockAwarePrefixCache(
             layout,
@@ -376,20 +376,17 @@ class _PrefixCache:
                     shared = self._boundary_data(
                         request_id, captured, len(shared_tokens), True, [], full
                     )
-            with _mx_buffer_access_lock:
-                self.blocks.store_cache(
-                    request_id,
-                    tokens,
-                    data,
-                    boundary_snapshots=provider,
-                    extra_key_ranges=key_ranges,
-                    _store_tail_terminal=provider is not None
-                    and provider.tail_terminal_token_count == len(tokens),
-                )
-                if shared is not None:
-                    self._store_shared_tail(
-                        request_id, shared_tokens, *shared, key_ranges
-                    )
+            self.blocks.store_cache(
+                request_id,
+                tokens,
+                data,
+                boundary_snapshots=provider,
+                extra_key_ranges=key_ranges,
+                _store_tail_terminal=provider is not None
+                and provider.tail_terminal_token_count == len(tokens),
+            )
+            if shared is not None:
+                self._store_shared_tail(request_id, shared_tokens, *shared, key_ranges)
         finally:
             self.release(request_id)
 
@@ -613,7 +610,7 @@ class _TorchRunner:
             request.prompt if isinstance(request.prompt, _ImagePrompt) else None,
         )
         seq.generator = torch.Generator(device=self.model.device).manual_seed(
-            secrets.randbits(63) if params.seed is None else params.seed
+            secrets.randbits(63) if params.seed is None else params.seed % 2**64
         )
         if self._parser is not None:
             create = self._parser.create_session_with_tools
@@ -873,6 +870,7 @@ class _TorchRunner:
             logits,
             request.sampling_params,
             (request.prompt_token_ids[-window:] + seq.sampled[-window:])[-window:],
+            seq.sampled,
             seq.generator,
         )
         seq.sampled.append(token)
@@ -986,7 +984,7 @@ class _TorchRunner:
             if not streamed_stop:
                 request.output_text += final.visible_text
                 output.tool_calls = final.tool_calls or None
-                if final.finish_reason:
+                if final.finish_reason and finish_reason != "length":
                     output.finish_reason = final.finish_reason
                 elif (
                     final.tool_call_failed and finish_reason == "stop" and request.tools

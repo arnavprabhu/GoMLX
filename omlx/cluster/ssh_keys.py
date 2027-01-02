@@ -274,5 +274,3 @@ def pin_enrolled_host_key(
         stream.write(f"{hostname} {normalized_key}\n")
     known_hosts_path.chmod(0o600)
     return True
-
-
