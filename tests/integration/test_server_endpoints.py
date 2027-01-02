@@ -291,9 +291,10 @@ class RecordingResponsesEngine(MockBaseEngine):
 class MockDecisionEngineImpl(DecisionEngine):
     """Decision engine that records requests instead of running a model."""
 
-    def __init__(self, model_name: str = "test-clef-model"):
+    def __init__(self, model_name: str = "test-clef-model", kind: str | None = "clef"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = kind
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -3036,6 +3037,44 @@ class TestSystemOneEndpoint:
         assert answers["urgent"] == {"type": "noul", "noul": 0.7311}
         assert answers["team"]["probabilities"] == {"billing": 0.7311, "tech": 0.2689}
         assert mock_engine_pool.release_calls == ["test-model"]
+
+    @pytest.mark.parametrize(
+        "model,expected_leases,expected_releases",
+        [
+            ("test-clef-model", [True], ["test-clef-model"]),
+            ("test-model", [], []),
+        ],
+    )
+    def test_systemone_text_question_rejected_on_non_d1_models(
+        self,
+        client,
+        mock_engine_pool,
+        mock_decision_engine,
+        model,
+        expected_leases,
+        expected_releases,
+    ):
+        response = client.post(
+            "/v1/systemone",
+            json={
+                "model": model,
+                "state": "Order #1234 failed",
+                "questions": {
+                    "order_id": {
+                        "type": "text",
+                        "instructions": "Extract the order ID",
+                    }
+                },
+            },
+        )
+
+        assert response.status_code == 400
+        assert "Text questions require a d1 model." in response.text
+        assert [
+            call["_lease"] for call in mock_engine_pool.get_engine_calls
+        ] == expected_leases
+        assert mock_engine_pool.release_calls == expected_releases
+        assert mock_decision_engine.encoded == []
 
     @pytest.mark.parametrize(
         "change",
