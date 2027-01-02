@@ -24,7 +24,7 @@ python -m pytest tests/formal/         # Z3 SMT proofs and live conformance
 python -m pytest tests/property/       # Hypothesis property tests
 ```
 
-See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
+For Swift changes under `apps/omlx-mac/`, also run `make lint-swift && make format-check-swift` (uses `scripts/check_swift.py` with `.swiftlint.yml` and `.swift-format` matching macOS CI). See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
 
 ## Local Secret Scanning (Gitleaks)
 

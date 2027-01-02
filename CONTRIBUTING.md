@@ -139,7 +139,7 @@ Area-specific and CI parity checks (run when editing matching files; optional to
 
 - **Native kernels (`omlx/custom_kernels/`):** run `make kernels && make test-kernels` (tag new non-NAX native extension tests with `@pytest.mark.native_kernel`, enforced by `tests/test_custom_kernel_ci.py`).
 - **Web UI (`apps/omlx-web/`):** run `make web`, `make lint-js`, `make format-check-js`, `make test-web`, and `make test-web-py`, and attach before/after screenshots. For browser and accessibility parity, run `make test-web-browser` (requires one-time Playwright setup: `python3 -m pip install --group web-ui && python3 -m playwright install chromium`).
-- **macOS app (`apps/omlx-mac/`):** run `make app` and attach before/after screenshots. To run the macOS app XCTest suite locally with the same flags and `.xcresult` bundle as CI:
+- **macOS app (`apps/omlx-mac/`):** run `make lint-swift`, `make format-check-swift`, and `make app`, and attach before/after screenshots. To run the macOS app XCTest suite locally with the same flags and `.xcresult` bundle as CI:
 
   ```bash
   rm -rf /tmp/oMLX.xcresult

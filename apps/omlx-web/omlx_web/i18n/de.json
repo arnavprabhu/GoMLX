@@ -1230,6 +1230,7 @@
   "settings.language.cs": "Čeština",
   "settings.language.it": "Italiano",
   "settings.save.button": "Einstellungen speichern",
+  "settings.save.retry": "Speichern wiederholen",
   "settings.save.saving": "Wird gespeichert...",
   "settings.models.table.pin": "Anheften",
   "settings.models.table.pin_on_tooltip": "Angeheftet: vorgeladen, kein automatisches Entladen; Risiko von Speichermangel",

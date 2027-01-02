@@ -19,11 +19,14 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import http.client
+import json
 import math
 import os
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 
 from ._distribution import PRODUCT_NAME
@@ -609,7 +612,12 @@ def launch_command(args, extra_args: list[str] | None = None):
     """
     from urllib.parse import urlparse
 
-    from .cli_models import CLIError, CLIModelClient, resolve_connection
+    from .cli_models import (
+        CLIError,
+        CLIModelClient,
+        print_empty_state,
+        resolve_connection,
+    )
     from .integrations import IntegrationContext, get_integration, list_integrations
     from .settings import GlobalSettings
 
@@ -718,7 +726,10 @@ def launch_command(args, extra_args: list[str] | None = None):
         ]
 
         if not models:
-            print("No models available. Load a model first.")
+            print_empty_state(
+                "No models installed.",
+                hint="Browse models with `omlx recommended` or download one with `omlx pull <repo_id>`.",
+            )
             sys.exit(1)
 
         if len(models) == 1:
@@ -959,6 +970,81 @@ def _wait_app_control_state(
     return last
 
 
+def _connect_host(host: str, tls_enabled: bool) -> str:
+    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
+    if tls_enabled or first_bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return first_bind
+
+
+def _probe_omlx_health(host: str, port: int, timeout: float):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        body = response.read()
+    except ConnectionRefusedError:
+        return "stopped", None
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        conn.close()
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
+        return "running", payload
+    return (
+        "unknown",
+        f"HTTP {response.status} from a service that is not {PRODUCT_NAME}",
+    )
+
+
+def _stop_app_server(timeout: float) -> int:
+    from .settings import GlobalSettings
+
+    settings = GlobalSettings.load()
+    host = _connect_host(settings.server.host, settings.tls.enabled)
+    port = settings.server.port
+    deadline = time.monotonic() + timeout
+
+    control_error: Exception | None = None
+    try:
+        response = _send_app_control("stop", timeout=timeout)
+    except (OSError, ValueError) as exc:
+        response = None
+        if not isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            control_error = exc
+    if response is not None and not response.get("ok"):
+        print(response.get("message") or f"{PRODUCT_NAME} stop failed")
+        return 1
+
+    while True:
+        state, detail = _probe_omlx_health(
+            host, port, max(0.05, min(1.0, deadline - time.monotonic()))
+        )
+        if state == "stopped":
+            if control_error is not None:
+                raise control_error
+            print(f"{PRODUCT_NAME} stopped")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if state == "running":
+        print(
+            f"{PRODUCT_NAME} server is still running on port {port} (PID {detail['pid']})."
+        )
+    else:
+        print(f"Could not verify that {PRODUCT_NAME} stopped on port {port}: {detail}")
+    if response is not None:
+        print(f"oMLX.app reported state: {response.get('state', 'unknown')}.")
+    return 1
+
+
 def _run_brew_services(command: str) -> int:
     import shutil
     import subprocess
@@ -985,22 +1071,17 @@ def lifecycle_command(args) -> int:
         try:
             deadline = time.monotonic() + timeout
             if command == "stop":
-                try:
-                    response = _send_app_control(command, timeout=timeout)
-                except (FileNotFoundError, ConnectionRefusedError):
-                    print(f"{PRODUCT_NAME} stopped")
-                    return 0
-            else:
-                response = _send_app_control_with_launch(
-                    command,
-                    timeout=timeout,
-                    deadline=deadline,
-                )
+                return _stop_app_server(timeout)
+            response = _send_app_control_with_launch(
+                command,
+                timeout=timeout,
+                deadline=deadline,
+            )
             if not response.get("ok"):
                 print(response.get("message") or f"{PRODUCT_NAME} {command} failed")
                 return 1
 
-            if command in {"start", "restart"} and not no_wait:
+            if not no_wait:
                 response = _wait_app_control_state(
                     {"running"},
                     timeout,
@@ -1025,13 +1106,11 @@ def lifecycle_command(args) -> int:
                         )
                     return 1
 
-            if command == "stop":
-                print(f"{PRODUCT_NAME} stopped")
-            elif command == "start":
+            if command == "start":
                 print(
                     f"{PRODUCT_NAME} server {response.get('state')} on port {response.get('port')}"
                 )
-            elif command == "restart":
+            else:
                 print(f"{PRODUCT_NAME} server restarted on port {response.get('port')}")
             return 0
         except Exception as exc:
