@@ -396,8 +396,8 @@ private final class SettingsDefaultsURLProtocol: URLProtocol, @unchecked Sendabl
     override func startLoading() {
         do {
             XCTAssertEqual(request.httpMethod, "GET", "Reset must not save settings")
-            let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-                .appendingPathComponent("Fixtures/global-settings.json")
+            let path = URL(filePath: #filePath, directoryHint: .notDirectory).deletingLastPathComponent()
+                .appending(path: "Fixtures/global-settings.json", directoryHint: .notDirectory)
             var json = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [String: Any]
             if request.url?.path == "/admin/api/global-settings" {
                 var server = json["server"] as! [String: Any]

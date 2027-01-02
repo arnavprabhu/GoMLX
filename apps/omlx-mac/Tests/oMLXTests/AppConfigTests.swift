@@ -15,7 +15,7 @@ final class AppConfigTests: XCTestCase {
 
     override func setUpWithError() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AppConfigTests-\(UUID().uuidString)")
+            .appending(path: "AppConfigTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         tempBase = dir.path
     }
