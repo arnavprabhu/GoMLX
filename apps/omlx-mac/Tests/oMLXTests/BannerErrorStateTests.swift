@@ -136,6 +136,52 @@ final class BannerErrorStateTests: XCTestCase {
 
     // MARK: - Settings ViewModels
 
+    func testServerScreenSaveHostRetryAsyncAwaitsCompletion() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "omlx-banner-retry-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let invalidBase = root.appending(path: "not-a-directory", directoryHint: .notDirectory)
+        try Data("not a directory".utf8).write(to: invalidBase)
+
+        func config(basePath: String) -> AppConfig {
+            let models = root.appending(path: "models", directoryHint: .isDirectory)
+            return AppConfig(
+                bindAddress: "127.0.0.1",
+                port: 8000,
+                apiKey: nil,
+                basePath: basePath,
+                modelDir: models.path,
+                modelDirs: [models.path],
+                hfEndpoint: ""
+            )
+        }
+
+        let services = AppServices(config: config(basePath: invalidBase.path), server: nil)
+        let vm = ServerScreenVM()
+        await vm.load(client: client)
+        XCTAssertNil(vm.bannerError.displayedError)
+
+        vm.host = "0.0.0.0"
+        await vm.performSaveHost(services: services)
+        XCTAssertNotNil(vm.bannerError.actionError)
+        XCTAssertTrue(vm.bannerError.canRetry)
+        XCTAssertEqual(vm.appliedBindAddress, "127.0.0.1")
+        XCTAssertEqual(stub.globalSettingsPostCount, 1)
+
+        // Retry must await both the settings commit and the endpoint apply.
+        services.config = config(basePath: root.path)
+        stub.setGlobalSettingsPostDelay(0.3)
+        await vm.bannerError.retryAsync()
+        XCTAssertEqual(stub.globalSettingsPostCount, 2)
+        XCTAssertEqual(vm.appliedBindAddress, "0.0.0.0")
+        XCTAssertNil(vm.bannerError.displayedError)
+        XCTAssertFalse(vm.bannerError.isRetrying)
+    }
+
     func testPerformanceSaveFailurePreservesDraftAndRetries() async {
         let (client, session) = makeClient()
         defer { session.invalidateAndCancel() }
@@ -428,6 +474,7 @@ private final class BannerErrorStubServer: @unchecked Sendable {
 
     private var globalSettingsPostStatus = 200
     private var globalSettingsPostDetail = ""
+    private var globalSettingsPostDelay: TimeInterval = 0
     private var _globalSettingsPostCount = 0
 
     private var modelSettingsPutStatus = 200
@@ -462,6 +509,7 @@ private final class BannerErrorStubServer: @unchecked Sendable {
         lock.withLock {
             globalSettingsPostStatus = 200
             globalSettingsPostDetail = ""
+            globalSettingsPostDelay = 0
             _globalSettingsPostCount = 0
             modelSettingsPutStatus = 200
             modelSettingsPutDetail = ""
@@ -486,6 +534,12 @@ private final class BannerErrorStubServer: @unchecked Sendable {
         lock.withLock {
             globalSettingsPostStatus = status
             globalSettingsPostDetail = detail
+        }
+    }
+
+    func setGlobalSettingsPostDelay(_ delay: TimeInterval) {
+        lock.withLock {
+            globalSettingsPostDelay = delay
         }
     }
 
@@ -563,6 +617,9 @@ private final class BannerErrorStubServer: @unchecked Sendable {
 
             case ("POST", "/admin/api/global-settings"):
                 _globalSettingsPostCount += 1
+                if globalSettingsPostDelay > 0 {
+                    Thread.sleep(forTimeInterval: globalSettingsPostDelay)
+                }
                 if globalSettingsPostStatus != 200 {
                     let detail = globalSettingsPostDetail.isEmpty ? "Error" : globalSettingsPostDetail
                     return (globalSettingsPostStatus, Data(#"{"detail":"\#(detail)"}"#.utf8))

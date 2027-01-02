@@ -656,19 +656,21 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     }
 
     func saveHost(services: AppServices) {
+        Task { await performSaveHost(services: services) }
+    }
+
+    func performSaveHost(services: AppServices) async {
         let next = host
-        Task {
-            guard await commit(GlobalSettingsPatch(host: next)) else { return }
-            do {
-                try await services.applyServerEndpoint(host: next)
-                self.appliedBindAddress = next
-                self.effectiveHost = AppConfig.connectableHost(for: next)
-                bannerError.clearActionError()
-            } catch {
-                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
-                    guard let self, let services else { return }
-                    self.saveHost(services: services)
-                }
+        guard await commit(GlobalSettingsPatch(host: next)) else { return }
+        do {
+            try await services.applyServerEndpoint(host: next)
+            self.appliedBindAddress = next
+            self.effectiveHost = AppConfig.connectableHost(for: next)
+            bannerError.clearActionError()
+        } catch {
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                guard let self, let services else { return }
+                await self.performSaveHost(services: services)
             }
         }
     }
@@ -716,7 +718,13 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     /// Listen Address / Port fields into the restart so the user can either
     /// hit Enter on the field OR just click Restart — both reach the same
     /// place.
-    func restart(services: AppServices) {
+    private struct RestartInput {
+        let parsedPort: Int?
+        let portChanged: Bool
+        let hostChanged: Bool
+    }
+
+    private func validatedRestartInput() -> RestartInput? {
         let trimmedPort = portText.trimmingCharacters(in: .whitespaces)
         let parsedPort = Int(trimmedPort)
         let portChanged = parsedPort.map { $0 != effectivePort } ?? false
@@ -726,42 +734,57 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
             bannerError.setValidationError(String(localized: "server.error.port_invalid",
                                                   defaultValue: "Port must be a number between 1 and 65535.",
                                                   comment: "Server screen error when port value is out of valid range"))
-            return
+            return nil
         }
         if parsedPort == nil {
             bannerError.setValidationError(String(localized: "server.error.port_invalid",
                                                   defaultValue: "Port must be a number between 1 and 65535.",
                                                   comment: "Server screen error when port value is out of valid range"))
-            return
+            return nil
         }
+        return RestartInput(
+            parsedPort: parsedPort,
+            portChanged: portChanged,
+            hostChanged: hostChanged
+        )
+    }
 
-        Task {
-            do {
-                if portChanged || hostChanged {
-                    if portChanged, let p = parsedPort {
-                        guard await commit(GlobalSettingsPatch(port: p)) else { return }
-                    }
-                    if hostChanged {
-                        guard await commit(GlobalSettingsPatch(host: host)) else { return }
-                    }
-                    try await services.applyServerEndpoint(
-                        host: hostChanged ? host : nil,
-                        port: portChanged ? parsedPort : nil
-                    )
-                    if let p = parsedPort, portChanged { self.effectivePort = p }
-                    if hostChanged {
-                        self.appliedBindAddress = host
-                        self.effectiveHost = AppConfig.connectableHost(for: host)
-                    }
-                } else {
-                    try await services.restartServer()
+    func restart(services: AppServices) {
+        guard let input = validatedRestartInput() else { return }
+        Task { await performRestart(services: services, input: input) }
+    }
+
+    func performRestart(services: AppServices) async {
+        guard let input = validatedRestartInput() else { return }
+        await performRestart(services: services, input: input)
+    }
+
+    private func performRestart(services: AppServices, input: RestartInput) async {
+        do {
+            if input.portChanged || input.hostChanged {
+                if input.portChanged, let p = input.parsedPort {
+                    guard await commit(GlobalSettingsPatch(port: p)) else { return }
                 }
-                bannerError.clearActionError()
-            } catch {
-                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
-                    guard let self, let services else { return }
-                    self.restart(services: services)
+                if input.hostChanged {
+                    guard await commit(GlobalSettingsPatch(host: host)) else { return }
                 }
+                try await services.applyServerEndpoint(
+                    host: input.hostChanged ? host : nil,
+                    port: input.portChanged ? input.parsedPort : nil
+                )
+                if let p = input.parsedPort, input.portChanged { self.effectivePort = p }
+                if input.hostChanged {
+                    self.appliedBindAddress = host
+                    self.effectiveHost = AppConfig.connectableHost(for: host)
+                }
+            } else {
+                try await services.restartServer()
+            }
+            bannerError.clearActionError()
+        } catch {
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                guard let self, let services else { return }
+                await self.performRestart(services: services)
             }
         }
     }
@@ -796,23 +819,25 @@ final class ServerScreenVM: SettingsResettable, SettingsBindable {
     }
 
     func saveAutoStartOnLaunch(services: AppServices) {
+        Task { await performSaveAutoStartOnLaunch(services: services) }
+    }
+
+    func performSaveAutoStartOnLaunch(services: AppServices) async {
         let enabled = autoStartOnLaunch
-        Task {
-            do {
-                switch services.serverState {
-                case .running, .unresponsive:
-                    if await commit(GlobalSettingsPatch(autoStartOnLaunch: enabled)) {
-                        try services.setAutoStartOnLaunch(enabled, persist: false)
-                    }
-                default:
-                    try services.setAutoStartOnLaunch(enabled)
+        do {
+            switch services.serverState {
+            case .running, .unresponsive:
+                if await commit(GlobalSettingsPatch(autoStartOnLaunch: enabled)) {
+                    try services.setAutoStartOnLaunch(enabled, persist: false)
                 }
-                bannerError.clearActionError()
-            } catch {
-                bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
-                    guard let self, let services else { return }
-                    self.saveAutoStartOnLaunch(services: services)
-                }
+            default:
+                try services.setAutoStartOnLaunch(enabled)
+            }
+            bannerError.clearActionError()
+        } catch {
+            bannerError.setActionError(error.omlxDescription) { [weak self, weak services] in
+                guard let self, let services else { return }
+                await self.performSaveAutoStartOnLaunch(services: services)
             }
         }
     }

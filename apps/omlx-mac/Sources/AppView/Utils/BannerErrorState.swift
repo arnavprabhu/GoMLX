@@ -14,7 +14,7 @@ import Observation
 @MainActor
 @Observable
 final class BannerErrorState {
-    private struct Slot: Equatable {
+    fileprivate struct Slot: Equatable {
         let message: String
         let isRetryable: Bool
     }
