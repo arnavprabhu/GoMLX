@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import json
 import logging
 import sys
+import threading
+import time
 import types
 import warnings
 from dataclasses import dataclass
@@ -20,17 +23,20 @@ from starlette.responses import StreamingResponse
 import omlx.server as server_module
 from omlx.api.markitdown import (
     MARKITDOWN_EMPTY_PDF_MESSAGE,
+    MARKITDOWN_MAX_CONCURRENT_CONVERSIONS,
     MARKITDOWN_MODEL_ID,
     MarkItDownFile,
     MarkItDownRequestError,
     convert_attachment_to_markdown_async,
     convert_file_to_markdown,
+    convert_html_to_markdown,
     decode_plain_text_attachment,
     markitdown_attachment_capabilities,
     parse_file_part,
     preprocess_markitdown_file_parts_async,
     quiet_pdf_parser_loggers,
     stream_attachment_to_markdown_async,
+    stream_messages_to_markdown_async,
     validate_utf8_text_bytes,
 )
 from omlx.api.markitdown_pdf_fallback import (
@@ -1324,3 +1330,251 @@ def test_admin_settings_exposes_markitdown_attachment_capabilities():
         "max_file_size_mb": 40,
         "max_files_per_request": 8,
     }
+
+
+def test_preprocess_text_only_messages_skips_thread_dispatch(monkeypatch):
+    async def fail_to_thread(*args, **kwargs):
+        raise AssertionError(
+            "text-only messages should not dispatch to a worker thread"
+        )
+
+    monkeypatch.setattr("omlx.api.markitdown.asyncio.to_thread", fail_to_thread)
+
+    plain_messages = [Message(role="user", content="hello world")]
+    list_messages = [
+        Message(role="user", content=[{"type": "text", "text": "hello world"}])
+    ]
+
+    assert asyncio.run(preprocess_markitdown_file_parts_async(plain_messages)) == (
+        plain_messages
+    )
+    assert asyncio.run(preprocess_markitdown_file_parts_async(list_messages)) == (
+        list_messages
+    )
+
+
+def test_preprocess_and_stream_offload_parse_off_event_loop(monkeypatch):
+    real_parse = parse_file_part
+    parse_threads: list[int] = []
+
+    def slow_parse(part: dict, *, max_file_size_mb: int):
+        parse_threads.append(threading.get_ident())
+        time.sleep(0.06)
+        return real_parse(part, max_file_size_mb=max_file_size_mb)
+
+    monkeypatch.setattr("omlx.api.markitdown.parse_file_part", slow_parse)
+
+    txt_part = _file_part(
+        filename="notes.txt",
+        data=_data_uri(b"hello from attachment", mime_type="text/plain"),
+        mime_type="text/plain",
+    )
+    messages = [Message(role="user", content=[txt_part])]
+
+    async def run_with_heartbeat(coro):
+        loop_thread = threading.get_ident()
+        ticks = 0
+        done = False
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done:
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            result = await coro
+        finally:
+            done = True
+            await hb_task
+        return loop_thread, ticks, result
+
+    loop_tid, preprocess_ticks, processed = asyncio.run(
+        run_with_heartbeat(preprocess_markitdown_file_parts_async(messages))
+    )
+    assert parse_threads[-1] != loop_tid
+    assert preprocess_ticks >= 2
+    assert isinstance(processed[0].content, list)
+    assert "hello from attachment" in (processed[0].content[0].text or "")
+
+    async def collect_stream():
+        chunks = []
+        async for chunk in stream_messages_to_markdown_async(messages):
+            chunks.append(chunk)
+        return "".join(chunks)
+
+    loop_tid_stream, stream_ticks, streamed = asyncio.run(
+        run_with_heartbeat(collect_stream())
+    )
+    assert parse_threads[-1] != loop_tid_stream
+    assert stream_ticks >= 2
+    assert "hello from attachment" in streamed
+
+
+def test_preprocess_converts_multiple_attachments_concurrently_with_bounded_order(
+    monkeypatch,
+):
+    in_flight = 0
+    peak_in_flight = 0
+    delays = {
+        "doc_0.pdf": 0.08,
+        "doc_1.pdf": 0.07,
+        "doc_2.pdf": 0.06,
+        "doc_3.pdf": 0.04,
+        "doc_4.pdf": 0.02,
+    }
+
+    async def fake_convert_async(file: MarkItDownFile, **kwargs) -> str:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(delays[file.filename])
+            return f"body-{file.filename}"
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(
+        "omlx.api.markitdown.convert_attachment_to_markdown_async",
+        fake_convert_async,
+    )
+
+    messages = [
+        Message(
+            role="user",
+            content=[
+                {"type": "text", "text": "first turn"},
+                _file_part("doc_0.pdf"),
+                _file_part("doc_1.pdf"),
+                _file_part("doc_2.pdf"),
+            ],
+        ),
+        Message(role="assistant", content="noted"),
+        Message(
+            role="user",
+            content=[
+                _file_part("doc_3.pdf"),
+                _file_part("doc_4.pdf"),
+            ],
+        ),
+    ]
+
+    processed = asyncio.run(preprocess_markitdown_file_parts_async(messages))
+
+    assert 1 < peak_in_flight <= MARKITDOWN_MAX_CONCURRENT_CONVERSIONS
+    assert [part.text for part in processed[0].content] == [
+        "first turn",
+        "## Attached file: doc_0.pdf\n\nbody-doc_0.pdf",
+        "## Attached file: doc_1.pdf\n\nbody-doc_1.pdf",
+        "## Attached file: doc_2.pdf\n\nbody-doc_2.pdf",
+    ]
+    assert processed[1].content == "noted"
+    assert [part.text for part in processed[2].content] == [
+        "## Attached file: doc_3.pdf\n\nbody-doc_3.pdf",
+        "## Attached file: doc_4.pdf\n\nbody-doc_4.pdf",
+    ]
+
+
+def test_preprocess_concurrent_conversion_propagates_request_error(monkeypatch):
+    async def fake_convert_async(file: MarkItDownFile, **kwargs) -> str:
+        await asyncio.sleep(0.01)
+        if file.filename == "bad.pdf":
+            raise MarkItDownRequestError("corrupt pdf", status_code=400)
+        return f"ok-{file.filename}"
+
+    monkeypatch.setattr(
+        "omlx.api.markitdown.convert_attachment_to_markdown_async",
+        fake_convert_async,
+    )
+
+    messages = [
+        Message(
+            role="user",
+            content=[
+                _file_part("good1.pdf"),
+                _file_part("bad.pdf"),
+                _file_part("good2.pdf"),
+            ],
+        )
+    ]
+
+    with pytest.raises(MarkItDownRequestError, match="corrupt pdf") as exc_info:
+        asyncio.run(preprocess_markitdown_file_parts_async(messages))
+
+    assert exc_info.value.status_code == 400
+
+
+def test_thread_local_converters_allow_parallel_document_and_html_conversion(
+    monkeypatch,
+):
+    @dataclass(frozen=True)
+    class FakeStreamInfo:
+        extension: str | None = None
+        mimetype: str | None = None
+        filename: str | None = None
+        url: str | None = None
+
+    class FakeResult:
+        def __init__(self, markdown: str):
+            self.markdown = markdown
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    calls_lock = threading.Lock()
+    converter_ids_by_thread: dict[int, list[int]] = {}
+    instances_created = 0
+
+    class FakeMarkItDown:
+        def __init__(self, enable_plugins: bool = False):
+            nonlocal instances_created
+            assert enable_plugins is False
+            with calls_lock:
+                instances_created += 1
+
+        def convert_stream(self, stream, stream_info=None):
+            tid = threading.get_ident()
+            with calls_lock:
+                converter_ids_by_thread.setdefault(tid, []).append(id(self))
+            if stream_info and stream_info.filename != "reuse.pdf":
+                barrier.wait()
+            if stream_info and stream_info.extension == ".html":
+                return FakeResult("HTML body")
+            return FakeResult("PDF body")
+
+    fake_markitdown = types.ModuleType("markitdown")
+    fake_markitdown.MarkItDown = FakeMarkItDown
+    fake_markitdown.StreamInfo = FakeStreamInfo
+    monkeypatch.setitem(sys.modules, "markitdown", fake_markitdown)
+    monkeypatch.setattr("omlx.api.markitdown._converter", None)
+    monkeypatch.setattr("omlx.api.markitdown._converter_local", threading.local())
+
+    pdf_file = MarkItDownFile(
+        filename="parallel.pdf",
+        mime_type="application/pdf",
+        data=b"%PDF-1.4",
+    )
+    reuse_pdf_file = MarkItDownFile(
+        filename="reuse.pdf",
+        mime_type="application/pdf",
+        data=b"%PDF-1.4",
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        doc_future = pool.submit(convert_file_to_markdown, pdf_file)
+        html_future = pool.submit(
+            convert_html_to_markdown, b"<html>hello</html>", "https://example.com"
+        )
+        assert doc_future.result(timeout=3.0) == "PDF body"
+        assert html_future.result(timeout=3.0) == "HTML body"
+
+        # A subsequent call on a pooled worker thread reuses its thread-local converter.
+        reuse_future = pool.submit(convert_file_to_markdown, reuse_pdf_file)
+        assert reuse_future.result(timeout=3.0) == "PDF body"
+
+    assert instances_created == 2
+    assert len(converter_ids_by_thread) == 2
+    distinct_converters = {ids[0] for ids in converter_ids_by_thread.values()}
+    assert len(distinct_converters) == 2
+    assert any(
+        len(ids) == 2 and len(set(ids)) == 1 for ids in converter_ids_by_thread.values()
+    )

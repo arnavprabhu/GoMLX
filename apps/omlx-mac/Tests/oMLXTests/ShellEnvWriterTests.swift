@@ -7,7 +7,7 @@ final class ShellEnvWriterTests: XCTestCase {
 
     override func setUpWithError() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ShellEnvWriterTests-\(UUID().uuidString)")
+            .appending(path: "ShellEnvWriterTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         tempHome = dir
         oldPath = getenv("PATH").map { String(cString: $0) }
@@ -15,8 +15,8 @@ final class ShellEnvWriterTests: XCTestCase {
         ShellEnvWriter.shellOverrideForTests = "/bin/zsh"
         ShellEnvWriter.publicBinDirsOverrideForTests = []
         ShellEnvWriter.cliPathPrefsURLOverrideForTests = dir
-            .appendingPathComponent("prefs", isDirectory: true)
-            .appendingPathComponent("cli-path-prefs.json")
+            .appending(path: "prefs", directoryHint: .isDirectory)
+            .appending(path: "cli-path-prefs.json", directoryHint: .notDirectory)
         setenv("PATH", "/usr/bin", 1)
     }
 
@@ -39,15 +39,15 @@ final class ShellEnvWriterTests: XCTestCase {
         let result = try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
 
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx", directoryHint: .notDirectory)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: shim.path))
         let shimText = try String(contentsOf: shim, encoding: .utf8)
         XCTAssertTrue(shimText.contains("Contents/MacOS/omlx-cli"))
         XCTAssertTrue(shimText.contains("exec "))
 
-        let zshrc = tempHome.appendingPathComponent(".zshrc")
+        let zshrc = tempHome.appending(path: ".zshrc", directoryHint: .notDirectory)
         XCTAssertFalse(FileManager.default.fileExists(atPath: zshrc.path))
         if case .needsShellPathPrompt = result {
             // Expected: rc edits require an explicit prompt now.
@@ -66,9 +66,9 @@ final class ShellEnvWriterTests: XCTestCase {
         try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
 
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx-cluster-python")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx-cluster-python", directoryHint: .notDirectory)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: shim.path))
         let shimText = try String(contentsOf: shim, encoding: .utf8)
         XCTAssertTrue(shimText.contains("Contents/MacOS/omlx-cluster-python"))
@@ -80,11 +80,11 @@ final class ShellEnvWriterTests: XCTestCase {
 
     func testClusterInterpreterShimForwardsArgumentsVerbatim() throws {
         let appURL = try makeFakeAppURL()
-        let output = tempHome.appendingPathComponent("cluster-python-args.txt")
+        let output = tempHome.appending(path: "cluster-python-args.txt", directoryHint: .notDirectory)
         let wrapper = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent("omlx-cluster-python")
+            .appending(path: "Contents", directoryHint: .isDirectory)
+            .appending(path: "MacOS", directoryHint: .isDirectory)
+            .appending(path: "omlx-cluster-python", directoryHint: .notDirectory)
         try """
         #!/bin/sh
         printf "%s" "$*" > \(shellQuote(output.path))
@@ -97,9 +97,9 @@ final class ShellEnvWriterTests: XCTestCase {
         try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
 
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx-cluster-python")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx-cluster-python", directoryHint: .notDirectory)
         let process = Process()
         process.executableURL = shim
         process.arguments = ["-c", "import omlx"]
@@ -122,16 +122,16 @@ final class ShellEnvWriterTests: XCTestCase {
         try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
 
         let bin = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
         XCTAssertTrue(
             FileManager.default.isExecutableFile(
-                atPath: bin.appendingPathComponent("omlx").path
+                atPath: bin.appending(path: "omlx", directoryHint: .notDirectory).path
             )
         )
         XCTAssertFalse(
             FileManager.default.fileExists(
-                atPath: bin.appendingPathComponent("omlx-cluster-python").path
+                atPath: bin.appending(path: "omlx-cluster-python", directoryHint: .notDirectory).path
             )
         )
     }
@@ -139,7 +139,7 @@ final class ShellEnvWriterTests: XCTestCase {
     /// #4341: shared bin dirs such as /opt/homebrew/bin belong to package
     /// managers, so a writable one on PATH must stay untouched.
     func testEnsureCLIShimNeverWritesToPublicBin() throws {
-        let publicBin = tempHome.appendingPathComponent("public-bin", isDirectory: true)
+        let publicBin = tempHome.appending(path: "public-bin", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: publicBin, withIntermediateDirectories: true)
         ShellEnvWriter.publicBinDirsOverrideForTests = [publicBin]
         setenv("PATH", "\(publicBin.path):/usr/bin", 1)
@@ -148,20 +148,20 @@ final class ShellEnvWriterTests: XCTestCase {
 
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: publicBin.path), [])
         XCTAssertEqual(result, .needsShellPathPrompt(reason: ""))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: tempHome.appendingPathComponent(".zshrc").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempHome.appending(path: ".zshrc", directoryHint: .notDirectory).path))
     }
 
     /// A Homebrew cask `binary` stanza links the bundle CLI into Homebrew's
     /// bin. A GUI launch does not see that dir on PATH, but must not prompt.
     func testEnsureCLIShimAcceptsCaskLinkToBundleCLI() throws {
-        let publicBin = tempHome.appendingPathComponent("public-bin", isDirectory: true)
+        let publicBin = tempHome.appending(path: "public-bin", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: publicBin, withIntermediateDirectories: true)
         ShellEnvWriter.publicBinDirsOverrideForTests = [publicBin]
         let appURL = try makeFakeAppURL()
-        let caskLink = publicBin.appendingPathComponent("omlx")
+        let caskLink = publicBin.appending(path: "omlx", directoryHint: .notDirectory)
         try FileManager.default.createSymbolicLink(
             at: caskLink,
-            withDestinationURL: appURL.appendingPathComponent("Contents/MacOS/omlx-cli")
+            withDestinationURL: appURL.appending(path: "Contents/MacOS/omlx-cli", directoryHint: .notDirectory)
         )
 
         let result = try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
@@ -174,14 +174,14 @@ final class ShellEnvWriterTests: XCTestCase {
     /// Older app versions linked the shim into a shared bin dir. The link is
     /// reported for a prompt and removed only on request.
     func testLegacyPublicLinkIsReportedAndRemovedOnRequest() throws {
-        let publicBin = tempHome.appendingPathComponent("public-bin", isDirectory: true)
+        let publicBin = tempHome.appending(path: "public-bin", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: publicBin, withIntermediateDirectories: true)
         ShellEnvWriter.publicBinDirsOverrideForTests = [publicBin]
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx")
-        let legacyLink = publicBin.appendingPathComponent("omlx")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx", directoryHint: .notDirectory)
+        let legacyLink = publicBin.appending(path: "omlx", directoryHint: .notDirectory)
         try FileManager.default.createSymbolicLink(at: legacyLink, withDestinationURL: shim)
 
         let result = try ShellEnvWriter.ensureCLIShim(appBundleURL: try makeFakeAppURL())
@@ -196,11 +196,11 @@ final class ShellEnvWriterTests: XCTestCase {
     }
 
     func testEnsureCLIShimDoesNotOverwriteExistingPublicCommand() throws {
-        let publicBin = tempHome.appendingPathComponent("public-bin", isDirectory: true)
+        let publicBin = tempHome.appending(path: "public-bin", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: publicBin, withIntermediateDirectories: true)
         ShellEnvWriter.publicBinDirsOverrideForTests = [publicBin]
         setenv("PATH", "\(publicBin.path):/usr/bin", 1)
-        let existing = publicBin.appendingPathComponent("omlx")
+        let existing = publicBin.appending(path: "omlx", directoryHint: .notDirectory)
         try "#!/bin/sh\n".write(to: existing, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: existing.path)
 
@@ -219,7 +219,7 @@ final class ShellEnvWriterTests: XCTestCase {
         try ShellEnvWriter.ensureShellPathExport()
         try ShellEnvWriter.ensureShellPathExport()
 
-        let zshrc = tempHome.appendingPathComponent(".zshrc")
+        let zshrc = tempHome.appending(path: ".zshrc", directoryHint: .notDirectory)
         let rcText = try String(contentsOf: zshrc, encoding: .utf8)
         XCTAssertTrue(rcText.contains("# oMLX: CLI shim path begin"))
         XCTAssertTrue(rcText.contains("$HOME/.omlx/bin"))
@@ -229,11 +229,11 @@ final class ShellEnvWriterTests: XCTestCase {
 
     func testShimExportsBootstrapBasePath() throws {
         let appURL = try makeFakeAppURL()
-        let output = tempHome.appendingPathComponent("base-path-output.txt")
+        let output = tempHome.appending(path: "base-path-output.txt", directoryHint: .notDirectory)
         let cli = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
-            .appendingPathComponent("omlx-cli")
+            .appending(path: "Contents", directoryHint: .isDirectory)
+            .appending(path: "MacOS", directoryHint: .isDirectory)
+            .appending(path: "omlx-cli", directoryHint: .notDirectory)
         try """
         #!/bin/sh
         printf "%s" "$OMLX_BASE_PATH" > \(shellQuote(output.path))
@@ -243,20 +243,20 @@ final class ShellEnvWriterTests: XCTestCase {
         try ShellEnvWriter.ensureCLIShim(appBundleURL: appURL)
 
         let support = tempHome
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("Application Support", isDirectory: true)
-            .appendingPathComponent("oMLX", isDirectory: true)
+            .appending(path: "Library", directoryHint: .isDirectory)
+            .appending(path: "Application Support", directoryHint: .isDirectory)
+            .appending(path: "oMLX", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try "/tmp/custom-omlx\n".write(
-            to: support.appendingPathComponent("base-path"),
+            to: support.appending(path: "base-path", directoryHint: .notDirectory),
             atomically: true,
             encoding: .utf8
         )
 
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx", directoryHint: .notDirectory)
         let process = Process()
         process.executableURL = shim
         process.environment = [
@@ -276,9 +276,9 @@ final class ShellEnvWriterTests: XCTestCase {
         let result = try ShellEnvWriter.ensureCLIShim(appBundleURL: try makeFakeAppURL())
 
         let shim = tempHome
-            .appendingPathComponent(".omlx", isDirectory: true)
-            .appendingPathComponent("bin", isDirectory: true)
-            .appendingPathComponent("omlx")
+            .appending(path: ".omlx", directoryHint: .isDirectory)
+            .appending(path: "bin", directoryHint: .isDirectory)
+            .appending(path: "omlx", directoryHint: .notDirectory)
         XCTAssertEqual(result, .publicCommandReady(path: shim.path))
     }
 
@@ -292,11 +292,11 @@ final class ShellEnvWriterTests: XCTestCase {
 
     private func makeFakeAppURL(includeClusterPython: Bool = true) throws -> URL {
         let appURL = tempHome
-            .appendingPathComponent("Apps", isDirectory: true)
-            .appendingPathComponent("oMLX.app", isDirectory: true)
+            .appending(path: "Apps", directoryHint: .isDirectory)
+            .appending(path: "oMLX.app", directoryHint: .isDirectory)
         let macOS = appURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("MacOS", isDirectory: true)
+            .appending(path: "Contents", directoryHint: .isDirectory)
+            .appending(path: "MacOS", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(
             at: macOS,
             withIntermediateDirectories: true
@@ -306,7 +306,7 @@ final class ShellEnvWriterTests: XCTestCase {
             names.append("omlx-cluster-python")
         }
         for name in names {
-            let executable = macOS.appendingPathComponent(name)
+            let executable = macOS.appending(path: name, directoryHint: .notDirectory)
             try "#!/bin/sh\n".write(to: executable, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes(
                 [.posixPermissions: 0o755],
