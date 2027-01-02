@@ -368,13 +368,49 @@ jobs:
       - name: Run web UI Playwright browser tests
         if: steps.changes.outputs.run == 'true'
         run: |
+          export OMLX_PW_ARTIFACT_DIR="$RUNNER_TEMP/web-ui-browser-artifacts"
           python -m pytest -o addopts="" --noconftest -v -m integration \
-            -k "not test_dashboard_cluster_dark_has_zero_contrast_violations" \
             --junitxml="$RUNNER_TEMP/web-ui-browser.xml" \
             apps/omlx-web/tests/test_admin_a11y_changes.py \
             apps/omlx-web/tests/test_feedback_and_chat_errors.py \
             apps/omlx-web/tests/ui
-          python -c "import os, xml.etree.ElementTree as ET; root = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'web-ui-browser.xml')).getroot(); skipped = sum(int(s.attrib.get('skipped', 0)) for s in root.iter('testsuite')); tests = sum(int(s.attrib.get('tests', 0)) for s in root.iter('testsuite')); assert tests > 0 and skipped == 0, f'Expected 0 skipped browser tests, got tests={tests}, skipped={skipped}'"
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          junit_path = os.path.join(os.environ["RUNNER_TEMP"], "web-ui-browser.xml")
+          root = ET.parse(junit_path).getroot()
+          tests = sum(int(s.attrib.get("tests", 0)) for s in root.iter("testsuite"))
+          skipped_attr = sum(
+              int(s.attrib.get("skipped", 0)) for s in root.iter("testsuite")
+          )
+          skipped_elems = list(root.iter("skipped"))
+          xfailed = sum(
+              1 for el in skipped_elems if el.attrib.get("type") == "pytest.xfail"
+          )
+          unexpected_skips = sum(
+              1 for el in skipped_elems if el.attrib.get("type") != "pytest.xfail"
+          )
+          print(
+              f"Web UI browser tests: tests={tests}, xfailed={xfailed}, "
+              f"unexpected_skips={unexpected_skips}"
+          )
+          assert tests > 0 and unexpected_skips == 0 and skipped_attr == xfailed, (
+              "Expected 0 unexpected skipped browser tests, got "
+              f"tests={tests}, xfailed={xfailed}, "
+              f"unexpected_skips={unexpected_skips}, skipped_attr={skipped_attr}"
+          )
+          PY
+
+      - name: Upload web UI browser test results
+        if: always() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-ui-browser-test-results
+          path: |
+            ${{ runner.temp }}/web-ui-browser.xml
+            ${{ runner.temp }}/web-ui-browser-artifacts
+          retention-days: 14
 
   lint:
     runs-on: ubuntu-latest
@@ -540,9 +576,9 @@ jobs:
               for r in groups["test"]
               if isinstance(r, str)
               and r.split(">")[0].split("<")[0].split("=")[0].strip()
-              in {"pytest", "z3-solver"}
+              in {"pytest", "pytest-timeout", "z3-solver"}
           )
-          assert len(reqs) == 2, reqs
+          assert len(reqs) == 3, reqs
           payload = "\n".join(reqs) + "\n"
           pathlib.Path(os.environ["RUNNER_TEMP"], "pip-reqs.txt").write_text(
               payload, encoding="utf-8"
@@ -568,7 +604,16 @@ jobs:
       - name: Run formal registry gate and Z3 proofs
         run: >-
           python -m pytest -o addopts="" --noconftest -v
+          --timeout=60 --durations=25 --junitxml=formal-test-results.xml
           tests/formal --ignore=tests/formal/test_formal_live_conformance.py
+
+      - name: Upload formal test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-test-results
+          path: formal-test-results.xml
+          retention-days: 14
 
   test:
     runs-on: macos-15
@@ -702,7 +747,7 @@ jobs:
             [ -z "$path" ] && continue
             if [ "$mac_app_matched" = "false" ]; then
               case "$path" in
-                apps/omlx-mac/*|scripts/check_swift.py|.swiftlint.yml|.swift-format|.github/workflows/ci.yml)
+                apps/omlx-mac/*|scripts/check_swift.py|.swiftlint.yml|.swift-format|.github/workflows/ci.yml|.github/scripts/summarize_xcresult.py)
                   mac_app_matched=true
                   echo "Matched macOS app-relevant path: $path"
                   ;;
@@ -788,19 +833,45 @@ jobs:
             ${{ runner.os }}-spm-
 
       - name: Build and test the macOS app
+        id: xcodebuild
         # The percentage-label assertions expect US formatting.
+        run: |
+          set -o pipefail
+          rm -rf "$RUNNER_TEMP/oMLX.xcresult"
+          xcodebuild \
+            -project apps/omlx-mac/oMLX.xcodeproj \
+            -scheme oMLX \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -testLanguage en \
+            -testRegion US \
+            -quiet \
+            -resultBundlePath "$RUNNER_TEMP/oMLX.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Summarize macOS build and test results
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.xcodebuild.outcome }}
         run: >-
-          xcodebuild
-          -project apps/omlx-mac/oMLX.xcodeproj
-          -scheme oMLX
-          -configuration Debug
-          -destination 'platform=macOS,arch=arm64'
-          -clonedSourcePackagesDirPath apps/omlx-mac/build/SourcePackages
-          -onlyUsePackageVersionsFromResolvedFile
-          -testLanguage en
-          -testRegion US
-          CODE_SIGNING_ALLOWED=NO
-          test
+          python3 .github/scripts/summarize_xcresult.py
+          --xcresult "$RUNNER_TEMP/oMLX.xcresult"
+          --log "$RUNNER_TEMP/xcodebuild.log"
+          --summary-file "$GITHUB_STEP_SUMMARY"
+          --outcome "${BUILD_OUTCOME:-unknown}"
+
+      - name: Upload macOS app test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-app-test-results
+          path: |
+            ${{ runner.temp }}/oMLX.xcresult
+            ${{ runner.temp }}/xcodebuild.log
+          retention-days: 14
 
   mac-app-build:
     needs: [changes, mac-app-build-run]

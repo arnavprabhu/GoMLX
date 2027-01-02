@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -88,7 +90,7 @@ def test_system_proxy_reaches_ipv6_loopback():
 
 @pytest.mark.parametrize("present", [True, False])
 def test_proxy_python_is_the_system_interpreter(monkeypatch, present):
-    monkeypatch.setattr(proxy_module.Path, "is_file", lambda path: present)
-    monkeypatch.setattr(proxy_module.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(Path, "is_file", lambda path: present)
+    monkeypatch.setattr(os, "access", lambda path, mode: True)
     expected = "/usr/bin/python3" if present else None
     assert proxy_module._system_python() == expected

@@ -210,6 +210,25 @@ def _build_stub_app() -> FastAPI:
                 "avg_prefill_tps": 300.0,
                 "avg_generation_tps": 59.8,
             },
+            "runtime_cache": {
+                "hot_cache_size_bytes": 1_073_741_824,
+                "hot_cache_max_bytes": 8_589_934_592,
+                "hot_cache_entries": 4,
+                "total_size_bytes": 2_147_483_648,
+                "disk_max_bytes": 34_359_738_368,
+                "total_num_files": 12,
+                "base_path": "/tmp/cache",
+                "ssd_cache_dir": "/tmp/cache/ssd",
+                "response_state_dir": "/tmp/cache/responses",
+                "models": [
+                    {
+                        "model_id": SAMPLE_MODELS[0]["id"],
+                        "prefix_hit_rate": 0.9,
+                        "ssd_hot_rate": 0.8,
+                        "evictions": 0,
+                    }
+                ],
+            },
         }
 
     @app.get("/admin/api/global-settings")
@@ -239,6 +258,20 @@ def _build_stub_app() -> FastAPI:
                 }
             ],
             "total": 1,
+        }
+
+    @app.get("/admin/api/hf/tasks")
+    async def hf_tasks():
+        return {
+            "tasks": [
+                {
+                    "task_id": "dl-completed-1",
+                    "repo_id": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+                    "status": "completed",
+                    "progress": 100,
+                    "total_size": 4_500_000_000,
+                }
+            ]
         }
 
     @app.get("/admin/api/upload/tasks")
@@ -275,13 +308,17 @@ def _build_stub_app() -> FastAPI:
     return app
 
 
-def _load_launch_chromium():
+def _load_playwright_helpers():
     helper_path = Path(__file__).resolve().parents[1] / "playwright_helpers.py"
     spec = importlib.util.spec_from_file_location("playwright_helpers", helper_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.launch_chromium
+    return module
+
+
+_PW_HELPERS = _load_playwright_helpers()
+traced_page = _PW_HELPERS.traced_page
 
 
 @pytest.fixture(scope="module")
@@ -313,17 +350,15 @@ def webui_server_url() -> Generator[str, None, None]:
 
 @pytest.fixture(scope="module")
 def browser():
-    launch_chromium = _load_launch_chromium()
     with sync_playwright() as p:
-        b = launch_chromium(p)
+        b = _PW_HELPERS.launch_chromium(p)
         yield b
         b.close()
 
 
 @pytest.mark.integration
 def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str):
-    page = browser.new_page(viewport={"width": 1280, "height": 800})
-    try:
+    with traced_page(browser, viewport={"width": 1280, "height": 800}) as page:
         # Login page
         page.goto(f"{webui_server_url}/admin/", wait_until="domcontentloaded")
         page.wait_for_function(
@@ -349,6 +384,159 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
             assert not res[
                 "undersized"
             ], f"dashboard[{tab}] undersized: {res['undersized']}"
+
+        # Status tab: Runtime Cache Observability triggers + inline confirm/cancel groups
+        page.wait_for_function(
+            "() => (document.querySelector('[x-data]')._x_dataStack[0].stats?.runtime_cache?.total_num_files || 0) > 0"
+        )
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.mainTab = 'status';
+              d.showClearHotCacheConfirm = false;
+              d.showClearSsdCacheConfirm = false;
+              d.showClearStatsConfirm = false;
+            }""")
+        page.wait_for_function("""() => {
+              return Array.from(document.querySelectorAll('[data-inline-confirm-trigger]')).filter(el => {
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+              }).length >= 3;
+            }""")
+        cache_triggers = page.evaluate("""() => {
+              return Array.from(document.querySelectorAll('[data-inline-confirm-trigger]')).filter(el => {
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+              }).map(el => {
+                const r = el.getBoundingClientRect();
+                return { aria: el.getAttribute('aria-label') || el.innerText.trim(), w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 };
+              });
+            }""")
+        assert (
+            len(cache_triggers) >= 3
+        ), f"expected cache + stats triggers, got {cache_triggers}"
+        for rect in cache_triggers:
+            assert (
+                rect["w"] >= 24 and rect["h"] >= 24
+            ), f"inline_confirm trigger too small: {rect}"
+
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.showClearHotCacheConfirm = true;
+              d.showClearSsdCacheConfirm = true;
+              d.showClearStatsConfirm = true;
+            }""")
+        page.wait_for_timeout(150)
+        confirm_res = page.evaluate(AUDIT_TARGETS_JS)
+        assert not confirm_res[
+            "undersized"
+        ], f"status[inline_confirm open] undersized: {confirm_res['undersized']}"
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.showClearHotCacheConfirm = false;
+              d.showClearSsdCacheConfirm = false;
+              d.showClearStatsConfirm = false;
+            }""")
+
+        # Models -> Downloader subtab (completed download queue copy button: default + copied states)
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.mainTab = 'models';
+              d.modelsTab = 'downloader';
+              d.downloaderSource = 'hf';
+              if (!d.hfTasks || !d.hfTasks.length) {
+                d.hfTasks = [
+                  {
+                    task_id: 'dl-completed-1',
+                    repo_id: 'mlx-community/Qwen2.5-7B-Instruct-4bit',
+                    status: 'completed',
+                    progress: 100,
+                    total_size: 4500000000
+                  }
+                ];
+              }
+            }""")
+        page.wait_for_function(
+            "() => (document.querySelector('[x-data]')._x_dataStack[0].hfTasks || []).length > 0"
+        )
+        page.wait_for_timeout(150)
+        downloader_res = page.evaluate(AUDIT_TARGETS_JS)
+        assert not downloader_res[
+            "undersized"
+        ], f"models[downloader] undersized: {downloader_res['undersized']}"
+        copy_btn_selector = "button[x-show=\"task.status === 'completed'\"]"
+        copy_rect_default = page.evaluate(f"""() => {{
+              const btn = Array.from(document.querySelectorAll({copy_btn_selector!r})).find(el => {{
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && r.width > 0 && r.height > 0;
+              }});
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return {{ w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 }};
+            }}""")
+        assert (
+            copy_rect_default is not None
+        ), "expected visible completed-queue copy button"
+        assert (
+            copy_rect_default["w"] >= 24 and copy_rect_default["h"] >= 24
+        ), f"completed-queue copy button too small (default): {copy_rect_default}"
+        page.evaluate(f"""() => {{
+              const btn = Array.from(document.querySelectorAll({copy_btn_selector!r})).find(el => {{
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && r.width > 0 && r.height > 0;
+              }});
+              if (btn) btn.click();
+            }}""")
+        page.wait_for_timeout(100)
+        copy_rect_copied = page.evaluate(f"""() => {{
+              const btn = Array.from(document.querySelectorAll({copy_btn_selector!r})).find(el => {{
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return s.display !== 'none' && r.width > 0 && r.height > 0;
+              }});
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return {{ w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 }};
+            }}""")
+        assert copy_rect_copied is not None
+        assert (
+            copy_rect_copied["w"] >= 24 and copy_rect_copied["h"] >= 24
+        ), f"completed-queue copy button too small (copied): {copy_rect_copied}"
+
+        # Model Settings modal: Reset to model default button
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.mainTab = 'models';
+              d.modelsTab = 'manager';
+              d.selectedModel = d.models[0];
+              d.modelSettings = Object.assign({}, d.modelSettings || {}, {
+                thinking_default: false,
+                enable_thinking: true
+              });
+              d.showModelSettingsModal = true;
+            }""")
+        page.wait_for_timeout(200)
+        modal_res = page.evaluate(AUDIT_TARGETS_JS)
+        assert not modal_res[
+            "undersized"
+        ], f"model_settings modal undersized: {modal_res['undersized']}"
+        reset_rect = page.evaluate("""() => {
+              const btn = document.querySelector('button[\\\\@click="modelSettings.enable_thinking = null"]');
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return { w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 };
+            }""")
+        assert (
+            reset_rect is not None and reset_rect["h"] >= 24
+        ), f"Reset to model default button too small: {reset_rect}"
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.showModelSettingsModal = false;
+            }""")
+        page.wait_for_timeout(100)
 
         # Settings -> Models subtab (Default radio, Status, Copy buttons)
         page.evaluate("""() => {
@@ -411,6 +599,10 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
               d.rightSidebarOpen = true;
               d.promptProfiles = [{ name: 'System Default' }, { name: 'Coding Helper' }];
               d.activePromptProfile = 'Coding Helper';
+              d.profileDeleteConfirm = 'Coding Helper';
+              d.chatLoadError = 'Storage temporarily unavailable';
+              d.chatLoadFailedId = 'chat-42';
+              d.legacyMigrationError = 'Legacy migration failed';
             }""")
         page.wait_for_timeout(150)
         page.evaluate("""() => {
@@ -420,6 +612,67 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
         page.wait_for_timeout(100)
         chat_res = page.evaluate(AUDIT_TARGETS_JS)
         assert not chat_res["undersized"], f"chat undersized: {chat_res['undersized']}"
+
+        # Switch right drawer to Chat settings tab and verify .svg-allow-switch toggles >= 24x24
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data="chatApp()"]')._x_dataStack[0];
+              d.rightSidebarTab = 'chat';
+            }""")
+        page.wait_for_timeout(150)
+        chat_settings_res = page.evaluate(AUDIT_TARGETS_JS)
+        assert not chat_settings_res[
+            "undersized"
+        ], f"chat[settings drawer] undersized: {chat_settings_res['undersized']}"
+        switch_rects = page.evaluate(
+            """() => Array.from(document.querySelectorAll('button.svg-allow-switch')).map(b => {
+              const r = b.getBoundingClientRect();
+              return { aria: b.getAttribute('aria-label') || '', w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 };
+            })"""
+        )
+        assert (
+            len(switch_rects) == 2
+        ), f"expected 2 chat settings switches, got {switch_rects}"
+        for rect in switch_rects:
+            assert (
+                rect["w"] >= 24 and rect["h"] >= 24
+            ), f"chat settings switch too small: {rect}"
+
+        # Verify chatLoadError and legacyMigrationError dismiss buttons >= 24x24 and restore focus
+        for err_var in ("chatLoadError", "legacyMigrationError"):
+            dismiss_info = page.evaluate(f"""() => {{
+                  const banner = document.querySelector('[x-show="{err_var}"]');
+                  if (!banner) return null;
+                  const btns = Array.from(banner.querySelectorAll('button'));
+                  const dismiss = btns[btns.length - 1];
+                  if (!dismiss) return null;
+                  const r = dismiss.getBoundingClientRect();
+                  return {{ w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 }};
+                }}""")
+            assert dismiss_info is not None, f"missing dismiss button for {err_var}"
+            assert (
+                dismiss_info["w"] >= 24 and dismiss_info["h"] >= 24
+            ), f"{err_var} dismiss button too small: {dismiss_info}"
+            page.evaluate(f"""() => {{
+                  const banner = document.querySelector('[x-show="{err_var}"]');
+                  const btns = Array.from(banner.querySelectorAll('button'));
+                  btns[btns.length - 1].click();
+                }}""")
+            page.wait_for_timeout(150)
+            after_dismiss = page.evaluate(f"""() => {{
+                  const d = document.querySelector('[x-data="chatApp()"]')._x_dataStack[0];
+                  const active = document.activeElement;
+                  return {{
+                    val: d[{err_var!r}],
+                    activeTag: active ? active.tagName.toLowerCase() : null,
+                    activeId: active ? (active.id || '') : '',
+                  }};
+                }}""")
+            assert after_dismiss["val"] == "", f"{err_var} was not cleared on dismiss"
+            assert after_dismiss["activeTag"] not in (
+                None,
+                "body",
+                "html",
+            ), f"{err_var} dismiss did not restore focus: {after_dismiss}"
 
         # Verify timeline dot buttons explicitly
         dot_rects = page.evaluate(
@@ -451,16 +704,13 @@ def test_all_views_meet_24px_minimum_target_size(browser, webui_server_url: str)
             assert (
                 rect["w"] >= 24 and rect["h"] >= 24
             ), f"attachment remove too small: {rect}"
-    finally:
-        page.close()
 
 
 @pytest.mark.integration
 def test_narrow_320px_viewport_has_zero_horizontal_overflow(
     browser, webui_server_url: str
 ):
-    page = browser.new_page(viewport={"width": 320, "height": 568})
-    try:
+    with traced_page(browser, viewport={"width": 320, "height": 568}) as page:
         # 1. /admin/ in setup mode at 320x568
         _API_KEY_STATE["key"] = ""
         try:
@@ -523,6 +773,27 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
             assert (
                 metrics["scrollWidth"] <= metrics["innerWidth"]
             ), f"dashboard[{tab}] overflows at 320px: {metrics}"
+
+        # Status tab with cache clear confirms open at 320x568
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.mainTab = 'status';
+              d.showClearHotCacheConfirm = true;
+              d.showClearSsdCacheConfirm = true;
+            }""")
+        page.wait_for_timeout(150)
+        status_confirm_320 = page.evaluate(AUDIT_TARGETS_JS)
+        assert (
+            status_confirm_320["scrollWidth"] <= status_confirm_320["innerWidth"]
+        ), f"status confirm overflows at 320px: {status_confirm_320}"
+        assert not status_confirm_320[
+            "undersized"
+        ], f"status confirm undersized at 320px: {status_confirm_320['undersized']}"
+        page.evaluate("""() => {
+              const d = document.querySelector('[x-data]')._x_dataStack[0];
+              d.showClearHotCacheConfirm = false;
+              d.showClearSsdCacheConfirm = false;
+            }""")
 
         # 3. Settings -> Theme tab (Custom Theme Editor) at 320x568
         page.evaluate("""async () => {
@@ -703,8 +974,12 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
               d.messages = [{ role: 'user', content: 'Test narrow reflow' }];
               d.uploadDocuments = [{ id: 'd1', filename: 'prompt_bench.json', base64: 'abc' }];
               d.rightSidebarOpen = true;
+              d.rightSidebarTab = 'chat';
               d.promptProfiles = [{ name: 'System Default' }, { name: 'Coding Helper' }];
               d.activePromptProfile = 'Coding Helper';
+              d.chatLoadError = 'Storage unavailable';
+              d.chatLoadFailedId = 'chat-42';
+              d.legacyMigrationError = 'Migration failed';
             }""")
         page.wait_for_timeout(150)
         chat_metrics = page.evaluate(
@@ -713,5 +988,16 @@ def test_narrow_320px_viewport_has_zero_horizontal_overflow(
         assert (
             chat_metrics["scrollWidth"] <= chat_metrics["innerWidth"]
         ), f"chat overflows at 320px: {chat_metrics}"
-    finally:
-        page.close()
+
+        # Verify chat settings switches remain >= 24x24 at mobile width
+        mobile_switch_rects = page.evaluate(
+            """() => Array.from(document.querySelectorAll('button.svg-allow-switch')).map(b => {
+              const r = b.getBoundingClientRect();
+              return { aria: b.getAttribute('aria-label') || '', w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 };
+            })"""
+        )
+        assert len(mobile_switch_rects) == 2
+        for rect in mobile_switch_rects:
+            assert (
+                rect["w"] >= 24 and rect["h"] >= 24
+            ), f"chat settings switch too small at 320px: {rect}"

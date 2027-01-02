@@ -37,7 +37,11 @@ from ..patches.modernbert_attention import (
 from ..patches.qwen3_sliding_window import apply_qwen3_sliding_window_patch
 from ..utils.image import load_image
 from ._encoder_common import BaseMLXEncoderModel
-from .base_model import ENCODER_BATCH_TOKEN_BUDGET, token_budget_batches
+from .base_model import (
+    ENCODER_BATCH_TOKEN_BUDGET,
+    token_budget_batches,
+    uses_compiled_forward,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1283,7 +1287,6 @@ class MLXRerankerModel(BaseMLXEncoderModel):
         self, input_ids: mx.array, attention_mask: mx.array
     ) -> mx.array:
         """Run one padded batch and return its classification logits."""
-
         def _compiled() -> mx.array:
             logits: mx.array = self._compiled_fn(
                 {"input_ids": input_ids, "attention_mask": attention_mask}
@@ -1303,7 +1306,12 @@ class MLXRerankerModel(BaseMLXEncoderModel):
                 "Ensure the model is a SequenceClassification model."
             )
 
-        return self._run_compiled_or_eager(_compiled, _eager, path_label="reranker")
+        return self._run_compiled_or_eager(
+            _compiled,
+            _eager,
+            allow_compiled=uses_compiled_forward(input_ids),
+            path_label="reranker",
+        )
 
     def _seq_classification_scores(
         self, input_ids: np.ndarray, attention_mask: np.ndarray
