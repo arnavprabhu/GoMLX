@@ -26,6 +26,18 @@ python -m pytest tests/property/       # Hypothesis property tests
 
 See the [Checks & Testing](CONTRIBUTING.md#checks--testing) section in `CONTRIBUTING.md` for area-specific checks (native kernels, Web UI, macOS app) and full CI parity commands.
 
+## Local Secret Scanning (Gitleaks)
+
+Before committing or opening a PR, run the SHA-pinned Gitleaks pre-commit hook locally to catch accidental API keys, certificates, or credentials:
+
+```bash
+pre-commit run gitleaks              # Scan staged changes (also runs automatically on git commit)
+pre-commit run gitleaks --all-files  # Scan all tracked files across the repository
+```
+
+- Do **not** skip `gitleaks` (`SKIP=gitleaks`) to bypass a finding.
+- For synthetic test keys or benign placeholders, either add a narrowly scoped `condition = "AND"` entry (matching both file path and regex) in `.gitleaks.toml` or append an inline `# gitleaks:allow` comment on the specific line.
+
 ## Templates & Guidelines
 
 - Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
