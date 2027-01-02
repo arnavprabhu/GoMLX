@@ -8,7 +8,6 @@ import mlx.core as mx
 
 from ._lazy import make_lazy_exports
 from .patches._shared_metal import MPP_HEADER, get_or_compile_kernel, nax_available
-from .utils.fatal import is_command_buffer_error
 
 logger = logging.getLogger(__name__)
 
