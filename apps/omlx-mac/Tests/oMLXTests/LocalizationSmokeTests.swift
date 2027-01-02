@@ -118,11 +118,11 @@ final class LocalizationSmokeTests: XCTestCase {
     private static let minimumLocaleCoverage: Double = 0.95
 
     private static var resourcesDirectoryURL: URL {
-        URL(fileURLWithPath: #filePath)
+        URL(filePath: #filePath, directoryHint: .notDirectory)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Resources", isDirectory: true)
+            .appending(path: "Resources", directoryHint: .isDirectory)
     }
 
     private static func declaredLocales() -> [String] {
@@ -130,7 +130,7 @@ final class LocalizationSmokeTests: XCTestCase {
            !locales.isEmpty {
             return locales
         }
-        let plistURL = resourcesDirectoryURL.appendingPathComponent("Info.plist")
+        let plistURL = resourcesDirectoryURL.appending(path: "Info.plist", directoryHint: .notDirectory)
         guard let data = try? Data(contentsOf: plistURL),
               let plist = try? PropertyListSerialization.propertyList(
                   from: data, options: [], format: nil
@@ -145,7 +145,7 @@ final class LocalizationSmokeTests: XCTestCase {
         if let bundled = Bundle.main.url(forResource: "Localizable", withExtension: "xcstrings") {
             return bundled
         }
-        let sourceURL = resourcesDirectoryURL.appendingPathComponent("Localizable.xcstrings")
+        let sourceURL = resourcesDirectoryURL.appending(path: "Localizable.xcstrings", directoryHint: .notDirectory)
         return FileManager.default.fileExists(atPath: sourceURL.path) ? sourceURL : nil
     }
 

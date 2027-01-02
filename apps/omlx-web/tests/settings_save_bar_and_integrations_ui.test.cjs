@@ -571,4 +571,269 @@ test('templates wire sticky save bar, rail dots, Idle Timeout batching, and tran
     // All 17 _settings.html integration controls route through updateIntegrationSetting.
     const matches = settingsTemplate.match(/updateIntegrationSetting\(/g) || [];
     assert.equal(matches.length, 17);
+
+    // Sticky bar switches Save button label to Retry Save when saveError is set.
+    assert.match(
+        settingsTemplate,
+        /saveError \? window\.t\('settings\.save\.retry'\) : window\.t\('settings\.save\.button'\)/,
+    );
+    assert.equal(enJson['settings.save.retry'], 'Retry Save');
+});
+
+test('saveGlobalSettings preserves edits and dirty state on HTTP 400, HTTP 500, and network errors without reloading', async () => {
+    let mode = 'http400';
+    const { state, requests } = createDashboardFixture({
+        fetchHandler: async (url, reqOpts, payload) => {
+            if (url === '/admin/api/global-settings' && reqOpts.method === 'POST') {
+                if (mode === 'http400') {
+                    return {
+                        ok: false,
+                        status: 400,
+                        json: async () => ({ detail: 'Invalid MCP config: file not found' }),
+                    };
+                }
+                if (mode === 'http500') {
+                    return {
+                        ok: false,
+                        status: 500,
+                        json: async () => ({ detail: 'Disk write failed' }),
+                    };
+                }
+                if (mode === 'network') {
+                    throw new Error('Network offline');
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ success: true, message: 'Saved' }),
+                };
+            }
+            return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+        },
+    });
+    await state.loadGlobalSettings();
+    const initialGets = requests.filter(
+        (r) => r.url === '/admin/api/global-settings' && r.method === 'GET',
+    ).length;
+    assert.equal(initialGets, 1);
+
+    // Edit Server, Cache, and MCP sections.
+    state.globalSettings.server.port = 8080;
+    state.globalSettings.cache.ssd_cache_max_size = '50GB';
+    state.globalSettings.mcp.config_path = '/bad/mcp.json';
+    const snapshotBefore = JSON.parse(JSON.stringify(state.globalSettingsSnapshot));
+
+    // HTTP 400 preserves all edits, snapshot, and dirty state without re-fetching GET.
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, 'Invalid MCP config: file not found');
+    assert.equal(state.globalSettings.server.port, 8080);
+    assert.equal(state.globalSettings.cache.ssd_cache_max_size, '50GB');
+    assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
+    assert.equal(state.globalSettingsDirty, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(state.globalSettingsSnapshot)), snapshotBefore);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
+
+    // HTTP 500 preserves all edits and dirty state without re-fetching GET.
+    mode = 'http500';
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, 'Disk write failed');
+    assert.equal(state.globalSettings.server.port, 8080);
+    assert.equal(state.globalSettings.cache.ssd_cache_max_size, '50GB');
+    assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
+    assert.equal(state.globalSettingsDirty, true);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
+
+    // Network error preserves all edits and dirty state without re-fetching GET.
+    mode = 'network';
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, enJson['js.error.save_settings_failed']);
+    assert.equal(state.globalSettings.server.port, 8080);
+    assert.equal(state.globalSettings.cache.ssd_cache_max_size, '50GB');
+    assert.equal(state.globalSettings.mcp.config_path, '/bad/mcp.json');
+    assert.equal(state.globalSettingsDirty, true);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
+});
+
+test('Retry Save clears stale saveError and persists preserved edits after fixing rejected field', async () => {
+    let attempt = 0;
+    const postedPayloads = [];
+    const { state, serverPayload } = createDashboardFixture({
+        fetchHandler: async (url, reqOpts, payload) => {
+            if (url === '/admin/api/global-settings' && reqOpts.method === 'POST') {
+                const body = JSON.parse(reqOpts.body);
+                postedPayloads.push(body);
+                attempt += 1;
+                if (attempt === 1) {
+                    return {
+                        ok: false,
+                        status: 400,
+                        json: async () => ({ detail: 'Invalid MCP config' }),
+                    };
+                }
+                payload.server.port = body.port;
+                payload.cache.ssd_cache_max_size = body.ssd_cache_max_size;
+                payload.mcp.config_path = body.mcp_config;
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ success: true, message: 'Saved' }),
+                };
+            }
+            return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+        },
+    });
+    await state.loadGlobalSettings();
+
+    state.globalSettings.server.port = 8090;
+    state.globalSettings.cache.ssd_cache_max_size = '40GB';
+    state.globalSettings.mcp.config_path = '/bad/mcp.json';
+
+    // First attempt fails with 400.
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, 'Invalid MCP config');
+    assert.equal(state.globalSettingsDirty, true);
+
+    // Fix only the MCP path and retry save; Server and Cache edits are still included.
+    state.globalSettings.mcp.config_path = '/good/mcp.json';
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, '');
+    assert.equal(state.saveSuccess, true);
+    assert.equal(state.globalSettingsDirty, false);
+    assert.equal(postedPayloads.length, 2);
+    assert.equal(postedPayloads[1].port, 8090);
+    assert.equal(postedPayloads[1].ssd_cache_max_size, '40GB');
+    assert.equal(postedPayloads[1].mcp_config, '/good/mcp.json');
+    assert.equal(serverPayload.server.port, 8090);
+});
+
+test('Discard after save error restores saved snapshot, clears saveError, and hides sticky bar', async () => {
+    const { state } = createDashboardFixture({
+        fetchHandler: async (url, reqOpts, payload) => {
+            if (url === '/admin/api/global-settings' && reqOpts.method === 'POST') {
+                return {
+                    ok: false,
+                    status: 400,
+                    json: async () => ({ detail: 'Invalid MCP config' }),
+                };
+            }
+            return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+        },
+    });
+    await state.loadGlobalSettings();
+
+    state.globalSettings.server.port = 8123;
+    state.globalSettings.mcp.config_path = '/bad/mcp.json';
+    await state.saveGlobalSettings();
+    assert.equal(state.saveError, 'Invalid MCP config');
+    assert.equal(state.globalSettingsDirty, true);
+
+    state.discardGlobalSettings();
+    assert.equal(state.saveError, '');
+    assert.equal(state.globalSettingsDirty, false);
+    assert.equal(state.globalSettings.server.port, 8000);
+    assert.equal(state.globalSettings.mcp.config_path, '');
+});
+
+test('createSubKey and deleteSubKey update sub_keys inline without wiping unsaved edits in other sections', async () => {
+    const { state, requests, toasts } = createDashboardFixture({
+        fetchHandler: async (url, reqOpts, payload) => {
+            if (url === '/admin/api/sub-keys' && reqOpts.method === 'POST') {
+                const body = JSON.parse(reqOpts.body);
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        success: true,
+                        sub_key: {
+                            key: body.key,
+                            name: body.name || '',
+                            created_at: '2027-01-01T00:00:00Z',
+                        },
+                    }),
+                };
+            }
+            if (url === '/admin/api/sub-keys' && reqOpts.method === 'DELETE') {
+                return { ok: true, status: 200, json: async () => ({ success: true }) };
+            }
+            return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) };
+        },
+    });
+    await state.loadGlobalSettings();
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
+
+    // Edit Server and Cache before managing sub-keys.
+    state.globalSettings.server.port = 8888;
+    state.globalSettings.cache.enabled = false;
+    assert.equal(state.globalSettingsDirty, true);
+    assert.equal(state.globalSettingsChangedCount, 2);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
+
+    // Create a sub-key inline.
+    state.newSubKeyValue = 'omlx-cirunner1234';
+    state.newSubKeyName = 'CI Runner';
+    state.showNewSubKeyForm = true;
+    await state.createSubKey();
+
+    assert.equal(state.globalSettings.auth.sub_keys.length, 1);
+    assert.equal(state.globalSettings.auth.sub_keys[0].key, 'omlx-cirunner1234');
+    assert.equal(state.globalSettings.auth.sub_keys[0].name, 'CI Runner');
+    assert.equal(state.newSubKeyValue, '');
+    assert.equal(state.newSubKeyName, '');
+    assert.equal(state.showNewSubKeyForm, false);
+    // Unsaved edits in Server and Cache remain intact and no GET reload occurred.
+    assert.equal(state.globalSettings.server.port, 8888);
+    assert.equal(state.globalSettings.cache.enabled, false);
+    assert.equal(state.globalSettingsDirty, true);
+    assert.equal(state.globalSettingsChangedCount, 2);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
+
+    // Create a second sub-key, then delete only the first one.
+    state.newSubKeyValue = 'omlx-keepkey5678';
+    state.newSubKeyName = 'Keep Me';
+    await state.createSubKey();
+    assert.equal(state.globalSettings.auth.sub_keys.length, 2);
+
+    state.showSubKeys['omlx-cirunner1234'] = true;
+    await state.deleteSubKey('omlx-cirunner1234');
+
+    assert.equal(state.globalSettings.auth.sub_keys.length, 1);
+    assert.equal(state.globalSettings.auth.sub_keys[0].key, 'omlx-keepkey5678');
+    assert.equal(Object.hasOwn(state.showSubKeys, 'omlx-cirunner1234'), false);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].type, 'success');
+    // Unsaved edits in Server and Cache still remain intact and no GET reload occurred.
+    assert.equal(state.globalSettings.server.port, 8888);
+    assert.equal(state.globalSettings.cache.enabled, false);
+    assert.equal(state.globalSettingsDirty, true);
+    assert.equal(state.globalSettingsChangedCount, 2);
+    assert.deepEqual(Array.from(state.globalSettingsDirtySections), [
+        'settings-server',
+        'settings-cache',
+    ]);
+    assert.equal(
+        requests.filter((r) => r.url === '/admin/api/global-settings' && r.method === 'GET').length,
+        1,
+    );
 });

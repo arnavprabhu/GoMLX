@@ -2208,7 +2208,7 @@ class VLMBatchedEngine(_BatchedEngineBase):
 
         # Load VLM model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
-        from ..engine_core import get_mlx_executor
+        from ..engine_core import get_mlx_executor, get_ssd_io_executor
 
         def _load_vlm_sync():
             _patch_video_processor_bug()
@@ -2553,11 +2553,13 @@ class VLMBatchedEngine(_BatchedEngineBase):
             scheduler_config=scheduler_config,
             stream_interval=self._stream_interval,
             prefill_eviction_callback=self._prefill_eviction_callback,
+            defer_ssd_cache_init=True,
         )
 
-        # Create engine with adapter as the "model" off the event loop.
-        # The adapter exposes .layers, .make_cache() for cache infrastructure.
-        self._engine = await loop.run_in_executor(
+        # Create engine with adapter on the MLX executor without running SSD
+        # disk scans, then initialize the paged SSD cache on the dedicated I/O
+        # executor so get_mlx_executor() stays free for concurrent MLX work.
+        engine_core = await loop.run_in_executor(
             get_mlx_executor(),
             lambda: AsyncEngineCore(
                 model=self._adapter,
@@ -2565,6 +2567,14 @@ class VLMBatchedEngine(_BatchedEngineBase):
                 config=engine_config,
             ),
         )
+        init_ssd_cache = getattr(
+            getattr(getattr(engine_core, "engine", None), "scheduler", None),
+            "init_ssd_cache",
+            None,
+        )
+        if callable(init_ssd_cache):
+            await loop.run_in_executor(get_ssd_io_executor(), init_ssd_cache)
+        self._engine = engine_core
 
         await self._engine.engine.start()
 

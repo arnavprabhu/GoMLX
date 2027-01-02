@@ -1599,7 +1599,10 @@ class TestLaunchCommandFunction:
             launch_command(args)
 
         assert exc.value.code == 1
-        assert "No models available. Load a model first." in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "No models installed." in out
+        assert "omlx recommended" in out
+        assert "omlx pull" in out
 
     @pytest.mark.parametrize(
         ("cli_host", "env_host", "expected_base_url", "expected_host", "expected_port"),
@@ -3698,6 +3701,81 @@ class TestCLIModelCommands:
         assert captured["args"].format == "json"
         assert captured["args"].schema == "schema.json"
 
+    def test_run_optional_model_resume_and_sampling_flags(self):
+        from omlx import cli, cli_models
+
+        captured = {}
+
+        def _capture(args):
+            captured["args"] = args
+            return 0
+
+        # No positional arguments (interactive picker launch)
+        with (
+            patch.object(sys, "argv", ["omlx", "run"]),
+            patch.object(cli_models, "run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].model_id is None
+        assert captured["args"].prompt is None
+        assert captured["args"].resume is None
+        assert captured["args"].top_p is None
+        assert captured["args"].top_k is None
+        assert captured["args"].min_p is None
+        assert captured["args"].repetition_penalty is None
+        assert captured["args"].presence_penalty is None
+        assert captured["args"].frequency_penalty is None
+        assert captured["args"].seed is None
+        assert captured["args"].stop is None
+
+        # --resume without model_id + all sampling flags
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "omlx",
+                    "run",
+                    "--resume",
+                    "debug-plan",
+                    "--top-p",
+                    "0.9",
+                    "--top-k",
+                    "40",
+                    "--min-p",
+                    "0.05",
+                    "--repetition-penalty",
+                    "1.15",
+                    "--presence-penalty",
+                    "0.5",
+                    "--frequency-penalty",
+                    "-0.25",
+                    "--seed",
+                    "42",
+                    "--stop",
+                    "END",
+                    "--stop",
+                    "STOP",
+                ],
+            ),
+            patch.object(cli_models, "run_command", _capture),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        assert captured["args"].model_id is None
+        assert captured["args"].resume == "debug-plan"
+        assert captured["args"].top_p == pytest.approx(0.9)
+        assert captured["args"].top_k == 40
+        assert captured["args"].min_p == pytest.approx(0.05)
+        assert captured["args"].repetition_penalty == pytest.approx(1.15)
+        assert captured["args"].presence_penalty == pytest.approx(0.5)
+        assert captured["args"].frequency_penalty == pytest.approx(-0.25)
+        assert captured["args"].seed == 42
+        assert captured["args"].stop == ["END", "STOP"]
+
     @pytest.mark.parametrize(
         "argv",
         [
@@ -4255,6 +4333,44 @@ class TestCLIModelCommandsEndToEnd:
         parsed = json.loads(capsys.readouterr().out)
         assert parsed["active_models"]["total_active_requests"] == 2
 
+    def test_ls_and_ps_empty_states_and_json(self, mock_server, capsys):
+        from omlx.cli_models import ls_command, ps_command
+
+        port, state = mock_server
+        state["models"] = []
+        state["activity_models"] = []
+
+        ls_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ls_command(ls_args) == 0
+        ls_out = capsys.readouterr().out
+        assert "No models found." in ls_out
+        assert "omlx recommended" in ls_out
+        assert "omlx pull <repo_id>" in ls_out
+
+        ls_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ls_command(ls_json_args) == 0
+        assert json.loads(capsys.readouterr().out) == {"models": []}
+
+        ps_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=False
+        )
+        assert ps_command(ps_args) == 0
+        ps_out = capsys.readouterr().out
+        assert "No models currently loaded." in ps_out
+        assert "omlx ls" in ps_out
+        assert "omlx run <model_id>" in ps_out
+
+        ps_json_args = SimpleNamespace(
+            host="127.0.0.1", port=port, api_key="test-secret-key", json=True
+        )
+        assert ps_command(ps_json_args) == 0
+        ps_parsed = json.loads(capsys.readouterr().out)
+        assert ps_parsed["active_models"]["models"] == []
+
     def test_load_unload_url_encoding_and_error_codes(self, mock_server, capsys):
         from omlx.cli_models import load_command, unload_command
 
@@ -4584,16 +4700,56 @@ class TestCLIModelCommandsEndToEnd:
         from omlx.cli_models import rm_command
 
         port, state = mock_server
-        # Declined confirmation does not delete
-        args = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=False)
-        with patch("builtins.input", return_value="n"):
+        args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=False,
+        )
+
+        # Non-TTY stdin without --yes fails fast with exit code 1 and --yes hint on stderr
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=AssertionError("should not prompt in non-TTY"),
+            ),
+        ):
+            assert rm_command(args) == 1
+        assert state["deleted_models"] == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "omlx rm Qwen3-8B-4bit --yes" in captured.err
+
+        # Interactive TTY declined confirmation does not delete and returns 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="n"),
+        ):
             assert rm_command(args) == 0
         assert state["deleted_models"] == []
         assert "Aborted" in capsys.readouterr().out
 
-        # --yes bypasses prompt and deletes
-        args_yes = SimpleNamespace(host="127.0.0.1", port=port, api_key="test-secret-key", model_id="Qwen3-8B-4bit", yes=True)
-        assert rm_command(args_yes) == 0
+        # Interactive TTY Ctrl+C cancels cleanly with exit code 0
+        with (
+            patch("omlx.cli_models.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+        ):
+            assert rm_command(args) == 0
+        assert state["deleted_models"] == []
+        assert "Aborted" in capsys.readouterr().out
+
+        # --yes bypasses prompt (even on non-TTY) and deletes
+        args_yes = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            yes=True,
+        )
+        with patch("omlx.cli_models.sys.stdin.isatty", return_value=False):
+            assert rm_command(args_yes) == 0
         assert state["deleted_models"] == ["Qwen3-8B-4bit"]
 
     def test_run_one_shot_and_interactive_repl(self, mock_server, capsys):
@@ -7124,6 +7280,385 @@ class TestCLIModelCommandsEndToEnd:
         out = capsys.readouterr().out
         assert "1. keep.png (image)" in out
 
+    def test_run_optional_model_picker_and_non_tty_error(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        # Non-TTY with no model_id exits cleanly with usage error (never hangs)
+        no_model_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            prompt=None,
+            system=None,
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=False),
+            patch.object(sys.stdin, "read", return_value=""),
+            patch.object(sys.stdout, "isatty", return_value=False),
+        ):
+            assert run_command(no_model_args) == 1
+        err = capsys.readouterr().err
+        assert "Model ID is required" in err
+
+        # TTY with no model_id opens picker, selects model #2 (Llama-3-8B, unloaded),
+        # and starts REPL with show_loading enabled on the first turn
+        scripted_inputs = iter(["2", "hello from picker", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(scripted_inputs)),
+        ):
+            assert run_command(no_model_args) == 0
+        captured = capsys.readouterr()
+        assert "Available models:" in captured.out
+        assert "Interactive chat with Llama-3-8B." in captured.out
+        assert "Loading Llama-3-8B..." in captured.err
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "Llama-3-8B"
+        assert chat_posts[-1]["messages"] == [
+            {"role": "user", "content": "hello from picker"}
+        ]
+
+        # Canceling picker at startup exits cleanly with 130
+        cancel_inputs = iter(["q"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch("builtins.input", side_effect=lambda _: next(cancel_inputs)),
+        ):
+            assert run_command(no_model_args) == 130
+        assert "No model selected." in capsys.readouterr().out
+
+    def test_run_sessions_save_load_list_resume_and_validation(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        explicit_path = tmp_path / "exports" / "custom-session.json"
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+            thinking="auto",
+        )
+        session1_inputs = iter(
+            [
+                "/sessions",
+                "/set system You are a terse engineer.",
+                "/set temperature 0.4",
+                "/set top_p 0.85",
+                "/set top_k 32",
+                "/set min_p 0.05",
+                "/set repetition_penalty 1.1",
+                "/set presence_penalty 0.2",
+                "/set frequency_penalty -0.1",
+                "/set seed 123",
+                "/set stop END STOP",
+                "/set thinking hide",
+                "/set keep_alive 5m",
+                "/set format json",
+                "first question",
+                "/save ..",
+                "/save demo",
+                f"/save {explicit_path}",
+                "/sessions",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(session1_inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "No saved sessions." in captured.out
+        assert "Invalid session name" in captured.err
+        demo_file = tmp_path / ".omlx" / "sessions" / "demo.json"
+        assert demo_file.is_file()
+        assert explicit_path.is_file()
+        assert "Saved sessions:" in captured.out
+        assert "demo" in captured.out
+
+        saved_payload = json.loads(demo_file.read_text(encoding="utf-8"))
+        assert saved_payload["version"] == 1
+        assert saved_payload["model_id"] == "Qwen3-8B-4bit"
+        assert saved_payload["system_prompt"] == "You are a terse engineer."
+        assert saved_payload["thinking"] == "hide"
+        assert saved_payload["keep_alive"] == "5m"
+        assert saved_payload["format"]["label"] == "json"
+        assert saved_payload["sampling"] == {
+            "temperature": 0.4,
+            "max_tokens": None,
+            "top_p": 0.85,
+            "top_k": 32,
+            "min_p": 0.05,
+            "repetition_penalty": 1.1,
+            "presence_penalty": 0.2,
+            "frequency_penalty": -0.1,
+            "seed": 123,
+            "stop": ["END", "STOP"],
+        }
+        assert saved_payload["messages"] == [
+            {"role": "system", "content": "You are a terse engineer."},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "Hello world!"},
+        ]
+
+        # Resume via --resume demo without positional model_id
+        resume_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id=None,
+            prompt=None,
+            system=None,
+            thinking="auto",
+            resume="demo",
+        )
+        resume_inputs = iter(["/show", "second question", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(resume_inputs)),
+        ):
+            assert run_command(resume_args) == 0
+
+        resumed_out = capsys.readouterr().out
+        assert "Resumed session from" in resumed_out
+        assert "model:       Qwen3-8B-4bit" in resumed_out
+        assert "system:      You are a terse engineer." in resumed_out
+        assert "top_p:       0.85" in resumed_out
+        assert "seed:        123" in resumed_out
+        assert 'stop:        ["END", "STOP"]' in resumed_out
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        resumed_post = chat_posts[-1]
+        assert resumed_post["model"] == "Qwen3-8B-4bit"
+        assert resumed_post["temperature"] == pytest.approx(0.4)
+        assert resumed_post["top_p"] == pytest.approx(0.85)
+        assert resumed_post["top_k"] == 32
+        assert resumed_post["min_p"] == pytest.approx(0.05)
+        assert resumed_post["repetition_penalty"] == pytest.approx(1.1)
+        assert resumed_post["presence_penalty"] == pytest.approx(0.2)
+        assert resumed_post["frequency_penalty"] == pytest.approx(-0.1)
+        assert resumed_post["seed"] == 123
+        assert resumed_post["stop"] == ["END", "STOP"]
+        assert resumed_post["keep_alive"] == "5m"
+        assert resumed_post["response_format"] == {"type": "json_object"}
+        assert resumed_post["messages"] == [
+            {"role": "system", "content": "You are a terse engineer."},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "Hello world!"},
+            {"role": "user", "content": "second question"},
+        ]
+
+        # /load inside a fresh REPL restores model, messages, and settings
+        fresh_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Llama-3-8B",
+            prompt=None,
+            system=None,
+        )
+        load_inputs = iter(["/load demo", "third question", "/exit"])
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(load_inputs)),
+        ):
+            assert run_command(fresh_args) == 0
+        load_out = capsys.readouterr().out
+        assert "Loaded session from" in load_out
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert chat_posts[-1]["model"] == "Qwen3-8B-4bit"
+        assert chat_posts[-1]["messages"][-1] == {
+            "role": "user",
+            "content": "third question",
+        }
+        assert len(chat_posts[-1]["messages"]) == 4
+
+    def test_run_mid_session_model_switch_preserves_history_and_sets_loading(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+        inputs = iter(
+            [
+                "turn one",
+                "/model nonexistent-model",
+                "/model Llama-3-8B",
+                "turn two",
+                "/model",
+                "1",
+                "turn three",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        captured = capsys.readouterr()
+        assert "not found locally" in captured.err
+        assert "Switched model to Llama-3-8B." in captured.out
+        assert "Loading Llama-3-8B..." in captured.err
+        assert "Switched model to Qwen3-8B-4bit." in captured.out
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 3
+        assert chat_posts[0]["model"] == "Qwen3-8B-4bit"
+        assert chat_posts[1]["model"] == "Llama-3-8B"
+        assert chat_posts[1]["messages"] == [
+            {"role": "user", "content": "turn one"},
+            {"role": "assistant", "content": "Hello world!"},
+            {"role": "user", "content": "turn two"},
+        ]
+        assert chat_posts[2]["model"] == "Qwen3-8B-4bit"
+        assert len(chat_posts[2]["messages"]) == 5
+
+    def test_run_sampling_set_validation_resets_and_forwarding(
+        self, mock_server, capsys, tmp_path, monkeypatch
+    ):
+        from omlx.cli_models import run_command
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        port, state = mock_server
+
+        # CLI preflight rejects invalid sampling values before hitting server
+        bad_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt="Hi",
+            top_p=1.5,
+        )
+        assert run_command(bad_args) == 1
+        assert "--top-p" in capsys.readouterr().err
+        assert state["requests"] == []
+
+        repl_args = SimpleNamespace(
+            host="127.0.0.1",
+            port=port,
+            api_key="test-secret-key",
+            model_id="Qwen3-8B-4bit",
+            prompt=None,
+            system=None,
+        )
+        inputs = iter(
+            [
+                "/set top_p 0",
+                "/set top_p 0.9",
+                "/set top_k -1",
+                "/set top_k 50",
+                "/set min_p 1.5",
+                "/set min_p 0.1",
+                "/set repetition_penalty 0",
+                "/set repetition_penalty 1.2",
+                "/set presence_penalty 3.0",
+                "/set presence_penalty 0.6",
+                "/set frequency_penalty -3.0",
+                "/set frequency_penalty -0.4",
+                "/set seed abc",
+                "/set seed 7",
+                '/set stop ["DONE", "HALT"]',
+                "/show",
+                "with sampling",
+                "/set top_p default",
+                "/set top_k none",
+                "/set min_p default",
+                "/set repetition_penalty none",
+                "/set presence_penalty default",
+                "/set frequency_penalty none",
+                "/set seed default",
+                "/set stop none",
+                "after reset",
+                "/exit",
+            ]
+        )
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=False),
+            patch.object(sys.stderr, "isatty", return_value=False),
+            patch("builtins.input", side_effect=lambda _: next(inputs)),
+        ):
+            assert run_command(repl_args) == 0
+
+        out = capsys.readouterr().out
+        assert "Invalid top_p: 0" in out
+        assert "Invalid top_k: -1" in out
+        assert "Invalid min_p: 1.5" in out
+        assert "Invalid repetition_penalty: 0" in out
+        assert "Invalid presence_penalty: 3.0" in out
+        assert "Invalid frequency_penalty: -3.0" in out
+        assert "Invalid seed: abc" in out
+        assert "top_p:       0.9" in out
+        assert "top_k:       50" in out
+        assert "min_p:       0.1" in out
+        assert "repetition_penalty: 1.2" in out
+        assert "presence_penalty:   0.6" in out
+        assert "frequency_penalty:  -0.4" in out
+        assert "seed:        7" in out
+        assert 'stop:        ["DONE", "HALT"]' in out
+
+        chat_posts = [r[2] for r in state["requests"] if r[1] == "/v1/chat/completions"]
+        assert len(chat_posts) == 2
+        first_post = chat_posts[0]
+        assert first_post["top_p"] == pytest.approx(0.9)
+        assert first_post["top_k"] == 50
+        assert first_post["min_p"] == pytest.approx(0.1)
+        assert first_post["repetition_penalty"] == pytest.approx(1.2)
+        assert first_post["presence_penalty"] == pytest.approx(0.6)
+        assert first_post["frequency_penalty"] == pytest.approx(-0.4)
+        assert first_post["seed"] == 7
+        assert first_post["stop"] == ["DONE", "HALT"]
+
+        second_post = chat_posts[1]
+        for key in (
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
+            "stop",
+        ):
+            assert key not in second_post
 
 
 class TestCLIQuantizeAndHelpOverhaul:
@@ -8677,6 +9212,97 @@ class TestCLIStatusAndLogs:
             )
             assert rc == 1
             assert "HTTP 404" in capsys.readouterr().err
+
+    def test_logs_empty_states_and_json(self, capsys):
+        from omlx.cli_models import logs_command
+
+        def _base_args(**overrides):
+            defaults = {
+                "host": "127.0.0.1",
+                "port": 8000,
+                "api_key": "",
+                "lines": 100,
+                "file": None,
+                "list_files": False,
+                "filter": None,
+                "json": False,
+                "follow": False,
+                "interval": 1.0,
+            }
+            defaults.update(overrides)
+            return SimpleNamespace(**defaults)
+
+        # 1. Empty --list-files: notice on stderr, clean stdout; --json unchanged
+        resp_no_files = MagicMock(status_code=200, headers={"ETag": '"e0"'})
+        resp_no_files.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": [],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_files):
+            assert logs_command(_base_args(list_files=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+            assert "omlx serve" in captured.err
+
+            assert logs_command(_base_args(list_files=True, json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {"available_files": []}
+
+            # 2. Missing log files (total_lines == 0, available_files == [])
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log files found." in captured.err
+
+            # --json stays untouched
+            assert logs_command(_base_args(json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out) == {
+                "logs": "",
+                "total_lines": 0,
+                "log_file": "server.log",
+                "available_files": [],
+            }
+
+        # 3. Empty log file (total_lines == 0, available_files non-empty)
+        resp_empty_file = MagicMock(status_code=200, headers={"ETag": '"e1"'})
+        resp_empty_file.json.return_value = {
+            "logs": "",
+            "total_lines": 0,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_empty_file):
+            assert logs_command(_base_args()) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "Log file 'server.log' is empty." in captured.err
+            assert "omlx logs --list-files" in captured.err
+
+        # 4. Zero -q filter matches (total_lines > 0, empty logs)
+        resp_no_match = MagicMock(status_code=200, headers={"ETag": '"e2"'})
+        resp_no_match.json.return_value = {
+            "logs": "",
+            "total_lines": 42,
+            "log_file": "server.log",
+            "available_files": ["server.log"],
+        }
+        with patch("omlx.cli_models.requests.request", return_value=resp_no_match):
+            assert logs_command(_base_args(filter="needle")) == 0
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "No log lines matching 'needle' in server.log." in captured.err
+            assert "omlx logs" in captured.err
+
+            assert logs_command(_base_args(filter="needle", json=True)) == 0
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert json.loads(captured.out)["total_lines"] == 42
 
     def test_logs_follow_etag_304_growth_rotation_and_interrupt(self, capsys):
         from omlx.cli_models import logs_command
