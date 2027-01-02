@@ -347,9 +347,7 @@ _INDEXER_SCORES_H4_D128_SOURCE = """
                      + (d2 > 0.0f ? d2 : 0.0f) * w2
                      + (d3 > 0.0f ? d3 : 0.0f) * w3;
             const float sent = sentinel[0];
-            if (isfinite(sent)) {
-                sc = isfinite(sc) ? clamp(sc, sent, -sent) : sent;
-            }
+            sc = isfinite(sc) ? clamp(sc, sent, -sent) : sent;
             out[out_base + kp] = T_OUT(sc);
         }
     }
